@@ -8,7 +8,9 @@
 //! future on the one Store, polled by hand with a no-op waker:
 //!
 //! 1. The boot task is a `call_async` of the export `_start`.
-//! 2. `wasm_switch_to` records the request in the Store's data and returns `Pending` once.
+//! 2. `wasm_switch_to` asks `HasSwitch::before_switch` first; an error from it ends the task's
+//!    call, with no switch. Then it records the request in the Store's data and returns
+//!    `Pending` once.
 //! 3. The driver sees `Pending`, takes the request, and parks the current future under the key
 //!    `prev`, or drops it when `prev_dead` is set. When `is_new` is set it drops any parked future
 //!    of `next` and starts a `call_async` of `ret_from_fork(prev, next)`. Otherwise it takes the
@@ -35,9 +37,12 @@
 //! What the code enforces: R1 by a `PhantomData<*mut ()>`. R2 because `run` holds the only
 //! `poll`, on the one future it took out of `running`, and `&mut self` keeps `run` and `store`
 //! apart. R3 by `Stop::Protocol` for a `Pending` without a request; that the other imports do
-//! not suspend is the duty of the code that defines them. R4 by the borrow of `with_switch` and
-//! of `store`. R5 and R6 because a task future is owned only by `running`, by `parked` or by the
-//! local of `run`, all of which are dropped while the Store lives. R7 by `Cargo.toml`.
+//! not suspend is the duty of the code that defines them. R4 because `with_switch` keeps its
+//! reference inside a closure and `store` gives a context that borrows `self`. R5 and R6
+//! because a task future is owned only by `running`, by `parked` or by the local of `run`, all
+//! of which are dropped while the Store lives, and because the Store cannot leave its place:
+//! `store` gives a `StoreContextMut`, never a `&mut Store` that safe code could swap or replace
+//! under the parked tasks. R7 by `Cargo.toml`.
 //!
 //! # The known gap
 //!
@@ -86,7 +91,7 @@ use std::pin::Pin;
 use std::ptr::NonNull;
 use std::task::{Context, Poll, Waker};
 
-use wasmtime::{Caller, Linker, Store, TypedFunc, WasmParams};
+use wasmtime::{AsContextMut, Caller, Linker, Store, StoreContextMut, TypedFunc, WasmParams};
 
 /// One request of the kernel: suspend `prev`, then run `next`.
 pub(crate) struct Switch {
@@ -108,9 +113,16 @@ pub(crate) struct SwitchState {
 /// Store data that holds a `SwitchState`. `Send`, because wasmtime's async calls ask for it.
 pub(crate) trait HasSwitch: Send {
     fn switch(&mut self) -> &mut SwitchState;
+
+    /// Called by `wasm_switch_to` before it records the request. An error ends the task's call
+    /// at once, with no switch: `Tasks::run` returns it as `Stop::Error`.
+    fn before_switch(&mut self) -> wasmtime::Result<()> {
+        Ok(())
+    }
 }
 
-/// Defines `unkernel.wasm_switch_to` (i64,i64,i32,i32)->i64: records the request, returns Pending once.
+/// Defines `unkernel.wasm_switch_to` (i64,i64,i32,i32)->i64: asks `before_switch`, records the
+/// request, returns Pending once.
 pub(crate) fn add_switch_import<T: HasSwitch + 'static>(
     linker: &mut Linker<T>,
 ) -> wasmtime::Result<()> {
@@ -119,6 +131,7 @@ pub(crate) fn add_switch_import<T: HasSwitch + 'static>(
         "wasm_switch_to",
         |mut caller: Caller<'_, T>, (prev, next, is_new, prev_dead): (i64, i64, i32, i32)| {
             Box::new(async move {
+                caller.data_mut().before_switch()?;
                 caller.data_mut().switch().request = Some(Switch {
                     prev,
                     next,
@@ -240,12 +253,12 @@ impl<T: HasSwitch + 'static> Tasks<T> {
         }
     }
 
-    /// The Store, only while `run` is not on the stack. It must stay in place: the tasks point
-    /// at it, so it is never swapped or replaced through this reference.
-    pub(crate) fn store(&mut self) -> &mut Store<T> {
+    /// The Store, only while `run` is not on the stack. A context and not `&mut Store`: the
+    /// tasks point at the Store, and through a context it cannot be swapped or replaced (R5).
+    pub(crate) fn store(&mut self) -> StoreContextMut<'_, T> {
         // SAFETY: the Store lives until `Drop`. `&mut self` shows that no task future is polled or
         // dropped now (R2), and the borrow ends before the next poll (R4); the known gap.
-        unsafe { self.store.as_mut() }
+        unsafe { self.store.as_mut() }.as_context_mut()
     }
 
     /// Uses the switch state between two polls; the Store borrow ends inside (R4).

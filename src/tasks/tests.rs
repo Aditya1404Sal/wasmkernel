@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::task::{Context, Poll, Waker};
 
-use wasmtime::{Caller, Engine, Instance, Linker, Module, Ref, Store, Table};
+use wasmtime::{Caller, Engine, Instance, Linker, Module, Ref, Store, StoreContextMut, Table};
 
 use super::{HasSwitch, Stop, SwitchState, Tasks, add_switch_import};
 use crate::engine;
@@ -47,6 +47,8 @@ enum Inject {
     PanicAtSwitch(u64),
     /// A task that starts at or after this switch recurses until its wasm stack is used up.
     OverflowAtSwitch(u64),
+    /// `before_switch` refuses the switch with this number (counted from 1) with `Refused`.
+    RefuseSwitch(u64),
 }
 
 /// The error `pick` returns when the model has made `Limit::switches` switches.
@@ -58,6 +60,16 @@ impl fmt::Display for Done {
     }
 }
 impl std::error::Error for Done {}
+
+/// The error of the model's `before_switch`.
+#[derive(Debug)]
+struct Refused;
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the model refuses the switch")
+    }
+}
+impl std::error::Error for Refused {}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Life {
@@ -102,6 +114,13 @@ struct Model {
 impl HasSwitch for Model {
     fn switch(&mut self) -> &mut SwitchState {
         &mut self.switch
+    }
+    // `pick` has already counted the switch that the task asks for now.
+    fn before_switch(&mut self) -> wasmtime::Result<()> {
+        match self.inject {
+            Inject::RefuseSwitch(n) if self.switches == n => Err(wasmtime::Error::new(Refused)),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -363,7 +382,9 @@ fn run(seed: Seed, limit: Limit, inject: Inject) -> Outcome {
     if let Inject::JitEvery(_) = inject {
         check_table(&mut tasks);
     }
-    let model = tasks.store().data();
+    // A context, not `&mut Store`: the Store cannot be swapped out under the parked tasks.
+    let store: StoreContextMut<'_, Model> = tasks.store();
+    let model = store.data();
     assert_eq!(model.parked.len(), model.count(Life::Parked));
     if matches!(&stop, Stop::Error(e) if e.is::<Done>()) {
         // The driver made every switch of the model, and each one reached its task.
@@ -471,6 +492,16 @@ fn a_stack_overflow_in_a_task_is_a_trap_and_drops_cleanly() {
     assert_eq!(trap, Some(wasmtime::Trap::StackOverflow));
     assert!(r.switches >= 1_000 && r.parked_at_end > 0);
     assert_eq!(r.parked_at_end, r.model_parked_at_end);
+}
+
+#[test]
+fn an_error_from_before_switch_ends_the_run_without_that_switch() {
+    let r = run_model_with(Seed(11), Inject::RefuseSwitch(1_000));
+    assert!(matches!(&r.stop, Stop::Error(e) if e.root_cause().is::<Refused>()));
+    // N - 1: the import returned the error before it recorded the 1,000th request
+    assert_eq!(r.switches, 999);
+    assert!(r.parked_at_end > 0);
+    // `run_model_with` then drops Tasks; reaching this line without a crash is the check
 }
 
 #[test]
