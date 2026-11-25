@@ -6,9 +6,15 @@
 
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
-use wasmtime::{Caller, Engine, Instance, Linker, Module, Ref, Store, StoreContextMut, Table};
+use wasmtime::{
+    Caller, Engine, Instance, Linker, Module, Ref, StackCreator, StackMemory, Store,
+    StoreContextMut, Table,
+};
 
 use super::{HasSwitch, Stop, SwitchState, Tasks, add_switch_import};
 use crate::engine;
@@ -71,6 +77,69 @@ impl fmt::Display for Refused {
 }
 impl std::error::Error for Refused {}
 
+/// A fiber stack like wasmtime's own: one guard page, then the stack. Counted while it lives.
+struct CountedStack {
+    /// The whole mapping; the guard page comes first.
+    base: *mut u8,
+    len: usize,
+    page: usize,
+    live: Arc<AtomicUsize>,
+}
+
+// SAFETY: the value owns its mapping, and the pointer is only that mapping's address.
+unsafe impl Send for CountedStack {}
+// SAFETY: as for `Send`; `&self` only reads the address and the sizes.
+unsafe impl Sync for CountedStack {}
+
+// SAFETY: a private mapping of whole pages, a `PROT_NONE` guard page below, unmapped in `Drop`.
+unsafe impl StackMemory for CountedStack {
+    fn top(&self) -> *mut u8 {
+        self.base.wrapping_add(self.len)
+    }
+    fn range(&self) -> Range<usize> {
+        self.base as usize + self.page..self.base as usize + self.len
+    }
+    fn guard_range(&self) -> Range<*mut u8> {
+        self.base..self.base.wrapping_add(self.page)
+    }
+}
+
+impl Drop for CountedStack {
+    fn drop(&mut self) {
+        // SAFETY: the mapping that `new_stack` made, unmapped once; wasmtime no longer uses it.
+        unsafe { libc::munmap(self.base.cast(), self.len) };
+        self.live.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Makes the fiber stacks of the test Engine, and counts those that are not freed yet.
+struct CountedStacks(Arc<AtomicUsize>);
+
+// SAFETY: every stack is a new mapping of its own, zeroed by the system, with a guard page.
+unsafe impl StackCreator for CountedStacks {
+    fn new_stack(&self, size: usize, _zeroed: bool) -> wasmtime::Result<Box<dyn StackMemory>> {
+        // SAFETY: `sysconf` has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let len = size.next_multiple_of(page) + page;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        // SAFETY: a new anonymous mapping at an address that the system chooses.
+        let base = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_NONE, flags, -1, 0) };
+        wasmtime::ensure!(base != libc::MAP_FAILED, "no memory for a fiber stack");
+        let stack = CountedStack {
+            base: base.cast(),
+            len,
+            page,
+            live: self.0.clone(),
+        };
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: inside the mapping made above: all of it but the guard page.
+        let rc = unsafe { libc::mprotect(stack.base.add(page).cast(), len - page, access) };
+        wasmtime::ensure!(rc == 0, "a fiber stack could not be made writable");
+        Ok(Box::new(stack))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Life {
     Unborn,
@@ -100,6 +169,12 @@ struct Model {
     running: i64,
     /// The note that the last switch must cause: (the task that runs now, the task that switched to it).
     expect: Option<(i64, i64)>,
+    /// The task that must start on a fresh stack now, that is: call `depth` before its next `pick`.
+    fresh: Option<i64>,
+    /// The fiber stacks of the Engine that are not freed yet.
+    live_stacks: Arc<AtomicUsize>,
+    /// How often `pick` saw another number of fiber stacks than the model allows.
+    stack_miscounts: u64,
     picks: u64,
     switches: u64,
     notes: u64,
@@ -140,6 +215,9 @@ impl Model {
             parked: Vec::new(),
             running: 1,
             expect: None,
+            fresh: Some(1),
+            live_stacks: Arc::default(),
+            stack_miscounts: 0,
             picks: 0,
             switches: 0,
             notes: 0,
@@ -191,9 +269,15 @@ impl Model {
     /// `test.pick`: what the running task `me` does next: (next, is_new, prev_dead).
     fn pick(&mut self, me: i64) -> wasmtime::Result<(i64, i32, i32)> {
         self.picks += 1;
-        // The wrong stack runs, or the last switch never reached its task.
-        if me != self.running || self.expect.is_some() {
+        // The wrong stack runs, the last switch never reached its task, or a task that had to
+        // start on a fresh stack runs on its old one.
+        if me != self.running || self.expect.is_some() || self.fresh.is_some() {
             self.note_mismatches += 1;
+        }
+        // R6: a stack for each parked task and one for `me`; the Store may keep one more for reuse.
+        let stacks = self.live_stacks.load(Ordering::Relaxed);
+        if !(self.parked.len() + 1..=self.parked.len() + 2).contains(&stacks) {
+            self.stack_miscounts += 1;
         }
         if self.switches == self.limit.switches {
             return Err(wasmtime::Error::new(Done));
@@ -234,6 +318,7 @@ impl Model {
         }
         self.tasks[next as usize].life = Life::Running;
         self.tasks_started += u64::from(is_new);
+        self.fresh = is_new.then_some(next);
         self.running = next;
         self.expect = Some((next, me));
         self.switches += 1;
@@ -242,7 +327,8 @@ impl Model {
 
     /// `test.depth`: how deep the task `me`, which starts now, recurses before its loop.
     fn depth(&mut self, me: i64) -> i32 {
-        if me != self.running {
+        // Only the task that the model just started may ask, and only once.
+        if me != self.running || self.fresh.take() != Some(me) {
             self.note_mismatches += 1;
         }
         if matches!(self.inject, Inject::OverflowAtSwitch(n) if self.switches >= n) {
@@ -300,7 +386,9 @@ fn check_table(tasks: &mut Tasks<Model>) {
 
 /// Instantiates `switch.wat` with the model as host; `start` is the export the boot task calls.
 fn boot(model: Model, start: &str) -> Tasks<Model> {
-    let engine = Engine::new(&engine::config()).unwrap();
+    let mut config = engine::config();
+    config.with_host_stack(Arc::new(CountedStacks(model.live_stacks.clone())));
+    let engine = Engine::new(&config).unwrap();
     let module = Module::new(&engine, include_str!("switch.wat")).unwrap();
     let mut linker = Linker::new(&engine);
     add_switch_import(&mut linker).unwrap();
@@ -363,6 +451,10 @@ struct Outcome {
     model_parked_at_end: usize,
     note_mismatches: u64,
     modules_made: u64,
+    /// How often, at a `pick`, the live fiber stacks were not parked tasks + 1 or + 2.
+    stack_miscounts: u64,
+    /// The fiber stacks that still lived after `Tasks` was dropped.
+    stacks_after_drop: usize,
 }
 
 fn run_model(seed: Seed, limit: Limit) -> Outcome {
@@ -374,7 +466,9 @@ fn run_model_with(seed: Seed, inject: Inject) -> Outcome {
 }
 
 fn run(seed: Seed, limit: Limit, inject: Inject) -> Outcome {
-    let mut tasks = boot(Model::new(seed, limit, inject), "_start");
+    let model = Model::new(seed, limit, inject);
+    let live_stacks = model.live_stacks.clone();
+    let mut tasks = boot(model, "_start");
     let stop = tasks.run();
     let (switches, parked_at_end) = (tasks.switches(), tasks.parked());
     // A stop is final: the driver does not poll anything again.
@@ -394,7 +488,7 @@ fn run(seed: Seed, limit: Limit, inject: Inject) -> Outcome {
     if let Inject::TrapAtSwitch(_) = inject {
         assert!(model.trap_depth.is_some_and(|d| d >= limit.max_depth / 2));
     }
-    let outcome = Outcome {
+    let mut outcome = Outcome {
         stop,
         switches,
         tasks_started: model.tasks_started,
@@ -402,9 +496,12 @@ fn run(seed: Seed, limit: Limit, inject: Inject) -> Outcome {
         model_parked_at_end: model.count(Life::Parked),
         note_mismatches: model.note_mismatches,
         modules_made: model.modules_made,
+        stack_miscounts: model.stack_miscounts,
+        stacks_after_drop: 0,
     };
     // Unwinds every parked task, then frees the Store.
     drop(tasks);
+    outcome.stacks_after_drop = live_stacks.load(Ordering::Relaxed);
     outcome
 }
 
@@ -433,9 +530,12 @@ fn stress_100k_switches_10k_tasks() {
     assert!(matches!(&r.stop, Stop::Error(e) if e.is::<Done>()));
     assert_eq!(r.switches, 100_000);
     assert!(r.tasks_started >= 10_000);
-    // every dead or restarted stack was dropped
+    // the driver's map holds as many tasks as the model has parked
     assert_eq!(r.parked_at_end, r.model_parked_at_end);
     assert_eq!(r.note_mismatches, 0);
+    // R6: no stack of a dead or restarted task was kept during the run, and none after the drop
+    assert_eq!(r.stack_miscounts, 0);
+    assert_eq!(r.stacks_after_drop, 0);
 }
 
 #[test]
@@ -449,6 +549,7 @@ fn three_seeds_agree_with_the_model() {
                 max_depth: 500,
             },
         );
+        assert!(matches!(&r.stop, Stop::Error(e) if e.is::<Done>()));
         assert_eq!(r.note_mismatches, 0);
         assert_eq!(r.parked_at_end, r.model_parked_at_end);
     }
@@ -466,6 +567,7 @@ fn a_trap_in_a_deep_task_stops_the_run_and_drops_cleanly() {
 fn instantiating_modules_while_tasks_are_parked_is_safe() {
     // every 50th `pick` instantiates a module in the same Store and puts `f` into table slot 1..7
     let r = run_model_with(Seed(6), Inject::JitEvery(50));
+    assert!(matches!(&r.stop, Stop::Error(e) if e.is::<Done>()));
     assert_eq!(r.note_mismatches, 0);
     assert!(r.modules_made >= 100);
 }
