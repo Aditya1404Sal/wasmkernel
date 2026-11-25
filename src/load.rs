@@ -11,15 +11,24 @@ pub(crate) struct KernelFile {
     pub cmdline: Option<String>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LoadError {
     NotWasm,
     BadSection,
     NoMemoryImport,
     SharedMemory,
     Memory64,
-    MemoryOutOfRange { pages: u64, min: u64, max: u64 },
-    InitrdTooLarge,
+    MemoryOutOfRange {
+        pages: u64,
+        min: u64,
+        max: u64,
+    },
+    /// Bytes: the initrd, the guest memory, the kernel's `_end`.
+    InitrdTooLarge {
+        initrd: u64,
+        mem: u64,
+        end: u64,
+    },
 }
 
 impl fmt::Display for LoadError {
@@ -42,7 +51,18 @@ impl fmt::Display for LoadError {
                     "{pages} wasm pages of memory is outside what this kernel accepts ({min} to {max})"
                 )
             }
-            Self::InitrdTooLarge => write!(f, "the initrd does not fit in the guest memory"),
+            Self::InitrdTooLarge { initrd, mem, end } => {
+                const MIB: u64 = 1 << 20;
+                // `end` comes from the file: saturate, never overflow.
+                let need = end.saturating_add(32 * MIB).saturating_add(*initrd);
+                write!(
+                    f,
+                    "not enough memory for the {:.1} MiB initrd (have {} MiB, need at least {} MiB)",
+                    *initrd as f64 / MIB as f64,
+                    mem / MIB,
+                    need.div_ceil(MIB).saturating_add(1)
+                )
+            }
         }
     }
 }
@@ -133,13 +153,18 @@ pub(crate) fn check_initrd_fits(
     initrd_len: u64,
     end_addr: u64,
 ) -> Result<(), LoadError> {
+    let too_large = LoadError::InitrdTooLarge {
+        initrd: initrd_len,
+        mem: mem_bytes,
+        end: end_addr,
+    };
     let free = mem_bytes
         .checked_sub(initrd_len)
-        .ok_or(LoadError::InitrdTooLarge)?;
+        .ok_or_else(|| too_large.clone())?;
     if free / 4096 * 4096 >= end_addr.saturating_add(32 << 20) {
         Ok(())
     } else {
-        Err(LoadError::InitrdTooLarge)
+        Err(too_large)
     }
 }
 
@@ -253,13 +278,18 @@ mod tests {
     fn initrd_fit_rule() {
         const M: u64 = 1 << 20;
         assert!(check_initrd_fits(512 * M, M, 100 * M).is_ok());
+        let e = check_initrd_fits(64 * M, 40 * M, 20 * M).unwrap_err();
         assert_eq!(
-            check_initrd_fits(64 * M, 40 * M, 20 * M),
-            Err(LoadError::InitrdTooLarge)
+            e.to_string(),
+            "not enough memory for the 40.0 MiB initrd (have 64 MiB, need at least 93 MiB)"
         );
-        assert_eq!(
-            check_initrd_fits(64 * M, 80 * M, 20 * M),
-            Err(LoadError::InitrdTooLarge)
+        assert!(check_initrd_fits(64 * M, 80 * M, 20 * M).is_err());
+        // An `_end` near u64::MAX saturates.
+        let e = check_initrd_fits(64 * M, M, u64::MAX).unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("not enough memory for the 1.0 MiB"),
+            "{e}"
         );
     }
 }

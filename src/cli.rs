@@ -42,8 +42,8 @@ size instead. --timeout stops the machine that many seconds after the kernel
 has started (loaded, compiled and instantiated).
 
 Exit codes: 0 power off (or Ctrl-]), 1 halt or boot failure, 2 restart,
-124 --timeout, 129/130/143 SIGHUP/SIGINT/SIGTERM, 253 kernel panic,
-254 wasm trap, 255 host error or a refused flag.
+124 --timeout, 129/130/131/143 SIGHUP/SIGINT/SIGQUIT/SIGTERM, 253 kernel
+panic, 254 wasm trap, 255 host error or a refused flag.
 
 The other flags of js/cli.ts (disks, distros, display, sound, mounts, more CPUs, ...) are not in this host yet.
 "#;
@@ -53,7 +53,7 @@ pub(crate) struct Cli {
     pub opts: Options,
     /// Seconds; None also for 0, as in js/cli.ts.
     pub timeout: Option<f64>,
-    /// The `--input` script; `parse_input_script` accepted it.
+    /// The `--input` script, which `parse_input_script` accepted; None also for an empty one.
     pub input: Option<String>,
     pub input_delay: f64,
     /// `--size COLSxROWS`.
@@ -251,6 +251,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     }
     let kernel = kernel
         .ok_or("no kernel: give kernel.wasm or --kernel FILE (this host has no bundled kernel)")?;
+    // An empty --input is no --input, as in js/cli.ts.
+    let input = input.filter(|i| !i.is_empty());
     if delay.is_some() && input.is_none() {
         return Err("--input-delay needs --input".into());
     }
@@ -494,6 +496,18 @@ mod tests {
             panic!()
         };
         assert_eq!(c.timeout, None);
+    }
+
+    #[test]
+    fn an_empty_input_is_no_input() {
+        // js/cli.ts tests the text as a boolean: "" leaves stdin as the console, raw on a terminal.
+        let Parsed::Run(c) = p(&["k", "--input", ""]) else {
+            panic!()
+        };
+        assert_eq!(c.input, None);
+        let m = refused(&["k", "--input", "", "--input-delay", "1"]);
+        assert!(m.contains("--input-delay needs --input"), "{m}");
+        assert!(refused(&["k", "--input", "", "--input", "x"]).contains("twice"));
     }
 
     #[test]

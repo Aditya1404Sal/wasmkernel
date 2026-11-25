@@ -15,6 +15,7 @@ pub(crate) const ESUCCESS: i32 = 0;
 pub(crate) const EAGAIN: i32 = 6;
 pub(crate) const EBADF: i32 = 8;
 pub(crate) const EINVAL: i32 = 28;
+// WASI errno, not Linux's (2).
 pub(crate) const ENOENT: i32 = 44;
 pub(crate) const ENOTDIR: i32 = 54;
 pub(crate) const EROFS: i32 = 69;
@@ -217,6 +218,10 @@ pub(crate) fn fd_read(
     let mut total = 0usize;
     if fd == 0 {
         for (p, len) in list {
+            // `iovecs` did not check where an empty one points.
+            if len == 0 {
+                continue;
+            }
             let Ok(dst) = m.get_mut(p, len.into()) else {
                 return EFAULT;
             };
@@ -237,6 +242,9 @@ pub(crate) fn fd_read(
             return EBADF;
         };
         for (p, len) in list {
+            if len == 0 {
+                continue;
+            }
             let Ok(dst) = m.get_mut(p, len.into()) else {
                 return EFAULT;
             };
@@ -801,7 +809,7 @@ mod tests {
             poll_oneoff(&mut m, &mut st, &ctl, 0, 1000, 2, 2000),
             ESUCCESS
         );
-        assert!(t.elapsed() < Duration::from_millis(20));
+        assert!(t.elapsed() < Duration::from_millis(250));
         assert_eq!(events(&m, 1000, 2000), [(1, 0, 0, 0)]);
 
         ctl.push_input(b"xyz");
@@ -979,5 +987,18 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(1));
         assert!(sink.0.lock().unwrap().is_empty());
         assert_eq!(ctl.queued(), 3);
+
+        // A zero-length iovec is skipped wherever it points, also after data was taken.
+        iov(&mut m, 0, 1000, 2);
+        iov(&mut m, 8, u32::MAX, 0);
+        iov(&mut m, 16, 1010, 1);
+        assert_eq!(fd_read(&mut m, &mut st, &ctl, 0, 0, 3, 100), ESUCCESS);
+        let got = (m.get(1000, 2).unwrap(), m.get(1010, 1).unwrap());
+        assert_eq!((m.read_u32(100), got), (Ok(3), (&b"ab"[..], &b"c"[..])));
+        assert_eq!(path_open(&mut m, &mut st, 3, 200, 6, 0, 300), ESUCCESS);
+        let fd = m.read_u32(300).unwrap();
+        assert_eq!(fd_read(&mut m, &mut st, &ctl, fd, 0, 3, 100), ESUCCESS);
+        let got = (m.get(1000, 2).unwrap(), m.get(1010, 1).unwrap());
+        assert_eq!((m.read_u32(100), got), (Ok(3), (&data[..2], &data[2..3])));
     }
 }

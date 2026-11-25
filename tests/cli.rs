@@ -451,20 +451,30 @@ fn signal(child: &Child, sig: libc::c_int) {
     assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig) }, 0);
 }
 
-#[test]
-fn terminal_is_restored_after_sigterm() {
+/// Sends `sig` to the host in raw mode on a terminal: it exits with `code`, the terminal cooked.
+fn restored_after(sig: libc::c_int, code: i32, name: &str) {
     let (dir, pty) = (TempDir::new(), pty());
     let child = on_a_terminal(&dir, &pty, &yielding(), &[]);
     assert_eq!(lflag(&pty.master) & libc::ECHO, 0, "raw mode keeps echo");
-    signal(&child, libc::SIGTERM);
+    signal(&child, sig);
     let d = wait(child, Duration::from_secs(20));
-    assert_eq!(d.status.code(), Some(143), "{d:?}");
-    assert!(cooked(&pty.master), "the terminal stayed raw: {d:?}");
+    assert_eq!(d.status.code(), Some(code), "{name}: {d:?}");
     assert!(
-        d.err
-            .contains("[host] kernel exited: signal SIGTERM (code 143)"),
-        "{d:?}"
+        cooked(&pty.master),
+        "{name}: the terminal stayed raw: {d:?}"
     );
+    let line = format!("[host] kernel exited: signal {name} (code {code})");
+    assert!(d.err.contains(&line), "{d:?}");
+}
+
+#[test]
+fn terminal_is_restored_after_sigterm() {
+    restored_after(libc::SIGTERM, 143, "SIGTERM");
+}
+
+#[test]
+fn terminal_is_restored_after_sigquit() {
+    restored_after(libc::SIGQUIT, 131, "SIGQUIT");
 }
 
 #[test]

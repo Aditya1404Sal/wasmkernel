@@ -20,7 +20,7 @@ use crate::jit::{self, HasJit, JitHost, JitStats};
 use crate::load;
 use crate::machine::Shared;
 use crate::mem::GuestMem;
-use crate::tasks::{self, HasSwitch, Stop, SwitchState, Tasks};
+use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks};
 use crate::wasi::{self, WasiState};
 
 const W: &str = "wasi_snapshot_preview1";
@@ -373,6 +373,30 @@ fn instantiate(
     }
 }
 
+/// The exit that a stop of the tasks makes, with its log line; None when an import recorded one.
+fn exit_of(shared: &Shared, stop: Stop) -> Option<Exit> {
+    let fatal = |why: &str| {
+        shared.log_line(&format!("[host] fatal: {why}"));
+        Exit {
+            code: 255,
+            reason: why.into(),
+        }
+    };
+    match stop {
+        Stop::Error(e) if e.is::<ExitNow>() => None,
+        Stop::Error(e) => match e.downcast_ref::<HostError>() {
+            Some(host) => Some(fatal(host.0)),
+            None => {
+                let reason = one_line(&e);
+                shared.log_line(&format!("[host] kernel error: {reason}\n{e:?}"));
+                Some(Exit { code: 254, reason })
+            }
+        },
+        Stop::Returned => Some(fatal("_start or ret_from_fork returned")),
+        Stop::Protocol(why) => Some(fatal(why)),
+    }
+}
+
 /// The counters of `--stats`.
 pub(crate) struct Counts {
     pub switches: u64,
@@ -437,16 +461,8 @@ impl Cpu {
         let irqs = address(&instance, &mut store, "wasm_host_irqs")?;
         let end = address(&instance, &mut store, "_end")?;
         let mem_bytes = u64::from(pages) * 65536;
-        if initrd_len > 0 && load::check_initrd_fits(mem_bytes, initrd_len, end).is_err() {
-            const MIB: u64 = 1 << 20;
-            // `_end` comes from the file: saturate, never overflow.
-            let need = end.saturating_add(32 * MIB).saturating_add(initrd_len);
-            return Err(format!(
-                "not enough memory for the {:.1} MiB initrd (have {} MiB, need at least {} MiB)",
-                initrd_len as f64 / MIB as f64,
-                mem_bytes / MIB,
-                need.div_ceil(MIB).saturating_add(1)
-            ));
+        if initrd_len > 0 {
+            load::check_initrd_fits(mem_bytes, initrd_len, end).map_err(|e| e.to_string())?;
         }
         store.data_mut().irqs = Some(irqs);
         Ok(Cpu {
@@ -457,27 +473,9 @@ impl Cpu {
 
     /// Runs the kernel's tasks until the machine ends, and returns the first exit.
     pub(crate) fn run(&mut self) -> Exit {
-        let fatal = |why: &str| {
-            self.shared.log_line(&format!("[host] fatal: {why}"));
-            Exit {
-                code: 255,
-                reason: why.into(),
-            }
-        };
         let stop = self.tasks.run();
         self.tasks.store().data_mut().write_jit_log();
-        let own = match stop {
-            Stop::Error(e) if e.is::<ExitNow>() => None,
-            Stop::Error(e) => {
-                let reason = one_line(&e);
-                self.shared
-                    .log_line(&format!("[host] kernel error: {reason}\n{e:?}"));
-                Some(Exit { code: 254, reason })
-            }
-            Stop::Returned => Some(fatal("_start or ret_from_fork returned")),
-            Stop::Protocol(why) => Some(fatal(why)),
-        };
-        if let Some(exit) = own {
+        if let Some(exit) = exit_of(&self.shared, stop) {
             record(&self.shared, exit);
         }
         self.shared.exited().unwrap_or_else(|| Exit {
@@ -496,5 +494,28 @@ impl Cpu {
             yields: h.yields,
             jit: h.jit.stats().clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use crate::console::Control;
+
+    #[test]
+    fn a_host_error_from_an_import_exits_255() {
+        let shared = Shared::new(Control::new(), Box::new(io::sink()), Box::new(io::sink()));
+        let why = "wasm_switch_to resumed without a task";
+        for e in [
+            wasmtime::Error::new(HostError(why)),
+            wasmtime::Error::new(HostError(why)).context("a wasm backtrace"),
+        ] {
+            let exit = exit_of(&shared, Stop::Error(e));
+            assert_eq!(exit.map(|e| (e.code, e.reason)), Some((255, why.into())));
+        }
+        let trap = exit_of(&shared, Stop::Error(wasmtime::Error::msg("boom")));
+        assert_eq!(trap.map(|e| e.code), Some(254));
     }
 }

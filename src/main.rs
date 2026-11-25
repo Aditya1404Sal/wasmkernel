@@ -20,7 +20,13 @@ const GRACE: Duration = Duration::from_secs(2);
 /// Ctrl-] on a terminal quits with code 0.
 const QUIT: u8 = 0x1d;
 /// Only the signal thread takes these; every other thread blocks them.
-const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGWINCH];
+const SIGNALS: [libc::c_int; 5] = [
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGQUIT,
+    libc::SIGWINCH,
+];
 
 /// The terminal's modes before raw mode; every way out puts them back.
 static SAVED: Mutex<Option<libc::termios>> = Mutex::new(None);
@@ -255,6 +261,7 @@ fn on_signals(set: libc::sigset_t, control: &Control, follow_size: bool) {
             }
             libc::SIGINT => "SIGINT",
             libc::SIGTERM => "SIGTERM",
+            libc::SIGQUIT => "SIGQUIT",
             _ => "SIGHUP",
         };
         stop(Exit {

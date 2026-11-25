@@ -10,6 +10,7 @@ use wasmtime::{Caller, Linker, Memory, UnknownImportError};
 
 use crate::mem::GuestMem;
 
+// Linux errno values (the kernel's drivers read them), not WASI's.
 const ENOENT: i32 = 2;
 const ENODEV: i32 = 19;
 const EOPNOTSUPP: i32 = 95;

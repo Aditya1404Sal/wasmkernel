@@ -16,7 +16,7 @@ use wasmtime::{
     StoreContextMut, Table,
 };
 
-use super::{HasSwitch, Stop, SwitchState, Tasks, add_switch_import};
+use super::{HasSwitch, HostError, Stop, SwitchState, Tasks, add_switch_import};
 use crate::engine;
 
 /// The model starts no further task while this many stacks exist.
@@ -55,6 +55,8 @@ enum Inject {
     OverflowAtSwitch(u64),
     /// `before_switch` refuses the switch with this number (counted from 1) with `Refused`.
     RefuseSwitch(u64),
+    /// From this switch on, the note of the task that switched is lost before the import reads it.
+    LoseResumeAt(u64),
 }
 
 /// The error `pick` returns when the model has made `Limit::switches` switches.
@@ -188,6 +190,10 @@ struct Model {
 
 impl HasSwitch for Model {
     fn switch(&mut self) -> &mut SwitchState {
+        // Only the import's read finds the note set: the driver sets it after its own access.
+        if matches!(self.inject, Inject::LoseResumeAt(n) if self.switches >= n) {
+            self.switch.resume = None;
+        }
         &mut self.switch
     }
     // `pick` has already counted the switch that the task asks for now.
@@ -604,6 +610,20 @@ fn an_error_from_before_switch_ends_the_run_without_that_switch() {
     assert_eq!(r.switches, 999);
     assert!(r.parked_at_end > 0);
     // `run_model_with` then drops Tasks; reaching this line without a crash is the check
+}
+
+#[test]
+fn a_resume_without_a_task_is_a_host_error() {
+    let r = run_model_with(Seed(12), Inject::LoseResumeAt(10));
+    let host = match &r.stop {
+        Stop::Error(e) => e.downcast_ref::<HostError>().map(ToString::to_string),
+        _ => None,
+    };
+    assert_eq!(
+        host.as_deref(),
+        Some("wasm_switch_to resumed without a task")
+    );
+    assert_eq!(r.stacks_after_drop, 0);
 }
 
 #[test]

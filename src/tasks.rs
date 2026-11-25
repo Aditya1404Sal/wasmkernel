@@ -146,12 +146,24 @@ pub(crate) fn add_switch_import<T: HasSwitch + 'static>(
                 })
                 .await;
                 let from = caller.data_mut().switch().resume.take();
-                from.ok_or_else(|| wasmtime::Error::msg("wasm_switch_to resumed without a task"))
+                from.ok_or_else(|| HostError("wasm_switch_to resumed without a task").into())
             })
         },
     )?;
     Ok(())
 }
+
+/// A broken rule of the host, found inside an import: the machine ends with exit 255.
+#[derive(Debug)]
+pub(crate) struct HostError(pub &'static str);
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for HostError {}
 
 /// Why `Tasks::run` returned.
 pub(crate) enum Stop {
@@ -267,7 +279,7 @@ impl<T: HasSwitch + 'static> Tasks<T> {
     }
 
     /// How many tasks are suspended now.
-    #[allow(dead_code)] // used by the stress test in tasks/tests.rs
+    #[cfg(test)]
     pub(crate) fn parked(&self) -> usize {
         self.parked.len()
     }
