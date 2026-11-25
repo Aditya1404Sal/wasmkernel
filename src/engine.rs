@@ -95,23 +95,12 @@ fn cache_dir_from(xdg: Option<PathBuf>, home: Option<PathBuf>, macos: bool) -> O
 
 /// `$XDG_CACHE_HOME/unkernel-wasmtime`, else `~/Library/Caches/unkernel-wasmtime` (macOS) or `~/.cache/unkernel-wasmtime`; made with mode 0700. None when there is no home.
 pub(crate) fn default_cache_dir() -> Option<PathBuf> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let base = match var("XDG_CACHE_HOME") {
-        Some(x) => x,
-        None => {
-            let home = var("HOME")?;
-            if cfg!(target_os = "macos") {
-                home.join("Library/Caches")
-            } else {
-                home.join(".cache")
-            }
-        }
-    };
-    let dir = base.join("unkernel-wasmtime");
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let dir = cache_dir_from(
+        var("XDG_CACHE_HOME"),
+        var("HOME"),
+        cfg!(target_os = "macos"),
+    )?;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
