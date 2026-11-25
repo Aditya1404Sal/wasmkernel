@@ -76,7 +76,12 @@ fn main() {
         spawn("stdin", move || feed(&c, interactive));
     }
     if let Some(t) = cli.timeout {
+        let c = control.clone();
+        // As in js/cli.ts, the clock starts once the kernel is compiled and instantiated.
         spawn("timeout", move || {
+            if !c.wait_started() {
+                return;
+            }
             thread::sleep(secs(t));
             stop(Exit {
                 code: 124,
@@ -166,8 +171,11 @@ fn secs(s: f64) -> Duration {
     Duration::try_from_secs_f64(s).unwrap_or(Duration::MAX)
 }
 
-/// Types the `--input` script into the console after the delay.
+/// Types the `--input` script into the console, `delay` after the kernel's start.
 fn play(control: &Control, delay: f64, steps: Vec<Step>) {
+    if !control.wait_started() {
+        return;
+    }
     thread::sleep(secs(delay));
     for s in steps {
         match s {

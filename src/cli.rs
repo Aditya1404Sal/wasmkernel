@@ -34,11 +34,12 @@ interpreter (the default keeps JIT code under about 1 GiB). --stats prints
 the counters at exit.
 
 Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
-the text is typed into the console after --input-delay seconds (\n = Enter,
-^C = Ctrl-C, {N} = pause N seconds); otherwise a piped stdin is the console
-input. The console gets the window size of stdout when it is a terminal and
-follows its resizes; --size COLSxROWS sets a fixed size instead. --timeout
-stops the machine after that many seconds.
+the text is typed into the console (\n = Enter, ^C = Ctrl-C, {N} = pause N
+seconds), --input-delay seconds after the kernel has started; otherwise a
+piped stdin is the console input. The console gets the window size of stdout
+when it is a terminal and follows its resizes; --size COLSxROWS sets a fixed
+size instead. --timeout stops the machine that many seconds after the kernel
+has started (loaded, compiled and instantiated).
 
 Exit codes: 0 power off (or Ctrl-]), 1 halt or boot failure, 2 restart,
 124 --timeout, 129/130/143 SIGHUP/SIGINT/SIGTERM, 253 kernel panic,

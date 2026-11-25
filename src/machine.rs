@@ -123,6 +123,8 @@ pub fn run(
     let (exit, stats) = match boot(opts, &shared, log) {
         Err(reason) => (Exit { code: 1, reason }, None),
         Ok((mut cpu, compile)) => {
+            // The CLI's --timeout and --input clocks start here, as in js/cli.ts.
+            control.mark_started();
             let ran = Instant::now();
             let exit = cpu.run();
             let ran = ran.elapsed();
@@ -744,6 +746,32 @@ mod tests {
         ));
         let (e, _) = watched_with(&k, Box::new(Broken), |_| {});
         assert_eq!((e.code, e.reason.as_str()), (255, "output closed"));
+    }
+
+    #[test]
+    fn the_machine_counts_as_started_only_when_its_first_task_runs() {
+        // What a waiter on another thread sees (the CLI's --timeout and --input clocks).
+        let started = |wasm: &[u8]| {
+            let control = Control::new();
+            let (c, (tx, rx)) = (control.clone(), std::sync::mpsc::channel());
+            thread::spawn(move || {
+                let _ = tx.send(c.wait_started());
+            });
+            let (exit, _) = run_with(wasm, control, Box::new(io::sink()), |_, _| {});
+            let started = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the waiter hangs");
+            (started, exit)
+        };
+        let (s, e) = started(b"hello");
+        assert_eq!((s, e.code), (false, 1), "not wasm: {e:?}");
+        // Compiled and instantiated, but without _start.
+        let no_start = wat(r#"(module (import "env" "memory" (memory 1 65536)))"#);
+        let (s, e) = started(&no_start);
+        assert_eq!((s, e.code), (false, 1), "{e:?}");
+        assert!(e.reason.contains("_start"), "{e:?}");
+        let (s, e) = started(&wat(&tiny("", "(call $exit (i32.const 0))")));
+        assert_eq!((s, e.code), (true, 0), "{e:?}");
     }
 
     #[test]

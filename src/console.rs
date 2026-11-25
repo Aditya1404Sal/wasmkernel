@@ -33,6 +33,8 @@ struct State {
     size: u32,
     resized: bool,
     stop: Option<Exit>,
+    /// The first task is about to run; never set after a stop.
+    started: bool,
     // Wakes that no wait_idle has reported yet: one that comes before the wait still ends it.
     input_wake: bool,
     resize_wake: bool,
@@ -43,6 +45,7 @@ pub struct Control {
     state: Mutex<State>,
     idle: Condvar,
     room: Condvar,
+    start: Condvar,
 }
 
 impl Control {
@@ -53,11 +56,13 @@ impl Control {
                 size: 0,
                 resized: false,
                 stop: None,
+                started: false,
                 input_wake: false,
                 resize_wake: false,
             }),
             idle: Condvar::new(),
             room: Condvar::new(),
+            start: Condvar::new(),
         })
     }
 
@@ -104,6 +109,31 @@ impl Control {
         drop(s);
         self.idle.notify_all();
         self.room.notify_all();
+        self.start.notify_all();
+    }
+
+    /// `run` calls it right before the first task: the kernel is loaded, compiled and instantiated.
+    pub(crate) fn mark_started(&self) {
+        let mut s = self.lock();
+        if s.stop.is_none() {
+            s.started = true;
+        }
+        drop(s);
+        self.start.notify_all();
+    }
+
+    /// Waits until the first task is about to run (true) or a stop comes first (false).
+    pub fn wait_started(&self) -> bool {
+        let mut s = self.lock();
+        loop {
+            if s.started {
+                return true;
+            }
+            if s.stop.is_some() {
+                return false;
+            }
+            s = self.start.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     pub(crate) fn read_input(&self, max: usize) -> Vec<u8> {
@@ -289,6 +319,35 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).is_ok(),
             "the stop must release the push"
         );
+    }
+
+    #[test]
+    fn wait_started_returns_on_start_and_on_stop() {
+        let waiter = |ctl: &Arc<Control>| {
+            let (c, (tx, rx)) = (ctl.clone(), mpsc::channel());
+            thread::spawn(move || {
+                let _ = tx.send(c.wait_started());
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_millis(100)).is_err(),
+                "it must wait"
+            );
+            rx
+        };
+        let ctl = Control::new();
+        let rx = waiter(&ctl);
+        ctl.mark_started();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        ctl.stop(exit(0, "halt"));
+        assert!(ctl.wait_started(), "it started before the stop");
+
+        // A run that fails before its first task ends with a stop: the waiter must not hang.
+        let ctl = Control::new();
+        let rx = waiter(&ctl);
+        ctl.stop(exit(1, "cannot load the kernel"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+        ctl.mark_started();
+        assert!(!ctl.wait_started(), "the stop came first");
     }
 
     #[test]

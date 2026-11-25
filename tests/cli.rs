@@ -175,6 +175,77 @@ fn timeout_ends_a_kernel_that_never_yields() {
     assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
+/// The `.cwasm` files of the host's compile cache in `dir`.
+fn cached(dir: &TempDir) -> usize {
+    let cache = dir.0.join("unkernel-wasmtime");
+    fs::read_dir(cache).map_or(0, |d| {
+        d.filter(|e| {
+            e.as_ref()
+                .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "cwasm"))
+        })
+        .count()
+    })
+}
+
+#[test]
+fn timeout_waits_for_the_start_and_still_ends_a_kernel_that_never_yields() {
+    // An empty cache: the clock starts after the compile, as in js/cli.ts.
+    let dir = TempDir::new();
+    assert_eq!(cached(&dir), 0);
+    let k = dir.kernel(&tiny("", "(loop (br 0))"));
+    let mut args = tiny_args(&k);
+    args.extend(["--timeout", "1"]);
+    let t = Instant::now();
+    let d = wait(host(&dir, &args).spawn().unwrap(), Duration::from_secs(20));
+    let took = t.elapsed();
+    assert_eq!(d.status.code(), Some(124), "{d:?}");
+    assert!(
+        d.err
+            .contains("[host] kernel exited: timeout after 1s (code 124)"),
+        "{d:?}"
+    );
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    assert_eq!(cached(&dir), 1, "the run compiled the kernel");
+}
+
+/// The "ran S s" of the `--stats` line: the time since the first task.
+fn ran(err: &str) -> f64 {
+    let line = err
+        .lines()
+        .find(|l| l.contains(", ran "))
+        .unwrap_or_else(|| panic!("no stats line: {err}"));
+    let after = &line[line.find(", ran ").unwrap() + 6..];
+    after.split(' ').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn the_timeout_clock_starts_after_the_compile_of_the_real_kernel() {
+    let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+        eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+        return;
+    };
+    // An empty cache: the kernel compiles (here 0.6 s) before its first task.
+    let dir = TempDir::new();
+    let t = Instant::now();
+    let child = host(&dir, &["--timeout", "2", "--stats", "--kernel"])
+        .arg(&k)
+        .spawn()
+        .unwrap();
+    let d = wait(child, Duration::from_secs(120));
+    let (took, ran) = (t.elapsed().as_secs_f64(), ran(&d.err));
+    eprintln!("[test] cold cache, --timeout 2: {took:.2} s in all, ran {ran:.2} s");
+    assert_eq!(d.status.code(), Some(124), "{}", d.err);
+    assert_eq!(cached(&dir), 1, "the cache was not cold");
+    assert!(
+        ran >= 1.9,
+        "the timeout counted the compile: ran {ran} s; {}",
+        d.err
+    );
+}
+
 #[test]
 fn closed_stdout_does_not_panic() {
     let dir = TempDir::new();
