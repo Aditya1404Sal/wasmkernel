@@ -196,17 +196,25 @@ fn boot(
     } = load::read_kernel_file(bytes).map_err(|e| cannot(&e))?;
     let engine = wasmtime::Engine::new(&engine::config())
         .map_err(|e| format!("cannot set up wasmtime: {e:#}"))?;
-    if let Some(dir) = &opts.cache_dir
-        && !engine::dir_is_safe(dir)
-    {
+    if let Some(dir) = &opts.cache_dir {
+        engine::make_cache_dir(dir);
+        if !engine::dir_is_safe(dir) {
+            let _ = writeln!(
+                log,
+                "[host] cache directory {} not used: it is missing, a symlink, not ours, or writable by others",
+                dir.display()
+            );
+        }
+    }
+    let (module, source) = engine::kernel_module(&engine, &wasm, opts.cache_dir.as_deref())
+        .map_err(|e| cannot(&format_args!("{e:#}")))?;
+    if let engine::Source::Refused(file) = source {
         let _ = writeln!(
             log,
-            "[host] cache directory {} not used: it is missing, a symlink, not ours, or writable by others",
-            dir.display()
+            "[host] cache file {} not used: not a regular file of ours, or others can write it; compiled again",
+            file.display()
         );
     }
-    let module = engine::kernel_module(&engine, &wasm, opts.cache_dir.as_deref())
-        .map_err(|e| cannot(&format_args!("{e:#}")))?;
     drop(wasm);
     let compile = t.elapsed();
     let pages = load::memory_pages(&module, opts.mem_mib).map_err(|e| cannot(&e))?;
@@ -245,14 +253,15 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::{self, Write};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use crate::console::{Control, Exit};
+    use crate::testdir::TempDir;
 
     #[test]
     fn first_exit_wins() {
@@ -297,29 +306,6 @@ mod tests {
         }
         fn flush(&mut self) -> io::Result<()> {
             Err(io::ErrorKind::BrokenPipe.into())
-        }
-    }
-
-    /// A fresh directory (mode 0700) for one test, with a `cache` directory inside; removed on drop.
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            static N: AtomicUsize = AtomicUsize::new(0);
-            let n = N.fetch_add(1, Ordering::Relaxed);
-            let d = std::env::temp_dir().join(format!("unk-machine-{}-{n}", std::process::id()));
-            let _ = fs::remove_dir_all(&d);
-            let mut b = fs::DirBuilder::new();
-            b.mode(0o700).create(&d).unwrap();
-            b.create(d.join("cache")).unwrap();
-            TempDir(d)
-        }
-        fn cache(&self) -> PathBuf {
-            self.0.join("cache")
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -809,6 +795,71 @@ mod tests {
         assert!(log.contains(" s, switches 0, idles 0, yields 2\n"), "{log}");
     }
 
+    /// The `.cwasm` files in `dir`, with their modes.
+    fn cwasm_modes(dir: &Path) -> Vec<u32> {
+        let files = fs::read_dir(dir).map(|d| d.map(|e| e.unwrap().path()).collect::<Vec<_>>());
+        let files = files.unwrap_or_default();
+        let cwasm = files
+            .iter()
+            .filter(|f| f.extension().is_some_and(|x| x == "cwasm"));
+        cwasm
+            .map(|f| fs::symlink_metadata(f).unwrap().mode() & 0o777)
+            .collect()
+    }
+
+    #[test]
+    fn run_makes_a_missing_cache_directory_with_mode_0700() {
+        let dir = TempDir::new();
+        let kernel = dir.0.join("kernel.wasm");
+        fs::write(&kernel, wat(&tiny("", "(call $exit (i32.const 0))"))).unwrap();
+        let cache = dir.0.join("a/b");
+        let mut log = Vec::new();
+        let e = run(
+            &options(kernel, &cache),
+            Control::new(),
+            Box::new(io::sink()),
+            &mut log,
+        );
+        let log = String::from_utf8_lossy(&log);
+        assert_eq!(e.code, 0, "{e:?}");
+        for d in [dir.0.join("a"), cache.clone()] {
+            let mode = fs::symlink_metadata(&d).map(|m| m.mode() & 0o777);
+            assert_eq!(mode.ok(), Some(0o700), "{}: {log}", d.display());
+        }
+        assert_eq!(cwasm_modes(&cache), [0o600], "{log}");
+        assert!(log.is_empty(), "{log}");
+    }
+
+    #[test]
+    fn a_refused_cache_file_is_logged_and_replaced() {
+        let dir = TempDir::new();
+        let kernel = dir.0.join("kernel.wasm");
+        fs::write(&kernel, wat(&tiny("", "(call $exit (i32.const 0))"))).unwrap();
+        let opts = options(kernel, &dir.cache());
+        let once = || {
+            let mut log = Vec::new();
+            let e = run(&opts, Control::new(), Box::new(io::sink()), &mut log);
+            assert_eq!(e.code, 0, "{e:?}");
+            String::from_utf8_lossy(&log).into_owned()
+        };
+        assert_eq!(once(), "");
+        let f = fs::read_dir(dir.cache())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o664)).unwrap();
+        let log = once();
+        assert!(
+            log.starts_with(&format!("[host] cache file {} not used: ", f.display()))
+                && log.lines().count() == 1,
+            "{log}"
+        );
+        assert_eq!(cwasm_modes(&dir.cache()), [0o600]);
+        assert_eq!(once(), "");
+    }
+
     #[test]
     fn the_stats_have_a_jit_line() {
         let caps = r#"(import "unkernel" "kw_host_jit_caps" (func $caps (result i32)))"#;
@@ -963,10 +1014,12 @@ mod tests {
             eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
             return None;
         };
+        let dir = TempDir::new();
         let opts = Options {
             kernel: k.into(),
             jit,
             stats: true,
+            cache_dir: Some(dir.cache()),
             ..Options::default()
         };
         let control = Control::new();

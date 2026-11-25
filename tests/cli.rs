@@ -155,6 +155,8 @@ fn missing_kernel_file_exits_1() {
         "{d:?}"
     );
     assert!(!d.err.contains("panicked"), "{d:?}");
+    // The flags' defaults make no directory: only a boot that gets to the compile does.
+    assert!(!dir.0.join("unkernel-wasmtime").exists(), "{d:?}");
 }
 
 /// The `.cwasm` files of the host's compile cache in `dir`.
@@ -518,6 +520,8 @@ fn exit_codes_on_the_real_kernel() {
         ),
         ("R9", vec!["--timeout", "3"], 124, "timeout after 3s"),
     ];
+    // One cache for the rows, not the user's.
+    let dir = TempDir::new();
     for (id, flags, code, reason) in rows {
         let t = Instant::now();
         let child = Command::new(BIN)
@@ -525,6 +529,7 @@ fn exit_codes_on_the_real_kernel() {
             .arg(&k)
             .args(["--distro", "none", "--no-net", "--no-vsock"])
             .args(&flags)
+            .env("XDG_CACHE_HOME", &dir.0)
             .current_dir(root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

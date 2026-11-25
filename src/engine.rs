@@ -4,18 +4,21 @@
 //! The engine settings of design 6.11 and the compile cache of the kernel.
 
 use std::hash::{Hash, Hasher};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
-/// The reference host's `base_config()` (wasm stack 1 MiB, fiber stack 4 MiB), Cranelift at speed.
-/// Wasm backtraces keep wasmtime's default of 20 frames: a trap prints one (design 6.9).
+/// Wasm stack 1 MiB, fiber stack 4 MiB, Cranelift at speed, no native unwind info (it cost
+/// macOS about 150 ms at exit). Wasm backtraces keep wasmtime's default of 20 frames.
 pub(crate) fn config() -> wasmtime::Config {
     let mut cfg = wasmtime::Config::new();
     cfg.max_wasm_stack(1 << 20)
         .async_stack_size(4 << 20)
-        .cranelift_opt_level(wasmtime::OptLevel::Speed);
+        .cranelift_opt_level(wasmtime::OptLevel::Speed)
+        .native_unwind_info(false);
     cfg
 }
 
@@ -32,7 +35,7 @@ pub(crate) fn dir_is_safe(dir: &Path) -> bool {
     md.is_dir() && md.uid() == euid() && md.mode() & 0o022 == 0
 }
 
-/// A cache file is loaded only when it is a regular file (not a symlink) that we own.
+/// A cache file is loaded only when it is a regular file (not a symlink) that we own and only we can write.
 fn file_is_safe(file: &Path) -> bool {
     std::fs::symlink_metadata(file)
         .is_ok_and(|md| md.is_file() && md.uid() == euid() && md.mode() & 0o022 == 0)
@@ -48,32 +51,65 @@ fn cache_file(engine: &wasmtime::Engine, wasm: &[u8], dir: &Path) -> PathBuf {
     dir.join(format!("{sha}-{:016x}.cwasm", h.finish()))
 }
 
+/// Where `kernel_module` got the kernel's code from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// The cache file.
+    Cache,
+    /// A compile; stored in the cache when there is one.
+    Compiled,
+    /// A compile: this cache file was not a regular file of ours, or others could write it.
+    Refused(PathBuf),
+}
+
 /// Compiles the kernel, or loads it from the cache: `<cache_dir>/<sha256 of wasm>-<Engine::precompile_compatibility_hash>.cwasm`.
 pub(crate) fn kernel_module(
     engine: &wasmtime::Engine,
     wasm: &[u8],
     cache_dir: Option<&Path>,
-) -> wasmtime::Result<wasmtime::Module> {
+) -> wasmtime::Result<(wasmtime::Module, Source)> {
     let Some(dir) = cache_dir.filter(|d| dir_is_safe(d)) else {
-        return wasmtime::Module::new(engine, wasm);
+        return Ok((wasmtime::Module::new(engine, wasm)?, Source::Compiled));
     };
     let file = cache_file(engine, wasm, dir);
+    let mut source = Source::Compiled;
     if file_is_safe(&file) {
         // SAFETY: a regular file we own, not writable by others, in a directory we own; written by Module::serialize.
         match unsafe { wasmtime::Module::deserialize_file(engine, &file) } {
-            Ok(m) => return Ok(m),
+            Ok(m) => return Ok((m, Source::Cache)),
             Err(_) => {
                 let _ = std::fs::remove_file(&file);
             }
         }
+    } else if std::fs::symlink_metadata(&file).is_ok() {
+        source = Source::Refused(file.clone());
     }
     let module = wasmtime::Module::new(engine, wasm)?;
-    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    // A failed cache write only costs the next start a compile.
-    if std::fs::write(&tmp, module.serialize()?).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+    // A failed serialize or write only costs the next start a compile.
+    if let Ok(bytes) = module.serialize() {
+        let _ = store(&file, &bytes);
+    }
+    Ok((module, source))
+}
+
+/// Writes `file` through a new temporary file of mode 0600 and a rename, whatever the umask.
+fn store(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tmp = file.with_extension(format!("tmp{}-{n}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let written = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, file));
+    if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    Ok(module)
+    written
 }
 
 /// The choice of the cache path; a relative or empty `XDG_CACHE_HOME` is ignored, as the XDG spec says.
@@ -93,20 +129,22 @@ fn cache_dir_from(xdg: Option<PathBuf>, home: Option<PathBuf>, macos: bool) -> O
     Some(base.join("unkernel-wasmtime"))
 }
 
-/// `$XDG_CACHE_HOME/unkernel-wasmtime`, else `~/Library/Caches/unkernel-wasmtime` (macOS) or `~/.cache/unkernel-wasmtime`; made with mode 0700. None when there is no home.
+/// `$XDG_CACHE_HOME/unkernel-wasmtime`, else `~/Library/Caches/unkernel-wasmtime` (macOS) or `~/.cache/unkernel-wasmtime`. None when there is no home.
 pub(crate) fn default_cache_dir() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let dir = cache_dir_from(
+    cache_dir_from(
         var("XDG_CACHE_HOME"),
         var("HOME"),
         cfg!(target_os = "macos"),
-    )?;
-    std::fs::DirBuilder::new()
+    )
+}
+
+/// Makes `dir` and its missing parents with mode 0700; an existing one is left as it is.
+pub(crate) fn make_cache_dir(dir: &Path) {
+    let _ = std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)
-        .ok()?;
-    Some(dir)
+        .create(dir);
 }
 
 #[cfg(test)]
@@ -115,18 +153,24 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
+    use crate::testdir::TempDir;
+
     fn wasm(v: i32) -> Vec<u8> {
         wat::parse_str(format!(
             r#"(module (func (export "f") (result i32) (i32.const {v})))"#
         ))
         .unwrap()
     }
-    fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("unk-engine-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        d
+    fn engine() -> wasmtime::Engine {
+        wasmtime::Engine::new(&config()).unwrap()
+    }
+    /// The file's (inode, mtime): the same after a load that came from it.
+    fn stamp(f: &Path) -> (u64, i64, i64) {
+        let md = std::fs::symlink_metadata(f).unwrap();
+        (md.ino(), md.mtime(), md.mtime_nsec())
+    }
+    fn mode(f: &Path) -> u32 {
+        std::fs::symlink_metadata(f).unwrap().mode() & 0o777
     }
     fn list(d: &Path) -> Vec<String> {
         std::fs::read_dir(d)
@@ -145,72 +189,125 @@ mod tests {
 
     #[test]
     fn second_load_comes_from_the_cache() {
-        let (e, small, dir) = (
-            wasmtime::Engine::new(&config()).unwrap(),
-            wasm(7),
-            dir("second"),
+        let (e, small, t) = (engine(), wasm(7), TempDir::new());
+        let dir = t.cache();
+        assert_eq!(
+            kernel_module(&e, &small, Some(&dir)).unwrap().1,
+            Source::Compiled
         );
-        kernel_module(&e, &small, Some(&dir)).unwrap();
         let files = list(&dir);
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with(".cwasm"));
-        let m = kernel_module(&e, &small, Some(&dir)).unwrap();
+        let f = dir.join(&files[0]);
+        let before = stamp(&f);
+        let (m, source) = kernel_module(&e, &small, Some(&dir)).unwrap();
         assert_eq!(call_f(&e, &m), 7);
+        assert_eq!(source, Source::Cache);
+        assert_eq!(stamp(&f), before, "the file was written again");
         assert_eq!(list(&dir).len(), 1);
     }
     #[test]
+    fn a_cache_written_under_umask_002_is_used() {
+        let (e, small, t) = (engine(), wasm(9), TempDir::new());
+        let dir = t.cache();
+        // The cache files never depend on the umask, so this does not disturb the other tests.
+        // SAFETY: umask has no preconditions; the old mask is put back right after the call.
+        let old = unsafe { libc::umask(0o002) };
+        let first = kernel_module(&e, &small, Some(&dir));
+        // SAFETY: as above.
+        unsafe { libc::umask(old) };
+        assert_eq!(first.unwrap().1, Source::Compiled);
+        let f = dir.join(&list(&dir)[0]);
+        assert_eq!(mode(&f), 0o600);
+        let before = stamp(&f);
+        let (m, source) = kernel_module(&e, &small, Some(&dir)).unwrap();
+        assert_eq!((call_f(&e, &m), source), (9, Source::Cache));
+        assert_eq!(stamp(&f), before, "the file was written again");
+    }
+    #[test]
     fn a_broken_cache_file_is_replaced() {
-        let (e, small, dir) = (
-            wasmtime::Engine::new(&config()).unwrap(),
-            wasm(7),
-            dir("broken"),
-        );
+        let (e, small, t) = (engine(), wasm(7), TempDir::new());
+        let dir = t.cache();
         kernel_module(&e, &small, Some(&dir)).unwrap();
         let f = dir.join(&list(&dir)[0]);
         std::fs::write(&f, b"junk").unwrap();
-        let m = kernel_module(&e, &small, Some(&dir)).unwrap();
-        assert_eq!(call_f(&e, &m), 7);
+        let (m, source) = kernel_module(&e, &small, Some(&dir)).unwrap();
+        assert_eq!((call_f(&e, &m), source), (7, Source::Compiled));
         assert_ne!(std::fs::read(&f).unwrap(), b"junk");
+        assert_eq!(
+            kernel_module(&e, &small, Some(&dir)).unwrap().1,
+            Source::Cache
+        );
     }
     #[test]
     fn another_kernel_gets_another_file() {
-        let (e, dir) = (wasmtime::Engine::new(&config()).unwrap(), dir("another"));
-        let a = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
-        let b = kernel_module(&e, &wasm(8), Some(&dir)).unwrap();
+        let (e, t) = (engine(), TempDir::new());
+        let dir = t.cache();
+        let a = kernel_module(&e, &wasm(7), Some(&dir)).unwrap().0;
+        let b = kernel_module(&e, &wasm(8), Some(&dir)).unwrap().0;
         assert_eq!(list(&dir).len(), 2);
         assert_eq!((call_f(&e, &a), call_f(&e, &b)), (7, 8));
     }
     #[test]
     fn a_cache_directory_that_others_can_write_is_not_used() {
-        let (e, dir) = (wasmtime::Engine::new(&config()).unwrap(), dir("open"));
+        let (e, t) = (engine(), TempDir::new());
+        let dir = t.cache();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let m = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
-        assert_eq!(call_f(&e, &m), 7);
+        let (m, source) = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        assert_eq!((call_f(&e, &m), source), (7, Source::Compiled));
         assert!(list(&dir).is_empty());
     }
     #[test]
     fn a_cache_directory_that_is_a_symlink_is_not_used() {
-        let (e, real, base) = (
-            wasmtime::Engine::new(&config()).unwrap(),
-            dir("real"),
-            dir("linkbase"),
-        );
-        let link = base.join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let m = kernel_module(&e, &wasm(7), Some(&link)).unwrap();
-        assert_eq!(call_f(&e, &m), 7);
-        assert!(list(&real).is_empty());
+        let (e, real, base) = (engine(), TempDir::new(), TempDir::new());
+        let link = base.0.join("link");
+        std::os::unix::fs::symlink(real.cache(), &link).unwrap();
+        let (m, source) = kernel_module(&e, &wasm(7), Some(&link)).unwrap();
+        assert_eq!((call_f(&e, &m), source), (7, Source::Compiled));
+        assert!(list(&real.cache()).is_empty());
     }
     #[test]
     fn a_cache_file_that_is_a_symlink_is_not_loaded() {
-        let (e, dir) = (wasmtime::Engine::new(&config()).unwrap(), dir("filelink"));
+        let (e, t) = (engine(), TempDir::new());
+        let dir = t.cache();
         kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
         let f = dir.join(&list(&dir)[0]);
         let target = dir.join("target");
         std::fs::rename(&f, &target).unwrap();
         std::os::unix::fs::symlink(&target, &f).unwrap();
-        let m = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        let (m, source) = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        assert_eq!((call_f(&e, &m), source), (7, Source::Refused(f.clone())));
+        // The link is replaced by a file of ours; its target is left alone.
+        assert!(std::fs::symlink_metadata(&f).unwrap().is_file());
+        assert_eq!(mode(&f), 0o600);
+        assert_eq!(
+            kernel_module(&e, &wasm(7), Some(&dir)).unwrap().1,
+            Source::Cache
+        );
+    }
+    #[test]
+    fn a_cache_file_that_others_can_write_is_refused_and_replaced() {
+        let (e, t) = (engine(), TempDir::new());
+        let dir = t.cache();
+        kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        let f = dir.join(&list(&dir)[0]);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let (m, source) = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        assert_eq!((call_f(&e, &m), source), (7, Source::Refused(f.clone())));
+        assert_eq!(mode(&f), 0o600);
+        assert_eq!(list(&dir).len(), 1, "no temporary file is left");
+    }
+    #[test]
+    fn a_failed_cache_write_leaves_no_file_and_the_load_works() {
+        let (e, t) = (engine(), TempDir::new());
+        let dir = t.cache();
+        // The cache file's name is a directory: the rename fails.
+        let name = cache_file(&e, &wasm(7), &dir);
+        std::fs::create_dir(&name).unwrap();
+        std::fs::write(name.join("x"), b"x").unwrap();
+        let (m, _) = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
         assert_eq!(call_f(&e, &m), 7);
+        assert_eq!(list(&dir), [name.file_name().unwrap().to_str().unwrap()]);
     }
     #[test]
     fn a_relative_xdg_cache_home_is_ignored() {
@@ -230,8 +327,17 @@ mod tests {
         assert_eq!(cache_dir_from(None, None, false), None);
     }
     #[test]
+    fn the_cache_key_follows_the_unwind_setting() {
+        let mut with_unwind = config();
+        with_unwind.native_unwind_info(true);
+        let other = wasmtime::Engine::new(&with_unwind).unwrap();
+        let (dir, w) = (Path::new("/c"), wasm(7));
+        assert_ne!(cache_file(&engine(), &w, dir), cache_file(&other, &w, dir));
+    }
+    #[test]
     fn no_cache_directory_still_compiles() {
-        let e = wasmtime::Engine::new(&config()).unwrap();
-        assert_eq!(call_f(&e, &kernel_module(&e, &wasm(7), None).unwrap()), 7);
+        let e = engine();
+        let (m, source) = kernel_module(&e, &wasm(7), None).unwrap();
+        assert_eq!((call_f(&e, &m), source), (7, Source::Compiled));
     }
 }

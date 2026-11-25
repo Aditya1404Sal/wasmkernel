@@ -12,6 +12,8 @@ mod load;
 mod machine;
 mod mem;
 mod tasks;
+#[cfg(test)]
+mod testdir;
 mod wasi;
 
 pub use console::{Control, Exit};
