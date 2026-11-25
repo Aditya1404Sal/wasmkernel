@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Task stacks (design 6.3): one CPU's `Store`, and every kernel task as a suspended call on it.
+//!
+//! The kernel gives each task its own wasm stack and switches through one import,
+//! `unkernel.wasm_switch_to(prev, next, is_new, prev_dead)`. Here every task is a `call_async`
+//! future on the one Store, polled by hand with a no-op waker:
+//!
+//! 1. The boot task is a `call_async` of the export `_start`.
+//! 2. `wasm_switch_to` records the request in the Store's data and returns `Pending` once.
+//! 3. The driver sees `Pending`, takes the request, and parks the current future under the key
+//!    `prev`, or drops it when `prev_dead` is set. When `is_new` is set it drops any parked future
+//!    of `next` and starts a `call_async` of `ret_from_fork(prev, next)`. Otherwise it takes the
+//!    parked future of `next` and polls it; its `wasm_switch_to` then returns `prev`.
+//! 4. It stops when a task's future ends, or on a broken rule ([`Stop`]). A stop is final.
+//!
+//! # Rules
+//!
+//! This is the only module with `unsafe` that depends on wasmtime internals. The `unsafe` is
+//! sound only under these rules; the code enforces what it can.
+//!
+//! - R1. One `Tasks` lives on one OS thread for its whole life. It is not `Send`.
+//! - R2. Exactly one task future is polled at a time. A parked future is never polled.
+//! - R3. A task suspends only inside `wasm_switch_to`. A `Pending` from any other place is a host
+//!   bug and ends the machine with exit 255. So every other import returns without suspending:
+//!   `poll_oneoff` blocks the thread, it does not suspend the task.
+//! - R4. Between two polls the driver may use the Store (for example to drop a task). No
+//!   reference to the Store that it makes there lives longer than that use.
+//! - R5. All task futures are dropped before the Store is dropped. `Drop` enforces the order.
+//! - R6. No task future is leaked.
+//! - R7. The wasmtime version is pinned exactly (`=48.0.x`). An upgrade needs a green stress test
+//!   and a new reading of wasmtime's `fiber.rs`.
+//!
+//! What the code enforces: R1 by a `PhantomData<*mut ()>`. R2 because `run` holds the only
+//! `poll`, on the one future it took out of `running`, and `&mut self` keeps `run` and `store`
+//! apart. R3 by `Stop::Protocol` for a `Pending` without a request; that the other imports do
+//! not suspend is the duty of the code that defines them. R4 by the borrow of `with_switch` and
+//! of `store`. R5 and R6 because a task future is owned only by `running`, by `parked` or by the
+//! local of `run`, all of which are dropped while the Store lives. R7 by `Cargo.toml`.
+//!
+//! # The known gap
+//!
+//! Each task future holds a `&mut Store`. Several such futures exist at once, which Rust's
+//! aliasing rules do not allow on paper. It works because of R2 and because wasmtime's fiber code
+//! hands the Store back at each suspension. A public wasmtime API for several suspended calls on
+//! one Store would remove the gap; then only this module changes.
+//!
+//! In wasmtime's terms: an async import suspends its fiber with `StoreFiberYield::KeepStore`
+//! (`fiber.rs:298-309`), and wasmtime documents that as "the store must not be used (and that no
+//! other fibers may be resumed) until this fiber resumes" (`fiber.rs:271-273`, `403-407`). This
+//! module does both. No tool checks it: Miri cannot run wasm. The evidence is the reading below
+//! and the stress test in `tasks/tests.rs`, which also runs the assertions of wasmtime's fiber
+//! code on every switch.
+//!
+//! # What the argument rests on
+//!
+//! Read in wasmtime 48.0.8, paths under `src/runtime/`:
+//!
+//! - `func/typed.rs:129-146`: `call_async` runs the call on a fiber (`fiber.rs:906-946`). The
+//!   future is a `FiberFuture`, which keeps a `&mut StoreOpaque` but uses it only in `poll` and
+//!   in `drop` (`fiber.rs:979-1026`). So a future that is not polled does not touch the Store.
+//! - `fiber.rs:725-790`: each resume moves the fiber's state into the Store and each suspension
+//!   moves it out again, whatever the kind of yield: the wasm stack limit, the guard range, the
+//!   executor and the suspend and poll-context pointers (`fiber.rs:606-634`, `683-707`), and the
+//!   thread's list of wasm activations with the Store's entry and exit frame fields
+//!   (`vm/traphandlers.rs:641-670`, `1260-1293`, `1365-1413`: "restores the state of the store to
+//!   just before this async fiber was started"). So between two polls the Store holds no state
+//!   of a parked task, and another task can run on it.
+//! - `linker.rs:554-568`, `func.rs:2313-2346`, `2606-2632`: an async import is polled on the
+//!   fiber, and its `Pending` suspends the fiber. The frames that stay on a parked stack hold
+//!   Store references, but no value read from the Store that another task changes: what they
+//!   use after the resume is the state that the resume put back.
+//! - `func.rs:2396`, `2414`: the GC root scope around an import call is state in the Store that
+//!   is not moved. It is empty here, because wasmtime is built without its `gc` feature
+//!   (`store/gc_disabled.rs:23-28`). Read this again before `gc` is turned on.
+//! - `fiber.rs:455-462`, `1020-1026`: a dropped future resumes its fiber once more, with an
+//!   error. The suspended import returns it (`fiber.rs:317-324`), the wasm frames unwind as a
+//!   trap, and the fiber stack goes back to the Store (`fiber.rs:759-766`). So a drop runs code
+//!   on the Store, and falls under R2, R4 and R5 like a poll.
+
+use std::collections::HashMap;
+use std::future::{Future, poll_fn};
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::ptr::NonNull;
+use std::task::{Context, Poll, Waker};
+
+use wasmtime::{Caller, Linker, Store, TypedFunc, WasmParams};
+
+/// One request of the kernel: suspend `prev`, then run `next`.
+pub(crate) struct Switch {
+    pub prev: i64,
+    pub next: i64,
+    pub is_new: bool,
+    pub prev_dead: bool,
+}
+
+/// The switch state of one CPU, kept in the data of its Store.
+#[derive(Default)]
+pub(crate) struct SwitchState {
+    /// Set by `wasm_switch_to` before it suspends; taken by the driver.
+    request: Option<Switch>,
+    /// Set by the driver before it resumes a task: the task that switched to it.
+    resume: Option<i64>,
+}
+
+/// Store data that holds a `SwitchState`. `Send`, because wasmtime's async calls ask for it.
+pub(crate) trait HasSwitch: Send {
+    fn switch(&mut self) -> &mut SwitchState;
+}
+
+/// Defines `unkernel.wasm_switch_to` (i64,i64,i32,i32)->i64: records the request, returns Pending once.
+pub(crate) fn add_switch_import<T: HasSwitch + 'static>(
+    linker: &mut Linker<T>,
+) -> wasmtime::Result<()> {
+    linker.func_wrap_async(
+        "unkernel",
+        "wasm_switch_to",
+        |mut caller: Caller<'_, T>, (prev, next, is_new, prev_dead): (i64, i64, i32, i32)| {
+            Box::new(async move {
+                caller.data_mut().switch().request = Some(Switch {
+                    prev,
+                    next,
+                    is_new: is_new != 0,
+                    prev_dead: prev_dead != 0,
+                });
+                // The one suspension point of a task (R3): pending once, and the driver switches.
+                let mut suspended = false;
+                poll_fn(|_| match std::mem::replace(&mut suspended, true) {
+                    true => Poll::Ready(()),
+                    false => Poll::Pending,
+                })
+                .await;
+                let from = caller.data_mut().switch().resume.take();
+                from.ok_or_else(|| wasmtime::Error::msg("wasm_switch_to resumed without a task"))
+            })
+        },
+    )?;
+    Ok(())
+}
+
+/// Why `Tasks::run` returned.
+pub(crate) enum Stop {
+    /// A task's call ended with an error: a trap, or an error an import returned.
+    Error(wasmtime::Error),
+    /// `_start` or `ret_from_fork` returned.
+    Returned,
+    /// A switch to a task with no stack; a suspension outside `wasm_switch_to`; `run` after a stop.
+    Protocol(&'static str),
+}
+
+/// One task: a `call_async` on the shared Store. It starts when it is first polled.
+type Task = Pin<Box<dyn Future<Output = wasmtime::Result<()>>>>;
+
+/// One CPU's Store and its task stacks. See the module documentation for the rules.
+pub(crate) struct Tasks<T: 'static> {
+    /// The task to poll next; `None` while `run` polls it and after a stop.
+    running: Option<Task>,
+    /// The suspended tasks, by task id. Never polled here (R2).
+    parked: HashMap<i64, Task>,
+    /// A leaked `Box`, freed in `Drop`. Not a `Box` field: that would claim the Store as its
+    /// own on every move of `Tasks`, against the references of the tasks.
+    store: NonNull<Store<T>>,
+    ret_from_fork: TypedFunc<(i64, i64), ()>,
+    switches: u64,
+    /// R1: not `Send`, not `Sync`.
+    _one_thread: PhantomData<*mut ()>,
+}
+
+impl<T: HasSwitch + 'static> Tasks<T> {
+    /// Takes the Store of one CPU. The boot task, a call of `start`, runs on the first `run`.
+    pub(crate) fn new(
+        store: Store<T>,
+        start: TypedFunc<(), ()>,
+        ret_from_fork: TypedFunc<(i64, i64), ()>,
+    ) -> Self {
+        let store = NonNull::from(Box::leak(Box::new(store)));
+        Tasks {
+            running: Some(Self::task(store, start, ())),
+            parked: HashMap::new(),
+            store,
+            ret_from_fork,
+            switches: 0,
+            _one_thread: PhantomData,
+        }
+    }
+
+    /// Makes the future of a task that calls `func`. Nothing runs before its first poll.
+    fn task<P>(store: NonNull<Store<T>>, func: TypedFunc<P, ()>, params: P) -> Task
+    where
+        P: WasmParams + Sync + 'static,
+    {
+        Box::pin(async move {
+            // SAFETY: the Store outlives this future (R5, R6). The reference is used only while the
+            // future is polled or dropped, one at a time on one thread (R1, R2); the known gap.
+            let store = unsafe { &mut *store.as_ptr() };
+            func.call_async(store, params).await
+        })
+    }
+
+    /// Runs tasks until one of them ends or a rule is broken. Not to be called from an import.
+    pub(crate) fn run(&mut self) -> Stop {
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            // Owned by this frame while it is polled: a stop or a panic drops it before the Store.
+            let Some(mut task) = self.running.take() else {
+                return Stop::Protocol("run was called after a stop");
+            };
+            // R2: the only poll of the module, and `task` is in neither `running` nor `parked`.
+            match task.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(())) => return Stop::Returned,
+                Poll::Ready(Err(e)) => return Stop::Error(e),
+                Poll::Pending => {}
+            }
+            let Some(switch) = self.with_switch(|s| s.request.take()) else {
+                return Stop::Protocol("a task suspended outside wasm_switch_to");
+            };
+            if switch.prev_dead {
+                // Unwinds the dead task's wasm frames and frees its stack.
+                drop(task);
+            } else {
+                // An older stack under the same id can never run again: it is dropped, not leaked.
+                drop(self.parked.insert(switch.prev, task));
+            }
+            let next = if switch.is_new {
+                // A task that starts again on a fresh stack never resumes its old one.
+                drop(self.parked.remove(&switch.next));
+                let params = (switch.prev, switch.next);
+                Self::task(self.store, self.ret_from_fork.clone(), params)
+            } else {
+                let Some(next) = self.parked.remove(&switch.next) else {
+                    return Stop::Protocol("switch to a task with no stack");
+                };
+                self.with_switch(|s| s.resume = Some(switch.prev));
+                next
+            };
+            self.running = Some(next);
+            self.switches += 1;
+        }
+    }
+
+    /// The Store, only while `run` is not on the stack. It must stay in place: the tasks point
+    /// at it, so it is never swapped or replaced through this reference.
+    pub(crate) fn store(&mut self) -> &mut Store<T> {
+        // SAFETY: the Store lives until `Drop`. `&mut self` shows that no task future is polled or
+        // dropped now (R2), and the borrow ends before the next poll (R4); the known gap.
+        unsafe { self.store.as_mut() }
+    }
+
+    /// Uses the switch state between two polls; the Store borrow ends inside (R4).
+    fn with_switch<R>(&mut self, f: impl FnOnce(&mut SwitchState) -> R) -> R {
+        f(self.store().data_mut().switch())
+    }
+
+    /// How many tasks are suspended now.
+    pub(crate) fn parked(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// How many switches the driver has made.
+    pub(crate) fn switches(&self) -> u64 {
+        self.switches
+    }
+}
+
+impl<T: 'static> Drop for Tasks<T> {
+    fn drop(&mut self) {
+        // R5: the task futures go first. Each drop unwinds its task on the Store.
+        self.running = None;
+        self.parked.clear();
+        // SAFETY: the `Box` that `new` leaked, freed only here. No task future is left to use
+        // the Store (R5, R6): `running` and `parked` were their only owners.
+        drop(unsafe { Box::from_raw(self.store.as_ptr()) });
+    }
+}
+
+#[cfg(test)]
+mod tests;

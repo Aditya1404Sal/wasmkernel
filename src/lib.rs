@@ -7,3 +7,5 @@ mod engine;
 mod load;
 #[allow(dead_code)] // used from Task 5 on
 mod mem;
+#[allow(dead_code)] // used from Task 5 on
+mod tasks;
