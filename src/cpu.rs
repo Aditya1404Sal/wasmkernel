@@ -17,6 +17,7 @@ use wasmtime::{
 
 use crate::console::Exit;
 use crate::devices::{self, HasMemory};
+use crate::jit::{self, HasJit, JitHost, JitStats};
 use crate::load;
 use crate::machine::Shared;
 use crate::mem::GuestMem;
@@ -48,6 +49,7 @@ pub(crate) struct HostState {
     pub wasi: WasiState,
     pub shared: Arc<Shared>,
     pub memory: Option<Memory>,
+    pub jit: JitHost,
     pub yields: u64,
     /// The address of `wasm_host_irqs`, once the instance exists.
     pub irqs: Option<u64>,
@@ -66,6 +68,12 @@ impl HasSwitch for HostState {
 impl HasMemory for HostState {
     fn memory(&self) -> Option<Memory> {
         self.memory
+    }
+}
+
+impl HasJit for HostState {
+    fn jit(&mut self) -> &mut JitHost {
+        &mut self.jit
     }
 }
 
@@ -189,15 +197,7 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
         },
     )?;
     tasks::add_switch_import(linker)?;
-    // No JIT yet: caps 0 keeps kwemu on its interpreter.
-    linker.func_wrap(U, "kw_host_jit_caps", || 0i32)?;
-    linker.func_wrap(
-        U,
-        "kw_host_jit_compile",
-        |_: i64, _: i64, _: i32, _: i32| -1i32,
-    )?;
-    linker.func_wrap(U, "kw_host_jit_free", |_: i32| {})?;
-    Ok(())
+    jit::add_jit_imports(linker)
 }
 
 /// The other WASI calls (arguments, input, the initrd, the idle wait), the console size, the devices.
@@ -370,6 +370,7 @@ pub(crate) struct Counts {
     pub switches: u64,
     pub idles: u64,
     pub yields: u64,
+    pub jit: JitStats,
 }
 
 /// One CPU: its Store, its kernel instance and its task stacks.
@@ -386,6 +387,7 @@ impl Cpu {
         module: &Module,
         pages: u32,
         wasi: WasiState,
+        jit: JitHost,
         log: &mut dyn Write,
     ) -> Result<Cpu, String> {
         let initrd_len = wasi.initrd.as_ref().map_or(0, |i| i.len() as u64);
@@ -394,10 +396,12 @@ impl Cpu {
             wasi,
             shared: shared.clone(),
             memory: None,
+            jit,
             yields: 0,
             irqs: None,
         };
         let mut store = Store::new(engine, state);
+        jit::limit_instances(&mut store);
         let memory = Memory::new(&mut store, MemoryType::new(pages, Some(pages)))
             .map_err(|e| format!("cannot make {} MiB of guest memory: {e:#}", pages / 16))?;
         store.data_mut().memory = Some(memory);
@@ -419,9 +423,10 @@ impl Cpu {
         let ret_from_fork = instance
             .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
             .map_err(|_| no_export("ret_from_fork", "a function (i64, i64) -> ()"))?;
-        instance
+        let table = instance
             .get_table(&mut store, "__indirect_function_table")
             .ok_or_else(|| no_export("__indirect_function_table", "a table"))?;
+        store.data_mut().jit.attach(memory, table);
         let irqs = address(&instance, &mut store, "wasm_host_irqs")?;
         let end = address(&instance, &mut store, "_end")?;
         let mem_bytes = u64::from(pages) * 65536;
@@ -452,7 +457,12 @@ impl Cpu {
                 reason: why.into(),
             }
         };
-        let own = match self.tasks.run() {
+        let stop = self.tasks.run();
+        let jit_lines = self.tasks.store().data_mut().jit.take_log();
+        for line in jit_lines {
+            self.shared.log_line(line);
+        }
+        let own = match stop {
             Stop::Error(e) if e.is::<ExitNow>() => None,
             Stop::Error(e) => {
                 let reason = one_line(&e);
@@ -480,6 +490,7 @@ impl Cpu {
             switches,
             idles: h.wasi.idles,
             yields: h.yields,
+            jit: h.jit.stats().clone(),
         }
     }
 }

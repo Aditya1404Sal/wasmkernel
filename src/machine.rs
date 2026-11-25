@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::console::{Control, Exit, Output};
 use crate::cpu::Cpu;
+use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
 use crate::wasi::WasiState;
 use crate::{engine, load};
 
@@ -37,7 +38,9 @@ pub struct Options {
     /// Appends ` kw.user=NAME` to the command line.
     pub user: Option<String>,
     pub mem_mib: u64,
+    /// Offers the JIT to the kernel. Without it kwemu runs everything on its interpreter.
     pub jit: bool,
+    /// How many JIT modules the host compiles before it refuses more. None: the default.
     pub jit_budget: Option<u32>,
     /// Prints the counters line on the log at exit.
     pub stats: bool,
@@ -134,15 +137,44 @@ pub fn run(
                 c.idles,
                 c.yields
             );
-            (exit, opts.stats.then_some(stats))
+            (
+                exit,
+                opts.stats.then(|| [stats, jit_line(opts.jit, &c.jit)]),
+            )
         }
     };
-    for line in shared.take_log().into_iter().chain(stats) {
+    for line in shared
+        .take_log()
+        .into_iter()
+        .chain(stats.into_iter().flatten())
+    {
         let _ = writeln!(log, "{line}");
     }
     // The machine is over: a thread blocked in push_input returns, later input is dropped.
     control.stop(exit.clone());
     exit
+}
+
+/// The JIT line of `--stats`, in the format of `js/cli.ts` where both hosts have the number.
+fn jit_line(on: bool, j: &JitStats) -> String {
+    if !j.asked {
+        return "[host] jit: not in this kernel".into();
+    }
+    if !on {
+        return "[host] jit: off".into();
+    }
+    format!(
+        "[host] jit: {} compiled, {} live (max {}), {} freed, {} failed, {:.0} ms compiling {:.0} KiB (longest {:.2} ms); {} refused",
+        j.compiled,
+        j.live,
+        j.max_live,
+        j.freed,
+        j.failed,
+        j.compile_ns as f64 / 1e6,
+        j.bytes as f64 / 1024.0,
+        j.max_compile_ns as f64 / 1e6,
+        j.refused
+    )
 }
 
 /// Everything before the first task runs; an error is the reason of exit code 1.
@@ -201,7 +233,8 @@ fn boot(
         cmdline.push_str(user);
     }
     let wasi = WasiState::new(&cmdline, initrd, shared.t0);
-    let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, log)?;
+    let jit = JitHost::new(opts.jit, opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET));
+    let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, jit, log)?;
     Ok((cpu, compile))
 }
 
@@ -749,14 +782,162 @@ mod tests {
     }
 
     #[test]
+    fn the_stats_have_a_jit_line() {
+        let caps = r#"(import "unkernel" "kw_host_jit_caps" (func $caps (result i32)))"#;
+        let asks = wat(&tiny(caps, "(call $exit (call $caps))"));
+        let never_asks = wat(&tiny("", "(call $exit (i32.const 0))"));
+        let line = |wasm: &[u8], jit: bool| {
+            let r = run_wasm(wasm, |o| (o.stats, o.jit) = (true, jit));
+            let jit = r.log.lines().last().unwrap_or_default().to_string();
+            (r.exit.code, jit)
+        };
+        assert_eq!(
+            line(&never_asks, true),
+            (0, "[host] jit: not in this kernel".into())
+        );
+        assert_eq!(
+            line(&never_asks, false),
+            (0, "[host] jit: not in this kernel".into())
+        );
+        assert_eq!(line(&asks, false), (0, "[host] jit: off".into()));
+        assert_eq!(
+            line(&asks, true),
+            (
+                51,
+                "[host] jit: 0 compiled, 0 live (max 0), 0 freed, 0 failed, 0 ms compiling 0 KiB (longest 0.00 ms); 0 refused"
+                    .into()
+            )
+        );
+        let j = JitStats {
+            asked: true,
+            compiled: 420,
+            live: 300,
+            max_live: 310,
+            freed: 120,
+            failed: 1,
+            refused: 7,
+            compile_ns: 1_234_567_890,
+            max_compile_ns: 9_876_543,
+            bytes: 2_500_000,
+        };
+        assert_eq!(
+            jit_line(true, &j),
+            "[host] jit: 420 compiled, 300 live (max 310), 120 freed, 1 failed, 1235 ms compiling 2441 KiB (longest 9.88 ms); 7 refused"
+        );
+    }
+
+    /// A tiny kernel for a JIT budget of 1: compiles `f(a) = a + 2` into slot 1, expects a refusal
+    /// for slot 2, calls both slots, frees slot 1. Exits 0, or with the number of the failed step.
+    fn jit_kernel() -> Vec<u8> {
+        let module = wat(r#"(module
+              (import "env" "memory" (memory 0))
+              (import "env" "table" (table 0 funcref))
+              (func (export "f") (param i64 i64 i64 i64) (result i64)
+                (i64.add (local.get 0) (i64.const 2))))"#);
+        let bytes: String = module.iter().map(|b| format!("\\{b:02x}")).collect();
+        let len = module.len();
+        let call = |slot: u32| {
+            format!(
+                "(call_indirect (type $f) (i64.const 40) (i64.const 0) (i64.const 0) (i64.const 0) (i32.const {slot}))"
+            )
+        };
+        let compile = |slot: u32| {
+            format!(
+                "(call $compile (i64.const 2048) (i64.const {len}) (i32.const {slot}) (i32.const 0))"
+            )
+        };
+        let step =
+            |n: u32, ok: String| format!("(if (i32.eqz {ok}) (then (call $exit (i32.const {n}))))");
+        let steps = [
+            step(11, "(i32.eq (call $caps) (i32.const 51))".into()),
+            step(12, format!("(i32.eqz {})", compile(1))),
+            step(13, format!("(i64.eq {} (i64.const 42))", call(1))),
+            step(14, format!("(i32.eq {} (i32.const -1))", compile(2))),
+            step(15, format!("(i64.eq {} (i64.const 1))", call(2))),
+            "(call $free (i32.const 1))".to_string(),
+            step(16, format!("(i64.eq {} (i64.const 1))", call(1))),
+        ]
+        .join("\n");
+        wat(&format!(
+            r#"(module
+              (type $f (func (param i64 i64 i64 i64) (result i64)))
+              (import "env" "memory" (memory 1 65536))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (import "unkernel" "kw_host_jit_caps" (func $caps (result i32)))
+              (import "unkernel" "kw_host_jit_compile" (func $compile (param i64 i64 i32 i32) (result i32)))
+              (import "unkernel" "kw_host_jit_free" (func $free (param i32)))
+              (table (export "__indirect_function_table") 4 funcref)
+              (func $stub (type $f) (i64.const 1))
+              (elem (i32.const 1) func $stub $stub)
+              (global (export "wasm_host_irqs") i32 (i32.const 1024))
+              (global (export "_end") i32 (i32.const 4096))
+              (data (i32.const 2048) "{bytes}")
+              (func (export "ret_from_fork") (param i64 i64) unreachable)
+              (func (export "_start") {steps} (call $exit (i32.const 0))))"#
+        ))
+    }
+
+    #[test]
+    fn a_tiny_kernel_runs_jit_code_until_the_budget_is_used_up() {
+        // With a budget of 1 the second compile is refused, and that kernel expects it.
+        let r = run_wasm(&jit_kernel(), |o| (o.stats, o.jit_budget) = (true, Some(1)));
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let lines: Vec<&str> = r.log.lines().collect();
+        assert_eq!(lines.len(), 3, "{r:?}");
+        assert_eq!(
+            lines[0],
+            "[host] JIT budget used up (1 modules): new code runs on the interpreter"
+        );
+        assert!(
+            lines[2].starts_with("[host] jit: 1 compiled, 0 live (max 1), 1 freed, 0 failed, ")
+                && lines[2].ends_with("; 1 refused"),
+            "{r:?}"
+        );
+        // With the default budget the second compile works: step 14 fails.
+        assert_eq!(run_wasm(&jit_kernel(), |_| {}).exit.code, 14);
+        // Without the JIT the kernel gets caps 0: step 11 fails, and nothing is compiled.
+        let r = run_wasm(&jit_kernel(), |o| (o.stats, o.jit) = (true, false));
+        assert_eq!(r.exit.code, 11, "{r:?}");
+        assert!(r.log.ends_with("[host] jit: off\n"), "{r:?}");
+    }
+
+    #[test]
     fn boots_the_real_kernel_to_the_shell_without_the_jit() {
+        let Some(log) = boot_the_real_kernel_to_the_shell(false) else {
+            return;
+        };
+        assert!(log.contains("[host] jit: off\n"), "{log}");
+    }
+
+    #[test]
+    fn boots_the_real_kernel_to_the_shell_with_the_jit() {
+        let Some(log) = boot_the_real_kernel_to_the_shell(true) else {
+            return;
+        };
+        let jit = log.lines().find(|l| l.starts_with("[host] jit: "));
+        let jit = jit.unwrap_or_else(|| panic!("no jit line: {log}"));
+        let compiled: u64 = jit["[host] jit: ".len()..]
+            .split(' ')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no compiled count: {jit}"));
+        assert!(compiled > 0, "{jit}");
+        assert!(
+            jit.contains(" freed, 0 failed, ") && jit.ends_with("; 0 refused"),
+            "{jit}"
+        );
+    }
+
+    /// Boots the kernel named by `UNKERNEL_TEST_KERNEL`, runs `echo` in its shell and powers
+    /// off. Returns the log, or None without that variable.
+    fn boot_the_real_kernel_to_the_shell(jit: bool) -> Option<String> {
         let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
             eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
-            return;
+            return None;
         };
         let opts = Options {
             kernel: k.into(),
-            jit: false,
+            jit,
             stats: true,
             ..Options::default()
         };
@@ -796,5 +977,6 @@ mod tests {
         assert!(output.contains("ok-42"));
         assert_eq!(exit.code, 0, "{exit:?}");
         assert!(!log.contains("unknown import"), "{log}");
+        Some(log)
     }
 }

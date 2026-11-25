@@ -7,6 +7,7 @@ mod console;
 mod cpu;
 mod devices;
 mod engine;
+mod jit;
 mod load;
 mod machine;
 mod mem;
