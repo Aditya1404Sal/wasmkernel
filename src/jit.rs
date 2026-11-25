@@ -28,7 +28,7 @@ pub(crate) const MAX_JIT_MODULE: u64 = 1 << 20;
 /// Available, 32-bit memory, the kernel's table as `env.table`, SIMD.
 pub(crate) const JIT_CAPS: i32 = 1 | 2 | 16 | 32;
 /// The budget when `Options::jit_budget` is not set. A module costs about 95 KiB of host
-/// memory (measured), so this keeps the JIT's memory under 1 GiB.
+/// memory (measured 2026-11-25), so this keeps the JIT's memory under 1 GiB.
 pub(crate) const DEFAULT_JIT_BUDGET: u32 = 1 << 13;
 /// Instances of a Store beside its JIT modules: the kernel, and room to spare.
 const OTHER_INSTANCES: usize = 16;

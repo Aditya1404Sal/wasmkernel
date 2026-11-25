@@ -5,6 +5,8 @@
 name = "unkernel-wasmtime"
 version = "0.1.0"
 edition = "2024"
+# wasmtime 48.0.8 and Cranelift need 1.95.
+rust-version = "1.95"
 license = "MIT"
 publish = false
 

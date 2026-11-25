@@ -14,7 +14,10 @@ pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kern
        [--no-jit] [--stats] [--jit-budget N] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU,
-with the console on stdio. The flags mean what they mean in js/cli.ts.
+with the console on stdio. The flags mean what they mean in js/cli.ts, but
+there is no default kernel, --mem defaults to 512 (2048 in js/cli.ts),
+--initrd NAME is under the current directory, a refused flag exits 255, and
+SIGHUP, SIGINT, SIGQUIT and SIGTERM have exit codes of their own (below).
 
 There is no bundled kernel: give a bundle (vendor/build/bundle/unkernel.wasm:
 the kernel with its base initramfs and command line) or a plain build with
