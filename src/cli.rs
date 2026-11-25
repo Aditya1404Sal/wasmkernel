@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! The command line of design 6.10: the flags, the `--input` script and the usage text.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use unkernel_wasmtime::{Initrd, Options};
+
+pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm] [--initrd none|NAME|FILE]
+       [--append "cmdline"] [--user NAME] [--mem MiB] [--timeout seconds]
+       [--input "text"] [--input-delay seconds] [--size COLSxROWS]
+       [--no-jit] [--stats] [--jit-budget N] [--help]
+
+Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU,
+with the console on stdio. The flags mean what they mean in js/cli.ts.
+
+There is no bundled kernel: give a bundle (vendor/build/bundle/unkernel.wasm:
+the kernel with its base initramfs and command line) or a plain build with
+--initrd. --initrd replaces the initramfs: a file, none, or a NAME, which is
+vendor/build/initramfs/NAME.cpio under the current directory (base,
+base-test); the bundle's command line is then not used ("console=hvc0
+rdinit=/init" unless --append is given). --append replaces the command line,
+--user NAME appends kw.user=NAME to it. --mem is the guest memory (default 512).
+
+It boots the base shell (busybox and the kw tools): what js/cli.ts does with
+--distro none. --distro none, --no-net, --no-vsock and --cpus 1 are accepted,
+since they state what this host does anyway.
+
+kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
+--jit-budget N lets the host compile N JIT modules; later code runs on the
+interpreter (the default keeps JIT code under about 1 GiB). --stats prints
+the counters at exit.
+
+Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
+the text is typed into the console after --input-delay seconds (\n = Enter,
+^C = Ctrl-C, {N} = pause N seconds); otherwise a piped stdin is the console
+input. The console gets the window size of stdout when it is a terminal and
+follows its resizes; --size COLSxROWS sets a fixed size instead. --timeout
+stops the machine after that many seconds.
+
+Exit codes: 0 power off (or Ctrl-]), 1 halt or boot failure, 2 restart,
+124 --timeout, 129/130/143 SIGHUP/SIGINT/SIGTERM, 253 kernel panic,
+254 wasm trap, 255 host error or a refused flag.
+
+The other flags of js/cli.ts (disks, distros, display, sound, mounts, more CPUs, ...) are not in this host yet.
+"#;
+
+/// What `main` runs: the boot options and what the CLI does around the boot.
+pub(crate) struct Cli {
+    pub opts: Options,
+    /// Seconds; None also for 0, as in js/cli.ts.
+    pub timeout: Option<f64>,
+    /// The `--input` script; `parse_input_script` accepted it.
+    pub input: Option<String>,
+    pub input_delay: f64,
+    /// `--size COLSxROWS`.
+    pub size: Option<(u16, u16)>,
+}
+
+pub(crate) enum Parsed {
+    Run(Box<Cli>),
+    Help,
+    Refused(String),
+}
+
+/// One step of an `--input` script.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Step {
+    Send(Vec<u8>),
+    Wait(f64),
+}
+
+/// Flags of js/cli.ts that this host does not have yet.
+const NOT_YET: &[&str] = &[
+    "data",
+    "data-template",
+    "disk",
+    "display",
+    "forward",
+    "gpu",
+    "mount",
+    "net-mtu",
+    "net-wisp",
+    "profile",
+    "profile-hz",
+    "profile-insns",
+    "profile-root",
+    "restore",
+    "shm",
+    "snapshot",
+    "sound",
+    "sound-wav",
+    "wasi",
+    "worker",
+];
+
+/// The `{NAME=...}` tokens of js/cli.ts's `--input` that this host does not have yet (and `{sync}`).
+const NOT_YET_TOKENS: &[&str] = &[
+    "fb", "save", "suspend", "key", "rel", "btn", "wheel", "abs", "abtn", "awheel",
+];
+
+/// `args` without the program name.
+pub(crate) fn parse_args(args: &[String]) -> Parsed {
+    // As in js/cli.ts: --help or -h anywhere.
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Parsed::Help;
+    }
+    match parse(args) {
+        Ok(c) => Parsed::Run(Box::new(c)),
+        Err(m) => Parsed::Refused(m),
+    }
+}
+
+/// Sets a value that may be given once: a second one would be ignored.
+fn once<T>(slot: &mut Option<T>, v: T, what: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{what} is given twice"));
+    }
+    *slot = Some(v);
+    Ok(())
+}
+
+/// A whole number written with digits only.
+fn count<T: std::str::FromStr>(v: &str) -> Option<T> {
+    let digits = !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| v.parse().ok()).flatten()
+}
+
+/// Seconds that a `Duration` can hold.
+fn seconds(v: &str) -> Option<f64> {
+    let s: f64 = v.parse().ok()?;
+    (s >= 0.0 && Duration::try_from_secs_f64(s).is_ok()).then_some(s)
+}
+
+fn initrd_of(v: &str) -> Result<Initrd, String> {
+    Ok(match v {
+        "" => return Err("--initrd needs none, a NAME or a FILE".into()),
+        "none" => Initrd::None,
+        // A bare NAME (no "/" or ".") is an image of a source checkout, as in js/cli.ts.
+        _ if v.contains(['/', '.']) => Initrd::File(v.into()),
+        _ => Initrd::File(PathBuf::from("vendor/build/initramfs").join(format!("{v}.cpio"))),
+    })
+}
+
+fn size_of(v: &str) -> Option<(u16, u16)> {
+    let (c, r) = v.split_once('x')?;
+    let (c, r) = (count::<u16>(c)?, count::<u16>(r)?);
+    (c > 0 && r > 0).then_some((c, r))
+}
+
+fn parse(args: &[String]) -> Result<Cli, String> {
+    let (mut kernel, mut initrd, mut append, mut user) = (None, None, None, None);
+    let (mut mem, mut timeout, mut input, mut delay) = (None, None, None, None);
+    let (mut size, mut budget, mut jit, mut stats) = (None, None, true, false);
+    let mut rest = args.iter().enumerate();
+    while let Some((i, a)) = rest.next() {
+        if !a.starts_with('-') {
+            // As in js/cli.ts, only the first argument can be the kernel.
+            if i > 0 {
+                return Err(format!(
+                    "unexpected argument {a:?}: the kernel is the first argument, or --kernel FILE"
+                ));
+            }
+            kernel = Some(PathBuf::from(a));
+            continue;
+        }
+        let flag = a.strip_prefix("--").unwrap_or(a);
+        let base = flag.split_once('=').map_or(flag, |(f, _)| f);
+        if NOT_YET.contains(&base) {
+            return Err(format!("--{base}: this host does not have it yet"));
+        }
+        let mut value = |what: &str| match rest.next() {
+            Some((_, v)) => Ok(v.as_str()),
+            None => Err(format!("{a} needs a value: {a} {what}")),
+        };
+        match a.as_str() {
+            "--kernel" => once(&mut kernel, PathBuf::from(value("FILE")?), "the kernel")?,
+            "--initrd" => once(&mut initrd, initrd_of(value("none|NAME|FILE")?)?, a)?,
+            "--append" => once(&mut append, value("\"cmdline\"")?.to_string(), a)?,
+            "--user" => match value("NAME")? {
+                "" => return Err("--user needs a NAME".into()),
+                v => once(&mut user, v.to_string(), a)?,
+            },
+            "--mem" => {
+                let v = value("MiB")?;
+                let m = count::<u64>(v).filter(|&m| m > 0);
+                let m = m.ok_or_else(|| format!("--mem MiB: a whole number above 0, not {v:?}"))?;
+                once(&mut mem, m, a)?;
+            }
+            "--timeout" | "--input-delay" => {
+                let v = value("seconds")?;
+                let s = seconds(v)
+                    .ok_or_else(|| format!("{a} seconds: a number of 0 or more, not {v:?}"))?;
+                once(
+                    if a == "--timeout" {
+                        &mut timeout
+                    } else {
+                        &mut delay
+                    },
+                    s,
+                    a,
+                )?;
+            }
+            "--input" => {
+                let v = value("\"text\"")?;
+                parse_input_script(v)?;
+                once(&mut input, v.to_string(), a)?;
+            }
+            "--size" => {
+                let v = value("COLSxROWS")?;
+                let s = size_of(v)
+                    .ok_or_else(|| format!("--size COLSxROWS, such as 80x24, not {v:?}"))?;
+                once(&mut size, s, a)?;
+            }
+            "--jit-budget" => {
+                let v = value("N")?;
+                let n = count::<u32>(v)
+                    .ok_or_else(|| format!("--jit-budget N: a whole number, not {v:?}"))?;
+                once(&mut budget, n, a)?;
+            }
+            "--no-jit" => jit = false,
+            "--stats" => stats = true,
+            "--no-net" | "--no-vsock" => {}
+            "--distro" => match value("none")? {
+                "none" => {}
+                v => {
+                    return Err(format!(
+                        "--distro {v}: this host does not have distro images yet; it boots the base shell (--distro none)"
+                    ));
+                }
+            },
+            "--cpus" => match value("N")? {
+                v if count::<u32>(v) == Some(1) => {}
+                v => {
+                    return Err(format!(
+                        "--cpus {v}: this host runs on one CPU; more are not in it yet"
+                    ));
+                }
+            },
+            "--smp" => {
+                return Err(
+                    "--smp is not a flag of js/cli.ts (it has --cpus N); this host runs on one CPU"
+                        .into(),
+                );
+            }
+            _ => return Err(format!("unknown flag {a} (see --help)")),
+        }
+    }
+    let kernel = kernel
+        .ok_or("no kernel: give kernel.wasm or --kernel FILE (this host has no bundled kernel)")?;
+    if delay.is_some() && input.is_none() {
+        return Err("--input-delay needs --input".into());
+    }
+    let defaults = Options::default();
+    Ok(Cli {
+        opts: Options {
+            kernel,
+            initrd: initrd.unwrap_or(Initrd::Bundled),
+            append,
+            user,
+            mem_mib: mem.unwrap_or(defaults.mem_mib),
+            jit,
+            jit_budget: budget,
+            stats,
+            ..defaults
+        },
+        timeout: timeout.filter(|&t| t > 0.0),
+        input,
+        input_delay: delay.unwrap_or(0.0),
+        size,
+    })
+}
+
+/// The `{...}` token of js/cli.ts's `--input` split at the start of `b`: (its text, its length).
+fn token_at(b: &[u8]) -> Option<(&[u8], usize)> {
+    if b.first() != Some(&b'{') {
+        return None;
+    }
+    // No token holds a "}", so a token ends at the first one.
+    let end = 1 + b[1..].iter().position(|&c| c == b'}')?;
+    let t = &b[1..end];
+    let pause = !t.is_empty() && t.iter().all(|&c| c.is_ascii_digit() || c == b'.');
+    let named = t == b"sync"
+        || NOT_YET_TOKENS
+            .iter()
+            .any(|n| t.len() > n.len() + 1 && t.starts_with(n.as_bytes()) && t[n.len()] == b'=');
+    (pause || named).then_some((t, end + 1))
+}
+
+/// `\n` is a newline, `^C` byte 3, `{N}` a pause of N seconds; js/cli.ts's other tokens are refused.
+pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
+    // In js/cli.ts's order: \n and ^C first, then the tokens.
+    let s = s.replace("\\n", "\n").replace("^C", "\x03");
+    let b = s.as_bytes();
+    let (mut steps, mut text, mut i) = (Vec::new(), Vec::new(), 0);
+    while i < b.len() {
+        let Some((t, len)) = token_at(&b[i..]) else {
+            text.push(b[i]);
+            i += 1;
+            continue;
+        };
+        if !text.is_empty() {
+            steps.push(Step::Send(std::mem::take(&mut text)));
+        }
+        let t = String::from_utf8_lossy(t);
+        if t.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+            let s = seconds(&t)
+                .ok_or_else(|| format!("--input: the pause {{{t}}} is not a number of seconds"))?;
+            steps.push(Step::Wait(s));
+        } else {
+            return Err(format!(
+                "--input: {{{t}}} is not in this host yet (it has \\n, ^C and {{N}})"
+            ));
+        }
+        i += len;
+    }
+    if !text.is_empty() {
+        steps.push(Step::Send(text));
+    }
+    Ok(steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unkernel_wasmtime::Initrd;
+
+    fn p(a: &[&str]) -> Parsed {
+        parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    fn refused(a: &[&str]) -> String {
+        match p(a) {
+            Parsed::Refused(m) => m,
+            _ => panic!("{a:?} was not refused"),
+        }
+    }
+
+    #[test]
+    fn accepts_the_supported_flags() {
+        let Parsed::Run(c) = p(&[
+            "--kernel",
+            "k.wasm",
+            "--initrd",
+            "base-test",
+            "--append",
+            "console=hvc0 rdinit=/usr/bin/kwtest",
+            "--mem",
+            "1024",
+            "--timeout",
+            "600",
+            "--no-jit",
+            "--stats",
+            "--size",
+            "100x30",
+            "--user",
+            "root",
+            "--jit-budget",
+            "4096",
+        ]) else {
+            panic!()
+        };
+        assert_eq!(c.opts.kernel, std::path::PathBuf::from("k.wasm"));
+        assert!(
+            matches!(&c.opts.initrd, Initrd::File(f) if f == std::path::Path::new("vendor/build/initramfs/base-test.cpio"))
+        );
+        assert_eq!(
+            (
+                c.opts.mem_mib,
+                c.opts.jit,
+                c.opts.stats,
+                c.timeout,
+                c.size,
+                c.opts.jit_budget
+            ),
+            (1024, false, true, Some(600.0), Some((100, 30)), Some(4096))
+        );
+        assert_eq!(
+            c.opts.append.as_deref(),
+            Some("console=hvc0 rdinit=/usr/bin/kwtest")
+        );
+        assert_eq!(c.opts.user.as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn kernel_can_be_positional_and_defaults_hold() {
+        let Parsed::Run(c) = p(&["k.wasm"]) else {
+            panic!()
+        };
+        assert_eq!((c.opts.mem_mib, c.opts.jit), (512, true));
+        assert!(matches!(c.opts.initrd, Initrd::Bundled));
+        assert_eq!(c.opts.kernel, std::path::PathBuf::from("k.wasm"));
+        assert_eq!(
+            (c.timeout, c.input.as_deref(), c.input_delay, c.size),
+            (None, None, 0.0, None)
+        );
+        assert_eq!(
+            (
+                c.opts.append.as_deref(),
+                c.opts.user.as_deref(),
+                c.opts.stats,
+                c.opts.jit_budget
+            ),
+            (None, None, false, None)
+        );
+    }
+
+    #[test]
+    fn initrd_forms() {
+        let initrd = |v: &str| match p(&["k", "--initrd", v]) {
+            Parsed::Run(c) => c.opts.initrd,
+            _ => panic!("{v} was refused"),
+        };
+        assert_eq!(initrd("none"), Initrd::None);
+        assert_eq!(initrd("x.cpio"), Initrd::File("x.cpio".into()));
+        assert_eq!(
+            initrd("dir/x.cpio.gz"),
+            Initrd::File("dir/x.cpio.gz".into())
+        );
+        assert_eq!(
+            initrd("base"),
+            Initrd::File("vendor/build/initramfs/base.cpio".into())
+        );
+    }
+
+    #[test]
+    fn flags_that_state_what_the_host_does_anyway_are_accepted() {
+        for a in [
+            &["k", "--distro", "none"][..],
+            &["k", "--no-net"],
+            &["k", "--no-vsock"],
+            &["k", "--cpus", "1"],
+        ] {
+            assert!(matches!(p(a), Parsed::Run(_)), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn everything_else_is_refused_by_name() {
+        for (a, word) in [
+            (&["k", "--cpus", "2"][..], "--cpus"),
+            (&["k", "--smp", "2"], "--smp"),
+            (&["k", "--disk", "a.img"], "--disk"),
+            (&["k", "--distro", "alpine"], "--distro"),
+            (&["k", "--data", "d"], "--data"),
+            (&["k", "--net-wisp", "u"], "--net-wisp"),
+            (&["k", "--display"], "--display"),
+            (&["k", "--sound"], "--sound"),
+            (&["k", "--shm"], "--shm"),
+            (&["k", "--worker"], "--worker"),
+            (&["k", "--mount", "a:b"], "--mount"),
+            (&["k", "--forward", "1:2"], "--forward"),
+            (&["k", "--wasi"], "--wasi"),
+            (&["k", "--restore", "f"], "--restore"),
+            (&["k", "--snapshot"], "--snapshot"),
+            (&["k", "--profile", "f"], "--profile"),
+            (&["k", "--frobnicate"], "--frobnicate"),
+            (&["k", "--mem"], "--mem"),
+            (&["k", "--mem", "x"], "--mem"),
+            (&["k", "--size", "80"], "--size"),
+            (&[][..], "kernel"),
+        ] {
+            let m = refused(a);
+            assert!(m.contains(word), "{m}");
+        }
+    }
+
+    #[test]
+    fn values_and_forms_that_would_be_ignored_are_refused() {
+        for (a, word) in [
+            (&["k", "--display=1280x720"][..], "--display"),
+            (&["k", "--worker=shared"], "--worker"),
+            (&["k", "--mem", "64", "--mem", "128"], "--mem"),
+            (&["k", "--kernel", "j"], "kernel"),
+            (&["k", "--no-jit", "j"], "\"j\""),
+            (&["k", "--user", ""], "--user"),
+            (&["k", "--timeout", "-1"], "--timeout"),
+            (&["k", "--timeout", "inf"], "--timeout"),
+            (&["k", "--input-delay", "x"], "--input-delay"),
+            (&["k", "--size", "0x24"], "--size"),
+            (&["k", "--size", "80x70000"], "--size"),
+            (&["k", "--jit-budget", "-1"], "--jit-budget"),
+            (&["k", "--input", "{sync}"], "sync"),
+            (&["k", "-x"], "-x"),
+        ] {
+            let m = refused(a);
+            assert!(m.contains(word), "{a:?}: {m}");
+        }
+        // A zero timeout is no timeout, as in js/cli.ts.
+        let Parsed::Run(c) = p(&["k", "--timeout", "0"]) else {
+            panic!()
+        };
+        assert_eq!(c.timeout, None);
+    }
+
+    #[test]
+    fn help() {
+        assert!(matches!(p(&["--help"]), Parsed::Help));
+        assert!(matches!(p(&["k", "-h"]), Parsed::Help));
+        assert!(USAGE.starts_with("Usage: unkernel-wasmtime "));
+    }
+
+    #[test]
+    fn input_script() {
+        assert_eq!(
+            parse_input_script(r"ls\n{2}poweroff\n"),
+            Ok(vec![
+                Step::Send(b"ls\n".to_vec()),
+                Step::Wait(2.0),
+                Step::Send(b"poweroff\n".to_vec())
+            ])
+        );
+        assert_eq!(
+            parse_input_script("^C{0.5}"),
+            Ok(vec![Step::Send(vec![3]), Step::Wait(0.5)])
+        );
+        // Not a token: literal text, as in js/cli.ts.
+        assert_eq!(
+            parse_input_script("a{b}c"),
+            Ok(vec![Step::Send(b"a{b}c".to_vec())])
+        );
+        for t in [
+            "{sync}",
+            "{fb=x.ppm}",
+            "{save=f}",
+            "{suspend=f}",
+            "{key=a}",
+            "{rel=1,2}",
+        ] {
+            assert!(
+                parse_input_script(t)
+                    .unwrap_err()
+                    .contains(&t[1..t.len() - 1].split('=').next().unwrap().to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn input_script_edges() {
+        assert_eq!(
+            parse_input_script("{1.}{.5}{x}{fb=}"),
+            Ok(vec![
+                Step::Wait(1.0),
+                Step::Wait(0.5),
+                Step::Send(b"{x}{fb=}".to_vec())
+            ])
+        );
+        assert_eq!(parse_input_script(""), Ok(vec![]));
+        assert_eq!(
+            parse_input_script("{{1}"),
+            Ok(vec![Step::Send(b"{".to_vec()), Step::Wait(1.0)])
+        );
+        assert!(parse_input_script("{1.2.3}").unwrap_err().contains("1.2.3"));
+    }
+}

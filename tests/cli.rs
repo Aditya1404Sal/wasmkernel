@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Black-box tests of the program: flags, exit codes and the terminal (design 6.6, 6.9, 6.10).
+
+use std::fs;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_unkernel-wasmtime");
+
+/// A fresh directory (mode 0700) for one test; removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("unk-cli-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        TempDir(d)
+    }
+
+    /// Writes `wasm` as the kernel file and returns its path.
+    fn kernel(&self, wasm: &[u8]) -> String {
+        let k = self.0.join("kernel.wasm");
+        fs::write(&k, wasm).unwrap();
+        k.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The host with a cache directory inside `dir`, so that the tests leave nothing in the user's cache.
+fn host(dir: &TempDir, args: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.args(args)
+        .env("XDG_CACHE_HOME", &dir.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    c
+}
+
+/// A tiny kernel (the flags it needs: no initrd, little memory).
+fn tiny_args(kernel: &str) -> Vec<&str> {
+    vec![kernel, "--initrd", "none", "--mem", "64"]
+}
+
+#[derive(Debug)]
+struct Done {
+    status: ExitStatus,
+    out: String,
+    err: String,
+}
+
+/// Waits for the child and its output, at most `limit`; kills it and fails after that.
+fn wait(child: Child, limit: Duration) -> Done {
+    let pid = child.id() as libc::pid_t;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(o) => {
+            let o = o.unwrap();
+            let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+            Done {
+                status: o.status,
+                out: text(o.stdout),
+                err: text(o.stderr),
+            }
+        }
+        Err(_) => {
+            // SAFETY: kill has no memory preconditions; pid is our child's.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("the host did not end within {limit:?}");
+        }
+    }
+}
+
+/// The kernel of Task 5's tests: the exports the host needs, with `extra` imports or data.
+fn tiny(extra: &str, start: &str) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(module
+          (import "env" "memory" (memory 1 65536))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (import "unkernel" "wasm_switch_to" (func $switch (param i64 i64 i32 i32) (result i64)))
+          {extra}
+          (table (export "__indirect_function_table") 1 funcref)
+          (global (export "wasm_host_irqs") i32 (i32.const 1024))
+          (global (export "_end") i32 (i32.const 4096))
+          (func (export "ret_from_fork") (param i64 i64) unreachable)
+          (func (export "_start") {start}))"#
+    ))
+    .unwrap()
+}
+
+const YIELD: &str = r#"(import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))"#;
+const WRITE: &str = r#"(import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))"#;
+
+fn yielding() -> Vec<u8> {
+    tiny(YIELD, "(loop $l (drop (call $yield)) (br $l))")
+}
+
+#[test]
+fn help_prints_usage() {
+    let dir = TempDir::new();
+    let d = wait(
+        host(&dir, &["--help"]).spawn().unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(d.out.starts_with("Usage: unkernel-wasmtime "), "{d:?}");
+}
+
+#[test]
+fn refused_flag_exits_255() {
+    let dir = TempDir::new();
+    let d = wait(
+        host(&dir, &["k.wasm", "--disk", "a.img"]).spawn().unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(255), "{d:?}");
+    assert!(
+        d.err.contains("[host]") && d.err.contains("--disk"),
+        "{d:?}"
+    );
+    assert!(d.out.is_empty(), "{d:?}");
+}
+
+#[test]
+fn missing_kernel_file_exits_1() {
+    let dir = TempDir::new();
+    let d = wait(
+        host(&dir, &["/nonexistent.wasm"]).spawn().unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(1), "{d:?}");
+    assert!(
+        d.err.contains("[host] kernel exited:") && d.err.contains("(code 1)"),
+        "{d:?}"
+    );
+    assert!(!d.err.contains("panicked"), "{d:?}");
+}
+
+#[test]
+fn timeout_ends_a_kernel_that_never_yields() {
+    let dir = TempDir::new();
+    let k = dir.kernel(&tiny("", "(loop (br 0))"));
+    let mut args = tiny_args(&k);
+    args.extend(["--timeout", "1"]);
+    let t = Instant::now();
+    let d = wait(host(&dir, &args).spawn().unwrap(), Duration::from_secs(20));
+    let took = t.elapsed();
+    assert_eq!(d.status.code(), Some(124), "{d:?}");
+    assert!(
+        d.err
+            .contains("[host] kernel exited: timeout after 1s (code 124)"),
+        "{d:?}"
+    );
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[test]
+fn closed_stdout_does_not_panic() {
+    let dir = TempDir::new();
+    let k = dir.kernel(&tiny(
+        &format!(r#"{WRITE} {YIELD} (data (i32.const 100) "line\n")"#),
+        r#"(i32.store (i32.const 0) (i32.const 100))
+           (i32.store (i32.const 4) (i32.const 5))
+           (loop $l
+             (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))
+             (drop (call $yield))
+             (br $l))"#,
+    ));
+    let t = Instant::now();
+    let mut child = host(&dir, &tiny_args(&k)).spawn().unwrap();
+    drop(child.stdout.take());
+    let d = wait(child, Duration::from_secs(20));
+    let took = t.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(d.status.code().is_some(), "ended by a signal: {d:?}");
+    assert!(!d.err.contains("panicked"), "{d:?}");
+    assert_eq!(d.status.code(), Some(255), "{d:?}");
+    assert!(
+        d.err
+            .contains("[host] kernel exited: output closed (code 255)"),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn sigint_stops_the_machine_also_when_it_came_ignored() {
+    // A background job of a script starts with SIGINT ignored; the JS CLI (Node) still ends on it.
+    let dir = TempDir::new();
+    let k = dir.kernel(&tiny(
+        &format!(r#"{WRITE} {YIELD} (data (i32.const 100) "R")"#),
+        r#"(i32.store (i32.const 0) (i32.const 100))
+           (i32.store (i32.const 4) (i32.const 1))
+           (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))
+           (loop $l (drop (call $yield)) (br $l))"#,
+    ));
+    let mut args = tiny_args(&k);
+    args.extend(["--timeout", "10"]);
+    let mut cmd = host(&dir, &args);
+    // SAFETY: only signal(2), which is async-signal-safe, runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            Ok(())
+        })
+    };
+    let mut child = cmd.spawn().unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut b = [0u8; 1];
+        let _ = tx.send(out.read_exact(&mut b).map(|()| b[0]));
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap(),
+        b'R'
+    );
+    signal(&child, libc::SIGINT);
+    let d = wait(child, Duration::from_secs(20));
+    assert_eq!(d.status.code(), Some(130), "{d:?}");
+    assert!(
+        d.err
+            .contains("[host] kernel exited: signal SIGINT (code 130)"),
+        "{d:?}"
+    );
+}
+
+/// A pseudo-terminal; the child gets the slave, the test watches the modes on the master.
+struct Pty {
+    master: OwnedFd,
+    slave: OwnedFd,
+}
+
+fn pty() -> Pty {
+    let (mut m, mut s) = (-1, -1);
+    use std::ptr::null_mut as null;
+    // SAFETY: openpty writes two fds; name, modes and size may be null.
+    assert_eq!(
+        unsafe { libc::openpty(&mut m, &mut s, null(), null(), null()) },
+        0
+    );
+    // SAFETY: both fds are new and owned by nothing else.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+    // SAFETY: fcntl on an fd we own; the child must not inherit the master.
+    assert_eq!(
+        unsafe { libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC) },
+        0
+    );
+    Pty { master, slave }
+}
+
+fn lflag(fd: &OwnedFd) -> libc::tcflag_t {
+    // SAFETY: termios is plain data; tcgetattr fills it.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid fd and a valid termios to fill.
+    assert_eq!(unsafe { libc::tcgetattr(fd.as_raw_fd(), &mut t) }, 0);
+    t.c_lflag
+}
+
+fn cooked(fd: &OwnedFd) -> bool {
+    let l = lflag(fd);
+    l & libc::ICANON != 0 && l & libc::ECHO != 0
+}
+
+/// `wasm` with the pty's slave as stdin and stdout; returns once the host is in raw mode.
+fn on_a_terminal(dir: &TempDir, pty: &Pty, wasm: &[u8], extra: &[&str]) -> Child {
+    assert!(cooked(&pty.master), "the new pty is not cooked");
+    let k = dir.kernel(wasm);
+    let mut args = tiny_args(&k);
+    args.extend(extra);
+    let mut child = host(dir, &args)
+        .stdin(Stdio::from(pty.slave.try_clone().unwrap()))
+        .stdout(Stdio::from(pty.slave.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while lflag(&pty.master) & libc::ICANON != 0 {
+        if let Some(s) = child.try_wait().unwrap() {
+            panic!("the host ended before raw mode: {s:?}");
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "no raw mode");
+        thread::sleep(Duration::from_millis(10));
+    }
+    child
+}
+
+fn set_size(fd: &OwnedFd, cols: u16, rows: u16) {
+    let w = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCSWINSZ reads one winsize.
+    assert_eq!(
+        unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &w) },
+        0
+    );
+}
+
+fn signal(child: &Child, sig: libc::c_int) {
+    // SAFETY: kill has no memory preconditions; the pid is our child's.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig) }, 0);
+}
+
+#[test]
+fn terminal_is_restored_after_sigterm() {
+    let (dir, pty) = (TempDir::new(), pty());
+    let child = on_a_terminal(&dir, &pty, &yielding(), &[]);
+    assert_eq!(lflag(&pty.master) & libc::ECHO, 0, "raw mode keeps echo");
+    signal(&child, libc::SIGTERM);
+    let d = wait(child, Duration::from_secs(20));
+    assert_eq!(d.status.code(), Some(143), "{d:?}");
+    assert!(cooked(&pty.master), "the terminal stayed raw: {d:?}");
+    assert!(
+        d.err
+            .contains("[host] kernel exited: signal SIGTERM (code 143)"),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn ctrl_right_bracket_quits_with_0() {
+    let (dir, pty) = (TempDir::new(), pty());
+    let child = on_a_terminal(&dir, &pty, &yielding(), &[]);
+    // SAFETY: writes one byte from a live buffer to an fd we own.
+    assert_eq!(
+        unsafe { libc::write(pty.master.as_raw_fd(), [0x1du8].as_ptr().cast(), 1) },
+        1
+    );
+    let d = wait(child, Duration::from_secs(20));
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(
+        d.err.contains("\n[host] Ctrl-] pressed, exiting\n"),
+        "{d:?}"
+    );
+    assert!(
+        d.err.contains("[host] kernel exited: user quit (code 0)"),
+        "{d:?}"
+    );
+    assert!(cooked(&pty.master), "the terminal stayed raw: {d:?}");
+}
+
+/// Exits 5 when it starts at 100x30, 3 at another size than 80x24; else writes "R" and exits 0
+/// once the size is 100x30.
+fn size_watcher() -> Vec<u8> {
+    tiny(
+        &format!(
+            r#"{YIELD} {WRITE} (data (i32.const 100) "R")
+               (import "unkernel" "wasm_driver_console_size" (func $size (result i32)))"#
+        ),
+        r#"(if (i32.eq (call $size) (i32.const 0x1e0064)) (then (call $exit (i32.const 5))))
+           (if (i32.ne (call $size) (i32.const 0x180050)) (then (call $exit (i32.const 3))))
+           (i32.store (i32.const 0) (i32.const 100))
+           (i32.store (i32.const 4) (i32.const 1))
+           (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))
+           (loop $l (drop (call $yield)) (br_if $l (i32.ne (call $size) (i32.const 0x1e0064))))
+           (call $exit (i32.const 0))"#,
+    )
+}
+
+/// Reads `fd` until `needle` came, at most 20 s.
+fn read_until(fd: &OwnedFd, needle: &[u8]) {
+    let (mut got, t) = (Vec::new(), Instant::now());
+    while !got.windows(needle.len()).any(|w| w == needle) {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "no {needle:?} in {got:?}"
+        );
+        let mut p = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut buf = [0u8; 256];
+        // SAFETY: one valid pollfd; read fills at most buf.len() bytes of a live buffer.
+        let n = unsafe {
+            if libc::poll(&mut p, 1, 100) <= 0 {
+                continue;
+            }
+            libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+        };
+        if n > 0 {
+            got.extend_from_slice(&buf[..n as usize]);
+        }
+    }
+}
+
+#[test]
+fn the_window_size_follows_sigwinch_unless_size_is_given() {
+    let (dir, pty) = (TempDir::new(), pty());
+    set_size(&pty.master, 80, 24);
+    let child = on_a_terminal(&dir, &pty, &size_watcher(), &["--timeout", "10"]);
+    read_until(&pty.master, b"R");
+    set_size(&pty.master, 100, 30);
+    signal(&child, libc::SIGWINCH);
+    let d = wait(child, Duration::from_secs(20));
+    // 124: the kernel never saw the new size.
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    let k = dir.kernel(&size_watcher());
+    let mut args = tiny_args(&k);
+    args.extend(["--size", "100x30", "--timeout", "10"]);
+    let d = wait(host(&dir, &args).spawn().unwrap(), Duration::from_secs(20));
+    assert_eq!(d.status.code(), Some(5), "{d:?}");
+}
+
+/// Rows R5 to R9 of the reference results of upstream's host (`reference-node.md`): the same flags.
+#[test]
+fn exit_codes_on_the_real_kernel() {
+    let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+        eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+        return;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let input = |cmd: &str| format!(r"{{3}}echo ok-$((6*7))\n{{1}}{cmd}\n");
+    let (r5, r6, r7) = (input("poweroff -f"), input("halt -f"), input("reboot -f"));
+    let rows: [(&str, Vec<&str>, i32, &str); 5] = [
+        ("R5", vec!["--timeout", "60", "--input", &r5], 0, "halt"),
+        ("R6", vec!["--timeout", "60", "--input", &r6], 1, "halt"),
+        ("R7", vec!["--timeout", "60", "--input", &r7], 2, "halt"),
+        (
+            "R8",
+            vec![
+                "--timeout",
+                "60",
+                "--append",
+                "console=hvc0 rdinit=/bin/false",
+            ],
+            253,
+            "panic: Attempted to kill init! exitcode=0x00000100",
+        ),
+        ("R9", vec!["--timeout", "3"], 124, "timeout after 3s"),
+    ];
+    for (id, flags, code, reason) in rows {
+        let t = Instant::now();
+        let child = Command::new(BIN)
+            .arg("--kernel")
+            .arg(&k)
+            .args(["--distro", "none", "--no-net", "--no-vsock"])
+            .args(&flags)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let d = wait(child, Duration::from_secs(120));
+        let line = format!("[host] kernel exited: {reason} (code {code})");
+        eprintln!(
+            "[test] {id}: code {:?} in {:.1} s; {}",
+            d.status.code(),
+            t.elapsed().as_secs_f64(),
+            d.err.lines().last().unwrap_or_default()
+        );
+        assert_eq!(d.status.code(), Some(code), "{id}: {d:?}");
+        assert!(d.err.ends_with(&format!("{line}\n")), "{id}: {d:?}");
+        if code <= 2 {
+            assert!(d.out.contains("ok-42"), "{id}: {d:?}");
+        }
+        if id == "R8" {
+            assert!(d.err.contains("panic:"), "{id}: {d:?}");
+        }
+    }
+}

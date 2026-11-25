@@ -137,7 +137,8 @@ impl Control {
         std::mem::take(&mut s.resized)
     }
 
-    pub(crate) fn stop_requested(&self) -> Option<Exit> {
+    /// The first stop that was asked for.
+    pub fn stop_requested(&self) -> Option<Exit> {
         self.lock().stop.clone()
     }
 
