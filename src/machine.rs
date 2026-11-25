@@ -31,7 +31,8 @@ pub enum Initrd {
 pub struct Options {
     pub kernel: PathBuf,
     pub initrd: Initrd,
-    /// The whole command line; without it the bundle's, else `console=hvc0 rdinit=/init`.
+    /// The whole command line; without it the bundle's (with `Initrd::Bundled` only), else
+    /// `console=hvc0 rdinit=/init`.
     pub append: Option<String>,
     /// Appends ` kw.user=NAME` to the command line.
     pub user: Option<String>,
@@ -187,10 +188,13 @@ fn boot(
     };
     // An empty initrd is no initrd, as in js/core/kernel.ts.
     let initrd = initrd.filter(|i| !i.is_empty()).map(Arc::<[u8]>::from);
+    // The bundle's command line only with the bundle's initramfs (js/cli.ts:346-347).
+    let bundled_cmdline =
+        bundled_cmdline.filter(|c| !c.is_empty() && opts.initrd == Initrd::Bundled);
     let mut cmdline = opts
         .append
         .clone()
-        .or(bundled_cmdline.filter(|c| !c.is_empty()))
+        .or(bundled_cmdline)
         .unwrap_or_else(|| DEFAULT_CMDLINE.into());
     if let Some(user) = &opts.user {
         cmdline.push_str(" kw.user=");
@@ -494,12 +498,33 @@ mod tests {
             r.out.split('\0').nth(1).unwrap_or_default().to_string()
         };
         assert_eq!(line(&k, &|_| {}), "console=hvc0 rdinit=/init");
-        let b = with_section(&k, "unkernel.cmdline", b"a=1");
-        assert_eq!(line(&b, &|_| {}), "a=1");
-        assert_eq!(line(&b, &|o| o.append = Some("b=2".into())), "b=2");
+        // A bundle with an initramfs and the command line "a=1".
+        let b = with_section(
+            &with_section(&k, "unkernel.initrd", b"CPIO"),
+            "unkernel.cmdline",
+            b"a=1",
+        );
+        let bundled = |o: &mut Options| o.initrd = Initrd::Bundled;
+        assert_eq!(line(&b, &bundled), "a=1");
         assert_eq!(
-            line(&b, &|o| o.user = Some("root".into())),
+            line(&b, &|o| {
+                bundled(o);
+                o.append = Some("b=2".into());
+            }),
+            "b=2"
+        );
+        assert_eq!(
+            line(&b, &|o| {
+                bundled(o);
+                o.user = Some("root".into());
+            }),
             "a=1 kw.user=root"
+        );
+        // The bundle's command line goes with the bundle's initramfs only (js/cli.ts:346-347).
+        assert_eq!(line(&b, &|_| {}), "console=hvc0 rdinit=/init");
+        assert_eq!(
+            line(&b, &|o| o.initrd = Initrd::File(PathBuf::from("/dev/null"))),
+            "console=hvc0 rdinit=/init"
         );
         assert_eq!(
             line(&k, &|o| {
