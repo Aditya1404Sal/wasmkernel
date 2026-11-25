@@ -6,7 +6,6 @@
 
 use std::fmt;
 use std::future::Future;
-use std::io::Write;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -78,6 +77,13 @@ impl HasJit for HostState {
 }
 
 impl HostState {
+    /// Writes the JIT's held lines to the log: the JIT's imports cannot reach it.
+    fn write_jit_log(&mut self) {
+        for line in self.jit.take_log() {
+            self.shared.log_line(&line);
+        }
+    }
+
     /// A stop point (design 6.9): ends the machine when a stop was requested.
     fn check_stop(&self) -> wasmtime::Result<()> {
         match self.shared.control.stop_requested() {
@@ -169,6 +175,7 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
         "sched_yield",
         |mut c: Caller<'_, HostState>| -> wasmtime::Result<i32> {
             c.data_mut().yields += 1;
+            c.data_mut().write_jit_log();
             c.data().check_stop()?;
             console_irq(&mut c);
             Ok(wasi::ESUCCESS)
@@ -181,7 +188,7 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
             let shared = &c.data().shared;
             let exit = if code == EXIT_PANIC {
                 let text = shared.output.panic_text();
-                shared.log_line(format!("[host] kernel panic: {text}"));
+                shared.log_line(&format!("[host] kernel panic: {text}"));
                 Exit {
                     code,
                     reason: format!("panic: {text}"),
@@ -297,6 +304,7 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
          n: i32,
          nevents: i32|
          -> wasmtime::Result<i32> {
+            c.data_mut().write_jit_log();
             c.data().check_stop()?;
             let r = {
                 let (mut m, h) = guest(&mut c);
@@ -388,7 +396,6 @@ impl Cpu {
         pages: u32,
         wasi: WasiState,
         jit: JitHost,
-        log: &mut dyn Write,
     ) -> Result<Cpu, String> {
         let initrd_len = wasi.initrd.as_ref().map_or(0, |i| i.len() as u64);
         let state = HostState {
@@ -411,7 +418,7 @@ impl Cpu {
             add_every_cpu_imports(&mut linker)?;
             add_cpu0_imports(&mut linker)?;
             linker.define(&store, "env", "memory", memory)?;
-            devices::stub_unknown_imports(&mut linker, module, log)?;
+            devices::stub_unknown_imports(&mut linker, module, &mut *shared.log())?;
             Ok(())
         };
         link().map_err(|e| format!("cannot link the kernel: {e:#}"))?;
@@ -451,23 +458,20 @@ impl Cpu {
     /// Runs the kernel's tasks until the machine ends, and returns the first exit.
     pub(crate) fn run(&mut self) -> Exit {
         let fatal = |why: &str| {
-            self.shared.log_line(format!("[host] fatal: {why}"));
+            self.shared.log_line(&format!("[host] fatal: {why}"));
             Exit {
                 code: 255,
                 reason: why.into(),
             }
         };
         let stop = self.tasks.run();
-        let jit_lines = self.tasks.store().data_mut().jit.take_log();
-        for line in jit_lines {
-            self.shared.log_line(line);
-        }
+        self.tasks.store().data_mut().write_jit_log();
         let own = match stop {
             Stop::Error(e) if e.is::<ExitNow>() => None,
             Stop::Error(e) => {
                 let reason = one_line(&e);
                 self.shared
-                    .log_line(format!("[host] kernel error: {reason}\n{e:?}"));
+                    .log_line(&format!("[host] kernel error: {reason}\n{e:?}"));
                 Some(Exit { code: 254, reason })
             }
             Stop::Returned => Some(fatal("_start or ret_from_fork returned")),

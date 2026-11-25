@@ -94,13 +94,18 @@ fn wait(child: Child, limit: Duration) -> Done {
 
 /// The kernel of Task 5's tests: the exports the host needs, with `extra` imports or data.
 fn tiny(extra: &str, start: &str) -> Vec<u8> {
+    tiny_with_table(1, extra, start)
+}
+
+/// `tiny` with a function table of `slots` slots.
+fn tiny_with_table(slots: u32, extra: &str, start: &str) -> Vec<u8> {
     wat::parse_str(format!(
         r#"(module
           (import "env" "memory" (memory 1 65536))
           (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
           (import "unkernel" "wasm_switch_to" (func $switch (param i64 i64 i32 i32) (result i64)))
           {extra}
-          (table (export "__indirect_function_table") 1 funcref)
+          (table (export "__indirect_function_table") {slots} funcref)
           (global (export "wasm_host_irqs") i32 (i32.const 1024))
           (global (export "_end") i32 (i32.const 4096))
           (func (export "ret_from_fork") (param i64 i64) unreachable)
@@ -176,14 +181,23 @@ const GRACE: Duration = Duration::from_secs(2);
 
 /// A kernel that writes "R" to stdout once it runs, then runs `rest`.
 fn ready_then(rest: &str) -> Vec<u8> {
-    tiny(
-        &format!(r#"{WRITE} {YIELD} (data (i32.const 100) "R")"#),
-        &format!(
-            r#"(i32.store (i32.const 0) (i32.const 100))
-               (i32.store (i32.const 4) (i32.const 1))
-               (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))
-               {rest}"#
-        ),
+    tiny(READY, &ready_then_text(rest))
+}
+
+/// The imports and data of `ready_then`.
+const READY: &str = concat!(
+    r#"(import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))"#,
+    r#"(import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))"#,
+    r#"(data (i32.const 100) "R")"#
+);
+
+/// The code of `ready_then`: write "R", then `rest`.
+fn ready_then_text(rest: &str) -> String {
+    format!(
+        r#"(i32.store (i32.const 0) (i32.const 100))
+           (i32.store (i32.const 4) (i32.const 1))
+           (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))
+           {rest}"#
     )
 }
 
@@ -222,6 +236,51 @@ fn timeout_ends_a_kernel_that_never_yields() {
     let limit = Duration::from_secs(1) + GRACE + Duration::from_millis(1500);
     assert!(took < limit, "{took:?} from the kernel's start");
     assert_eq!(cached(&dir), 1, "the run compiled the kernel");
+}
+
+#[test]
+fn the_grace_exit_keeps_the_budget_line() {
+    // A JIT budget of 1 and two compiles, one yield, then no stop point: the CLI ends it after the grace.
+    let module = wat::parse_str(
+        r#"(module (import "env" "memory" (memory 0)) (import "env" "table" (table 0 funcref))
+             (func (export "f") (param i64 i64 i64 i64) (result i64) (local.get 0)))"#,
+    )
+    .unwrap();
+    let bytes: String = module.iter().map(|b| format!("\\{b:02x}")).collect();
+    let compile = |slot: u32| {
+        format!(
+            "(drop (call $compile (i64.const 2048) (i64.const {}) (i32.const {slot}) (i32.const 0)))",
+            module.len()
+        )
+    };
+    let (one, two) = (compile(1), compile(2));
+    // Slots 1 and 2 hold a function of kwemu's type, as kwemu's stubs do.
+    let jit = format!(
+        r#"(type $f (func (param i64 i64 i64 i64) (result i64)))
+           (import "unkernel" "kw_host_jit_caps" (func $caps (result i32)))
+           (import "unkernel" "kw_host_jit_compile" (func $compile (param i64 i64 i32 i32) (result i32)))
+           (func $stub (type $f) (i64.const 1))
+           (elem (i32.const 1) func $stub $stub)
+           (data (i32.const 2048) "{bytes}")"#
+    );
+    let dir = TempDir::new();
+    let k = dir.kernel(&tiny_with_table(
+        4,
+        &format!("{READY} {jit}"),
+        &format!(
+            "(drop (call $caps)) {one} {two} (drop (call $yield)) {}",
+            ready_then_text("(loop (br 0))")
+        ),
+    ));
+    let mut args = tiny_args(&k);
+    args.extend(["--timeout", "1", "--jit-budget", "1"]);
+    let mut child = host(&dir, &args).spawn().unwrap();
+    wait_ready(&mut child);
+    let d = wait(child, Duration::from_secs(20));
+    assert_eq!(d.status.code(), Some(124), "{d:?}");
+    let line = "[host] JIT budget used up (1 modules): new code runs on the interpreter\n";
+    let end = format!("{line}[host] kernel exited: timeout after 1s (code 124)\n");
+    assert!(d.err.ends_with(&end), "{d:?}");
 }
 
 /// The "ran S s" of the `--stats` line: the time since the first task.

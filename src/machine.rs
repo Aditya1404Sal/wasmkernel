@@ -64,14 +64,13 @@ impl Default for Options {
     }
 }
 
-/// What all CPUs share: the console, the clock, the exit (first exit wins), the host's log lines.
+/// What all CPUs share: the console, the clock, the exit (first exit wins), the host's log.
 pub(crate) struct Shared {
     pub control: Arc<Control>,
     pub output: Output,
     pub t0: Instant,
     exit: Mutex<Option<Exit>>,
-    /// Lines for the log, written when the CPU has stopped: an import cannot reach the log.
-    log: Mutex<Vec<String>>,
+    log: Mutex<Box<dyn Write + Send>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -79,13 +78,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    pub(crate) fn new(control: Arc<Control>, out: Box<dyn Write + Send>) -> Self {
+    pub(crate) fn new(
+        control: Arc<Control>,
+        out: Box<dyn Write + Send>,
+        log: Box<dyn Write + Send>,
+    ) -> Self {
         Self {
             control,
             output: Output::new(out),
             t0: Instant::now(),
             exit: Mutex::new(None),
-            log: Mutex::new(Vec::new()),
+            log: Mutex::new(log),
         }
     }
 
@@ -103,24 +106,26 @@ impl Shared {
         lock(&self.exit).clone()
     }
 
-    pub(crate) fn log_line(&self, line: String) {
-        lock(&self.log).push(line);
+    /// The host's log; a line written to it goes out at once.
+    pub(crate) fn log(&self) -> MutexGuard<'_, Box<dyn Write + Send>> {
+        lock(&self.log)
     }
 
-    fn take_log(&self) -> Vec<String> {
-        std::mem::take(&mut *lock(&self.log))
+    pub(crate) fn log_line(&self, line: &str) {
+        let _ = writeln!(self.log(), "{line}");
     }
 }
 
-/// Boots the kernel and returns when it has exited. `out` gets the console output, `log` the host's own lines.
+/// Boots the kernel and returns when it has exited. `out` gets the console output, `log` the
+/// host's own lines, each as it happens.
 pub fn run(
     opts: &Options,
     control: Arc<Control>,
     out: Box<dyn Write + Send>,
-    log: &mut dyn Write,
+    log: Box<dyn Write + Send>,
 ) -> Exit {
-    let shared = Arc::new(Shared::new(control.clone(), out));
-    let (exit, stats) = match boot(opts, &shared, log) {
+    let shared = Arc::new(Shared::new(control.clone(), out, log));
+    let (exit, stats) = match boot(opts, &shared) {
         Err(reason) => (Exit { code: 1, reason }, None),
         Ok((mut cpu, compile)) => {
             // The CLI's --timeout and --input clocks start here, as in js/cli.ts.
@@ -145,12 +150,8 @@ pub fn run(
             )
         }
     };
-    for line in shared
-        .take_log()
-        .into_iter()
-        .chain(stats.into_iter().flatten())
-    {
-        let _ = writeln!(log, "{line}");
+    for line in stats.into_iter().flatten() {
+        shared.log_line(&line);
     }
     // The machine is over: a thread blocked in push_input returns, later input is dropped.
     control.stop(exit.clone());
@@ -180,11 +181,7 @@ fn jit_line(on: bool, j: &JitStats) -> String {
 }
 
 /// Everything before the first task runs; an error is the reason of exit code 1.
-fn boot(
-    opts: &Options,
-    shared: &Arc<Shared>,
-    log: &mut dyn Write,
-) -> Result<(Cpu, Duration), String> {
+fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String> {
     let path = opts.kernel.display();
     let cannot = |e: &dyn Display| format!("cannot load the kernel {path}: {e}");
     let t = Instant::now();
@@ -199,21 +196,19 @@ fn boot(
     if let Some(dir) = &opts.cache_dir {
         engine::make_cache_dir(dir);
         if !engine::dir_is_safe(dir) {
-            let _ = writeln!(
-                log,
+            shared.log_line(&format!(
                 "[host] cache directory {} not used: it is missing, a symlink, not ours, or writable by others",
                 dir.display()
-            );
+            ));
         }
     }
     let (module, source) = engine::kernel_module(&engine, &wasm, opts.cache_dir.as_deref())
         .map_err(|e| cannot(&format_args!("{e:#}")))?;
     if let engine::Source::Refused(file) = source {
-        let _ = writeln!(
-            log,
+        shared.log_line(&format!(
             "[host] cache file {} not used: not a regular file of ours, or others can write it; compiled again",
             file.display()
-        );
+        ));
     }
     drop(wasm);
     let compile = t.elapsed();
@@ -244,7 +239,7 @@ fn boot(
     }
     let wasi = WasiState::new(&cmdline, initrd, shared.t0);
     let jit = JitHost::new(opts.jit, opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET));
-    let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, jit, log)?;
+    let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, jit)?;
     Ok((cpu, compile))
 }
 
@@ -265,7 +260,7 @@ mod tests {
 
     #[test]
     fn first_exit_wins() {
-        let s = Shared::new(Control::new(), Box::new(io::sink()));
+        let s = Shared::new(Control::new(), Box::new(io::sink()), Box::new(io::sink()));
         let e = |code| Exit {
             code,
             reason: "x".into(),
@@ -342,9 +337,9 @@ mod tests {
         fs::write(&kernel, wasm).unwrap();
         let mut opts = options(kernel, &dir.cache());
         tune(&mut opts, &dir);
-        let mut log = Vec::new();
-        let exit = run(&opts, control, out, &mut log);
-        (exit, String::from_utf8_lossy(&log).into_owned())
+        let log = Sink::default();
+        let exit = run(&opts, control, out, Box::new(log.clone()));
+        (exit, log.text())
     }
 
     fn run_wasm(wasm: &[u8], tune: impl FnOnce(&mut Options)) -> Run {
@@ -813,14 +808,14 @@ mod tests {
         let kernel = dir.0.join("kernel.wasm");
         fs::write(&kernel, wat(&tiny("", "(call $exit (i32.const 0))"))).unwrap();
         let cache = dir.0.join("a/b");
-        let mut log = Vec::new();
+        let log = Sink::default();
         let e = run(
             &options(kernel, &cache),
             Control::new(),
             Box::new(io::sink()),
-            &mut log,
+            Box::new(log.clone()),
         );
-        let log = String::from_utf8_lossy(&log);
+        let log = log.text();
         assert_eq!(e.code, 0, "{e:?}");
         for d in [dir.0.join("a"), cache.clone()] {
             let mode = fs::symlink_metadata(&d).map(|m| m.mode() & 0o777);
@@ -837,10 +832,15 @@ mod tests {
         fs::write(&kernel, wat(&tiny("", "(call $exit (i32.const 0))"))).unwrap();
         let opts = options(kernel, &dir.cache());
         let once = || {
-            let mut log = Vec::new();
-            let e = run(&opts, Control::new(), Box::new(io::sink()), &mut log);
+            let log = Sink::default();
+            let e = run(
+                &opts,
+                Control::new(),
+                Box::new(io::sink()),
+                Box::new(log.clone()),
+            );
             assert_eq!(e.code, 0, "{e:?}");
-            String::from_utf8_lossy(&log).into_owned()
+            log.text()
         };
         assert_eq!(once(), "");
         let f = fs::read_dir(dir.cache())
@@ -908,6 +908,11 @@ mod tests {
     /// A tiny kernel for a JIT budget of 1: compiles `f(a) = a + 2` into slot 1, expects a refusal
     /// for slot 2, calls both slots, frees slot 1. Exits 0, or with the number of the failed step.
     fn jit_kernel() -> Vec<u8> {
+        jit_kernel_then("(call $exit (i32.const 0))")
+    }
+
+    /// `jit_kernel`, but `tail` runs after the steps.
+    fn jit_kernel_then(tail: &str) -> Vec<u8> {
         let module = wat(r#"(module
               (import "env" "memory" (memory 0))
               (import "env" "table" (table 0 funcref))
@@ -945,6 +950,7 @@ mod tests {
               (import "unkernel" "kw_host_jit_caps" (func $caps (result i32)))
               (import "unkernel" "kw_host_jit_compile" (func $compile (param i64 i64 i32 i32) (result i32)))
               (import "unkernel" "kw_host_jit_free" (func $free (param i32)))
+              {YIELD}
               (table (export "__indirect_function_table") 4 funcref)
               (func $stub (type $f) (i64.const 1))
               (elem (i32.const 1) func $stub $stub)
@@ -952,8 +958,43 @@ mod tests {
               (global (export "_end") i32 (i32.const 4096))
               (data (i32.const 2048) "{bytes}")
               (func (export "ret_from_fork") (param i64 i64) unreachable)
-              (func (export "_start") {steps} (call $exit (i32.const 0))))"#
+              (func (export "_start") {steps} {tail}))"#
         ))
+    }
+
+    #[test]
+    fn the_budget_line_is_logged_before_the_cpu_stops() {
+        // Budget 1, two compiles, then sched_yield until a stop: the line must come before the stop.
+        let wasm = jit_kernel_then("(loop $l (drop (call $yield)) (br $l))");
+        let (control, log) = (Control::new(), Sink::default());
+        let runner = thread::spawn({
+            let (control, log) = (control.clone(), log.clone());
+            move || {
+                let dir = TempDir::new();
+                let kernel = dir.0.join("kernel.wasm");
+                fs::write(&kernel, &wasm).unwrap();
+                let mut opts = options(kernel, &dir.cache());
+                opts.jit_budget = Some(1);
+                run(&opts, control, Box::new(io::sink()), Box::new(log))
+            }
+        });
+        let t = Instant::now();
+        while !log.text().contains("JIT budget") && t.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let before_stop = log.text();
+        control.stop(Exit {
+            code: 124,
+            reason: "timeout after 1s".into(),
+        });
+        let exit = runner.join().unwrap();
+        assert_eq!(exit.code, 124, "{exit:?}");
+        assert_eq!(
+            before_stop,
+            "[host] JIT budget used up (1 modules): new code runs on the interpreter\n",
+            "the log at the end: {:?}",
+            log.text()
+        );
     }
 
     #[test]
@@ -1049,11 +1090,11 @@ mod tests {
                 }
             }
         });
-        let mut log = Vec::new();
-        let exit = run(&opts, control, Box::new(out.clone()), &mut log);
+        let log = Sink::default();
+        let exit = run(&opts, control, Box::new(out.clone()), Box::new(log.clone()));
         done.store(true, Ordering::Relaxed);
         helper.join().unwrap();
-        let (output, log) = (out.text(), String::from_utf8_lossy(&log).into_owned());
+        let (output, log) = (out.text(), log.text());
         eprintln!("\n[test] log:\n{log}[test] exit: {exit:?}");
         assert!(output.contains("ok-42"));
         assert_eq!(exit.code, 0, "{exit:?}");

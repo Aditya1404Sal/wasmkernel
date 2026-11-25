@@ -93,8 +93,8 @@ fn main() {
     let opts = cli.opts;
     let exit = panic::catch_unwind(AssertUnwindSafe(|| {
         // Each log line in one write.
-        let mut log = io::LineWriter::new(Fd(2));
-        run(&opts, control, Box::new(Stdout), &mut log)
+        let log = io::LineWriter::new(Fd(2));
+        run(&opts, control, Box::new(Stdout), Box::new(log))
     }));
     finish(&exit.unwrap_or_else(|_| Exit {
         code: 255,
