@@ -16,8 +16,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use wasmtime::{
-    Caller, Extern, ExternType, Func, Instance, Linker, Memory, Module, Ref, Store, StoreLimits,
-    StoreLimitsBuilder, Table,
+    Caller, Extern, ExternType, Func, FuncType, Instance, Linker, Memory, Module, Ref, Store,
+    StoreLimits, StoreLimitsBuilder, Table, ValType,
 };
 
 use crate::mem::GuestMem;
@@ -218,6 +218,12 @@ fn compile<T: HasJit + 'static>(
     let (Some(index), Some(Ref::Func(Some(first)))) = (index, first) else {
         return Err("the slot holds no function".into());
     };
+    // kwemu calls a slot as f(x, cpu, irqp, jl: i64) -> i64; another type would trap there.
+    let params = std::iter::repeat_n(ValType::I64, 4);
+    let jit_fn = FuncType::new(c.engine(), params, [ValType::I64]);
+    if !FuncType::eq(&first.ty(&*c), &jit_fn) {
+        return Err("the slot holds a function of another type".into());
+    }
 
     let module = Module::from_binary(c.engine(), &wasm).map_err(|e| reason(&e))?;
     let mut imports = Vec::new();
@@ -228,8 +234,10 @@ fn compile<T: HasJit + 'static>(
             (m, n, _) => return Err(format!("the import {m}.{n} is not allowed")),
         });
     }
-    if !matches!(module.get_export("f"), Some(ExternType::Func(_))) {
-        return Err("the module exports no function f".into());
+    match module.get_export("f") {
+        Some(ExternType::Func(ty)) if FuncType::eq(&ty, &jit_fn) => {}
+        Some(ExternType::Func(_)) => return Err("the export f has another type".into()),
+        _ => return Err("the module exports no function f".into()),
     }
 
     // From here the Store keeps the module, also when its instantiation fails.
@@ -446,6 +454,9 @@ mod tests {
         wat::parse_str(text).unwrap()
     }
 
+    /// An export `f` of kwemu's type, for modules that are bad in another way.
+    const F: &str = r#"(func (export "f") (param i64 i64 i64 i64) (result i64) (i64.const 7))"#;
+
     /// A JIT module as kwemu makes it: both imports, and `f` returns `a + k`.
     fn good(k: i64) -> Vec<u8> {
         wat(&format!(
@@ -540,6 +551,53 @@ mod tests {
     }
 
     #[test]
+    fn an_f_of_another_type_fails_and_uses_no_budget() {
+        let mut t = k_budget(1);
+        // kwemu's call_indirect would trap on each of these.
+        for f in [
+            r#"(func (export "f"))"#,
+            r#"(func (export "f") (param i64 i64 i64 i64) (result i32) (i32.const 7))"#,
+            r#"(func (export "f") (param i64 i64 i64) (result i64) (i64.const 7))"#,
+            r#"(func (export "f") (param i32 i64 i64 i64) (result i64) (i64.const 7))"#,
+            r#"(func (export "f") (param i64 i64 i64 i64) (result i64 i64) (i64.const 7) (i64.const 7))"#,
+        ] {
+            let module = wat(&format!(
+                r#"(module (import "env" "memory" (memory 0)) {f})"#
+            ));
+            assert!(t.compile(&module, 3) < 0, "{f}");
+        }
+        assert_eq!(t.call(3, 10), -1);
+        assert_eq!((t.stats().compiled, t.stats().failed), (0, 5));
+        // None of them used the budget of 1.
+        assert_eq!(t.compile(&good(1), 3), 0);
+        assert_eq!(t.call(3, 10), 11);
+    }
+
+    #[test]
+    fn a_slot_that_holds_a_function_of_another_type_is_refused() {
+        let mut t = k_budget(1);
+        // Slot 5 gets a kernel function of the type () -> i32.
+        let caps = t.inst.get_func(&mut t.store, "caps").unwrap();
+        t.table.set(&mut t.store, 5, Ref::Func(Some(caps))).unwrap();
+        assert!(t.compile(&good(1), 5) < 0);
+        assert_eq!((t.stats().compiled, t.stats().failed), (0, 1));
+        // The slot keeps its content: the function in it answers as `caps` does.
+        let held = t.table.get(&mut t.store, 5).unwrap();
+        let held = held.unwrap_func().unwrap().typed::<(), i32>(&t.store);
+        assert_eq!(now(held.unwrap().call_async(&mut t.store, ())).unwrap(), 51);
+        // The refusal used no budget, and a free of that slot changes nothing.
+        t.free(5);
+        assert_eq!(t.compile(&good(1), 3), 0);
+        let held = t.table.get(&mut t.store, 5).unwrap();
+        assert!(
+            held.unwrap_func()
+                .unwrap()
+                .typed::<(), i32>(&t.store)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn the_budget_line_is_printed_once_and_names_the_budget() {
         let mut t = k_budget(1);
         assert_eq!(t.compile(&good(1), 1), 0);
@@ -617,12 +675,12 @@ mod tests {
         let mut t = k(true);
         // env.memory as a function, a memory larger than the kernel's, f as a global.
         for bad in [
-            r#"(module (import "env" "memory" (func)) (func (export "f")))"#,
-            r#"(module (import "env" "memory" (memory 2)) (func (export "f")))"#,
-            r#"(module (import "env" "table" (table 0 externref)) (func (export "f")))"#,
-            r#"(module (global (export "f") i32 (i32.const 0)))"#,
+            format!(r#"(module (import "env" "memory" (func)) {F})"#),
+            format!(r#"(module (import "env" "memory" (memory 2)) {F})"#),
+            format!(r#"(module (import "env" "table" (table 0 externref)) {F})"#),
+            r#"(module (global (export "f") i32 (i32.const 0)))"#.to_string(),
         ] {
-            assert!(t.compile(&wat(bad), 3) < 0, "{bad}");
+            assert!(t.compile(&wat(&bad), 3) < 0, "{bad}");
         }
         assert_eq!((t.stats().failed, t.stats().compiled), (4, 0));
         assert_eq!(t.call(3, 10), -1);
@@ -633,12 +691,17 @@ mod tests {
         let mut t = k(true);
         // A start function that traps, and data outside memory.
         for bad in [
-            r#"(module (func $s unreachable) (start $s) (func (export "f")))"#,
-            r#"(module (import "env" "memory" (memory 0)) (data (i32.const 65530) "0123456789")
-                 (func (export "f")))"#,
+            format!(r#"(module (func $s unreachable) (start $s) {F})"#),
+            format!(
+                r#"(module (import "env" "memory" (memory 0)) (data (i32.const 65530) "0123456789") {F})"#
+            ),
         ] {
-            assert!(t.compile(&wat(bad), 3) < 0, "{bad}");
+            assert!(t.compile(&wat(&bad), 3) < 0, "{bad}");
         }
+        assert!(
+            t.log().ends_with("wasm trap: out of bounds memory access"),
+            "the modules did not fail while they started"
+        );
         // A start function that reaches an import which suspends, through the kernel's table.
         let suspending = t.inst.get_func(&mut t.store, "suspending").unwrap();
         t.table
@@ -668,7 +731,7 @@ mod tests {
     fn modules_that_fail_while_they_start_use_up_the_budget() {
         // The Store keeps such a module too.
         let mut t = k_budget(1);
-        let traps = wat(r#"(module (func $s unreachable) (start $s) (func (export "f")))"#);
+        let traps = wat(&format!(r#"(module (func $s unreachable) (start $s) {F})"#));
         assert!(t.compile(&traps, 3) < 0);
         assert!(t.compile(&good(1), 3) < 0);
         assert_eq!((t.stats().failed, t.stats().refused), (1, 1));
