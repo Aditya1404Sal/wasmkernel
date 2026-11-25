@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-#[allow(dead_code)] // used from Task 5 on
+//! The unkernel kernel (Linux as one wasm module) on wasmtime.
+
 mod console;
-#[allow(dead_code)] // used from Task 5 on
+mod cpu;
+mod devices;
 mod engine;
-#[allow(dead_code)] // used from Task 5 on
 mod load;
-#[allow(dead_code)] // used from Task 5 on
+mod machine;
 mod mem;
-#[allow(dead_code)] // used from Task 5 on
 mod tasks;
-#[allow(dead_code)] // used from Task 5 on
 mod wasi;
+
+pub use console::{Control, Exit};
+pub use machine::{Initrd, Options, run};

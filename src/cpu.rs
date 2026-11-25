@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! What one CPU owns: its Store with the kernel instance and the task stacks, and its imports.
+//! The imports come in two sets (design 6.4): those of every CPU, and those of CPU 0 only.
+
+use std::fmt;
+use std::future::Future;
+use std::io::Write;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use wasmtime::{
+    Caller, Engine, Instance, Linker, Memory, MemoryType, Module, Store, Val, WasmBacktrace,
+};
+
+use crate::console::Exit;
+use crate::devices::{self, HasMemory};
+use crate::load;
+use crate::machine::Shared;
+use crate::mem::GuestMem;
+use crate::tasks::{self, HasSwitch, Stop, SwitchState, Tasks};
+use crate::wasi::{self, WasiState};
+
+const W: &str = "wasi_snapshot_preview1";
+const U: &str = "unkernel";
+/// Bit 1 of `wasm_host_irqs`: console input or a resize (Appendix A).
+const IRQ_CONSOLE: u32 = 1 << 1;
+/// The `proc_exit` code of a kernel panic (`js/core/wasi.ts` EXIT_PANIC).
+const EXIT_PANIC: i32 = 253;
+
+/// The error an import returns to end the machine. The exit is already recorded in `Shared`.
+#[derive(Debug)]
+pub(crate) struct ExitNow;
+
+impl fmt::Display for ExitNow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the machine has exited")
+    }
+}
+
+impl std::error::Error for ExitNow {}
+
+/// The data of one CPU's Store.
+pub(crate) struct HostState {
+    pub switch: SwitchState,
+    pub wasi: WasiState,
+    pub shared: Arc<Shared>,
+    pub memory: Option<Memory>,
+    pub yields: u64,
+    /// The address of `wasm_host_irqs`, once the instance exists.
+    pub irqs: Option<u64>,
+}
+
+impl HasSwitch for HostState {
+    fn switch(&mut self) -> &mut SwitchState {
+        &mut self.switch
+    }
+
+    fn before_switch(&mut self) -> wasmtime::Result<()> {
+        self.check_stop()
+    }
+}
+
+impl HasMemory for HostState {
+    fn memory(&self) -> Option<Memory> {
+        self.memory
+    }
+}
+
+impl HostState {
+    /// A stop point (design 6.9): ends the machine when a stop was requested.
+    fn check_stop(&self) -> wasmtime::Result<()> {
+        match self.shared.control.stop_requested() {
+            Some(stop) => {
+                self.shared.exit_once(stop);
+                Err(ExitNow.into())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// Records `exit` as the machine's exit, unless an exit or a stop request came before it.
+fn record(shared: &Shared, exit: Exit) {
+    if let Some(stop) = shared.control.stop_requested() {
+        shared.exit_once(stop);
+    }
+    shared.exit_once(exit);
+}
+
+/// The guest memory and the Store data. Before the memory exists every access is a fault.
+fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostState) {
+    let memory = c.data().memory;
+    match memory {
+        Some(m) => {
+            let (bytes, h) = m.data_and_store_mut(c);
+            (GuestMem::new(bytes), h)
+        }
+        None => (GuestMem::new(Default::default()), c.data_mut()),
+    }
+}
+
+/// Raises the console interrupt when input waits or the window was resized; only from an import (design 6.6).
+fn console_irq(c: &mut Caller<'_, HostState>) {
+    let (mut m, h) = guest(c);
+    let ctl = &h.shared.control;
+    let resized = ctl.take_resize();
+    if (resized || ctl.input_ready())
+        && let Some(at) = h.irqs
+        && let Ok(word) = m.read_u32(at)
+    {
+        let _ = m.write_u32(at, word | IRQ_CONSOLE);
+    }
+}
+
+/// Clocks, random, console output, yield, exit, the task switch and the JIT.
+fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        W,
+        "clock_time_get",
+        |mut c: Caller<'_, HostState>, id: i32, _precision: i64, out: i32| {
+            let (mut m, h) = guest(&mut c);
+            wasi::clock_time_get(&mut m, &h.wasi, id as u32, out as u32)
+        },
+    )?;
+    linker.func_wrap(
+        W,
+        "random_get",
+        |mut c: Caller<'_, HostState>, buf: i32, len: i32| {
+            let (mut m, _) = guest(&mut c);
+            wasi::random_get(&mut m, buf as u32, len as u32)
+        },
+    )?;
+    linker.func_wrap(
+        W,
+        "fd_write",
+        |mut c: Caller<'_, HostState>, fd: i32, iovs: i32, n: i32, nwritten: i32| {
+            let (mut m, h) = guest(&mut c);
+            let out = &h.shared.output;
+            let r = wasi::fd_write(
+                &mut m,
+                out,
+                fd as u32,
+                iovs as u32,
+                n as u32,
+                nwritten as u32,
+            );
+            if out.closed() {
+                h.shared.control.stop(Exit {
+                    code: 255,
+                    reason: "output closed".into(),
+                });
+            }
+            r
+        },
+    )?;
+    linker.func_wrap(
+        W,
+        "sched_yield",
+        |mut c: Caller<'_, HostState>| -> wasmtime::Result<i32> {
+            c.data_mut().yields += 1;
+            c.data().check_stop()?;
+            console_irq(&mut c);
+            Ok(wasi::ESUCCESS)
+        },
+    )?;
+    linker.func_wrap(
+        W,
+        "proc_exit",
+        |c: Caller<'_, HostState>, code: i32| -> wasmtime::Result<()> {
+            let shared = &c.data().shared;
+            let exit = if code == EXIT_PANIC {
+                let text = shared.output.panic_text();
+                shared.log_line(format!("[host] kernel panic: {text}"));
+                Exit {
+                    code,
+                    reason: format!("panic: {text}"),
+                }
+            } else {
+                Exit {
+                    code,
+                    reason: "halt".into(),
+                }
+            };
+            record(shared, exit);
+            Err(ExitNow.into())
+        },
+    )?;
+    tasks::add_switch_import(linker)?;
+    // No JIT yet: caps 0 keeps kwemu on its interpreter.
+    linker.func_wrap(U, "kw_host_jit_caps", || 0i32)?;
+    linker.func_wrap(
+        U,
+        "kw_host_jit_compile",
+        |_: i64, _: i64, _: i32, _: i32| -1i32,
+    )?;
+    linker.func_wrap(U, "kw_host_jit_free", |_: i32| {})?;
+    Ok(())
+}
+
+/// The other WASI calls (arguments, input, the initrd, the idle wait), the console size, the devices.
+fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        W,
+        "args_sizes_get",
+        |mut c: Caller<'_, HostState>, argc: i32, size: i32| {
+            let (mut m, h) = guest(&mut c);
+            wasi::args_sizes_get(&mut m, &h.wasi, argc as u32, size as u32)
+        },
+    )?;
+    linker.func_wrap(
+        W,
+        "args_get",
+        |mut c: Caller<'_, HostState>, argv: i32, buf: i32| {
+            let (mut m, h) = guest(&mut c);
+            wasi::args_get(&mut m, &h.wasi, argv as u32, buf as u32)
+        },
+    )?;
+    linker.func_wrap(
+        W,
+        "fd_read",
+        |mut c: Caller<'_, HostState>, fd: i32, iovs: i32, n: i32, nread: i32| {
+            let (mut m, h) = guest(&mut c);
+            let ctl = &h.shared.control;
+            wasi::fd_read(
+                &mut m,
+                &mut h.wasi,
+                ctl,
+                fd as u32,
+                iovs as u32,
+                n as u32,
+                nread as u32,
+            )
+        },
+    )?;
+    linker.func_wrap(W, "fd_close", |mut c: Caller<'_, HostState>, fd: i32| {
+        wasi::fd_close(&mut c.data_mut().wasi, fd as u32)
+    })?;
+    linker.func_wrap(
+        W,
+        "fd_filestat_get",
+        |mut c: Caller<'_, HostState>, fd: i32, buf: i32| {
+            let (mut m, h) = guest(&mut c);
+            wasi::fd_filestat_get(&mut m, &h.wasi, fd as u32, buf as u32)
+        },
+    )?;
+    linker.func_wrap(
+        W,
+        "fd_prestat_get",
+        |mut c: Caller<'_, HostState>, fd: i32, buf: i32| {
+            let (mut m, _) = guest(&mut c);
+            wasi::fd_prestat_get(&mut m, fd as u32, buf as u32)
+        },
+    )?;
+    linker.func_wrap(
+        W,
+        "fd_prestat_dir_name",
+        |mut c: Caller<'_, HostState>, fd: i32, path: i32, len: i32| {
+            let (mut m, _) = guest(&mut c);
+            wasi::fd_prestat_dir_name(&mut m, fd as u32, path as u32, len as u32)
+        },
+    )?;
+    // Directory flags, rights and fd flags do not change the answer for a read-only initrd.
+    linker.func_wrap(
+        W,
+        "path_open",
+        |mut c: Caller<'_, HostState>,
+         dirfd: i32,
+         _dirflags: i32,
+         path: i32,
+         path_len: i32,
+         oflags: i32,
+         _rights_base: i64,
+         _rights_inheriting: i64,
+         _fdflags: i32,
+         opened: i32| {
+            let (mut m, h) = guest(&mut c);
+            wasi::path_open(
+                &mut m,
+                &mut h.wasi,
+                dirfd as u32,
+                path as u32,
+                path_len as u32,
+                oflags as u32,
+                opened as u32,
+            )
+        },
+    )?;
+    linker.func_wrap(
+        W,
+        "poll_oneoff",
+        |mut c: Caller<'_, HostState>,
+         subs: i32,
+         events: i32,
+         n: i32,
+         nevents: i32|
+         -> wasmtime::Result<i32> {
+            c.data().check_stop()?;
+            let r = {
+                let (mut m, h) = guest(&mut c);
+                let ctl = &h.shared.control;
+                let (subs, events) = (subs as u32, events as u32);
+                wasi::poll_oneoff(
+                    &mut m,
+                    &mut h.wasi,
+                    ctl,
+                    subs,
+                    events,
+                    n as u32,
+                    nevents as u32,
+                )
+            };
+            // The wait ends on a stop with ESUCCESS, so the stop is looked at here.
+            c.data().check_stop()?;
+            console_irq(&mut c);
+            Ok(r)
+        },
+    )?;
+    linker.func_wrap(U, "wasm_driver_console_size", |c: Caller<'_, HostState>| {
+        c.data().shared.control.size_word()
+    })?;
+    devices::add_device_stubs(linker)
+}
+
+fn no_export(name: &str, what: &str) -> String {
+    format!("the kernel has no export {name} ({what})")
+}
+
+/// The value of an address global (i32 or i64, Appendix A).
+fn address(instance: &Instance, store: &mut Store<HostState>, name: &str) -> Result<u64, String> {
+    match instance
+        .get_global(&mut *store, name)
+        .map(|g| g.get(&mut *store))
+    {
+        Some(Val::I32(v)) => Ok(u64::from(v as u32)),
+        Some(Val::I64(v)) => Ok(v as u64),
+        _ => Err(no_export(name, "an i32 or i64 global")),
+    }
+}
+
+/// One line for an exit reason. When wasm ran, the error carries a backtrace over many lines:
+/// then the root cause.
+fn one_line(e: &wasmtime::Error) -> String {
+    let text = if e.is::<WasmBacktrace>() {
+        e.root_cause().to_string()
+    } else {
+        format!("{e:#}")
+    };
+    text.lines().next().unwrap_or_default().to_string()
+}
+
+/// Instantiates the kernel. Its start function only fills memory and never suspends (rule R3),
+/// so one poll ends it.
+fn instantiate(
+    linker: &Linker<HostState>,
+    store: &mut Store<HostState>,
+    module: &Module,
+) -> Result<Instance, String> {
+    let mut fut = pin!(linker.instantiate_async(&mut *store, module));
+    match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(r) => r.map_err(|e| format!("cannot instantiate the kernel: {}", one_line(&e))),
+        Poll::Pending => Err("the kernel suspended while it was instantiated".into()),
+    }
+}
+
+/// The counters of `--stats`.
+pub(crate) struct Counts {
+    pub switches: u64,
+    pub idles: u64,
+    pub yields: u64,
+}
+
+/// One CPU: its Store, its kernel instance and its task stacks.
+pub(crate) struct Cpu {
+    tasks: Tasks<HostState>,
+    shared: Arc<Shared>,
+}
+
+impl Cpu {
+    /// Makes CPU 0: the memory of `pages` pages, both import sets, the instance, the boot task.
+    pub(crate) fn boot(
+        shared: Arc<Shared>,
+        engine: &Engine,
+        module: &Module,
+        pages: u32,
+        wasi: WasiState,
+        log: &mut dyn Write,
+    ) -> Result<Cpu, String> {
+        let initrd_len = wasi.initrd.as_ref().map_or(0, |i| i.len() as u64);
+        let state = HostState {
+            switch: SwitchState::default(),
+            wasi,
+            shared: shared.clone(),
+            memory: None,
+            yields: 0,
+            irqs: None,
+        };
+        let mut store = Store::new(engine, state);
+        let memory = Memory::new(&mut store, MemoryType::new(pages, Some(pages)))
+            .map_err(|e| format!("cannot make {} MiB of guest memory: {e:#}", pages / 16))?;
+        store.data_mut().memory = Some(memory);
+
+        let mut linker = Linker::new(engine);
+        let mut link = || -> wasmtime::Result<()> {
+            add_every_cpu_imports(&mut linker)?;
+            add_cpu0_imports(&mut linker)?;
+            linker.define(&store, "env", "memory", memory)?;
+            devices::stub_unknown_imports(&mut linker, module, log)?;
+            Ok(())
+        };
+        link().map_err(|e| format!("cannot link the kernel: {e:#}"))?;
+        let instance = instantiate(&linker, &mut store, module)?;
+
+        let start = instance
+            .get_typed_func::<(), ()>(&mut store, "_start")
+            .map_err(|_| no_export("_start", "a function () -> ()"))?;
+        let ret_from_fork = instance
+            .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
+            .map_err(|_| no_export("ret_from_fork", "a function (i64, i64) -> ()"))?;
+        instance
+            .get_table(&mut store, "__indirect_function_table")
+            .ok_or_else(|| no_export("__indirect_function_table", "a table"))?;
+        let irqs = address(&instance, &mut store, "wasm_host_irqs")?;
+        let end = address(&instance, &mut store, "_end")?;
+        let mem_bytes = u64::from(pages) * 65536;
+        if initrd_len > 0 && load::check_initrd_fits(mem_bytes, initrd_len, end).is_err() {
+            const MIB: u64 = 1 << 20;
+            // `_end` comes from the file: saturate, never overflow.
+            let need = end.saturating_add(32 * MIB).saturating_add(initrd_len);
+            return Err(format!(
+                "not enough memory for the {:.1} MiB initrd (have {} MiB, need at least {} MiB)",
+                initrd_len as f64 / MIB as f64,
+                mem_bytes / MIB,
+                need.div_ceil(MIB).saturating_add(1)
+            ));
+        }
+        store.data_mut().irqs = Some(irqs);
+        Ok(Cpu {
+            tasks: Tasks::new(store, start, ret_from_fork),
+            shared,
+        })
+    }
+
+    /// Runs the kernel's tasks until the machine ends, and returns the first exit.
+    pub(crate) fn run(&mut self) -> Exit {
+        let fatal = |why: &str| {
+            self.shared.log_line(format!("[host] fatal: {why}"));
+            Exit {
+                code: 255,
+                reason: why.into(),
+            }
+        };
+        let own = match self.tasks.run() {
+            Stop::Error(e) if e.is::<ExitNow>() => None,
+            Stop::Error(e) => {
+                let reason = one_line(&e);
+                self.shared
+                    .log_line(format!("[host] kernel error: {reason}\n{e:?}"));
+                Some(Exit { code: 254, reason })
+            }
+            Stop::Returned => Some(fatal("_start or ret_from_fork returned")),
+            Stop::Protocol(why) => Some(fatal(why)),
+        };
+        if let Some(exit) = own {
+            record(&self.shared, exit);
+        }
+        self.shared.exited().unwrap_or_else(|| Exit {
+            code: 255,
+            reason: "the kernel ended without an exit".into(),
+        })
+    }
+
+    pub(crate) fn counts(&mut self) -> Counts {
+        let switches = self.tasks.switches();
+        let cx = self.tasks.store();
+        let h = cx.data();
+        Counts {
+            switches,
+            idles: h.wasi.idles,
+            yields: h.yields,
+        }
+    }
+}

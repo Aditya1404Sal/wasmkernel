@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! What all CPUs share, and `run`: load the kernel, boot CPU 0, run it to its exit.
+
+use std::fmt::Display;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::console::{Control, Exit, Output};
+use crate::cpu::Cpu;
+use crate::wasi::WasiState;
+use crate::{engine, load};
+
+/// The command line when neither `Options::append` nor the kernel file gives one.
+const DEFAULT_CMDLINE: &str = "console=hvc0 rdinit=/init";
+
+/// Where the initramfs comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Initrd {
+    /// The kernel file's bundle section `unkernel.initrd`.
+    Bundled,
+    None,
+    File(PathBuf),
+}
+
+/// How to boot; the flags of design 6.10.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub kernel: PathBuf,
+    pub initrd: Initrd,
+    /// The whole command line; without it the bundle's, else `console=hvc0 rdinit=/init`.
+    pub append: Option<String>,
+    /// Appends ` kw.user=NAME` to the command line.
+    pub user: Option<String>,
+    pub mem_mib: u64,
+    pub jit: bool,
+    pub jit_budget: Option<u32>,
+    /// Prints the counters line on the log at exit.
+    pub stats: bool,
+    /// Where the compiled kernel is kept. None: compile the kernel on every start.
+    pub cache_dir: Option<PathBuf>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            kernel: PathBuf::new(),
+            initrd: Initrd::Bundled,
+            append: None,
+            user: None,
+            mem_mib: 512,
+            jit: true,
+            jit_budget: None,
+            stats: false,
+            cache_dir: engine::default_cache_dir(),
+        }
+    }
+}
+
+/// What all CPUs share: the console, the clock, the exit (first exit wins), the host's log lines.
+pub(crate) struct Shared {
+    pub control: Arc<Control>,
+    pub output: Output,
+    pub t0: Instant,
+    exit: Mutex<Option<Exit>>,
+    /// Lines for the log, written when the CPU has stopped: an import cannot reach the log.
+    log: Mutex<Vec<String>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    pub(crate) fn new(control: Arc<Control>, out: Box<dyn Write + Send>) -> Self {
+        Self {
+            control,
+            output: Output::new(out),
+            t0: Instant::now(),
+            exit: Mutex::new(None),
+            log: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Records `e` unless an exit came first; true when `e` is the exit.
+    pub(crate) fn exit_once(&self, e: Exit) -> bool {
+        let mut exit = lock(&self.exit);
+        if exit.is_some() {
+            return false;
+        }
+        *exit = Some(e);
+        true
+    }
+
+    pub(crate) fn exited(&self) -> Option<Exit> {
+        lock(&self.exit).clone()
+    }
+
+    pub(crate) fn log_line(&self, line: String) {
+        lock(&self.log).push(line);
+    }
+
+    fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.log))
+    }
+}
+
+/// Boots the kernel and returns when it has exited. `out` gets the console output, `log` the host's own lines.
+pub fn run(
+    opts: &Options,
+    control: Arc<Control>,
+    out: Box<dyn Write + Send>,
+    log: &mut dyn Write,
+) -> Exit {
+    let shared = Arc::new(Shared::new(control.clone(), out));
+    let (exit, stats) = match boot(opts, &shared, log) {
+        Err(reason) => (Exit { code: 1, reason }, None),
+        Ok((mut cpu, compile)) => {
+            let ran = Instant::now();
+            let exit = cpu.run();
+            let ran = ran.elapsed();
+            let c = cpu.counts();
+            let name = opts.kernel.file_name().unwrap_or(opts.kernel.as_os_str());
+            let stats = format!(
+                "[host] {} (32-bit memory), compile {:.0} ms, ran {:.2} s, switches {}, idles {}, yields {}",
+                name.to_string_lossy(),
+                compile.as_secs_f64() * 1e3,
+                ran.as_secs_f64(),
+                c.switches,
+                c.idles,
+                c.yields
+            );
+            (exit, opts.stats.then_some(stats))
+        }
+    };
+    for line in shared.take_log().into_iter().chain(stats) {
+        let _ = writeln!(log, "{line}");
+    }
+    // The machine is over: a thread blocked in push_input returns, later input is dropped.
+    control.stop(exit.clone());
+    exit
+}
+
+/// Everything before the first task runs; an error is the reason of exit code 1.
+fn boot(
+    opts: &Options,
+    shared: &Arc<Shared>,
+    log: &mut dyn Write,
+) -> Result<(Cpu, Duration), String> {
+    let path = opts.kernel.display();
+    let cannot = |e: &dyn Display| format!("cannot load the kernel {path}: {e}");
+    let t = Instant::now();
+    let bytes = std::fs::read(&opts.kernel).map_err(|e| cannot(&e))?;
+    let load::KernelFile {
+        wasm,
+        initrd: bundled_initrd,
+        cmdline: bundled_cmdline,
+    } = load::read_kernel_file(bytes).map_err(|e| cannot(&e))?;
+    let engine = wasmtime::Engine::new(&engine::config())
+        .map_err(|e| format!("cannot set up wasmtime: {e:#}"))?;
+    if let Some(dir) = &opts.cache_dir
+        && !engine::dir_is_safe(dir)
+    {
+        let _ = writeln!(
+            log,
+            "[host] cache directory {} not used: it is missing, a symlink, not ours, or writable by others",
+            dir.display()
+        );
+    }
+    let module = engine::kernel_module(&engine, &wasm, opts.cache_dir.as_deref())
+        .map_err(|e| cannot(&format_args!("{e:#}")))?;
+    drop(wasm);
+    let compile = t.elapsed();
+    let pages = load::memory_pages(&module, opts.mem_mib).map_err(|e| cannot(&e))?;
+
+    let initrd = match &opts.initrd {
+        Initrd::Bundled => Some(bundled_initrd.ok_or_else(|| {
+            format!("the kernel {path} has no bundled initramfs: pass --initrd FILE (or none)")
+        })?),
+        Initrd::None => None,
+        Initrd::File(f) => Some(
+            std::fs::read(f).map_err(|e| format!("cannot load the initrd {}: {e}", f.display()))?,
+        ),
+    };
+    // An empty initrd is no initrd, as in js/core/kernel.ts.
+    let initrd = initrd.filter(|i| !i.is_empty()).map(Arc::<[u8]>::from);
+    let mut cmdline = opts
+        .append
+        .clone()
+        .or(bundled_cmdline.filter(|c| !c.is_empty()))
+        .unwrap_or_else(|| DEFAULT_CMDLINE.into());
+    if let Some(user) = &opts.user {
+        cmdline.push_str(" kw.user=");
+        cmdline.push_str(user);
+    }
+    let wasi = WasiState::new(&cmdline, initrd, shared.t0);
+    let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, log)?;
+    Ok((cpu, compile))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::{self, Write};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crate::console::{Control, Exit};
+
+    #[test]
+    fn first_exit_wins() {
+        let s = Shared::new(Control::new(), Box::new(io::sink()));
+        let e = |code| Exit {
+            code,
+            reason: "x".into(),
+        };
+        assert_eq!(s.exited(), None);
+        assert!(s.exit_once(e(0)));
+        assert!(!s.exit_once(e(124)));
+        assert_eq!(s.exited(), Some(e(0)));
+    }
+
+    #[derive(Clone, Default)]
+    struct Sink {
+        buf: Arc<Mutex<Vec<u8>>>,
+        echo: bool,
+    }
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.echo {
+                print!("{}", String::from_utf8_lossy(b));
+            }
+            self.buf.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Sink {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
+        }
+    }
+
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// A fresh directory (mode 0700) for one test, with a `cache` directory inside; removed on drop.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let d = std::env::temp_dir().join(format!("unk-machine-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700).create(&d).unwrap();
+            b.create(d.join("cache")).unwrap();
+            TempDir(d)
+        }
+        fn cache(&self) -> PathBuf {
+            self.0.join("cache")
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Debug)]
+    struct Run {
+        exit: Exit,
+        out: String,
+        log: String,
+    }
+
+    /// Options for a tiny kernel: no initrd, 64 MiB (an initrd needs 32 MiB free), a temporary cache directory.
+    fn options(kernel: PathBuf, cache: &Path) -> Options {
+        Options {
+            kernel,
+            initrd: Initrd::None,
+            append: None,
+            user: None,
+            mem_mib: 64,
+            jit: true,
+            jit_budget: None,
+            stats: false,
+            cache_dir: Some(cache.to_path_buf()),
+        }
+    }
+
+    fn run_with(
+        wasm: &[u8],
+        control: Arc<Control>,
+        out: Box<dyn Write + Send>,
+        tune: impl FnOnce(&mut Options, &TempDir),
+    ) -> (Exit, String) {
+        let dir = TempDir::new();
+        let kernel = dir.0.join("kernel.wasm");
+        fs::write(&kernel, wasm).unwrap();
+        let mut opts = options(kernel, &dir.cache());
+        tune(&mut opts, &dir);
+        let mut log = Vec::new();
+        let exit = run(&opts, control, out, &mut log);
+        (exit, String::from_utf8_lossy(&log).into_owned())
+    }
+
+    fn run_wasm(wasm: &[u8], tune: impl FnOnce(&mut Options)) -> Run {
+        let out = Sink::default();
+        let (exit, log) = run_with(wasm, Control::new(), Box::new(out.clone()), |o, _| tune(o));
+        Run {
+            exit,
+            out: out.text(),
+            log,
+        }
+    }
+
+    fn wat(text: &str) -> Vec<u8> {
+        wat::parse_str(text).unwrap()
+    }
+
+    fn run_file(text: &str) -> Exit {
+        run_wasm(&wat(text), |_| {}).exit
+    }
+
+    fn run_bytes(b: &[u8]) -> Exit {
+        run_wasm(b, |_| {}).exit
+    }
+
+    /// A tiny "kernel": the exports the host needs, with `extra` imports or data beside the two
+    /// imports every kernel has. `addr` is the type of the address globals.
+    fn kernel(addr: &str, extra: &str, start: &str, ret_from_fork: &str) -> String {
+        format!(
+            r#"(module
+              (import "env" "memory" (memory 1 65536))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (import "unkernel" "wasm_switch_to" (func $switch (param i64 i64 i32 i32) (result i64)))
+              {extra}
+              (table (export "__indirect_function_table") 1 funcref)
+              (global (export "wasm_host_irqs") {addr} ({addr}.const 1024))
+              (global (export "_end") {addr} ({addr}.const 4096))
+              (func (export "ret_from_fork") (param i64 i64) {ret_from_fork})
+              (func (export "_start") {start}))"#
+        )
+    }
+
+    fn tiny(extra: &str, start: &str) -> String {
+        kernel("i32", extra, start, "unreachable")
+    }
+
+    const WRITE: &str = r#"(import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))"#;
+    const YIELD: &str =
+        r#"(import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))"#;
+
+    /// Adds the custom section `name` at the end of a module, as `kernel/tools/bundle.mjs` does.
+    fn with_section(wasm: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
+        fn leb(mut n: usize, out: &mut Vec<u8>) {
+            loop {
+                let b = (n & 0x7f) as u8;
+                n >>= 7;
+                if n == 0 {
+                    out.push(b);
+                    return;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        let mut body = Vec::new();
+        leb(name.len(), &mut body);
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(data);
+        let mut v = wasm.to_vec();
+        v.push(0);
+        leb(body.len(), &mut v);
+        v.extend_from_slice(&body);
+        v
+    }
+
+    #[test]
+    fn rejects_module_without_kernel_exports() {
+        let e = run_file(r#"(module (import "env" "memory" (memory 151 65536)))"#);
+        assert_eq!(e.code, 1);
+        assert!(e.reason.contains("_start"), "{}", e.reason);
+    }
+
+    #[test]
+    fn rejects_a_file_that_is_not_wasm() {
+        let e = run_bytes(b"hello");
+        assert_eq!(e.code, 1);
+        assert!(!e.reason.is_empty());
+        let r = run_wasm(b"", |o| {
+            o.kernel = PathBuf::from("/nonexistent/kernel.wasm")
+        });
+        assert_eq!(r.exit.code, 1);
+        assert!(r.exit.reason.contains("/nonexistent/kernel.wasm"), "{r:?}");
+    }
+
+    #[test]
+    fn rejects_a_shared_memory_kernel_with_the_many_cpu_message() {
+        let e = run_file(r#"(module (import "env" "memory" (memory 151 65536 shared)))"#);
+        assert_eq!(e.code, 1);
+        assert!(e.reason.contains("1-CPU"), "{}", e.reason);
+    }
+
+    #[test]
+    fn a_kernel_without_a_bundle_needs_an_initrd() {
+        let r = run_wasm(&wat(&tiny("", "(call $exit (i32.const 0))")), |o| {
+            o.initrd = Initrd::Bundled
+        });
+        assert_eq!(r.exit.code, 1);
+        assert!(r.exit.reason.contains("no bundled initramfs"), "{r:?}");
+    }
+
+    #[test]
+    fn the_initrd_is_the_bundle_a_file_or_none() {
+        // Writes the first 64 bytes of /initrd to fd 1, or "none" when there is none.
+        let reader = tiny(
+            &format!(
+                r#"(import "wasi_snapshot_preview1" "path_open"
+                     (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+                   {WRITE}
+                   (data (i32.const 100) "initrd")
+                   (data (i32.const 120) "none")"#
+            ),
+            r#"(if (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 6) (i32.const 0)
+                              (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 200))
+                 (then (i32.store (i32.const 0) (i32.const 120)) (i32.store (i32.const 4) (i32.const 4)))
+                 (else
+                   (i32.store (i32.const 8) (i32.const 300)) (i32.store (i32.const 12) (i32.const 64))
+                   (drop (call $read (i32.load (i32.const 200)) (i32.const 8) (i32.const 1) (i32.const 16)))
+                   (i32.store (i32.const 0) (i32.const 300)) (i32.store (i32.const 4) (i32.load (i32.const 16)))))
+               (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))
+               (call $exit (i32.const 0))"#,
+        );
+        let plain = wat(&reader);
+        let bundled = with_section(&plain, "unkernel.initrd", b"BUNDLED-CPIO");
+        assert_eq!(run_wasm(&plain, |_| {}).out, "none");
+        assert_eq!(run_wasm(&bundled, |_| {}).out, "none");
+        let r = run_wasm(&bundled, |o| o.initrd = Initrd::Bundled);
+        assert_eq!((r.exit.code, r.out.as_str()), (0, "BUNDLED-CPIO"), "{r:?}");
+
+        let out = Sink::default();
+        let (exit, _) = run_with(&bundled, Control::new(), Box::new(out.clone()), |o, d| {
+            let f = d.0.join("my.cpio");
+            fs::write(&f, b"FILE-CPIO").unwrap();
+            o.initrd = Initrd::File(f);
+        });
+        assert_eq!((exit.code, out.text().as_str()), (0, "FILE-CPIO"));
+
+        let r = run_wasm(&bundled, |o| {
+            o.initrd = Initrd::File(PathBuf::from("/nonexistent/my.cpio"))
+        });
+        assert_eq!(r.exit.code, 1);
+        assert!(r.exit.reason.contains("/nonexistent/my.cpio"), "{r:?}");
+    }
+
+    #[test]
+    fn command_line_order() {
+        // Copies its argument strings ("vmlinux\0<cmdline>\0") to fd 1 and powers off.
+        let k = wat(&tiny(
+            &format!(
+                r#"(import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+                   (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+                   {WRITE}"#
+            ),
+            r#"(drop (call $sizes (i32.const 0) (i32.const 4)))
+               (drop (call $args (i32.const 16) (i32.const 256)))
+               (i32.store (i32.const 8) (i32.const 256))
+               (i32.store (i32.const 12) (i32.load (i32.const 4)))
+               (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 40)))
+               (call $exit (i32.const 0))"#,
+        ));
+        let line = |wasm: &[u8], tune: &dyn Fn(&mut Options)| {
+            let r = run_wasm(wasm, tune);
+            assert_eq!(r.exit.code, 0, "{r:?}");
+            r.out.split('\0').nth(1).unwrap_or_default().to_string()
+        };
+        assert_eq!(line(&k, &|_| {}), "console=hvc0 rdinit=/init");
+        let b = with_section(&k, "unkernel.cmdline", b"a=1");
+        assert_eq!(line(&b, &|_| {}), "a=1");
+        assert_eq!(line(&b, &|o| o.append = Some("b=2".into())), "b=2");
+        assert_eq!(
+            line(&b, &|o| o.user = Some("root".into())),
+            "a=1 kw.user=root"
+        );
+        assert_eq!(
+            line(&k, &|o| {
+                o.append = Some("b=2".into());
+                o.user = Some("root".into());
+            }),
+            "b=2 kw.user=root"
+        );
+        assert_eq!(
+            line(&k, &|o| o.user = Some("root".into())),
+            "console=hvc0 rdinit=/init kw.user=root"
+        );
+    }
+
+    #[test]
+    fn a_tiny_kernel_powers_off() {
+        let e = run_file(&tiny("", "(call $exit (i32.const 0))"));
+        assert_eq!((e.code, e.reason.as_str()), (0, "halt"));
+        let e = run_file(&kernel(
+            "i64",
+            "",
+            "(call $exit (i32.const 2))",
+            "unreachable",
+        ));
+        assert_eq!((e.code, e.reason.as_str()), (2, "halt"));
+    }
+
+    #[test]
+    fn a_tiny_kernel_that_traps_gives_254() {
+        let r = run_wasm(&wat(&tiny("", "unreachable")), |_| {});
+        assert_eq!(r.exit.code, 254, "{r:?}");
+        assert!(r.exit.reason.contains("unreachable"), "{r:?}");
+        assert!(!r.exit.reason.contains('\n'), "{r:?}");
+        assert!(r.log.contains("wasm backtrace"), "{}", r.log);
+    }
+
+    #[test]
+    fn a_tiny_kernel_whose_start_returns_gives_255() {
+        let e = run_file(&tiny("", ""));
+        assert_eq!(e.code, 255, "{e:?}");
+    }
+
+    #[test]
+    fn panic_code_carries_the_panic_text() {
+        let k = kernel(
+            "i64",
+            &format!(r#"{WRITE} (data (i32.const 100) "Kernel panic - boom\n")"#),
+            r#"(i32.store (i32.const 0) (i32.const 100))
+               (i32.store (i32.const 4) (i32.const 20))
+               (drop (call $write (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 40)))
+               (call $exit (i32.const 253))"#,
+            "unreachable",
+        );
+        let r = run_wasm(&wat(&k), |_| {});
+        assert_eq!(
+            (r.exit.code, r.exit.reason.as_str()),
+            (253, "panic: Kernel panic - boom")
+        );
+        assert!(
+            r.log.contains("[host] kernel panic: Kernel panic - boom"),
+            "{}",
+            r.log
+        );
+        assert!(r.out.is_empty(), "fd 2 is not printed: {r:?}");
+    }
+
+    /// Runs `wasm` on its own thread; `act` runs on another after 50 ms. Fails after 10 s rather
+    /// than hang on a kernel that never ends.
+    fn watched(wasm: &[u8], act: impl FnOnce(&Control) + Send + 'static) -> (Exit, Duration) {
+        watched_with(wasm, Box::new(io::sink()), act)
+    }
+
+    fn watched_with(
+        wasm: &[u8],
+        out: Box<dyn Write + Send>,
+        act: impl FnOnce(&Control) + Send + 'static,
+    ) -> (Exit, Duration) {
+        let control = Control::new();
+        let c = control.clone();
+        let actor = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            act(&c);
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wasm = wasm.to_vec();
+        let t = Instant::now();
+        thread::spawn(move || {
+            let (exit, _) = run_with(&wasm, control, out, |_, _| {});
+            let _ = tx.send(exit);
+        });
+        let exit = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the kernel did not end within 10 s");
+        let took = t.elapsed();
+        actor.join().unwrap();
+        (exit, took)
+    }
+
+    fn stopped_after_50ms(wasm: &[u8]) -> (Exit, Duration) {
+        watched(wasm, |c| {
+            c.stop(Exit {
+                code: 124,
+                reason: "timeout after 1s".into(),
+            })
+        })
+    }
+
+    #[test]
+    fn stop_ends_a_kernel_that_yields() {
+        let k = wat(&tiny(YIELD, "(loop $l (drop (call $yield)) (br $l))"));
+        let (e, took) = stopped_after_50ms(&k);
+        assert_eq!((e.code, e.reason.as_str()), (124, "timeout after 1s"));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn stop_ends_a_kernel_that_waits_or_only_switches() {
+        // An idle wait of 30 s.
+        let idle = wat(&tiny(
+            r#"(import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))"#,
+            r#"(i32.store (i32.const 16) (i32.const 1))
+               (i64.store (i32.const 24) (i64.const 30000000000))
+               (loop $l (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200))) (br $l))"#,
+        ));
+        // Two tasks that switch to each other forever.
+        let ping = "(loop $l (drop (call $switch (i64.const 1) (i64.const 2) (i32.const 0) (i32.const 0))) (br $l))";
+        let pong = "(loop $l (drop (call $switch (i64.const 2) (i64.const 1) (i32.const 0) (i32.const 0))) (br $l))";
+        let switching = wat(&kernel(
+            "i32",
+            "",
+            &format!(
+                "(drop (call $switch (i64.const 1) (i64.const 2) (i32.const 1) (i32.const 0))) {ping}"
+            ),
+            pong,
+        ));
+        for k in [idle, switching] {
+            let (e, took) = stopped_after_50ms(&k);
+            assert_eq!((e.code, e.reason.as_str()), (124, "timeout after 1s"));
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        }
+    }
+
+    #[test]
+    fn input_and_resize_raise_the_console_interrupt() {
+        // Waits (yield or a 30 s poll) until wasm_host_irqs is not 0, then exits with its value.
+        let check =
+            "(if (i32.load (i32.const 1024)) (then (call $exit (i32.load (i32.const 1024)))))";
+        let yielding = wat(&tiny(
+            YIELD,
+            &format!("(loop $l (drop (call $yield)) {check} (br $l))"),
+        ));
+        let polling = wat(&tiny(
+            r#"(import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))"#,
+            &format!(
+                r#"(i32.store (i32.const 16) (i32.const 1))
+                   (i64.store (i32.const 24) (i64.const 30000000000))
+                   (loop $l (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+                     {check} (br $l))"#
+            ),
+        ));
+        for (k, resize) in [(&yielding, false), (&yielding, true), (&polling, false)] {
+            let (e, took) = watched(k, move |c| {
+                if resize {
+                    c.set_size(80, 24);
+                } else {
+                    c.push_input(b"x");
+                }
+            });
+            assert_eq!(e.code, 1 << 1, "resize {resize}: {e:?}");
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        }
+    }
+
+    #[test]
+    fn a_closed_output_ends_the_kernel() {
+        let k = wat(&tiny(
+            &format!(r#"{WRITE} {YIELD} (data (i32.const 100) "x")"#),
+            r#"(i32.store (i32.const 0) (i32.const 100))
+               (i32.store (i32.const 4) (i32.const 1))
+               (loop $l
+                 (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))
+                 (drop (call $yield))
+                 (br $l))"#,
+        ));
+        let (e, _) = watched_with(&k, Box::new(Broken), |_| {});
+        assert_eq!((e.code, e.reason.as_str()), (255, "output closed"));
+    }
+
+    #[test]
+    fn a_stop_that_came_first_wins_over_proc_exit() {
+        // No stop point runs before proc_exit, and the stop was asked for first.
+        let control = Control::new();
+        control.stop(Exit {
+            code: 124,
+            reason: "timeout after 1s".into(),
+        });
+        let k = wat(&tiny("", "(call $exit (i32.const 0))"));
+        let (e, _) = run_with(&k, control, Box::new(io::sink()), |_, _| {});
+        assert_eq!((e.code, e.reason.as_str()), (124, "timeout after 1s"));
+    }
+
+    #[test]
+    fn stats_and_a_refused_cache_directory_go_to_the_log() {
+        let k = wat(&tiny(
+            YIELD,
+            "(drop (call $yield)) (drop (call $yield)) (call $exit (i32.const 0))",
+        ));
+        let (e, log) = run_with(&k, Control::new(), Box::new(io::sink()), |o, d| {
+            o.stats = true;
+            fs::set_permissions(d.cache(), fs::Permissions::from_mode(0o777)).unwrap();
+        });
+        assert_eq!(e.code, 0);
+        assert!(
+            log.contains("[host] cache directory ") && log.contains(" not used: "),
+            "{log}"
+        );
+        assert!(
+            log.contains("[host] kernel.wasm (32-bit memory), compile "),
+            "{log}"
+        );
+        assert!(log.contains(" s, switches 0, idles 0, yields 2\n"), "{log}");
+    }
+
+    #[test]
+    fn boots_the_real_kernel_to_the_shell_without_the_jit() {
+        let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return;
+        };
+        let opts = Options {
+            kernel: k.into(),
+            jit: false,
+            stats: true,
+            ..Options::default()
+        };
+        let control = Control::new();
+        let out = Sink {
+            echo: true,
+            ..Sink::default()
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let helper = thread::spawn({
+            let (control, out, done) = (control.clone(), out.clone(), done.clone());
+            move || {
+                let t = Instant::now();
+                while !done.load(Ordering::Relaxed) {
+                    if out.text().contains("ok-42") {
+                        control.push_input(b"poweroff -f\n");
+                        return;
+                    }
+                    if t.elapsed() > Duration::from_secs(60) {
+                        control.stop(Exit {
+                            code: 124,
+                            reason: "the test gave up after 60 s".into(),
+                        });
+                        return;
+                    }
+                    control.push_input(b"echo ok-$((6*7))\n");
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        });
+        let mut log = Vec::new();
+        let exit = run(&opts, control, Box::new(out.clone()), &mut log);
+        done.store(true, Ordering::Relaxed);
+        helper.join().unwrap();
+        let (output, log) = (out.text(), String::from_utf8_lossy(&log).into_owned());
+        eprintln!("\n[test] log:\n{log}[test] exit: {exit:?}");
+        assert!(output.contains("ok-42"));
+        assert_eq!(exit.code, 0, "{exit:?}");
+        assert!(!log.contains("unknown import"), "{log}");
+    }
+}

@@ -267,6 +267,7 @@ impl<T: HasSwitch + 'static> Tasks<T> {
     }
 
     /// How many tasks are suspended now.
+    #[allow(dead_code)] // used by the stress test in tasks/tests.rs
     pub(crate) fn parked(&self) -> usize {
         self.parked.len()
     }

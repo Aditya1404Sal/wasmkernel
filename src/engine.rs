@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 /// The reference host's `base_config()` (wasm stack 1 MiB, fiber stack 4 MiB), Cranelift at speed.
+/// Wasm backtraces keep wasmtime's default of 20 frames: a trap prints one (design 6.9).
 pub(crate) fn config() -> wasmtime::Config {
     let mut cfg = wasmtime::Config::new();
-    cfg.wasm_backtrace_max_frames(None)
-        .max_wasm_stack(1 << 20)
+    cfg.max_wasm_stack(1 << 20)
         .async_stack_size(4 << 20)
         .cranelift_opt_level(wasmtime::OptLevel::Speed);
     cfg
@@ -25,7 +25,7 @@ fn euid() -> u32 {
 }
 
 /// Only a real directory (not a symlink) that is ours and that others cannot write is trusted.
-fn dir_is_safe(dir: &Path) -> bool {
+pub(crate) fn dir_is_safe(dir: &Path) -> bool {
     let Ok(md) = std::fs::symlink_metadata(dir) else {
         return false;
     };
