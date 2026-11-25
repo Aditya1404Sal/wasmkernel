@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Black-box tests of the program: flags, exit codes and the terminal (design 6.6, 6.9, 6.10).
+//! Black-box tests of the program: flags, exit codes and the terminal.
 
 use std::fs;
 use std::io::Read;
@@ -92,7 +92,7 @@ fn wait(child: Child, limit: Duration) -> Done {
     }
 }
 
-/// The kernel of Task 5's tests: the exports the host needs, with `extra` imports or data.
+/// A tiny kernel, as in machine.rs: the exports the host needs, with `extra` imports or data.
 fn tiny(extra: &str, start: &str) -> Vec<u8> {
     tiny_with_table(1, extra, start)
 }
@@ -176,7 +176,7 @@ fn cached(dir: &TempDir) -> usize {
     })
 }
 
-/// The CLI's grace for a stop that the kernel does not act on (design 6.9).
+/// The CLI's grace for a stop that the kernel does not act on (`GRACE` in main.rs).
 const GRACE: Duration = Duration::from_secs(2);
 
 /// A kernel that writes "R" to stdout once it runs, then runs `rest`.
@@ -562,7 +562,7 @@ fn the_window_size_follows_sigwinch_unless_size_is_given() {
     assert_eq!(d.status.code(), Some(5), "{d:?}");
 }
 
-/// Rows R5 to R9 of the reference results of upstream's host (`reference-node.md`): the same flags.
+/// Each way out of a real kernel, with the flags, codes and lines of upstream's host (`js/cli.ts`).
 #[test]
 fn exit_codes_on_the_real_kernel() {
     let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
@@ -571,13 +571,23 @@ fn exit_codes_on_the_real_kernel() {
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let input = |cmd: &str| format!(r"{{3}}echo ok-$((6*7))\n{{1}}{cmd}\n");
-    let (r5, r6, r7) = (input("poweroff -f"), input("halt -f"), input("reboot -f"));
+    let (off, halt, reboot) = (input("poweroff -f"), input("halt -f"), input("reboot -f"));
     let rows: [(&str, Vec<&str>, i32, &str); 5] = [
-        ("R5", vec!["--timeout", "60", "--input", &r5], 0, "halt"),
-        ("R6", vec!["--timeout", "60", "--input", &r6], 1, "halt"),
-        ("R7", vec!["--timeout", "60", "--input", &r7], 2, "halt"),
         (
-            "R8",
+            "poweroff",
+            vec!["--timeout", "60", "--input", &off],
+            0,
+            "halt",
+        ),
+        ("halt", vec!["--timeout", "60", "--input", &halt], 1, "halt"),
+        (
+            "reboot",
+            vec!["--timeout", "60", "--input", &reboot],
+            2,
+            "halt",
+        ),
+        (
+            "panic",
             vec![
                 "--timeout",
                 "60",
@@ -587,7 +597,7 @@ fn exit_codes_on_the_real_kernel() {
             253,
             "panic: Attempted to kill init! exitcode=0x00000100",
         ),
-        ("R9", vec!["--timeout", "3"], 124, "timeout after 3s"),
+        ("timeout", vec!["--timeout", "3"], 124, "timeout after 3s"),
     ];
     // One cache for the rows, not the user's.
     let dir = TempDir::new();
@@ -618,7 +628,7 @@ fn exit_codes_on_the_real_kernel() {
         if code <= 2 {
             assert!(d.out.contains("ok-42"), "{id}: {d:?}");
         }
-        if id == "R8" {
+        if id == "panic" {
             // The kernel's own line on the console, and the host's line with the panic text of fd 2.
             let text = "Attempted to kill init! exitcode=0x00000100";
             let key = format!("Kernel panic - not syncing: {text}");

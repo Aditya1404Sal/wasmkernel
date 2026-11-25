@@ -2,7 +2,7 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The program around `run`: the flags, the terminal, the scripted input, the timeout, the
-//! signals, and the exit line and code (design 6.6, 6.9, 6.10). Only this file exits the process.
+//! signals, and the exit line and code (`.agents/rust.md`). Only this file exits the process.
 
 mod cli;
 
@@ -15,7 +15,7 @@ use std::{process, thread};
 use cli::{Parsed, Step};
 use unkernel_wasmtime::{Control, Exit, run};
 
-/// How long a stop waits for the kernel to reach a stop point (design 6.9).
+/// How long a stop waits for the kernel to reach a stop point.
 const GRACE: Duration = Duration::from_secs(2);
 /// Ctrl-] on a terminal quits with code 0.
 const QUIT: u8 = 0x1d;

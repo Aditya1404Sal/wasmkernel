@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The host side of kwemu's JIT (design 6.8). kwemu writes a small wasm module into guest memory;
-//! the host compiles it and puts its function `f` into a slot of the kernel's function table,
-//! which kwemu then calls with `call_indirect`. A free puts the slot's first content back.
+//! The host side of kwemu's JIT (`.agents/rust.md`, JIT). kwemu writes a small wasm module into
+//! guest memory; the host compiles it and puts its function `f` into a slot of the kernel's
+//! function table, which kwemu then calls with `call_indirect`. A free puts the slot's first
+//! content back.
 //!
 //! wasmtime frees a module only when its Store ends. So a budget limits how many modules one
 //! Store takes; after that kwemu runs new code on its interpreter.
@@ -150,7 +151,8 @@ pub(crate) fn add_jit_imports<T: HasJit + 'static>(linker: &mut Linker<T>) -> wa
         U,
         "kw_host_jit_compile",
         |mut c: Caller<'_, T>, (ptr, len, slot, _flags): (i64, i64, i32, i32)| {
-            // Async in form only (design F13). No await: the task cannot suspend here (R3).
+            // Async in form only: wasmtime refuses the synchronous `Instance::new` on this Store.
+            // No await: the task cannot suspend here (R3).
             Box::new(async move { compile_import(&mut c, ptr as u64, len as u64, slot) })
         },
     )?;
@@ -194,7 +196,8 @@ fn compile_import<T: HasJit + 'static>(
     }
 }
 
-/// Steps 1 to 3 of design 6.8. An error leaves the slot as it was.
+/// Checks the range, the slot and the module, instantiates it, puts `f` into the slot. An error
+/// leaves the slot as it was.
 fn compile<T: HasJit + 'static>(
     c: &mut Caller<'_, T>,
     ptr: u64,

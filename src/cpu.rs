@@ -2,7 +2,7 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! What one CPU owns: its Store with the kernel instance and the task stacks, and its imports.
-//! The imports come in two sets (design 6.4): those of every CPU, and those of CPU 0 only.
+//! The imports come in two sets: those of every CPU, and those of CPU 0 only.
 
 use std::fmt;
 use std::future::Future;
@@ -25,7 +25,7 @@ use crate::wasi::{self, WasiState};
 
 const W: &str = "wasi_snapshot_preview1";
 const U: &str = "unkernel";
-/// Bit 1 of `wasm_host_irqs`: console input or a resize (Appendix A).
+/// Bit 1 of `wasm_host_irqs`: console input or a resize (`.agents/kernel.md`, IRQs and time).
 const IRQ_CONSOLE: u32 = 1 << 1;
 /// The `proc_exit` code of a kernel panic (`js/core/wasi.ts` EXIT_PANIC).
 const EXIT_PANIC: i32 = 253;
@@ -84,7 +84,8 @@ impl HostState {
         }
     }
 
-    /// A stop point (design 6.9): ends the machine when a stop was requested.
+    /// A stop point (`.agents/rust.md`, Loading, imports, exit): ends the machine when a stop
+    /// was requested.
     fn check_stop(&self) -> wasmtime::Result<()> {
         match self.shared.control.stop_requested() {
             Some(stop) => {
@@ -116,7 +117,7 @@ fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostSta
     }
 }
 
-/// Raises the console interrupt when input waits or the window was resized; only from an import (design 6.6).
+/// Raises the console interrupt when input waits or the window was resized; only from an import.
 fn console_irq(c: &mut Caller<'_, HostState>) {
     let (mut m, h) = guest(c);
     let ctl = &h.shared.control;
@@ -336,7 +337,7 @@ fn no_export(name: &str, what: &str) -> String {
     format!("the kernel has no export {name} ({what})")
 }
 
-/// The value of an address global (i32 or i64, Appendix A).
+/// The value of an address global, an i32 or an i64 one (the kernel's two builds).
 fn address(instance: &Instance, store: &mut Store<HostState>, name: &str) -> Result<u64, String> {
     match instance
         .get_global(&mut *store, name)

@@ -147,7 +147,8 @@ pub(crate) fn memory_pages(module: &wasmtime::Module, mem_mib: u64) -> Result<u3
     Ok(pages as u32)
 }
 
-/// The initrd goes at the top of memory; it must leave 32 MiB above the kernel's end (design 6.5).
+/// The initrd goes at the top of memory; it must leave 32 MiB above the kernel's end
+/// (`js/core/kernel.ts`).
 pub(crate) fn check_initrd_fits(
     mem_bytes: u64,
     initrd_len: u64,

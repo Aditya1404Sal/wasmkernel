@@ -28,7 +28,7 @@ pub enum Initrd {
     File(PathBuf),
 }
 
-/// How to boot; the flags of design 6.10.
+/// How to boot; what the flags of `cli.rs` set.
 #[derive(Clone, Debug)]
 pub struct Options {
     pub kernel: PathBuf,

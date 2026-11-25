@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The command line of design 6.10: the flags, the `--input` script and the usage text.
+//! The command line: the flags, the `--input` script and the usage text.
 
 use std::path::PathBuf;
 use std::time::Duration;

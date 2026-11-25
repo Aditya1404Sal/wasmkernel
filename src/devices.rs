@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The "not present" answers of design Appendix A for every device import, and traps for imports
-//! this host does not know.
+//! The "not present" answers for every device import (`.agents/kernel.md`, Host interface), and
+//! traps for imports this host does not know.
 
 use std::io::Write;
 
@@ -20,7 +20,7 @@ pub(crate) trait HasMemory {
     fn memory(&self) -> Option<Memory>;
 }
 
-/// Every device import of Appendix A and of kwvirtio, with its "not present" answer.
+/// Every device import, kwvirtio's too, with its "not present" answer.
 pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
     linker: &mut Linker<T>,
 ) -> wasmtime::Result<()> {

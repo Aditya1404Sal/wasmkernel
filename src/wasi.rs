@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The WASI preview 1 subset of design Appendix A, as plain functions over guest memory.
-//! Where the design is silent they do what `js/core/wasi.ts` does.
+//! The WASI preview 1 subset that the kernel imports, as plain functions over guest memory.
+//! They do what `js/core/wasi.ts` does.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

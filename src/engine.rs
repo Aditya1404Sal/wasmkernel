@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The engine settings of design 6.11 and the compile cache of the kernel.
+//! The engine settings and the compile cache of the kernel.
 
 use std::hash::{Hash, Hasher};
 use std::io::Write;

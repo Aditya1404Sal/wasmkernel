@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Task stacks (design 6.3): one CPU's `Store`, and every kernel task as a suspended call on it.
+//! Task stacks (`.agents/rust.md`): one CPU's `Store`, and every kernel task as a suspended call
+//! on it.
 //!
 //! The kernel gives each task its own wasm stack and switches through one import,
 //! `unkernel.wasm_switch_to(prev, next, is_new, prev_dead)`. Here every task is a `call_async`

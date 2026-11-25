@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The stress test of design 6.3. `switch.wat` stands in for the kernel. `Model` decides every
+//! The stress test of the task stacks. `switch.wat` stands in for the kernel. `Model` decides every
 //! switch and knows which task must run next, so a wrong or a stale stack shows as a mismatch.
 
 use std::fmt;
