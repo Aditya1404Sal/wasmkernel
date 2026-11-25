@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Console control between threads: input queue, window size and stop request; and the output sink.
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Console input bytes that wait for the kernel at most.
+const INPUT_MAX: usize = 1 << 20;
+/// The bytes of fd 2 kept as the panic text.
+const TAIL: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exit {
+    pub code: i32,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wake {
+    Timeout,
+    Input,
+    Resize,
+    Stop,
+}
+
+struct State {
+    input: VecDeque<u8>,
+    size: u32,
+    resized: bool,
+    stop: Option<Exit>,
+    // Wakes that no wait_idle has reported yet: one that comes before the wait still ends it.
+    input_wake: bool,
+    resize_wake: bool,
+}
+
+/// Shared by the CPU thread and the threads that feed it input, window sizes and stop requests.
+pub struct Control {
+    state: Mutex<State>,
+    idle: Condvar,
+    room: Condvar,
+}
+
+impl Control {
+    pub fn new() -> Arc<Control> {
+        Arc::new(Control {
+            state: Mutex::new(State {
+                input: VecDeque::new(),
+                size: 0,
+                resized: false,
+                stop: None,
+                input_wake: false,
+                resize_wake: false,
+            }),
+            idle: Condvar::new(),
+            room: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues what fits and waits for room for the rest; after a stop the rest is dropped.
+    pub fn push_input(&self, mut bytes: &[u8]) {
+        let mut s = self.lock();
+        while !bytes.is_empty() && s.stop.is_none() {
+            let n = INPUT_MAX.saturating_sub(s.input.len()).min(bytes.len());
+            if n == 0 {
+                s = self.room.wait(s).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            s.input.extend(&bytes[..n]);
+            bytes = &bytes[n..];
+            s.input_wake = true;
+            self.idle.notify_all();
+        }
+    }
+
+    /// A zero side means unknown and an unchanged size is no resize (`js/core/kernel.ts` setConsoleSize).
+    pub fn set_size(&self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let word = u32::from(rows) << 16 | u32::from(cols);
+        let mut s = self.lock();
+        if s.size != word {
+            s.size = word;
+            s.resized = true;
+            s.resize_wake = true;
+            self.idle.notify_all();
+        }
+    }
+
+    pub fn stop(&self, exit: Exit) {
+        let mut s = self.lock();
+        if s.stop.is_none() {
+            s.stop = Some(exit);
+        }
+        drop(s);
+        self.idle.notify_all();
+        self.room.notify_all();
+    }
+
+    pub(crate) fn read_input(&self, max: usize) -> Vec<u8> {
+        let mut s = self.lock();
+        let n = max.min(s.input.len());
+        let bytes: Vec<u8> = s.input.drain(..n).collect();
+        if s.input.is_empty() {
+            s.input_wake = false;
+        }
+        if n > 0 {
+            self.room.notify_all();
+        }
+        bytes
+    }
+
+    pub(crate) fn input_ready(&self) -> bool {
+        !self.lock().input.is_empty()
+    }
+
+    pub(crate) fn queued(&self) -> usize {
+        self.lock().input.len()
+    }
+
+    pub(crate) fn size_word(&self) -> i32 {
+        self.lock().size as i32
+    }
+
+    pub(crate) fn take_resize(&self) -> bool {
+        let mut s = self.lock();
+        s.resize_wake = false;
+        std::mem::take(&mut s.resized)
+    }
+
+    pub(crate) fn stop_requested(&self) -> Option<Exit> {
+        self.lock().stop.clone()
+    }
+
+    /// Waits for a stop, a new resize or new input, or the timeout. A stop stays and ends every wait.
+    pub(crate) fn wait_idle(&self, timeout: Option<Duration>) -> Wake {
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        let mut s = self.lock();
+        loop {
+            if s.stop.is_some() {
+                return Wake::Stop;
+            }
+            if std::mem::take(&mut s.resize_wake) {
+                return Wake::Resize;
+            }
+            if std::mem::take(&mut s.input_wake) {
+                return Wake::Input;
+            }
+            s = match deadline {
+                None => self.idle.wait(s).unwrap_or_else(PoisonError::into_inner),
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return Wake::Timeout;
+                    }
+                    match self.idle.wait_timeout(s, d - now) {
+                        Ok((g, _)) => g,
+                        Err(e) => e.into_inner().0,
+                    }
+                }
+            };
+        }
+    }
+}
+
+/// The kernel's console output: fd 1 goes to the sink, fd 2 is kept as the panic text.
+pub(crate) struct Output {
+    sink: Mutex<Box<dyn Write + Send>>,
+    tail: Mutex<Vec<u8>>,
+    closed: AtomicBool,
+}
+
+impl Output {
+    pub(crate) fn new(out: Box<dyn Write + Send>) -> Self {
+        Self {
+            sink: Mutex::new(out),
+            tail: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns false once the sink has failed; later fd 1 output is dropped.
+    pub(crate) fn write(&self, fd: u32, data: &[u8]) -> bool {
+        match fd {
+            1 if !self.closed() => {
+                let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+                if sink.write_all(data).and_then(|()| sink.flush()).is_err() {
+                    self.closed.store(true, Ordering::Relaxed);
+                }
+            }
+            2 => {
+                let mut t = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+                t.extend_from_slice(&data[data.len().saturating_sub(TAIL)..]);
+                let cut = t.len().saturating_sub(TAIL);
+                t.drain(..cut);
+            }
+            _ => {}
+        }
+        !self.closed()
+    }
+
+    pub(crate) fn panic_text(&self) -> String {
+        let t = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        // The cut may fall inside a character: skip its continuation bytes.
+        let skip = t.iter().take(3).take_while(|&&b| b & 0xc0 == 0x80).count();
+        String::from_utf8_lossy(&t[skip..]).trim().to_string()
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn exit(code: i32, reason: &str) -> Exit {
+        Exit {
+            code,
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn input_queue_is_bounded_and_ordered() {
+        const TOTAL: usize = 3 << 20;
+        let ctl = Control::new();
+        let c = ctl.clone();
+        let pusher = thread::spawn(move || {
+            let data: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+            for piece in data.chunks(64 << 10) {
+                c.push_input(piece);
+            }
+        });
+        let t = Instant::now();
+        let mut got = 0;
+        while got < TOTAL {
+            assert!(
+                t.elapsed() < Duration::from_secs(60),
+                "stalled after {got} bytes"
+            );
+            assert!(ctl.queued() <= 1 << 20);
+            let b = ctl.read_input(512);
+            if b.is_empty() {
+                ctl.wait_idle(Some(Duration::from_millis(10)));
+                continue;
+            }
+            for (i, &x) in b.iter().enumerate() {
+                assert_eq!(x, ((got + i) % 251) as u8, "byte {}", got + i);
+            }
+            got += b.len();
+        }
+        pusher.join().unwrap();
+        assert_eq!(ctl.queued(), 0);
+        assert!(!ctl.input_ready());
+    }
+
+    #[test]
+    fn a_stop_releases_a_push_into_a_full_queue() {
+        let ctl = Control::new();
+        ctl.push_input(&vec![7; 1 << 20]);
+        let (tx, rx) = mpsc::channel();
+        let c = ctl.clone();
+        thread::spawn(move || {
+            c.push_input(b"more");
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the push must wait for room"
+        );
+        assert_eq!(ctl.queued(), 1 << 20);
+        ctl.stop(exit(124, "timeout"));
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the stop must release the push"
+        );
+    }
+
+    #[test]
+    fn first_stop_wins() {
+        let ctl = Control::new();
+        assert_eq!(ctl.stop_requested(), None);
+        ctl.stop(exit(124, "timeout"));
+        ctl.stop(exit(0, "user quit"));
+        assert_eq!(ctl.stop_requested(), Some(exit(124, "timeout")));
+    }
+
+    #[test]
+    fn a_wake_before_the_wait_is_not_lost() {
+        let ctl = Control::new();
+        let long = Some(Duration::from_secs(30));
+        let t = Instant::now();
+        ctl.push_input(b"a");
+        assert_eq!(ctl.wait_idle(long), Wake::Input);
+        ctl.set_size(80, 24);
+        assert_eq!(ctl.wait_idle(long), Wake::Resize);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // Each wake is reported once; the byte and the resize stay for their readers.
+        assert_eq!(
+            ctl.wait_idle(Some(Duration::from_millis(30))),
+            Wake::Timeout
+        );
+        assert!(ctl.input_ready());
+        assert!(ctl.take_resize());
+        ctl.stop(exit(0, "halt"));
+        assert_eq!(ctl.wait_idle(None), Wake::Stop);
+        assert_eq!(ctl.wait_idle(None), Wake::Stop);
+    }
+
+    #[test]
+    fn size_and_resize() {
+        let ctl = Control::new();
+        assert_eq!(ctl.size_word(), 0);
+        assert!(!ctl.take_resize());
+        ctl.set_size(80, 24);
+        assert_eq!(ctl.size_word(), 24 << 16 | 80);
+        assert!(ctl.take_resize());
+        assert!(!ctl.take_resize());
+        ctl.set_size(80, 24);
+        assert!(!ctl.take_resize(), "an unchanged size is no resize");
+        ctl.set_size(0, 30);
+        assert_eq!(
+            ctl.size_word(),
+            24 << 16 | 80,
+            "a zero side is unknown, so ignored"
+        );
+        ctl.set_size(132, 43);
+        assert!(ctl.take_resize());
+        assert_eq!(ctl.size_word(), 43 << 16 | 132);
+    }
+
+    #[test]
+    fn panic_text_starts_on_a_whole_character() {
+        let out = Output::new(Box::new(std::io::sink()));
+        // 6000 bytes of 3-byte characters: the last 4096 start inside one.
+        assert!(out.write(2, "€".repeat(2000).as_bytes()));
+        assert_eq!(out.panic_text(), "€".repeat(1365));
+    }
+}
