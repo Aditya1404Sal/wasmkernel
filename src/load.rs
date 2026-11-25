@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Reads the kernel file: the bundle sections of `kernel/tools/bundle.mjs` and the memory import.
+
+use std::fmt;
+
+pub(crate) struct KernelFile {
+    pub wasm: Vec<u8>,
+    pub initrd: Option<Vec<u8>>,
+    pub cmdline: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum LoadError {
+    NotWasm,
+    BadSection,
+    NoMemoryImport,
+    SharedMemory,
+    Memory64,
+    MemoryOutOfRange { pages: u64, min: u64, max: u64 },
+    InitrdTooLarge,
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotWasm => write!(f, "this file is not a WebAssembly module"),
+            Self::BadSection => write!(f, "the kernel file has a damaged section"),
+            Self::NoMemoryImport => write!(f, "this kernel does not import a memory"),
+            Self::SharedMemory => write!(
+                f,
+                "this kernel imports a shared memory (a many-CPU kernel); this host runs 1-CPU kernels for now"
+            ),
+            Self::Memory64 => write!(
+                f,
+                "this kernel imports a 64-bit memory, which this host does not support"
+            ),
+            Self::MemoryOutOfRange { pages, min, max } => {
+                write!(
+                    f,
+                    "{pages} wasm pages of memory is outside what this kernel accepts ({min} to {max})"
+                )
+            }
+            Self::InitrdTooLarge => write!(f, "the initrd does not fit in the guest memory"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// A LEB128 u32 at `*pos`; moves `*pos` past it.
+fn leb_u32(b: &[u8], pos: &mut usize) -> Result<u32, LoadError> {
+    let (mut v, mut shift) = (0u64, 0);
+    loop {
+        let byte = *b.get(*pos).ok_or(LoadError::BadSection)?;
+        *pos += 1;
+        v |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return u32::try_from(v).map_err(|_| LoadError::BadSection);
+        }
+        shift += 7;
+        if shift > 28 {
+            return Err(LoadError::BadSection);
+        }
+    }
+}
+
+pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
+    if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
+        return Err(LoadError::NotWasm);
+    }
+    let (mut initrd, mut cmdline) = (None, None);
+    let mut pos = 8;
+    while pos < wasm.len() {
+        let id = wasm[pos];
+        pos += 1;
+        let size = leb_u32(&wasm, &mut pos)? as usize;
+        let end = pos
+            .checked_add(size)
+            .filter(|&e| e <= wasm.len())
+            .ok_or(LoadError::BadSection)?;
+        if id == 0 {
+            let mut p = pos;
+            let nlen = leb_u32(&wasm[..end], &mut p)? as usize;
+            let name_end = p
+                .checked_add(nlen)
+                .filter(|&e| e <= end)
+                .ok_or(LoadError::BadSection)?;
+            let name = &wasm[p..name_end];
+            let data = &wasm[name_end..end];
+            match name {
+                b"unkernel.initrd" => initrd = Some(data.to_vec()),
+                b"unkernel.cmdline" => {
+                    cmdline =
+                        Some(String::from_utf8(data.to_vec()).map_err(|_| LoadError::BadSection)?)
+                }
+                _ => {}
+            }
+        }
+        pos = end;
+    }
+    Ok(KernelFile {
+        wasm,
+        initrd,
+        cmdline,
+    })
+}
+
+/// The pages of the memory to give the kernel: `mem_mib` MiB, within the import's limits and 65536 pages.
+pub(crate) fn memory_pages(module: &wasmtime::Module, mem_mib: u64) -> Result<u32, LoadError> {
+    let ty = module
+        .imports()
+        .find_map(|i| i.ty().memory().cloned())
+        .ok_or(LoadError::NoMemoryImport)?;
+    if ty.is_shared() {
+        return Err(LoadError::SharedMemory);
+    }
+    if ty.is_64() {
+        return Err(LoadError::Memory64);
+    }
+    let (min, max) = (ty.minimum(), ty.maximum().map_or(65536, |m| m.min(65536)));
+    let pages = mem_mib.saturating_mul(16);
+    if pages < min || pages > max {
+        return Err(LoadError::MemoryOutOfRange { pages, min, max });
+    }
+    Ok(pages as u32)
+}
+
+/// The initrd goes at the top of memory; it must leave 32 MiB above the kernel's end (design 6.5).
+pub(crate) fn check_initrd_fits(
+    mem_bytes: u64,
+    initrd_len: u64,
+    end_addr: u64,
+) -> Result<(), LoadError> {
+    let free = mem_bytes
+        .checked_sub(initrd_len)
+        .ok_or(LoadError::InitrdTooLarge)?;
+    if free / 4096 * 4096 >= end_addr.saturating_add(32 << 20) {
+        Ok(())
+    } else {
+        Err(LoadError::InitrdTooLarge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leb(mut n: usize, out: &mut Vec<u8>) {
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn module_with(sections: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut v = b"\0asm\x01\0\0\0".to_vec();
+        for (name, data) in sections {
+            let mut body = Vec::new();
+            leb(name.len(), &mut body);
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(data);
+            v.push(0);
+            leb(body.len(), &mut v);
+            v.extend_from_slice(&body);
+        }
+        v
+    }
+    fn engine() -> wasmtime::Engine {
+        let mut c = wasmtime::Config::new();
+        c.wasm_threads(true).wasm_memory64(true);
+        wasmtime::Engine::new(&c).unwrap()
+    }
+    fn m(wat: &str) -> wasmtime::Module {
+        wasmtime::Module::new(&engine(), wat).unwrap()
+    }
+
+    #[test]
+    fn reads_bundle_sections() {
+        let k = read_kernel_file(module_with(&[
+            ("unkernel.initrd", b"CPIO"),
+            ("unkernel.cmdline", b"console=hvc0 rdinit=/init"),
+            ("unkernel.datadisk", b"x"),
+            ("unkernel.kernel.smp.kwpatch", b"y"),
+        ]))
+        .unwrap();
+        assert_eq!(k.initrd.as_deref(), Some(&b"CPIO"[..]));
+        assert_eq!(k.cmdline.as_deref(), Some("console=hvc0 rdinit=/init"));
+    }
+    #[test]
+    fn plain_build_has_no_bundle() {
+        let k = read_kernel_file(module_with(&[])).unwrap();
+        assert!(k.initrd.is_none() && k.cmdline.is_none());
+    }
+    #[test]
+    fn rejects_non_wasm() {
+        assert_eq!(
+            read_kernel_file(b"hello".to_vec()).err(),
+            Some(LoadError::NotWasm)
+        );
+    }
+    #[test]
+    fn truncated_section_is_an_error() {
+        let mut b = module_with(&[("unkernel.initrd", b"CPIO")]);
+        b.truncate(b.len() - 2);
+        assert_eq!(read_kernel_file(b).err(), Some(LoadError::BadSection));
+    }
+    #[test]
+    fn memory_rules() {
+        let k = m(r#"(module (import "env" "memory" (memory 151 65536)))"#);
+        assert_eq!(memory_pages(&k, 512), Ok(8192));
+        assert_eq!(memory_pages(&k, 1024), Ok(16384));
+        assert_eq!(memory_pages(&k, 4096), Ok(65536));
+        assert_eq!(
+            memory_pages(&k, 4097),
+            Err(LoadError::MemoryOutOfRange {
+                pages: 65552,
+                min: 151,
+                max: 65536
+            })
+        );
+        assert_eq!(
+            memory_pages(&k, 8),
+            Err(LoadError::MemoryOutOfRange {
+                pages: 128,
+                min: 151,
+                max: 65536
+            })
+        );
+        assert_eq!(
+            memory_pages(
+                &m(r#"(module (import "env" "memory" (memory 1 2 shared)))"#),
+                512
+            ),
+            Err(LoadError::SharedMemory)
+        );
+        assert_eq!(
+            memory_pages(
+                &m(r#"(module (import "env" "memory" (memory i64 1 2)))"#),
+                512
+            ),
+            Err(LoadError::Memory64)
+        );
+        assert_eq!(
+            memory_pages(&m("(module)"), 512),
+            Err(LoadError::NoMemoryImport)
+        );
+    }
+    #[test]
+    fn initrd_fit_rule() {
+        const M: u64 = 1 << 20;
+        assert!(check_initrd_fits(512 * M, M, 100 * M).is_ok());
+        assert_eq!(
+            check_initrd_fits(64 * M, 40 * M, 20 * M),
+            Err(LoadError::InitrdTooLarge)
+        );
+        assert_eq!(
+            check_initrd_fits(64 * M, 80 * M, 20 * M),
+            Err(LoadError::InitrdTooLarge)
+        );
+    }
+}

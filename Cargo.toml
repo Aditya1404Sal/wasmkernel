@@ -1,0 +1,19 @@
+[package]
+name = "unkernel-wasmtime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+wasmtime = { version = "=48.0.8", default-features = false, features = ["cranelift", "runtime", "async", "std", "parallel-compilation"] }
+libc = "0.2"
+sha2 = "0.10"
+
+[dev-dependencies]
+wasmtime = { version = "=48.0.8", default-features = false, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "wat", "threads"] }
+wat = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
