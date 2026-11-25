@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
 [package]
 name = "unkernel-wasmtime"
 version = "0.1.0"
@@ -6,12 +9,12 @@ license = "MIT"
 publish = false
 
 [dependencies]
-wasmtime = { version = "=48.0.8", default-features = false, features = ["cranelift", "runtime", "async", "std", "parallel-compilation"] }
+wasmtime = { version = "=48.0.8", default-features = false, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "threads"] }
 libc = "0.2"
 sha2 = "0.10"
 
 [dev-dependencies]
-wasmtime = { version = "=48.0.8", default-features = false, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "wat", "threads"] }
+wasmtime = { version = "=48.0.8", default-features = false, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "threads", "wat"] }
 wat = "1"
 
 [profile.release]

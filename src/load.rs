@@ -172,9 +172,7 @@ mod tests {
         v
     }
     fn engine() -> wasmtime::Engine {
-        let mut c = wasmtime::Config::new();
-        c.wasm_threads(true).wasm_memory64(true);
-        wasmtime::Engine::new(&c).unwrap()
+        wasmtime::Engine::new(&crate::engine::config()).unwrap()
     }
     fn m(wat: &str) -> wasmtime::Module {
         wasmtime::Module::new(&engine(), wat).unwrap()

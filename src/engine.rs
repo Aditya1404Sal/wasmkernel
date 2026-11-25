@@ -19,14 +19,23 @@ pub(crate) fn config() -> wasmtime::Config {
     cfg
 }
 
-/// Only a directory that is ours and that others cannot write is trusted with code we load.
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Only a real directory (not a symlink) that is ours and that others cannot write is trusted.
 fn dir_is_safe(dir: &Path) -> bool {
-    let Ok(md) = std::fs::metadata(dir) else {
+    let Ok(md) = std::fs::symlink_metadata(dir) else {
         return false;
     };
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let me = unsafe { libc::geteuid() };
-    md.is_dir() && md.uid() == me && md.mode() & 0o022 == 0
+    md.is_dir() && md.uid() == euid() && md.mode() & 0o022 == 0
+}
+
+/// A cache file is loaded only when it is a regular file (not a symlink) that we own.
+fn file_is_safe(file: &Path) -> bool {
+    std::fs::symlink_metadata(file)
+        .is_ok_and(|md| md.is_file() && md.uid() == euid() && md.mode() & 0o022 == 0)
 }
 
 fn cache_file(engine: &wasmtime::Engine, wasm: &[u8], dir: &Path) -> PathBuf {
@@ -49,8 +58,8 @@ pub(crate) fn kernel_module(
         return wasmtime::Module::new(engine, wasm);
     };
     let file = cache_file(engine, wasm, dir);
-    if file.exists() {
-        // SAFETY: the file is in a directory only we can write, and was written by Module::serialize of this engine.
+    if file_is_safe(&file) {
+        // SAFETY: a regular file we own, not writable by others, in a directory we own; written by Module::serialize.
         match unsafe { wasmtime::Module::deserialize_file(engine, &file) } {
             Ok(m) => return Ok(m),
             Err(_) => {
@@ -65,6 +74,23 @@ pub(crate) fn kernel_module(
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(module)
+}
+
+/// The choice of the cache path; a relative or empty `XDG_CACHE_HOME` is ignored, as the XDG spec says.
+fn cache_dir_from(xdg: Option<PathBuf>, home: Option<PathBuf>, macos: bool) -> Option<PathBuf> {
+    let abs = |p: PathBuf| p.is_absolute().then_some(p);
+    let base = match xdg.and_then(abs) {
+        Some(x) => x,
+        None => {
+            let home = home.and_then(abs)?;
+            if macos {
+                home.join("Library/Caches")
+            } else {
+                home.join(".cache")
+            }
+        }
+    };
+    Some(base.join("unkernel-wasmtime"))
 }
 
 /// `$XDG_CACHE_HOME/unkernel-wasmtime`, else `~/Library/Caches/unkernel-wasmtime` (macOS) or `~/.cache/unkernel-wasmtime`; made with mode 0700. None when there is no home.
@@ -172,6 +198,47 @@ mod tests {
         let m = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
         assert_eq!(call_f(&e, &m), 7);
         assert!(list(&dir).is_empty());
+    }
+    #[test]
+    fn a_cache_directory_that_is_a_symlink_is_not_used() {
+        let (e, real, base) = (
+            wasmtime::Engine::new(&config()).unwrap(),
+            dir("real"),
+            dir("linkbase"),
+        );
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let m = kernel_module(&e, &wasm(7), Some(&link)).unwrap();
+        assert_eq!(call_f(&e, &m), 7);
+        assert!(list(&real).is_empty());
+    }
+    #[test]
+    fn a_cache_file_that_is_a_symlink_is_not_loaded() {
+        let (e, dir) = (wasmtime::Engine::new(&config()).unwrap(), dir("filelink"));
+        kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        let f = dir.join(&list(&dir)[0]);
+        let target = dir.join("target");
+        std::fs::rename(&f, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &f).unwrap();
+        let m = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        assert_eq!(call_f(&e, &m), 7);
+    }
+    #[test]
+    fn a_relative_xdg_cache_home_is_ignored() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(
+            cache_dir_from(p("rel/x"), p("/h"), false),
+            p("/h/.cache/unkernel-wasmtime")
+        );
+        assert_eq!(
+            cache_dir_from(p(""), p("/h"), true),
+            p("/h/Library/Caches/unkernel-wasmtime")
+        );
+        assert_eq!(
+            cache_dir_from(p("/x"), p("/h"), false),
+            p("/x/unkernel-wasmtime")
+        );
+        assert_eq!(cache_dir_from(None, None, false), None);
     }
     #[test]
     fn no_cache_directory_still_compiles() {
