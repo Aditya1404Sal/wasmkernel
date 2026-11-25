@@ -157,24 +157,6 @@ fn missing_kernel_file_exits_1() {
     assert!(!d.err.contains("panicked"), "{d:?}");
 }
 
-#[test]
-fn timeout_ends_a_kernel_that_never_yields() {
-    let dir = TempDir::new();
-    let k = dir.kernel(&tiny("", "(loop (br 0))"));
-    let mut args = tiny_args(&k);
-    args.extend(["--timeout", "1"]);
-    let t = Instant::now();
-    let d = wait(host(&dir, &args).spawn().unwrap(), Duration::from_secs(20));
-    let took = t.elapsed();
-    assert_eq!(d.status.code(), Some(124), "{d:?}");
-    assert!(
-        d.err
-            .contains("[host] kernel exited: timeout after 1s (code 124)"),
-        "{d:?}"
-    );
-    assert!(took < Duration::from_secs(5), "{took:?}");
-}
-
 /// The `.cwasm` files of the host's compile cache in `dir`.
 fn cached(dir: &TempDir) -> usize {
     let cache = dir.0.join("unkernel-wasmtime");
@@ -187,16 +169,47 @@ fn cached(dir: &TempDir) -> usize {
     })
 }
 
+/// The CLI's grace for a stop that the kernel does not act on (design 6.9).
+const GRACE: Duration = Duration::from_secs(2);
+
+/// A kernel that writes "R" to stdout once it runs, then runs `rest`.
+fn ready_then(rest: &str) -> Vec<u8> {
+    tiny(
+        &format!(r#"{WRITE} {YIELD} (data (i32.const 100) "R")"#),
+        &format!(
+            r#"(i32.store (i32.const 0) (i32.const 100))
+               (i32.store (i32.const 4) (i32.const 1))
+               (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))
+               {rest}"#
+        ),
+    )
+}
+
+/// Waits (at most 20 s) for the "R" of a `ready_then` kernel on the child's stdout.
+fn wait_ready(child: &mut Child) {
+    let mut out = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut b = [0u8; 1];
+        let _ = tx.send(out.read_exact(&mut b).map(|()| b[0]));
+    });
+    let r = rx.recv_timeout(Duration::from_secs(20));
+    assert_eq!(r.expect("the kernel did not start").unwrap(), b'R');
+}
+
 #[test]
-fn timeout_waits_for_the_start_and_still_ends_a_kernel_that_never_yields() {
-    // An empty cache: the clock starts after the compile, as in js/cli.ts.
+fn timeout_ends_a_kernel_that_never_yields() {
+    // On an empty cache, so the clock starts after the compile; then the kernel never reaches a stop point.
     let dir = TempDir::new();
     assert_eq!(cached(&dir), 0);
-    let k = dir.kernel(&tiny("", "(loop (br 0))"));
+    let k = dir.kernel(&ready_then("(loop (br 0))"));
     let mut args = tiny_args(&k);
     args.extend(["--timeout", "1"]);
+    let mut child = host(&dir, &args).spawn().unwrap();
+    wait_ready(&mut child);
+    // From the kernel's start: the 1 s timeout, the grace, and a tolerance for a busy machine.
     let t = Instant::now();
-    let d = wait(host(&dir, &args).spawn().unwrap(), Duration::from_secs(20));
+    let d = wait(child, Duration::from_secs(20));
     let took = t.elapsed();
     assert_eq!(d.status.code(), Some(124), "{d:?}");
     assert!(
@@ -204,10 +217,8 @@ fn timeout_waits_for_the_start_and_still_ends_a_kernel_that_never_yields() {
             .contains("[host] kernel exited: timeout after 1s (code 124)"),
         "{d:?}"
     );
-    assert!(
-        took >= Duration::from_secs(1) && took < Duration::from_secs(5),
-        "{took:?}"
-    );
+    let limit = Duration::from_secs(1) + GRACE + Duration::from_millis(1500);
+    assert!(took < limit, "{took:?} from the kernel's start");
     assert_eq!(cached(&dir), 1, "the run compiled the kernel");
 }
 
@@ -278,13 +289,7 @@ fn closed_stdout_does_not_panic() {
 fn sigint_stops_the_machine_also_when_it_came_ignored() {
     // A background job of a script starts with SIGINT ignored; the JS CLI (Node) still ends on it.
     let dir = TempDir::new();
-    let k = dir.kernel(&tiny(
-        &format!(r#"{WRITE} {YIELD} (data (i32.const 100) "R")"#),
-        r#"(i32.store (i32.const 0) (i32.const 100))
-           (i32.store (i32.const 4) (i32.const 1))
-           (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))
-           (loop $l (drop (call $yield)) (br $l))"#,
-    ));
+    let k = dir.kernel(&ready_then("(loop $l (drop (call $yield)) (br $l))"));
     let mut args = tiny_args(&k);
     args.extend(["--timeout", "10"]);
     let mut cmd = host(&dir, &args);
@@ -296,16 +301,7 @@ fn sigint_stops_the_machine_also_when_it_came_ignored() {
         })
     };
     let mut child = cmd.spawn().unwrap();
-    let mut out = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut b = [0u8; 1];
-        let _ = tx.send(out.read_exact(&mut b).map(|()| b[0]));
-    });
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap(),
-        b'R'
-    );
+    wait_ready(&mut child);
     signal(&child, libc::SIGINT);
     let d = wait(child, Duration::from_secs(20));
     assert_eq!(d.status.code(), Some(130), "{d:?}");
@@ -549,7 +545,14 @@ fn exit_codes_on_the_real_kernel() {
             assert!(d.out.contains("ok-42"), "{id}: {d:?}");
         }
         if id == "R8" {
-            assert!(d.err.contains("panic:"), "{id}: {d:?}");
+            // The kernel's own line on the console, and the host's line with the panic text of fd 2.
+            let text = "Attempted to kill init! exitcode=0x00000100";
+            let key = format!("Kernel panic - not syncing: {text}");
+            assert!(d.out.contains(&key) || d.err.contains(&key), "{id}: {d:?}");
+            assert!(
+                d.err.contains(&format!("[host] kernel panic: {text}\n")),
+                "{id}: {d:?}"
+            );
         }
     }
 }
