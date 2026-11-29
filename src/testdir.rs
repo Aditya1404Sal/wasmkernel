@@ -4,8 +4,8 @@
 //! A fresh directory for one test, removed on drop.
 
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A fresh directory (mode 0700) with a `cache` directory inside; removed on drop.
@@ -31,5 +31,21 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Sets a directory to mode 0500 (no new files) until dropped, then back to 0700.
+pub(crate) struct NoWrites(PathBuf);
+
+impl NoWrites {
+    pub(crate) fn new(dir: &Path) -> Self {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        NoWrites(dir.to_path_buf())
+    }
+}
+
+impl Drop for NoWrites {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
     }
 }

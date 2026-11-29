@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use unkernel_wasmtime::{DiskArg, Initrd, MAX_DISKS, Options};
+use unkernel_wasmtime::{DataArg, Initrd, MAX_DISKS, Options, disk_of};
 
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm] [--initrd none|NAME|FILE]
        [--append "cmdline"] [--user NAME] [--mem MiB] [--timeout seconds]
@@ -78,8 +78,6 @@ pub(crate) enum Step {
 
 /// Flags of js/cli.ts that this host does not have yet.
 const NOT_YET: &[&str] = &[
-    "data",
-    "data-template",
     "display",
     "forward",
     "gpu",
@@ -147,20 +145,6 @@ fn initrd_of(v: &str) -> Result<Initrd, String> {
     })
 }
 
-/// `V:ro` is V read-only, unless a file has the whole name (js/cli.ts:481-484).
-fn disk_of(arg: &str, exists: impl Fn(&str) -> bool) -> DiskArg {
-    match arg.strip_suffix(":ro") {
-        Some(path) if !exists(arg) => DiskArg {
-            path: path.into(),
-            read_only: true,
-        },
-        _ => DiskArg {
-            path: arg.into(),
-            read_only: false,
-        },
-    }
-}
-
 fn size_of(v: &str) -> Option<(u16, u16)> {
     let (c, r) = v.split_once('x')?;
     let (c, r) = (count::<u16>(c)?, count::<u16>(r)?);
@@ -171,7 +155,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut kernel, mut initrd, mut append, mut user) = (None, None, None, None);
     let (mut mem, mut timeout, mut input, mut delay) = (None, None, None, None);
     let (mut size, mut budget, mut jit, mut stats) = (None, None, true, false);
-    let mut disks = Vec::new();
+    let (mut disks, mut data, mut template) = (Vec::new(), None, None);
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
         if !a.starts_with('-') {
@@ -198,6 +182,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--initrd" => once(&mut initrd, initrd_of(value("none|NAME|FILE")?)?, a)?,
             "--append" => once(&mut append, value("\"cmdline\"")?.to_string(), a)?,
             "--disk" => disks.push(disk_of(value("FILE[:ro]")?, |p| Path::new(p).exists())),
+            "--data" => once(&mut data, PathBuf::from(value("FILE")?), a)?,
+            "--data-template" => once(&mut template, PathBuf::from(value("TPL")?), a)?,
             "--user" => match value("NAME")? {
                 "" => return Err("--user needs a NAME".into()),
                 v => once(&mut user, v.to_string(), a)?,
@@ -274,12 +260,14 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     if delay.is_some() && input.is_none() {
         return Err("--input-delay needs --input".into());
     }
-    if disks.len() > MAX_DISKS {
+    let count = disks.len() + usize::from(data.is_some());
+    if count > MAX_DISKS {
         return Err(format!(
-            "--disk: {} disks, but the kernel takes at most {MAX_DISKS}",
-            disks.len()
+            "--disk, --data: {count} disks, but the kernel takes at most {MAX_DISKS}"
         ));
     }
+    // --data-template without --data is ignored, as in js/cli.ts.
+    let data = data.map(|file| DataArg { file, template });
     // Disks without --initrd boot root=/dev/wda with no initramfs, also with --append
     // (js/cli.ts:332-333).
     let initrd = initrd.unwrap_or(if disks.is_empty() {
@@ -299,6 +287,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             jit_budget: budget,
             stats,
             disks,
+            data,
+            cwd: std::env::current_dir().unwrap_or_default(),
             ..defaults
         },
         timeout: timeout.filter(|&t| t > 0.0),
@@ -360,7 +350,7 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unkernel_wasmtime::{DiskArg, Initrd};
+    use unkernel_wasmtime::{DataArg, DiskArg, Initrd};
 
     fn p(a: &[&str]) -> Parsed {
         parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -502,6 +492,38 @@ mod tests {
     }
 
     #[test]
+    fn data_flags() {
+        let run = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts,
+            _ => panic!("{a:?} was refused"),
+        };
+        let o = run(&["k", "--data", "d.img", "--data-template", "t.gz"]);
+        let want = DataArg {
+            file: "d.img".into(),
+            template: Some("t.gz".into()),
+        };
+        assert_eq!(o.data, Some(want));
+        // ":ro" stays: the machine applies --disk's rule after the existence check.
+        let o = run(&["k", "--data-template", "t.gz", "--data", "d.img:ro"]);
+        assert_eq!(o.data.unwrap().file, std::path::PathBuf::from("d.img:ro"));
+        // --data-template without --data is ignored, as in js/cli.ts.
+        assert_eq!(run(&["k", "--data-template", "t.gz"]).data, None);
+        assert_eq!(run(&["k"]).data, None);
+        // The data disk does not make a disk boot.
+        assert_eq!(run(&["k", "--data", "d.img"]).initrd, Initrd::Bundled);
+        assert!(refused(&["k", "--data", "a", "--data", "b"]).contains("twice"));
+        assert!(refused(&["k", "--data"]).contains("--data"));
+        let mut a = vec!["k", "--data", "d.img"];
+        for _ in 0..16 {
+            a.extend(["--disk", "a.img"]);
+        }
+        let m = refused(&a);
+        assert!(m.contains("17") && m.contains("16"), "{m}");
+        a.truncate(a.len() - 2);
+        assert!(matches!(p(&a), Parsed::Run(_)));
+    }
+
+    #[test]
     fn flags_that_state_what_the_host_does_anyway_are_accepted() {
         for a in [
             &["k", "--distro", "none"][..],
@@ -519,7 +541,6 @@ mod tests {
             (&["k", "--cpus", "2"][..], "--cpus"),
             (&["k", "--smp", "2"], "--smp"),
             (&["k", "--distro", "alpine"], "--distro"),
-            (&["k", "--data", "d"], "--data"),
             (&["k", "--net-wisp", "u"], "--net-wisp"),
             (&["k", "--display"], "--display"),
             (&["k", "--sound"], "--sound"),

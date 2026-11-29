@@ -10,6 +10,7 @@ mod devices;
 mod disk;
 mod engine;
 mod jit;
+mod kwsparse;
 mod load;
 mod machine;
 mod mem;
@@ -20,4 +21,4 @@ mod wasi;
 
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit};
-pub use machine::{DiskArg, Initrd, Options, run};
+pub use machine::{DataArg, DiskArg, Initrd, Options, disk_of, run};

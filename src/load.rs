@@ -9,6 +9,7 @@ pub(crate) struct KernelFile {
     pub wasm: Vec<u8>,
     pub initrd: Option<Vec<u8>>,
     pub cmdline: Option<String>,
+    pub datadisk: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,7 +91,7 @@ pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
     if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
         return Err(LoadError::NotWasm);
     }
-    let (mut initrd, mut cmdline) = (None, None);
+    let (mut initrd, mut cmdline, mut datadisk) = (None, None, None);
     let mut pos = 8;
     while pos < wasm.len() {
         let id = wasm[pos];
@@ -111,6 +112,7 @@ pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
             let data = &wasm[name_end..end];
             match name {
                 b"unkernel.initrd" => initrd = Some(data.to_vec()),
+                b"unkernel.datadisk" => datadisk = Some(data.to_vec()),
                 b"unkernel.cmdline" => {
                     cmdline =
                         Some(String::from_utf8(data.to_vec()).map_err(|_| LoadError::BadSection)?)
@@ -124,6 +126,7 @@ pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
         wasm,
         initrd,
         cmdline,
+        datadisk,
     })
 }
 
@@ -215,11 +218,12 @@ mod tests {
         .unwrap();
         assert_eq!(k.initrd.as_deref(), Some(&b"CPIO"[..]));
         assert_eq!(k.cmdline.as_deref(), Some("console=hvc0 rdinit=/init"));
+        assert_eq!(k.datadisk.as_deref(), Some(&b"x"[..]));
     }
     #[test]
     fn plain_build_has_no_bundle() {
         let k = read_kernel_file(module_with(&[])).unwrap();
-        assert!(k.initrd.is_none() && k.cmdline.is_none());
+        assert!(k.initrd.is_none() && k.cmdline.is_none() && k.datadisk.is_none());
     }
     #[test]
     fn rejects_non_wasm() {

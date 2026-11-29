@@ -4,8 +4,9 @@
 //! The disks behind kwblk: the interface, the answers that come later, and file disks.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
-use std::io;
+use std::fmt::Display;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -130,13 +131,81 @@ impl Pio for File {
     }
 }
 
+/// The largest `gen` of a `.kwsnap`: Node's safe integers.
+const MAX_GEN: u64 = (1 << 53) - 1;
+
+/// `P` with `s` appended to its name.
+fn suffixed(p: &Path, s: &str) -> PathBuf {
+    let mut name = p.as_os_str().to_owned();
+    name.push(s);
+    name.into()
+}
+
+/// `P.tmp-<pid>`: where a file is made before it gets its name.
+pub(crate) fn tmp_path(p: &Path) -> PathBuf {
+    suffixed(p, &format!(".tmp-{}", std::process::id()))
+}
+
+/// A writable image's `P.kwsnap` (js/node/disk.ts): its uid and write generation, if it has one.
+fn read_sidecar(image: &Path) -> io::Result<Option<(String, u64)>> {
+    let side = suffixed(image, ".kwsnap");
+    let unreadable = |why: &dyn Display| {
+        io::Error::other(format!("its {} is unreadable ({why})", side.display()))
+    };
+    let text = match fs::read_to_string(&side) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(&e)),
+    };
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| unreadable(&e))?;
+    let uid = v.get("uid").and_then(serde_json::Value::as_str);
+    let generation = v.get("gen").and_then(serde_json::Value::as_u64);
+    match (uid, generation.filter(|&g| g <= MAX_GEN)) {
+        (Some(uid), Some(g)) => Ok(Some((uid.to_string(), g))),
+        _ => Err(unreadable(&"not a string uid and a gen from 0 to 2^53-1")),
+    }
+}
+
+/// Replaces `P.kwsnap` through a temporary file, then syncs P's folder so the new name is on
+/// disk before the data it covers.
+fn write_sidecar(image: &Path, uid: &str, generation: u64) -> io::Result<()> {
+    let side = suffixed(image, ".kwsnap");
+    let tmp = tmp_path(&side);
+    let text = format!(
+        "{{\"uid\":{},\"gen\":{generation}}}\n",
+        serde_json::Value::from(uid)
+    );
+    // A leftover of a dead process with this pid.
+    let _ = fs::remove_file(&tmp);
+    let stored = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_data()
+        })
+        .and_then(|()| fs::rename(&tmp, &side));
+    if stored.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    stored?;
+    let folder = image.parent().filter(|d| !d.as_os_str().is_empty());
+    File::open(folder.unwrap_or(Path::new(".")))?.sync_all()
+}
+
 /// A disk image file, read and written in place (Node's FileDisk).
 pub(crate) struct FileDisk<F: Pio = File> {
     io: F,
     size: u64,
     read_only: bool,
-    #[allow(dead_code)] // the image's name; nothing reads it yet
+    /// The image file; its `.kwsnap` is beside it.
     path: PathBuf,
+    /// The write generation, and the uid of the image's `.kwsnap` when it has one.
+    generation: u64,
+    uid: Option<String>,
+    /// No write since the open: the next one starts a generation.
+    sealed: bool,
 }
 
 impl FileDisk {
@@ -153,11 +222,20 @@ impl FileDisk {
 impl<F: Pio> FileDisk<F> {
     pub(crate) fn with_io(io: F, path: PathBuf, read_only: bool) -> io::Result<Self> {
         let size = io.len()? / SECTOR * SECTOR;
+        let side = if read_only {
+            None
+        } else {
+            read_sidecar(&path)?
+        };
+        let (uid, generation) = side.map_or((None, 0), |(u, g)| (Some(u), g));
         Ok(FileDisk {
             io,
             size,
             read_only,
             path,
+            generation,
+            uid,
+            sealed: true,
         })
     }
 }
@@ -203,6 +281,14 @@ impl<F: Pio> Disk for FileDisk<F> {
     }
 
     fn write(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+        if self.sealed {
+            // A new generation, stored before the data it covers; a failure keeps the old one.
+            if let Some(uid) = &self.uid {
+                write_sidecar(&self.path, uid, self.generation + 1)?;
+            }
+            self.generation += 1;
+            self.sealed = false;
+        }
         let mut at = 0;
         while at < data.len() {
             match self.io.write_at(&data[at..], off + at as u64) {
@@ -343,6 +429,108 @@ mod tests {
         let mut d = FileDisk::with_io(Short::new(&p, usize::MAX), p.clone(), false).unwrap();
         d.flush().unwrap();
         assert_eq!(d.io.syncs.get(), 1);
+    }
+
+    /// P.kwsnap, read back as JSON.
+    fn sidecar(p: &Path) -> serde_json::Value {
+        let text = fs::read_to_string(format!("{}.kwsnap", p.display())).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn with_sidecar(dir: &TempDir, json: &str) -> PathBuf {
+        let p = image(dir, "d.img", &[0; 4096]);
+        fs::write(dir.0.join("d.img.kwsnap"), json).unwrap();
+        p
+    }
+
+    #[test]
+    fn the_first_write_bumps_the_sidecar() {
+        let dir = TempDir::new();
+        let p = with_sidecar(&dir, r#"{"uid":"ab","gen":3}"#);
+        let mut d = FileDisk::open(&p, false).unwrap();
+        d.read(0, &mut [0; 512], Ticket(0), &done()).unwrap();
+        assert_eq!(sidecar(&p)["gen"], 3);
+        d.write(0, &[1; 512]).unwrap();
+        let text = fs::read_to_string(dir.0.join("d.img.kwsnap")).unwrap();
+        assert_eq!(text, "{\"uid\":\"ab\",\"gen\":4}\n");
+        d.write(512, &[2; 512]).unwrap();
+        assert_eq!(sidecar(&p)["gen"], 4);
+        drop(d);
+        let mut d = FileDisk::open(&p, false).unwrap();
+        d.write(0, &[3; 512]).unwrap();
+        assert_eq!(sidecar(&p), serde_json::json!({"uid": "ab", "gen": 5}));
+        assert!(crate::kwsparse::tests::tmp_files(&dir.0).is_empty());
+    }
+
+    #[test]
+    fn writes_create_no_sidecar() {
+        let dir = TempDir::new();
+        let p = image(&dir, "d.img", &[0; 4096]);
+        let mut d = FileDisk::open(&p, false).unwrap();
+        d.write(0, &[1; 512]).unwrap();
+        assert!(!dir.0.join("d.img.kwsnap").exists());
+        assert_eq!(
+            fs::read_dir(&dir.0).unwrap().count(),
+            2,
+            "d.img and cache only"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_sidecar_is_an_error() {
+        for json in [
+            "junk",
+            r#"{"uid":1,"gen":2}"#,
+            r#"{"uid":"a","gen":-1}"#,
+            r#"{"uid":"a","gen":9007199254740992}"#,
+            r#"{"uid":"a"}"#,
+            "[]",
+        ] {
+            let dir = TempDir::new();
+            let p = with_sidecar(&dir, json);
+            let Err(e) = FileDisk::open(&p, false) else {
+                panic!("{json}: opened");
+            };
+            let want = format!(
+                "cannot open the disk {}: its {}.kwsnap is unreadable (",
+                p.display(),
+                p.display()
+            );
+            assert!(e.starts_with(&want) && e.ends_with(')'), "{json}: {e}");
+        }
+        let dir = TempDir::new();
+        let p = with_sidecar(&dir, r#"{"uid":"a","gen":9007199254740991}"#);
+        assert!(
+            FileDisk::open(&p, false).is_ok(),
+            "2^53 - 1 is a generation"
+        );
+    }
+
+    #[test]
+    fn a_failed_sidecar_write_fails_the_write() {
+        let dir = TempDir::new();
+        let p = with_sidecar(&dir, r#"{"uid":"ab","gen":3}"#);
+        let mut d = FileDisk::open(&p, false).unwrap();
+        let closed = crate::testdir::NoWrites::new(&dir.0);
+        assert!(d.write(0, &[1; 512]).is_err());
+        assert_eq!(fs::read(&p).unwrap(), [0; 4096]);
+        assert_eq!(sidecar(&p)["gen"], 3);
+        drop(closed);
+        assert!(crate::kwsparse::tests::tmp_files(&dir.0).is_empty());
+        d.write(0, &[1; 512]).unwrap();
+        assert_eq!(sidecar(&p)["gen"], 4);
+        assert_eq!(fs::read(&p).unwrap()[..512], [1; 512]);
+    }
+
+    #[test]
+    fn a_read_only_disk_ignores_its_sidecar() {
+        let dir = TempDir::new();
+        let p = with_sidecar(&dir, "junk");
+        let mut d = FileDisk::open(&p, true).unwrap();
+        d.read(0, &mut [0; 512], Ticket(0), &done()).unwrap();
+        drop(d);
+        let side = fs::read_to_string(dir.0.join("d.img.kwsnap")).unwrap();
+        assert_eq!(side, "junk");
     }
 
     #[test]

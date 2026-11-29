@@ -15,7 +15,7 @@ use crate::cpu::Cpu;
 use crate::disk::{Completions, Disk, FileDisk};
 use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
 use crate::wasi::WasiState;
-use crate::{engine, load};
+use crate::{engine, kwsparse, load};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
 /// bundle has a command line, or there are disks and no initramfs.
@@ -37,6 +37,13 @@ pub enum Initrd {
 pub struct DiskArg {
     pub path: String,
     pub read_only: bool,
+}
+
+/// `--data FILE` and `--data-template TPL`: FILE as written (`:ro` included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataArg {
+    pub file: PathBuf,
+    pub template: Option<PathBuf>,
 }
 
 /// How to boot; what the flags of `cli.rs` set.
@@ -61,6 +68,10 @@ pub struct Options {
     pub cache_dir: Option<PathBuf>,
     /// The disks, in order: /dev/wda, wdb, ...
     pub disks: Vec<DiskArg>,
+    /// The data disk, after `disks`.
+    pub data: Option<DataArg>,
+    /// Where `vendor/build/disk/kwdata.kwsparse.gz` is looked up; empty: the current directory.
+    pub cwd: PathBuf,
 }
 
 impl Default for Options {
@@ -76,6 +87,8 @@ impl Default for Options {
             stats: false,
             cache_dir: engine::default_cache_dir(),
             disks: Vec::new(),
+            data: None,
+            cwd: PathBuf::new(),
         }
     }
 }
@@ -206,7 +219,12 @@ fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String>
         wasm,
         initrd: bundled_initrd,
         cmdline: bundled_cmdline,
+        datadisk,
     } = load::read_kernel_file(bytes).map_err(|e| cannot(&e))?;
+    let read = t.elapsed();
+    // Before the compile, so a bad disk fails at once.
+    let block = open_disks(opts, datadisk, shared)?;
+    let t = Instant::now();
     let engine = wasmtime::Engine::new(&engine::config())
         .map_err(|e| format!("cannot set up wasmtime: {e:#}"))?;
     if let Some(dir) = &opts.cache_dir {
@@ -227,7 +245,7 @@ fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String>
         ));
     }
     drop(wasm);
-    let compile = t.elapsed();
+    let compile = read + t.elapsed();
     let pages = load::memory_pages(&module, opts.mem_mib).map_err(|e| cannot(&e))?;
 
     let initrd = match &opts.initrd {
@@ -259,24 +277,113 @@ fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String>
     }
     let wasi = WasiState::new(&cmdline, initrd, shared.t0);
     let jit = JitHost::new(opts.jit, opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET));
-    let block = open_disks(&opts.disks, &shared.control)?;
     let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, jit, block)?;
     Ok((cpu, compile))
 }
 
-/// The disks in order, /dev/wda first.
-fn open_disks(disks: &[DiskArg], control: &Arc<Control>) -> Result<BlockHost, String> {
-    let mut open: Vec<Box<dyn Disk>> = Vec::with_capacity(disks.len());
-    for d in disks {
-        if d.path.starts_with("http://") || d.path.starts_with("https://") {
-            return Err(format!(
-                "the disk {}: HTTP disks are not in this host yet",
-                d.path
-            ));
-        }
-        open.push(Box::new(FileDisk::open(Path::new(&d.path), d.read_only)?));
+/// The disks in order, /dev/wda first: the `--disk` disks, then the data disk. `bundled` is
+/// the kernel file's data disk template.
+fn open_disks(
+    opts: &Options,
+    bundled: Option<Vec<u8>>,
+    shared: &Shared,
+) -> Result<BlockHost, String> {
+    let mut open = Vec::with_capacity(opts.disks.len() + 1);
+    for d in &opts.disks {
+        open.push(open_disk(d)?);
     }
-    BlockHost::new(open, Completions::new(control.clone()))
+    let data_at = open.len();
+    if let Some(data) = &opts.data {
+        open.push(open_disk(&data_disk(data, bundled, &opts.cwd, shared)?)?);
+    }
+    let block = BlockHost::new(open, Completions::new(shared.control.clone()))?;
+    if let Some(data) = &opts.data {
+        let name = char::from(b'a' + data_at as u8);
+        shared.log_line(&format!(
+            "[host] data disk: {} is /dev/wd{name}",
+            data.file.display()
+        ));
+    }
+    Ok(block)
+}
+
+fn open_disk(d: &DiskArg) -> Result<Box<dyn Disk>, String> {
+    if d.path.starts_with("http://") || d.path.starts_with("https://") {
+        return Err(format!(
+            "the disk {}: HTTP disks are not in this host yet",
+            d.path
+        ));
+    }
+    Ok(Box::new(FileDisk::open(Path::new(&d.path), d.read_only)?))
+}
+
+/// `V:ro` is V read-only, unless a file has the whole name (js/cli.ts:481-484).
+pub fn disk_of(arg: &str, exists: impl Fn(&str) -> bool) -> DiskArg {
+    match arg.strip_suffix(":ro") {
+        Some(path) if !exists(arg) => DiskArg {
+            path: path.into(),
+            read_only: true,
+        },
+        _ => DiskArg {
+            path: arg.into(),
+            read_only: false,
+        },
+    }
+}
+
+/// A source checkout's data disk template, under `Options::cwd`.
+const CHECKOUT_TEMPLATE: &str = "vendor/build/disk/kwdata.kwsparse.gz";
+
+/// `--data V` (js/cli.ts:490-503): the disk V names by `--disk`'s rule; when that file is
+/// missing, V is made from the template.
+fn data_disk(
+    data: &DataArg,
+    bundled: Option<Vec<u8>>,
+    cwd: &Path,
+    shared: &Shared,
+) -> Result<DiskArg, String> {
+    let shown = data.file.display();
+    let v = data
+        .file
+        .to_str()
+        .ok_or_else(|| format!("--data: {shown} is not a UTF-8 path"))?;
+    let exists = |p: &str| Path::new(p).exists();
+    let disk = disk_of(v, exists);
+    if exists(&disk.path) {
+        return Ok(disk);
+    }
+    let (bytes, from) = match (&data.template, bundled) {
+        (Some(t), _) => {
+            let from = t.display().to_string();
+            (read_template(t, &from, v)?, from)
+        }
+        (None, Some(b)) => (b, "the bundled template".to_string()),
+        (None, None) => {
+            let t = cwd.join(CHECKOUT_TEMPLATE);
+            (
+                read_template(&t, CHECKOUT_TEMPLATE, v)?,
+                CHECKOUT_TEMPLATE.to_string(),
+            )
+        }
+    };
+    let img = kwsparse::read(&bytes).map_err(|e| format!("--data: the template {from}: {e}"))?;
+    kwsparse::create_image(&data.file, &img)
+        .map_err(|e| format!("--data: cannot create {shown}: {e}"))?;
+    shared.log_line(&format!(
+        "[host] data disk: created {shown} ({} MiB) from {from}",
+        img.size as f64 / 1048576.0
+    ));
+    Ok(disk_of(v, exists))
+}
+
+/// The template file `path`, which the messages call `shown`; `v` is the `--data` value.
+fn read_template(path: &Path, shown: &str, v: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("--data: no {v} and no template {shown} (kernel/build.sh datadisk)")
+        }
+        _ => format!("--data: cannot read the template {shown}: {e}"),
+    })
 }
 
 #[cfg(test)]
@@ -292,7 +399,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::console::{Control, Exit};
-    use crate::testdir::TempDir;
+    use crate::disk::{F_FLUSH, F_RO};
+    use crate::kwsparse::tests::{gz, img, tmp_files};
+    use crate::testdir::{NoWrites, TempDir};
 
     #[test]
     fn first_exit_wins() {
@@ -360,6 +469,8 @@ mod tests {
             stats: false,
             cache_dir: Some(cache.to_path_buf()),
             disks: Vec::new(),
+            data: None,
+            cwd: cache.parent().unwrap().to_path_buf(),
         }
     }
 
@@ -710,6 +821,195 @@ mod tests {
         assert_eq!(r.exit.code, 1, "{r:?}");
         assert!(
             r.exit.reason.contains(url) && r.exit.reason.contains("not in this host yet"),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_bad_disk_fails_before_the_compile() {
+        // Framed as wasm, so the file reads, but its type section does not compile.
+        let broken = b"\0asm\x01\0\0\0\x01\x01\xff";
+        let r = run_wasm(broken, |_| {});
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        assert!(
+            r.exit.reason.starts_with("cannot load the kernel "),
+            "{r:?}"
+        );
+        let missing = Path::new("/nonexistent/d.img");
+        let dir = TempDir::new();
+        let f = dir.0.join("d.img");
+        let r = run_wasm(&with_template(broken), |o| {
+            o.disks = vec![disk_arg(missing, true)];
+            o.data = Some(data_arg(&f));
+        });
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        let want = "cannot open the disk /nonexistent/d.img: ";
+        assert!(r.exit.reason.starts_with(want), "{r:?}");
+        // As in js/cli.ts, the --disk disks open before the data disk is made.
+        assert!(!f.exists() && r.log.is_empty(), "{r:?}");
+    }
+
+    fn data_arg(file: &Path) -> DataArg {
+        DataArg {
+            file: file.to_path_buf(),
+            template: None,
+        }
+    }
+
+    /// `wasm` with a 1 MiB data disk template (block 1 filled with 1s) as its bundle section.
+    fn with_template(wasm: &[u8]) -> Vec<u8> {
+        let tpl = gz(&img(1 << 20, 4096, &[1]));
+        with_section(wasm, "unkernel.datadisk", &tpl)
+    }
+
+    #[test]
+    fn a_missing_data_file_is_made_from_the_bundled_template() {
+        let k = with_template(&wat(&tiny("", "(call $exit (i32.const 0))")));
+        let dir = TempDir::new();
+        let f = dir.0.join("d.img");
+        let data = |o: &mut Options| o.data = Some(data_arg(&f));
+        let r = run_wasm(&k, data);
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let bytes = fs::read(&f).unwrap();
+        assert_eq!(bytes.len(), 1048576);
+        assert!(bytes[4096..8192].iter().all(|&b| b == 1), "block 1");
+        assert!(bytes[..4096].iter().chain(&bytes[8192..]).all(|&b| b == 0));
+        let shown = f.display();
+        assert_eq!(
+            r.log,
+            format!(
+                "[host] data disk: created {shown} (1 MiB) from the bundled template\n\
+                 [host] data disk: {shown} is /dev/wda\n"
+            )
+        );
+        let r = run_wasm(&k, data);
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert_eq!(r.log, format!("[host] data disk: {shown} is /dev/wda\n"));
+        // After the --disk disks.
+        let other = disk_file(&dir, "other.img", vec![0; 4096]);
+        let r = run_wasm(&k, |o| {
+            data(o);
+            o.disks = vec![disk_arg(&other, true)];
+        });
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert_eq!(r.log, format!("[host] data disk: {shown} is /dev/wdb\n"));
+    }
+
+    #[test]
+    fn the_template_order() {
+        let plain = wat(&tiny("", "(call $exit (i32.const 0))"));
+        let bundled = with_template(&plain);
+        let dir = TempDir::new();
+        let checkout = dir.0.join("vendor/build/disk");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(
+            checkout.join("kwdata.kwsparse.gz"),
+            gz(&img(3 << 20, 4096, &[0])),
+        )
+        .unwrap();
+        let given = dir.0.join("t.kwsparse");
+        fs::write(&given, img(2 << 20, 4096, &[0])).unwrap();
+        let made = |wasm: &[u8], name: &str, template: Option<&Path>| {
+            let f = dir.0.join(name);
+            let r = run_wasm(wasm, |o| {
+                o.cwd = dir.0.clone();
+                o.data = Some(DataArg {
+                    file: f.clone(),
+                    template: template.map(Path::to_path_buf),
+                });
+            });
+            let first = r.log.lines().next().unwrap_or_default().to_string();
+            (r.exit, first.replace(&format!("{} ", f.display()), "F "))
+        };
+        let (e, line) = made(&bundled, "a.img", Some(&given));
+        assert_eq!(e.code, 0, "{e:?}");
+        let from_given = format!(
+            "[host] data disk: created F (2 MiB) from {}",
+            given.display()
+        );
+        assert_eq!(line, from_given);
+        let (e, line) = made(&bundled, "b.img", None);
+        assert_eq!(e.code, 0, "{e:?}");
+        assert_eq!(
+            line,
+            "[host] data disk: created F (1 MiB) from the bundled template"
+        );
+        let (e, line) = made(&plain, "c.img", None);
+        assert_eq!(e.code, 0, "{e:?}");
+        let from_checkout =
+            "[host] data disk: created F (3 MiB) from vendor/build/disk/kwdata.kwsparse.gz";
+        assert_eq!(line, from_checkout);
+        fs::remove_file(checkout.join("kwdata.kwsparse.gz")).unwrap();
+        let (e, _) = made(&plain, "d.img", None);
+        let f = dir.0.join("d.img");
+        let want = format!(
+            "--data: no {} and no template vendor/build/disk/kwdata.kwsparse.gz (kernel/build.sh datadisk)",
+            f.display()
+        );
+        assert_eq!((e.code, e.reason.as_str()), (1, want.as_str()));
+        let gone = dir.0.join("gone.gz");
+        let (e, _) = made(&bundled, "e.img", Some(&gone));
+        assert_eq!(e.code, 1, "{e:?}");
+        assert!(
+            e.reason
+                .contains(&format!("no template {}", gone.display())),
+            "{e:?}"
+        );
+        assert!(!f.exists() && !dir.0.join("e.img").exists());
+        // A template that cannot be read, or is not kwsparse, is named.
+        let (e, _) = made(&bundled, "f.img", Some(&checkout));
+        let want = format!("--data: cannot read the template {}: ", checkout.display());
+        assert!(e.code == 1 && e.reason.starts_with(&want), "{e:?}");
+        fs::write(&given, b"junk").unwrap();
+        let (e, _) = made(&bundled, "g.img", Some(&given));
+        let want = format!("--data: the template {}: kwsparse: ", given.display());
+        assert!(e.code == 1 && e.reason.starts_with(&want), "{e:?}");
+        assert!(!e.reason.contains('\n'), "{e:?}");
+    }
+
+    #[test]
+    fn a_data_disk_that_cannot_be_made_fails_cleanly() {
+        let k = with_template(&wat(&tiny("", "(call $exit (i32.const 0))")));
+        let dir = TempDir::new();
+        let closed = dir.0.join("closed");
+        fs::create_dir(&closed).unwrap();
+        let _closed = NoWrites::new(&closed);
+        for f in [dir.0.join("missing/d.img"), closed.join("d.img")] {
+            let r = run_wasm(&k, |o| o.data = Some(data_arg(&f)));
+            assert_eq!(r.exit.code, 1, "{r:?}");
+            let reason = &r.exit.reason;
+            assert!(reason.contains(&f.display().to_string()), "{r:?}");
+            assert!(!reason.contains('\n') && !f.exists(), "{r:?}");
+            assert!(!r.log.contains("created"), "{r:?}");
+        }
+        assert!(tmp_files(&dir.0).is_empty() && tmp_files(&closed).is_empty());
+    }
+
+    #[test]
+    fn an_existing_data_file_with_ro_is_read_only() {
+        // Exits 20 + the flags of /dev/wda.
+        let k = with_template(&block_kernel(
+            r#"(if (call $info (i32.const 0) (i64.const 0x1800)) (then (call $exit (i32.const 11))))
+               (call $exit (i32.add (i32.const 20) (i32.load (i32.const 0x1808))))"#,
+        ));
+        let dir = TempDir::new();
+        let f = disk_file(&dir, "f.img", vec![0; 4096]);
+        let v = PathBuf::from(format!("{}:ro", f.display()));
+        let r = run_wasm(&k, |o| o.data = Some(data_arg(&v)));
+        assert_eq!(r.exit.code, 20 + (F_RO | F_FLUSH) as i32, "{r:?}");
+        assert_eq!(
+            r.log,
+            format!("[host] data disk: {} is /dev/wda\n", v.display())
+        );
+        assert!(!v.exists(), "nothing is created");
+        // Node's order: a missing "g.img:ro" is made as that file, and attached writable.
+        let g = dir.0.join("g.img:ro");
+        let r = run_wasm(&k, |o| o.data = Some(data_arg(&g)));
+        assert_eq!(r.exit.code, 20 + F_FLUSH as i32, "{r:?}");
+        assert_eq!(fs::metadata(&g).unwrap().len(), 1 << 20);
+        assert!(!dir.0.join("g.img").exists());
+        assert!(
+            r.log.contains(&format!("{} is /dev/wda", g.display())),
             "{r:?}"
         );
     }
@@ -1279,7 +1579,8 @@ mod tests {
             disks: vec![disk_arg(&Path::new(&images).join("ro.ext4"), true)],
             ..Options::default()
         };
-        let typed = "mount /dev/wda /mnt; cat /mnt/hello; touch /mnt/x; echo done-$((6*7))\n";
+        // Typed again every 500 ms: mount only once.
+        let typed = "grep -q ' /mnt ' /proc/mounts || mount /dev/wda /mnt; cat /mnt/hello; touch /mnt/x; echo done-$((6*7))\n";
         let r = in_the_shell(&opts, typed, "done-42");
         // ro.ext4 holds one file, hello, with "hi".
         assert!(r.out.lines().any(|l| l.trim_end() == "hi"), "{r:?}");
@@ -1288,5 +1589,50 @@ mod tests {
             "{r:?}"
         );
         assert_eq!(r.exit.code, 0, "{r:?}");
+        assert_clean_log(&r.log);
+    }
+
+    /// No unknown import and no failed disk request in the host's log.
+    fn assert_clean_log(log: &str) {
+        assert!(!log.contains("unknown import"), "{log}");
+        assert!(!log.contains("[host] block: wd"), "{log}");
+    }
+
+    #[test]
+    fn the_data_disk_keeps_a_file_across_runs() {
+        let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return;
+        };
+        let dir = TempDir::new();
+        let f = dir.0.join("d.img");
+        let opts = Options {
+            kernel: k.into(),
+            cache_dir: Some(dir.cache()),
+            cwd: dir.0.clone(),
+            data: Some(data_arg(&f)),
+            ..Options::default()
+        };
+        let typed = "echo kept-$((6*7)) > /data/k; sync; echo synced-$((6*7))\n";
+        let r = in_the_shell(&opts, typed, "synced-42");
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let created = format!(
+            "[host] data disk: created {} (4096 MiB) from the bundled template\n",
+            f.display()
+        );
+        let attached = format!("[host] data disk: {} is /dev/wda\n", f.display());
+        assert!(
+            r.log.contains(&created) && r.log.contains(&attached),
+            "{r:?}"
+        );
+        assert_clean_log(&r.log);
+        let r = in_the_shell(&opts, "cat /data/k\n", "kept-42");
+        assert!(r.out.lines().any(|l| l.trim_end() == "kept-42"), "{r:?}");
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert!(
+            !r.log.contains("created") && r.log.contains(&attached),
+            "{r:?}"
+        );
+        assert_clean_log(&r.log);
     }
 }
