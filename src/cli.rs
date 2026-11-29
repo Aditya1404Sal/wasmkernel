@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use unkernel_wasmtime::{DataArg, Initrd, MAX_DISKS, Options, disk_of};
+use unkernel_wasmtime::{DataArg, Distro, Initrd, Options, disk_of, is_name};
 
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm] [--initrd none|NAME|FILE]
        [--append "cmdline"] [--user NAME] [--mem MiB] [--timeout seconds]
@@ -27,9 +27,13 @@ base-test); the bundle's command line is then not used ("console=hvc0
 rdinit=/init" unless --append is given). --append replaces the command line,
 --user NAME appends kw.user=NAME to it. --mem is the guest memory (default 512).
 
-It boots the base shell (busybox and the kw tools): what js/cli.ts does with
---distro none. --distro none, --no-net, --no-vsock and --cpus 1 are accepted,
-since they state what this host does anyway.
+--distro picks the distro image, attached read-only as /dev/wda before any
+--disk and --data: alpine (the default) or another NAME, which is
+vendor/build/distro/NAME.erofs (or NAME.ext4) of the source checkout in the
+current directory; an erofs or ext4 image FILE labelled kwroot; or none, the
+base shell (busybox and the kw tools). With --initrd, --append or --disk there
+is no default distro. --no-net, --no-vsock and --cpus 1 are accepted, since
+they state what this host does anyway.
 
 --snapshot keeps the writes of every writable --disk and --data in memory;
 the files are never written.
@@ -51,7 +55,7 @@ Exit codes: 0 power off (or Ctrl-]), 1 halt or boot failure, 2 restart,
 124 --timeout, 129/130/131/143 SIGHUP/SIGINT/SIGQUIT/SIGTERM, 253 kernel
 panic, 254 wasm trap, 255 host error or a refused flag.
 
-The other flags of js/cli.ts (disks, distros, display, sound, mounts, more CPUs, ...) are not in this host yet.
+The other flags of js/cli.ts (disks, distro URLs, display, sound, mounts, more CPUs, ...) are not in this host yet.
 "#;
 
 /// What `main` runs: the boot options and what the CLI does around the boot.
@@ -147,6 +151,16 @@ fn initrd_of(v: &str) -> Result<Initrd, String> {
     })
 }
 
+/// `--distro V` (js/cli.ts:426-451): none, a URL, a NAME unless a file has that name, else a FILE.
+fn distro_of(v: &str, exists: impl Fn(&str) -> bool) -> Distro {
+    match v {
+        "none" => Distro::None,
+        _ if v.starts_with("http://") || v.starts_with("https://") => Distro::Url(v.into()),
+        _ if is_name(v) && !exists(v) => Distro::Name(v.into()),
+        _ => Distro::File(v.into()),
+    }
+}
+
 fn size_of(v: &str) -> Option<(u16, u16)> {
     let (c, r) = v.split_once('x')?;
     let (c, r) = (count::<u16>(c)?, count::<u16>(r)?);
@@ -158,7 +172,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut mem, mut timeout, mut input, mut delay) = (None, None, None, None);
     let (mut size, mut budget, mut jit, mut stats) = (None, None, true, false);
     let (mut disks, mut data, mut template) = (Vec::new(), None, None);
-    let mut snapshot = false;
+    let (mut distro, mut snapshot) = (None, false);
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
         if !a.starts_with('-') {
@@ -185,7 +199,10 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--initrd" => once(&mut initrd, initrd_of(value("none|NAME|FILE")?)?, a)?,
             "--append" => once(&mut append, value("\"cmdline\"")?.to_string(), a)?,
             "--disk" => disks.push(disk_of(value("FILE[:ro]")?, |p| Path::new(p).exists())),
-            "--data" => once(&mut data, PathBuf::from(value("FILE")?), a)?,
+            "--data" => match value("FILE")? {
+                "" => return Err("--data needs a FILE".into()),
+                v => once(&mut data, PathBuf::from(v), a)?,
+            },
             "--data-template" => once(&mut template, PathBuf::from(value("TPL")?), a)?,
             "--user" => match value("NAME")? {
                 "" => return Err("--user needs a NAME".into()),
@@ -232,14 +249,10 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--no-jit" => jit = false,
             "--stats" => stats = true,
             "--no-net" | "--no-vsock" => {}
-            "--distro" => match value("none")? {
-                "none" => {}
-                v => {
-                    return Err(format!(
-                        "--distro {v}: this host does not have distro images yet; it boots the base shell (--distro none)"
-                    ));
-                }
-            },
+            "--distro" => {
+                let v = value("NAME|FILE|URL|none")?;
+                once(&mut distro, distro_of(v, |p| Path::new(p).exists()), a)?;
+            }
             "--cpus" => match value("N")? {
                 v if count::<u32>(v) == Some(1) => {}
                 v => {
@@ -264,38 +277,42 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     if delay.is_some() && input.is_none() {
         return Err("--input-delay needs --input".into());
     }
-    let count = disks.len() + usize::from(data.is_some());
-    if count > MAX_DISKS {
-        return Err(format!(
-            "--disk, --data: {count} disks, but the kernel takes at most {MAX_DISKS}"
-        ));
-    }
     // --data-template without --data is ignored, as in js/cli.ts.
     let data = data.map(|file| DataArg { file, template });
-    // Disks without --initrd boot root=/dev/wda with no initramfs, also with --append
-    // (js/cli.ts:332-333).
-    let initrd = initrd.unwrap_or(if disks.is_empty() {
+    // Alpine, unless the boot is a custom one (js/cli.ts:327-330).
+    let custom = initrd.is_some() || append.is_some() || !disks.is_empty();
+    let distro = distro.unwrap_or(if custom {
+        Distro::None
+    } else {
+        Distro::Name("alpine".into())
+    });
+    // Disks without --distro or --initrd boot root=/dev/wda with no initramfs, also with
+    // --append (js/cli.ts:331-333).
+    let initrd = initrd.unwrap_or(if disks.is_empty() || distro != Distro::None {
         Initrd::Bundled
     } else {
         Initrd::None
     });
     let defaults = Options::default();
+    let opts = Options {
+        kernel,
+        initrd,
+        append,
+        user,
+        mem_mib: mem.unwrap_or(defaults.mem_mib),
+        jit,
+        jit_budget: budget,
+        stats,
+        distro,
+        disks,
+        data,
+        snapshot,
+        cwd: std::env::current_dir().unwrap_or_default(),
+        ..defaults
+    };
+    opts.check_disk_count()?;
     Ok(Cli {
-        opts: Options {
-            kernel,
-            initrd,
-            append,
-            user,
-            mem_mib: mem.unwrap_or(defaults.mem_mib),
-            jit,
-            jit_budget: budget,
-            stats,
-            disks,
-            data,
-            snapshot,
-            cwd: std::env::current_dir().unwrap_or_default(),
-            ..defaults
-        },
+        opts,
         timeout: timeout.filter(|&t| t > 0.0),
         input,
         input_delay: delay.unwrap_or(0.0),
@@ -355,7 +372,7 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unkernel_wasmtime::{DataArg, DiskArg, Initrd};
+    use unkernel_wasmtime::{DataArg, DiskArg, Distro, Initrd};
 
     fn p(a: &[&str]) -> Parsed {
         parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -540,6 +557,60 @@ mod tests {
     }
 
     #[test]
+    fn distro_forms_and_the_default() {
+        let run = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts,
+            _ => panic!("{a:?} was refused"),
+        };
+        let distro = |a: &[&str]| run(a).distro;
+        let name = |n: &str| Distro::Name(n.into());
+        assert_eq!(distro(&["k"]), name("alpine"));
+        assert_eq!(run(&["k"]).initrd, Initrd::Bundled);
+        // A custom boot has no default distro (js/cli.ts:327-330); --data is not one.
+        for a in [
+            &["k", "--initrd", "none"][..],
+            &["k", "--append", "x"],
+            &["k", "--disk", "a"],
+        ] {
+            assert_eq!(distro(a), Distro::None, "{a:?}");
+        }
+        assert_eq!(distro(&["k", "--data", "d.img"]), name("alpine"));
+        assert_eq!(distro(&["k", "--distro", "none"]), Distro::None);
+        assert_eq!(distro(&["k", "--distro", "debian"]), name("debian"));
+        assert_eq!(
+            distro(&["k", "--distro", "http://h/d.erofs"]),
+            Distro::Url("http://h/d.erofs".into())
+        );
+        assert_eq!(
+            distro(&["k", "--distro", "https://h/d.erofs"]),
+            Distro::Url("https://h/d.erofs".into())
+        );
+        assert_eq!(
+            distro(&["k", "--distro", "./d.erofs"]),
+            Distro::File("./d.erofs".into())
+        );
+        assert_eq!(distro_of("alpine", |_| true), Distro::File("alpine".into()));
+        assert_eq!(distro_of("alpine", |_| false), name("alpine"));
+        // With a distro, --disk keeps the bundle's initramfs (js/cli.ts:331-333).
+        let o = run(&["k", "--distro", "alpine", "--disk", "a"]);
+        assert_eq!((o.distro, o.initrd), (name("alpine"), Initrd::Bundled));
+        assert!(refused(&["k", "--distro", "a", "--distro", "b"]).contains("twice"));
+        assert!(refused(&["k", "--distro"]).contains("--distro"));
+    }
+
+    #[test]
+    fn the_disk_limit_counts_the_distro_and_the_data_disk() {
+        let mut a = vec!["k", "--distro", "alpine", "--data", "d"];
+        for _ in 0..15 {
+            a.extend(["--disk", "a.img"]);
+        }
+        let m = refused(&a);
+        assert!(m.contains("17") && m.contains("16"), "{m}");
+        a.truncate(a.len() - 2);
+        assert!(matches!(p(&a), Parsed::Run(_)));
+    }
+
+    #[test]
     fn flags_that_state_what_the_host_does_anyway_are_accepted() {
         for a in [
             &["k", "--distro", "none"][..],
@@ -556,7 +627,6 @@ mod tests {
         for (a, word) in [
             (&["k", "--cpus", "2"][..], "--cpus"),
             (&["k", "--smp", "2"], "--smp"),
-            (&["k", "--distro", "alpine"], "--distro"),
             (&["k", "--net-wisp", "u"], "--net-wisp"),
             (&["k", "--display"], "--display"),
             (&["k", "--sound"], "--sound"),
@@ -587,6 +657,7 @@ mod tests {
             (&["k", "--kernel", "j"], "kernel"),
             (&["k", "--no-jit", "j"], "\"j\""),
             (&["k", "--user", ""], "--user"),
+            (&["k", "--data", ""], "--data"),
             (&["k", "--timeout", "-1"], "--timeout"),
             (&["k", "--timeout", "inf"], "--timeout"),
             (&["k", "--input-delay", "x"], "--input-delay"),

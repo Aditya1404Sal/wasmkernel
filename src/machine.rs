@@ -9,19 +9,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::block::BlockHost;
+use crate::block::{BlockHost, MAX_DISKS};
 use crate::console::{Control, Exit, Output};
 use crate::cpu::Cpu;
-use crate::disk::{Completions, Disk, FileDisk, Overlay};
+use crate::disk::{Completions, Disk, FileDisk, Overlay, Ticket};
 use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
 use crate::wasi::WasiState;
-use crate::{engine, kwsparse, load};
+use crate::{engine, images, kwsparse, load};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
 /// bundle has a command line, or there are disks and no initramfs.
 const DEFAULT_CMDLINE: &str = "console=hvc0 rdinit=/init";
 /// The command line with disks and `Initrd::None`, without `Options::append` (js/cli.ts:409-411).
 const DISK_CMDLINE: &str = "console=hvc0 root=/dev/wda rw";
+/// `DISK_CMDLINE` with a distro: its image is the root, read-only.
+const DISTRO_CMDLINE: &str = "console=hvc0 root=/dev/wda ro";
 
 /// Where the initramfs comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +32,16 @@ pub enum Initrd {
     Bundled,
     None,
     File(PathBuf),
+}
+
+/// The distro image, disk 0 (/dev/wda), read-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Distro {
+    None,
+    /// `vendor/build/distro/NAME.{erofs,ext4}` of the source checkout at `Options::cwd`.
+    Name(String),
+    File(PathBuf),
+    Url(String),
 }
 
 /// A `--disk`: a file path or an http(s) URL, with its `:ro` suffix already removed.
@@ -52,8 +64,8 @@ pub struct Options {
     pub kernel: PathBuf,
     pub initrd: Initrd,
     /// The whole command line; without it the bundle's (with `Initrd::Bundled` only), else
-    /// `console=hvc0 root=/dev/wda rw` (disks and `Initrd::None`), else
-    /// `console=hvc0 rdinit=/init`.
+    /// with `Initrd::None` `console=hvc0 root=/dev/wda ro` (a distro) or `... rw` (disks),
+    /// else `console=hvc0 rdinit=/init`.
     pub append: Option<String>,
     /// Appends ` kw.user=NAME` to the command line.
     pub user: Option<String>,
@@ -66,14 +78,32 @@ pub struct Options {
     pub stats: bool,
     /// Where the compiled kernel is kept. None: compile the kernel on every start.
     pub cache_dir: Option<PathBuf>,
-    /// The disks, in order: /dev/wda, wdb, ...
+    /// The first disk; the default is none (the CLI's default is alpine).
+    pub distro: Distro,
+    /// The disks after the distro, in order: /dev/wda, wdb, ...
     pub disks: Vec<DiskArg>,
     /// The data disk, after `disks`.
     pub data: Option<DataArg>,
     /// Keeps the writes of the writable disks in memory; the files are never written.
     pub snapshot: bool,
-    /// Where `vendor/build/disk/kwdata.kwsparse.gz` is looked up; empty: the current directory.
+    /// The source checkout where `vendor/build/disk/kwdata.kwsparse.gz` and a distro NAME are
+    /// looked up; empty: the current directory.
     pub cwd: PathBuf,
+}
+
+impl Options {
+    /// Refuses more disks than the kernel takes: the distro, `disks` and the data disk.
+    pub fn check_disk_count(&self) -> Result<(), String> {
+        let count = usize::from(self.distro != Distro::None)
+            + self.disks.len()
+            + usize::from(self.data.is_some());
+        if count > MAX_DISKS {
+            return Err(format!(
+                "--distro, --disk, --data: {count} disks, but the kernel takes at most {MAX_DISKS}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Options {
@@ -88,6 +118,7 @@ impl Default for Options {
             jit_budget: None,
             stats: false,
             cache_dir: engine::default_cache_dir(),
+            distro: Distro::None,
             disks: Vec::new(),
             data: None,
             snapshot: false,
@@ -214,6 +245,7 @@ fn jit_line(on: bool, j: &JitStats) -> String {
 
 /// Everything before the first task runs; an error is the reason of exit code 1.
 fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String> {
+    opts.check_disk_count()?;
     let path = opts.kernel.display();
     let cannot = |e: &dyn Display| format!("cannot load the kernel {path}: {e}");
     let t = Instant::now();
@@ -225,8 +257,18 @@ fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String>
         datadisk,
     } = load::read_kernel_file(bytes).map_err(|e| cannot(&e))?;
     let read = t.elapsed();
+    // Before the disks, so that a missing file makes no data disk (js/cli.ts:414).
+    let initrd = match &opts.initrd {
+        Initrd::Bundled => Some(bundled_initrd.ok_or_else(|| {
+            format!("the kernel {path} has no bundled initramfs: pass --initrd FILE (or none)")
+        })?),
+        Initrd::None => None,
+        Initrd::File(f) => Some(
+            std::fs::read(f).map_err(|e| format!("cannot load the initrd {}: {e}", f.display()))?,
+        ),
+    };
     // Before the compile, so a bad disk fails at once.
-    let block = open_disks(opts, datadisk, shared)?;
+    let block = open_disks(opts, &wasm, datadisk, shared)?;
     let t = Instant::now();
     let engine = wasmtime::Engine::new(&engine::config())
         .map_err(|e| format!("cannot set up wasmtime: {e:#}"))?;
@@ -251,22 +293,18 @@ fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String>
     let compile = read + t.elapsed();
     let pages = load::memory_pages(&module, opts.mem_mib).map_err(|e| cannot(&e))?;
 
-    let initrd = match &opts.initrd {
-        Initrd::Bundled => Some(bundled_initrd.ok_or_else(|| {
-            format!("the kernel {path} has no bundled initramfs: pass --initrd FILE (or none)")
-        })?),
-        Initrd::None => None,
-        Initrd::File(f) => Some(
-            std::fs::read(f).map_err(|e| format!("cannot load the initrd {}: {e}", f.display()))?,
-        ),
-    };
     // An empty initrd is no initrd, as in js/core/kernel.ts.
     let initrd = initrd.filter(|i| !i.is_empty()).map(Arc::<[u8]>::from);
     // The bundle's command line only with the bundle's initramfs (js/cli.ts:346-347).
     let bundled_cmdline =
         bundled_cmdline.filter(|c| !c.is_empty() && opts.initrd == Initrd::Bundled);
-    let default = match (opts.disks.is_empty(), &opts.initrd) {
-        (false, Initrd::None) => DISK_CMDLINE,
+    let default = match (
+        &opts.initrd,
+        opts.distro != Distro::None,
+        opts.disks.is_empty(),
+    ) {
+        (Initrd::None, true, _) => DISTRO_CMDLINE,
+        (Initrd::None, false, false) => DISK_CMDLINE,
         _ => DEFAULT_CMDLINE,
     };
     let mut cmdline = opts
@@ -284,14 +322,20 @@ fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String>
     Ok((cpu, compile))
 }
 
-/// The disks in order, /dev/wda first: the `--disk` disks, then the data disk. `bundled` is
-/// the kernel file's data disk template.
+/// The disks in order, /dev/wda first: the distro, the `--disk` disks, then the data disk.
+/// `kernel` is the kernel file, `bundled` its data disk template.
 fn open_disks(
     opts: &Options,
+    kernel: &[u8],
     bundled: Option<Vec<u8>>,
     shared: &Shared,
 ) -> Result<BlockHost, String> {
-    let mut open = Vec::with_capacity(opts.disks.len() + 1);
+    let done = Completions::new(shared.control.clone());
+    let mut open = Vec::with_capacity(opts.disks.len() + 2);
+    let log = |l: &str| shared.log_line(l);
+    if let Some((file, shown)) = images::distro_file(&opts.distro, &opts.cwd, kernel, &log)? {
+        open.push(open_distro(&file, &shown, &done, &log)?);
+    }
     for d in &opts.disks {
         open.push(open_disk(d, opts.snapshot)?);
     }
@@ -302,7 +346,7 @@ fn open_disks(
             opts.snapshot,
         )?);
     }
-    let block = BlockHost::new(open, Completions::new(shared.control.clone()))?;
+    let block = BlockHost::new(open, done)?;
     if let Some(data) = &opts.data {
         let name = char::from(b'a' + data_at as u8);
         shared.log_line(&format!(
@@ -311,6 +355,21 @@ fn open_disks(
         ));
     }
     Ok(block)
+}
+
+/// The distro image `file`: read-only (`--snapshot` has nothing to keep), checked by its head.
+fn open_distro(
+    file: &Path,
+    shown: &str,
+    done: &Arc<Completions>,
+    log: &dyn Fn(&str),
+) -> Result<Box<dyn Disk>, String> {
+    let mut disk = FileDisk::open(file, true)?;
+    let mut head = vec![0; disk.size().min(images::HEAD) as usize];
+    disk.read(0, &mut head, Ticket(0), done)
+        .map_err(|e| format!("cannot read the distro {shown}: {e}"))?;
+    images::check_distro(&head, shown, log)?;
+    Ok(Box::new(disk))
 }
 
 /// With `snapshot`, a writable file is opened read-only under an in-memory overlay.
@@ -365,21 +424,30 @@ fn data_disk(
     if exists(&disk.path) {
         return Ok(disk);
     }
-    let (bytes, from) = match (&data.template, bundled) {
+    // `what` for the messages; Node's log line says `from` (a file, or "the bundled template").
+    let (bytes, what, from) = match (&data.template, bundled) {
         (Some(t), _) => {
             let from = t.display().to_string();
-            (read_template(t, &from, v)?, from)
+            (
+                read_template(t, &from, v)?,
+                format!("the template {from}"),
+                from,
+            )
         }
-        (None, Some(b)) => (b, "the bundled template".to_string()),
+        (None, Some(b)) => {
+            let from = "the bundled template".to_string();
+            (b, from.clone(), from)
+        }
         (None, None) => {
             let t = cwd.join(CHECKOUT_TEMPLATE);
             (
                 read_template(&t, CHECKOUT_TEMPLATE, v)?,
+                format!("the template {CHECKOUT_TEMPLATE}"),
                 CHECKOUT_TEMPLATE.to_string(),
             )
         }
     };
-    let img = kwsparse::read(&bytes).map_err(|e| format!("--data: the template {from}: {e}"))?;
+    let img = kwsparse::read(&bytes).map_err(|e| format!("--data: {what}: {e}"))?;
     kwsparse::create_image(&data.file, &img)
         .map_err(|e| format!("--data: cannot create {shown}: {e}"))?;
     shared.log_line(&format!(
@@ -413,6 +481,8 @@ mod tests {
 
     use crate::console::{Control, Exit};
     use crate::disk::{F_FLUSH, F_RO};
+    use crate::images::Fs;
+    use crate::images::tests::head;
     use crate::kwsparse::tests::{gz, img, tmp_files};
     use crate::testdir::{NoWrites, TempDir};
     use sha2::Digest;
@@ -482,6 +552,7 @@ mod tests {
             jit_budget: None,
             stats: false,
             cache_dir: Some(cache.to_path_buf()),
+            distro: Distro::None,
             disks: Vec::new(),
             data: None,
             snapshot: false,
@@ -740,6 +811,203 @@ mod tests {
             }),
             "console=hvc0 rdinit=/init"
         );
+        // A distro without an initramfs is a read-only root (js/cli.ts:410), also with disks.
+        let image = distro_file(&dir, "d.erofs");
+        let distro = |o: &mut Options| o.distro = Distro::File(image.clone());
+        assert_eq!(line(&k, &distro), "console=hvc0 root=/dev/wda ro");
+        assert_eq!(
+            line(&k, &|o| {
+                distro(o);
+                disk(o);
+            }),
+            "console=hvc0 root=/dev/wda ro"
+        );
+        assert_eq!(
+            line(&k, &|o| {
+                distro(o);
+                o.initrd = Initrd::File(PathBuf::from("/dev/null"));
+            }),
+            "console=hvc0 rdinit=/init"
+        );
+        assert_eq!(
+            line(&b, &|o| {
+                distro(o);
+                bundled(o);
+            }),
+            "a=1"
+        );
+    }
+
+    /// A 64 KiB erofs image labelled kwroot, as `name` in `dir`.
+    fn distro_file(dir: &TempDir, name: &str) -> PathBuf {
+        let mut bytes = head(Fs::Erofs, "kwroot");
+        bytes.resize(64 << 10, 0);
+        disk_file(dir, name, bytes)
+    }
+
+    #[test]
+    fn the_distro_is_disk_0_and_read_only() {
+        // Exits 0, or 10 + the number of the failed step.
+        let k = block_kernel(
+            r#"(if (call $info (i32.const 0) (i64.const 0x1800)) (then (call $exit (i32.const 11))))
+               (if (i64.ne (i64.load (i32.const 0x1800)) (i64.const 65536))
+                 (then (call $exit (i32.const 12))))
+               (if (i32.eqz (i32.and (i32.load (i32.const 0x1808)) (i32.const 1)))
+                 (then (call $exit (i32.const 13))))
+               (if (call $info (i32.const 1) (i64.const 0x1800)) (then (call $exit (i32.const 14))))
+               (if (i64.ne (i64.load (i32.const 0x1800)) (i64.const 4096))
+                 (then (call $exit (i32.const 15))))
+               (call $exit (i32.const 0))"#,
+        );
+        let dir = TempDir::new();
+        let image = distro_file(&dir, "d.erofs");
+        let other = disk_file(&dir, "d.img", vec![0; 4096]);
+        for snapshot in [false, true] {
+            let r = run_wasm(&k, |o| {
+                o.distro = Distro::File(image.clone());
+                o.disks = vec![disk_arg(&other, false)];
+                o.snapshot = snapshot;
+            });
+            assert_eq!(r.exit.code, 0, "snapshot {snapshot}: {r:?}");
+            assert!(r.log.is_empty(), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_distro_file_exits_1() {
+        let r = run_wasm(&wat(&tiny("", "(call $exit (i32.const 0))")), |o| {
+            o.distro = Distro::File(PathBuf::from("/nonexistent/d.erofs"))
+        });
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        assert_eq!(r.exit.reason, "--distro: no file /nonexistent/d.erofs");
+    }
+
+    #[test]
+    fn a_distro_that_cannot_be_used_ends_the_boot_before_any_disk_is_made() {
+        // Framed as wasm but not compilable, with a data disk template.
+        let k = with_template(b"\0asm\x01\0\0\0\x01\x01\xff");
+        let dir = TempDir::new();
+        let junk = disk_file(&dir, "junk.img", vec![0; 64 << 10]);
+        let checkout = dir.0.join("checkout");
+        fs::create_dir_all(checkout.join("kernel")).unwrap();
+        fs::write(checkout.join("kernel/build.sh"), "").unwrap();
+        let name = || Distro::Name("alpine".into());
+        let rows = [
+            (
+                Distro::File(junk.clone()),
+                &dir.0,
+                "is neither an erofs nor an ext4 image",
+            ),
+            (name(), &dir.0, "outside a source checkout"),
+            (
+                name(),
+                &checkout,
+                "build it with kernel/build.sh distro alpine",
+            ),
+            (
+                Distro::Url("http://127.0.0.1:1/d.erofs".into()),
+                &dir.0,
+                "not in this host yet",
+            ),
+        ];
+        let f = dir.0.join("d.img");
+        for (distro, cwd, want) in rows {
+            let r = run_wasm(&k, |o| {
+                o.distro = distro.clone();
+                o.cwd = cwd.clone();
+                o.data = Some(data_arg(&f));
+            });
+            assert_eq!(r.exit.code, 1, "{distro:?}: {r:?}");
+            assert!(r.exit.reason.contains(want), "{distro:?}: {r:?}");
+            assert!(!r.exit.reason.contains('\n'), "{r:?}");
+            assert!(!f.exists() && r.log.is_empty(), "{distro:?}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_distro_name_is_the_checkout_image() {
+        let k = block_kernel(
+            r#"(if (call $info (i32.const 0) (i64.const 0x1800)) (then (call $exit (i32.const 11))))
+               (call $exit (i32.wrap_i64 (i64.shr_u (i64.load (i32.const 0x1800)) (i64.const 12))))"#,
+        );
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.0.join("kernel")).unwrap();
+        fs::write(dir.0.join("kernel/build.sh"), "").unwrap();
+        let images = dir.0.join("vendor/build/distro");
+        fs::create_dir_all(&images).unwrap();
+        for (file, fs, label, blocks) in [
+            ("alpine.erofs", Fs::Erofs, "kwroot", 3),
+            ("alpine.ext4", Fs::Ext4, "data", 5),
+        ] {
+            let mut bytes = head(fs, label);
+            bytes.resize(blocks << 12, 0);
+            fs::write(images.join(file), bytes).unwrap();
+        }
+        let run = |k: &[u8]| {
+            run_wasm(k, |o| {
+                o.distro = Distro::Name("alpine".into());
+                o.cwd = dir.0.clone();
+            })
+        };
+        // This kernel has no erofs driver: the ext4 (5 blocks of 4 KiB) comes first.
+        let r = run(&k);
+        assert_eq!(r.exit.code, 5, "{r:?}");
+        let warning = "[host] distro: vendor/build/distro/alpine.ext4 is labelled \"data\", not \"kwroot\": the base initramfs will not find it\n";
+        assert_eq!(r.log, warning);
+        // With the driver's message in the kernel file: the erofs (3 blocks).
+        let r = run(&with_section(
+            &k,
+            "x",
+            b"cannot find valid erofs superblock",
+        ));
+        assert_eq!((r.exit.code, r.log.as_str()), (3, ""), "{r:?}");
+    }
+
+    #[test]
+    fn a_missing_initrd_fails_before_a_data_disk_is_made() {
+        let k = with_template(&wat(&tiny("", "(call $exit (i32.const 0))")));
+        let dir = TempDir::new();
+        let f = dir.0.join("d.img");
+        let r = run_wasm(&k, |o| {
+            o.initrd = Initrd::File(PathBuf::from("/nonexistent/my.cpio"));
+            o.data = Some(data_arg(&f));
+        });
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        assert!(
+            r.exit
+                .reason
+                .starts_with("cannot load the initrd /nonexistent/my.cpio: "),
+            "{r:?}"
+        );
+        assert!(!f.exists() && r.log.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn more_disks_than_the_kernel_takes_are_refused_before_any_is_made() {
+        let k = with_template(&wat(&tiny("", "(call $exit (i32.const 0))")));
+        let dir = TempDir::new();
+        let img = disk_file(&dir, "d.img", vec![0; 4096]);
+        let image = distro_file(&dir, "d.erofs");
+        let f = dir.0.join("data.img");
+        let want = "--distro, --disk, --data: 17 disks, but the kernel takes at most 16";
+        for (distro, n) in [(Distro::None, 16), (Distro::File(image.clone()), 15)] {
+            let r = run_wasm(&k, |o| {
+                o.distro = distro.clone();
+                o.disks = vec![disk_arg(&img, true); n];
+                o.data = Some(data_arg(&f));
+            });
+            assert_eq!((r.exit.code, r.exit.reason.as_str()), (1, want), "{r:?}");
+            assert!(!f.exists() && r.log.is_empty(), "{r:?}");
+        }
+        // 16 in all boot.
+        let r = run_wasm(&k, |o| {
+            o.distro = Distro::File(image.clone());
+            o.disks = vec![disk_arg(&img, true); 14];
+            o.data = Some(data_arg(&f));
+        });
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let attached = format!("[host] data disk: {} is /dev/wdp\n", f.display());
+        assert!(r.log.ends_with(&attached), "{r:?}");
     }
 
     /// Writes `bytes` as the image `name` in `dir`.
@@ -1010,6 +1278,11 @@ mod tests {
         let want = format!("--data: the template {}: kwsparse: ", given.display());
         assert!(e.code == 1 && e.reason.starts_with(&want), "{e:?}");
         assert!(!e.reason.contains('\n'), "{e:?}");
+        let junk = with_section(&plain, "unkernel.datadisk", b"junk");
+        let (e, _) = made(&junk, "h.img", None);
+        let want = "--data: the bundled template: kwsparse: ";
+        assert!(e.code == 1 && e.reason.starts_with(want), "{e:?}");
+        assert!(!dir.0.join("h.img").exists());
     }
 
     #[test]
@@ -1572,6 +1845,11 @@ mod tests {
     /// Runs `opts` and types `line` every 500 ms until `until` is in the output, then
     /// `poweroff -f`; stops the machine after 60 s.
     fn in_the_shell(opts: &Options, line: &str, until: &str) -> Run {
+        in_the_shell_for(opts, line, until, Duration::from_secs(60))
+    }
+
+    /// `in_the_shell`, but stops the machine after `give_up`.
+    fn in_the_shell_for(opts: &Options, line: &str, until: &str, give_up: Duration) -> Run {
         let control = Control::new();
         let out = Sink {
             echo: true,
@@ -1588,10 +1866,10 @@ mod tests {
                         control.push_input(b"poweroff -f\n");
                         return;
                     }
-                    if t.elapsed() > Duration::from_secs(60) {
+                    if t.elapsed() > give_up {
                         control.stop(Exit {
                             code: 124,
-                            reason: "the test gave up after 60 s".into(),
+                            reason: format!("the test gave up after {give_up:?}"),
                         });
                         return;
                     }
@@ -1641,6 +1919,39 @@ mod tests {
     fn assert_clean_log(log: &str) {
         assert!(!log.contains("unknown import"), "{log}");
         assert!(!log.contains("[host] block: wd"), "{log}");
+    }
+
+    #[test]
+    fn boots_alpine_from_a_file() {
+        boots_a_distro_from_a_file("alpine.erofs", 120);
+    }
+
+    #[test]
+    fn boots_debian_from_a_file() {
+        boots_a_distro_from_a_file("debian.erofs", 300);
+    }
+
+    /// Boots the image `file` of `UNKERNEL_TEST_IMAGES` on the bundle and runs `echo` in its
+    /// shell; the test gives up after `secs`.
+    fn boots_a_distro_from_a_file(file: &str, secs: u64) {
+        let var = std::env::var_os;
+        let (Some(k), Some(images)) = (var("UNKERNEL_TEST_KERNEL"), var("UNKERNEL_TEST_IMAGES"))
+        else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL and UNKERNEL_TEST_IMAGES");
+            return;
+        };
+        let dir = TempDir::new();
+        let opts = Options {
+            kernel: k.into(),
+            cache_dir: Some(dir.cache()),
+            distro: Distro::File(Path::new(&images).join(file)),
+            ..Options::default()
+        };
+        let give_up = Duration::from_secs(secs);
+        let r = in_the_shell_for(&opts, "echo ok-$((6*7))\n", "ok-42", give_up);
+        assert!(r.out.contains("ok-42"), "{r:?}");
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert_clean_log(&r.log);
     }
 
     #[test]

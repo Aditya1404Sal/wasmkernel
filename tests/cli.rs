@@ -302,10 +302,13 @@ fn the_timeout_clock_starts_after_the_compile_of_the_real_kernel() {
     // An empty cache: the kernel compiles (here 0.6 s) before its first task.
     let dir = TempDir::new();
     let t = Instant::now();
-    let child = host(&dir, &["--timeout", "2", "--stats", "--kernel"])
-        .arg(&k)
-        .spawn()
-        .unwrap();
+    let child = host(
+        &dir,
+        &["--distro", "none", "--timeout", "2", "--stats", "--kernel"],
+    )
+    .arg(&k)
+    .spawn()
+    .unwrap();
     let d = wait(child, Duration::from_secs(120));
     let (took, ran) = (t.elapsed().as_secs_f64(), ran(&d.err));
     eprintln!("[test] cold cache, --timeout 2: {took:.2} s in all, ran {ran:.2} s");

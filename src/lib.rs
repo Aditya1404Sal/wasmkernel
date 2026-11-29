@@ -9,6 +9,7 @@ mod cpu;
 mod devices;
 mod disk;
 mod engine;
+mod images;
 mod jit;
 mod kwsparse;
 mod load;
@@ -21,4 +22,5 @@ mod wasi;
 
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit};
-pub use machine::{DataArg, DiskArg, Initrd, Options, disk_of, run};
+pub use images::is_name;
+pub use machine::{DataArg, DiskArg, Distro, Initrd, Options, disk_of, run};
