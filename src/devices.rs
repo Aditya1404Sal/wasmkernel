@@ -66,6 +66,51 @@ pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
     )?;
     linker.func_wrap(U, "wasm_driver_shm_detach", |_: i32| {})?;
     linker.func_wrap(U, "wasm_driver_shm_reply", |_: i32, _: i32| {})?;
+    // js/core/serial.ts with no port.
+    linker.func_wrap(U, "wasm_driver_serial_init", move || -ENODEV)?;
+    linker.func_wrap(U, "wasm_driver_serial_open", |_: i32| -ENODEV)?;
+    linker.func_wrap(U, "wasm_driver_serial_close", |_: i32| {})?;
+    linker.func_wrap(U, "wasm_driver_serial_set_signals", |_: i32, _: i32| {})?;
+    linker.func_wrap(U, "wasm_driver_serial_config", |_: i32, _: i32, _: i32| {})?;
+    linker.func_wrap(U, "wasm_driver_serial_write", |_: i32, _: i64, _: i32| 0i32)?;
+    linker.func_wrap(U, "wasm_driver_serial_read", |_: i32, _: i64, _: i32| 0i32)?;
+    linker.func_wrap(U, "wasm_driver_serial_status", |_: i32| 0i32)?;
+    // js/core/bluetooth.ts with no adapter.
+    linker.func_wrap(U, "wasm_driver_bt_init", || -ENODEV)?;
+    linker.func_wrap(U, "wasm_driver_bt_status", || 0i32)?;
+    linker.func_wrap(U, "wasm_driver_bt_info", |_: i32| -ENODEV)?;
+    linker.func_wrap(U, "wasm_driver_bt_open", |_: i32| -ENODEV)?;
+    linker.func_wrap(U, "wasm_driver_bt_close", |_: i32| {})?;
+    linker.func_wrap(U, "wasm_driver_bt_send", |_: i32, _: i64, _: i32| -ENODEV)?;
+    linker.func_wrap(U, "wasm_driver_bt_rx_len", |_: i32| 0i32)?;
+    linker.func_wrap(U, "wasm_driver_bt_recv", |_: i32, _: i64, _: i32| 0i32)?;
+    // js/core/camera.ts with no camera.
+    linker.func_wrap(U, "wasm_driver_camera_init", move || nodev64)?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_camera_stream",
+        |_: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32| {},
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_camera_frame",
+        |_: i64, _: i64, _: i64, _: i64| 0i64,
+    )?;
+    // js/core/usb.ts with no device.
+    linker.func_wrap(U, "wasm_driver_usb_init", || -ENODEV)?;
+    linker.func_wrap(U, "wasm_driver_usb_changed", || 0i32)?;
+    linker.func_wrap(U, "wasm_driver_usb_port", |_: i32| 0i32)?;
+    linker.func_wrap(U, "wasm_driver_usb_port_op", |_: i32, _: i32| -ENODEV)?;
+    linker.func_wrap(U, "wasm_driver_usb_submit", |_: i64| -ENODEV)?;
+    linker.func_wrap(U, "wasm_driver_usb_cancel", |_: i32| {})?;
+    linker.func_wrap(U, "wasm_driver_usb_reap", |_: i64, _: i32| 0i32)?;
+    // js/core/sound.ts capture with no microphone.
+    linker.func_wrap(
+        U,
+        "wasm_driver_sound_capture_event",
+        |_: i32, _: i32, _: i32, _: i32| {},
+    )?;
+    linker.func_wrap(U, "wasm_driver_sound_read", |_: i64, _: i64| 0i64)?;
     // kwvirtio with no device: the answers of js/core/virtio.ts for an empty slot.
     linker.func_wrap(U, "wasm_driver_virtio_init", |_: i32| 0i32)?;
     linker.func_wrap(U, "wasm_driver_virtio_features", |_: i32| 0i64)?;
@@ -223,6 +268,94 @@ mod tests {
         assert_eq!(&mem.data(&store)[16..18], [0, 0xff]);
         for at in [65_536, -1, i64::MAX] {
             dump.call(&mut store, (at, 8)).unwrap();
+        }
+    }
+
+    // (import name, params, result type, expected answer); a "" result is no result.
+    const NEW_DEVICES: [(&str, &str, &str, i64); 28] = [
+        ("serial_init", "", "i32", -19),
+        ("serial_open", "i32", "i32", -19),
+        ("serial_close", "i32", "", 0),
+        ("serial_set_signals", "i32 i32", "", 0),
+        ("serial_config", "i32 i32 i32", "", 0),
+        ("serial_write", "i32 i64 i32", "i32", 0),
+        ("serial_read", "i32 i64 i32", "i32", 0),
+        ("serial_status", "i32", "i32", 0),
+        ("bt_init", "", "i32", -19),
+        ("bt_status", "", "i32", 0),
+        ("bt_info", "i32", "i32", -19),
+        ("bt_open", "i32", "i32", -19),
+        ("bt_close", "i32", "", 0),
+        ("bt_send", "i32 i64 i32", "i32", -19),
+        ("bt_rx_len", "i32", "i32", 0),
+        ("bt_recv", "i32 i64 i32", "i32", 0),
+        ("camera_init", "", "i64", -19),
+        ("camera_stream", "i32 i32 i32 i32 i32 i32 i32", "", 0),
+        ("camera_frame", "i64 i64 i64 i64", "i64", 0),
+        ("usb_init", "", "i32", -19),
+        ("usb_changed", "", "i32", 0),
+        ("usb_port", "i32", "i32", 0),
+        ("usb_port_op", "i32 i32", "i32", -19),
+        ("usb_submit", "i64", "i32", -19),
+        ("usb_cancel", "i32", "", 0),
+        ("usb_reap", "i64 i32", "i32", 0),
+        ("sound_capture_event", "i32 i32 i32 i32", "", 0),
+        ("sound_read", "i64 i64", "i64", 0),
+    ];
+
+    #[test]
+    fn new_device_imports_answer_not_present() {
+        let mut wat = String::from("(module\n");
+        for (name, params, result, _) in NEW_DEVICES {
+            let p = params.split(' ').filter(|t| !t.is_empty());
+            let p: String = p.map(|t| format!(" (param {t})")).collect();
+            let r = if result.is_empty() {
+                String::new()
+            } else {
+                format!(" (result {result})")
+            };
+            wat += &format!("(import \"unkernel\" \"wasm_driver_{name}\" (func ${name}{p}{r}))\n");
+        }
+        for (name, params, result, _) in NEW_DEVICES {
+            let zeros: String = params
+                .split(' ')
+                .filter(|t| !t.is_empty())
+                .map(|t| format!(" ({t}.const 0)"))
+                .collect();
+            let r = if result.is_empty() {
+                String::new()
+            } else {
+                format!(" (result {result})")
+            };
+            wat += &format!("(func (export \"{name}\"){r} (call ${name}{zeros}))\n");
+        }
+        wat += ")";
+        let engine = Engine::new(&crate::engine::config()).unwrap();
+        let module = Module::new(&engine, &wat).unwrap();
+        let mut linker = Linker::new(&engine);
+        add_device_stubs(&mut linker).unwrap();
+        let mut log = Vec::new();
+        assert_eq!(
+            stub_unknown_imports(&mut linker, &module, &mut log).unwrap(),
+            0
+        );
+        let mut store = Store::new(&engine, Data(None));
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        for (name, _, result, want) in NEW_DEVICES {
+            match result {
+                "i32" => {
+                    let f = inst.get_typed_func::<(), i32>(&mut store, name).unwrap();
+                    assert_eq!(i64::from(f.call(&mut store, ()).unwrap()), want, "{name}");
+                }
+                "i64" => {
+                    let f = inst.get_typed_func::<(), i64>(&mut store, name).unwrap();
+                    assert_eq!(f.call(&mut store, ()).unwrap(), want, "{name}");
+                }
+                _ => {
+                    let f = inst.get_typed_func::<(), ()>(&mut store, name).unwrap();
+                    f.call(&mut store, ()).unwrap();
+                }
+            }
         }
     }
 }
