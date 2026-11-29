@@ -405,7 +405,13 @@ impl Disk for Overlay {
         t: Ticket,
         done: &Arc<Completions>,
     ) -> io::Result<ReadDone> {
-        if self.base.read(off, buf, t, done)? == ReadDone::Later {
+        // The base is read only for sectors the overlay does not hold.
+        let mut covered = true;
+        Self::each(off, buf.len() as u64, |b, first, n, _| {
+            let mask = self.blocks.get(&b).map_or(0, |blk| blk.mask);
+            covered &= mask & Self::bits(first, n) == Self::bits(first, n);
+        });
+        if !covered && self.base.read(off, buf, t, done)? == ReadDone::Later {
             return Ok(ReadDone::Later);
         }
         Self::each(off, buf.len() as u64, |b, first, n, at| {
@@ -762,5 +768,53 @@ mod tests {
         let mut d = overlay(&p);
         assert_eq!((d.flags(), d.persistent()), (14, false));
         d.flush().unwrap();
+    }
+
+    /// A base that counts its reads.
+    struct Counting(FileDisk, Arc<std::sync::atomic::AtomicU32>);
+
+    impl Disk for Counting {
+        fn size(&self) -> u64 {
+            self.0.size()
+        }
+        fn flags(&self) -> u32 {
+            self.0.flags()
+        }
+        fn read(
+            &mut self,
+            off: u64,
+            buf: &mut [u8],
+            t: Ticket,
+            done: &Arc<Completions>,
+        ) -> io::Result<ReadDone> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.read(off, buf, t, done)
+        }
+        fn write(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+            self.0.write(off, data)
+        }
+    }
+
+    #[test]
+    fn a_read_the_overlay_covers_makes_no_base_read() {
+        let dir = TempDir::new();
+        let (p, bytes) = base(&dir, 65536);
+        let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut d = Overlay::new(Box::new(Counting(
+            FileDisk::open(&p, true).unwrap(),
+            n.clone(),
+        )));
+        let reads = || n.load(std::sync::atomic::Ordering::Relaxed);
+        d.write(8192, &[1; 8192]).unwrap();
+        d.write_zeroes(16384, 4096).unwrap();
+        assert_eq!(read(&mut d, 8192, 8192), [1; 8192]);
+        assert_eq!(read(&mut d, 16384, 4096), [0; 4096]);
+        assert_eq!(reads(), 0);
+        // One written and one unwritten sector: one base read of the whole range.
+        d.write(1024, &[2; 512]).unwrap();
+        let got = read(&mut d, 1024, 1024);
+        assert_eq!(got[..512], [2; 512]);
+        assert_eq!(got[512..], bytes[1536..2048]);
+        assert_eq!(reads(), 1);
     }
 }
