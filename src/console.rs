@@ -26,6 +26,7 @@ pub(crate) enum Wake {
     Input,
     Resize,
     Stop,
+    Block,
 }
 
 struct State {
@@ -38,6 +39,7 @@ struct State {
     // Wakes that no wait_idle has reported yet: one that comes before the wait still ends it.
     input_wake: bool,
     resize_wake: bool,
+    block_wake: bool,
 }
 
 /// Shared by the CPU thread and the threads that feed it input, window sizes and stop requests.
@@ -59,6 +61,7 @@ impl Control {
                 started: false,
                 input_wake: false,
                 resize_wake: false,
+                block_wake: false,
             }),
             idle: Condvar::new(),
             room: Condvar::new(),
@@ -167,12 +170,19 @@ impl Control {
         std::mem::take(&mut s.resized)
     }
 
+    /// A pending block request can be reaped now.
+    pub(crate) fn wake_block(&self) {
+        self.lock().block_wake = true;
+        self.idle.notify_all();
+    }
+
     /// The first stop that was asked for.
     pub fn stop_requested(&self) -> Option<Exit> {
         self.lock().stop.clone()
     }
 
-    /// Waits for a stop, a new resize or new input, or the timeout. A stop stays and ends every wait.
+    /// Waits for a stop, a new resize, new input, a block completion or the timeout.
+    /// A stop stays and ends every wait.
     pub(crate) fn wait_idle(&self, timeout: Option<Duration>) -> Wake {
         let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let mut s = self.lock();
@@ -185,6 +195,9 @@ impl Control {
             }
             if std::mem::take(&mut s.input_wake) {
                 return Wake::Input;
+            }
+            if std::mem::take(&mut s.block_wake) {
+                return Wake::Block;
             }
             s = match deadline {
                 None => self.idle.wait(s).unwrap_or_else(PoisonError::into_inner),
@@ -379,6 +392,30 @@ mod tests {
         ctl.stop(exit(0, "halt"));
         assert_eq!(ctl.wait_idle(None), Wake::Stop);
         assert_eq!(ctl.wait_idle(None), Wake::Stop);
+    }
+
+    #[test]
+    fn a_block_wake_ends_the_idle_wait() {
+        let ctl = Control::new();
+        let long = Some(Duration::from_secs(30));
+        let c = ctl.clone();
+        let t = Instant::now();
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            c.wake_block();
+        });
+        assert_eq!(ctl.wait_idle(long), Wake::Block);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        waker.join().unwrap();
+        // A wake before the wait ends it at once, and is reported once.
+        ctl.wake_block();
+        let t = Instant::now();
+        assert_eq!(ctl.wait_idle(long), Wake::Block);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            ctl.wait_idle(Some(Duration::from_millis(30))),
+            Wake::Timeout
+        );
     }
 
     #[test]

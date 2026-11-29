@@ -3,9 +3,13 @@
 
 //! The unkernel kernel (Linux as one wasm module) on wasmtime.
 
+#[allow(dead_code)] // used by the block imports
+mod block;
 mod console;
 mod cpu;
 mod devices;
+#[allow(dead_code)] // used by the block imports
+mod disk;
 mod engine;
 mod jit;
 mod load;
