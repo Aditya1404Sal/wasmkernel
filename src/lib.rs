@@ -3,12 +3,10 @@
 
 //! The unkernel kernel (Linux as one wasm module) on wasmtime.
 
-#[allow(dead_code)] // used by the block imports
 mod block;
 mod console;
 mod cpu;
 mod devices;
-#[allow(dead_code)] // used by the block imports
 mod disk;
 mod engine;
 mod jit;
@@ -20,5 +18,6 @@ mod tasks;
 mod testdir;
 mod wasi;
 
+pub use block::MAX_DISKS;
 pub use console::{Control, Exit};
-pub use machine::{Initrd, Options, run};
+pub use machine::{DiskArg, Initrd, Options, run};

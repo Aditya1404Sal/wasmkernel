@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::disk::{Completions, Disk, F_DISCARD, F_RO, F_WRITE_ZEROES, ReadDone, SECTOR, Ticket};
 use crate::mem::{Fault, GuestMem};
 
-pub(crate) const MAX_DISKS: usize = 16;
+pub const MAX_DISKS: usize = 16;
 /// The bit of `wasm_host_irqs` that says a pending request can be reaped.
 pub(crate) const IRQ_BLOCK: u32 = 1 << 3;
 
@@ -195,11 +195,13 @@ impl BlockHost {
         !self.pending.is_empty() && self.done.any()
     }
 
+    #[allow(dead_code)] // for a --stats block line, which this host does not have yet
     pub(crate) fn stats(&self) -> &BlockStats {
         &self.stats
     }
 
     /// No disks.
+    #[allow(dead_code)] // read by tests only
     pub(crate) fn is_empty(&self) -> bool {
         self.disks.is_empty()
     }

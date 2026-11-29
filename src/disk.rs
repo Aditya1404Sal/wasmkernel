@@ -18,6 +18,7 @@ pub(crate) const F_FLUSH: u32 = 2;
 pub(crate) const F_DISCARD: u32 = 4;
 pub(crate) const F_WRITE_ZEROES: u32 = 8;
 
+#[allow(dead_code)] // for disks that log from their own threads; none does yet
 pub(crate) type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Names a read that answered `Later`, for its answer through `Completions`.
@@ -28,6 +29,7 @@ pub(crate) struct Ticket(pub u64);
 #[derive(Debug, PartialEq)]
 pub(crate) enum ReadDone {
     Now,
+    #[allow(dead_code)] // file disks always answer Now
     Later,
 }
 
@@ -37,6 +39,7 @@ pub(crate) trait Disk: Send {
     fn size(&self) -> u64;
     fn flags(&self) -> u32;
     /// Its flushes outlive the process ({sync}).
+    #[allow(dead_code)] // read by {sync}, which this host does not have yet
     fn persistent(&self) -> bool {
         false
     }
@@ -83,10 +86,12 @@ impl Completions {
         self.control.wake_block();
     }
 
+    #[allow(dead_code)] // called by disks that answer Later
     pub(crate) fn ready(&self, t: Ticket) {
         self.push(t, Ok(()));
     }
 
+    #[allow(dead_code)] // called by disks that answer Later
     pub(crate) fn fail(&self, t: Ticket, why: String) {
         self.push(t, Err(why));
     }
@@ -130,6 +135,7 @@ pub(crate) struct FileDisk<F: Pio = File> {
     io: F,
     size: u64,
     read_only: bool,
+    #[allow(dead_code)] // the image's name; nothing reads it yet
     path: PathBuf,
 }
 

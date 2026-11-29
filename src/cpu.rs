@@ -14,6 +14,7 @@ use wasmtime::{
     Caller, Engine, Instance, Linker, Memory, MemoryType, Module, Store, Val, WasmBacktrace,
 };
 
+use crate::block::{BlockHost, IRQ_BLOCK};
 use crate::console::Exit;
 use crate::devices::{self, HasMemory};
 use crate::jit::{self, HasJit, JitHost, JitStats};
@@ -52,6 +53,7 @@ pub(crate) struct HostState {
     pub yields: u64,
     /// The address of `wasm_host_irqs`, once the instance exists.
     pub irqs: Option<u64>,
+    pub block: BlockHost,
 }
 
 impl HasSwitch for HostState {
@@ -117,16 +119,23 @@ fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostSta
     }
 }
 
-/// Raises the console interrupt when input waits or the window was resized; only from an import.
-fn console_irq(c: &mut Caller<'_, HostState>) {
+/// Raises the console interrupt when input waits or the window was resized, and the block
+/// interrupt when a pending request can be reaped; only from an import.
+fn device_irqs(c: &mut Caller<'_, HostState>) {
     let (mut m, h) = guest(c);
     let ctl = &h.shared.control;
-    let resized = ctl.take_resize();
-    if (resized || ctl.input_ready())
+    let mut bits = 0;
+    if ctl.take_resize() || ctl.input_ready() {
+        bits |= IRQ_CONSOLE;
+    }
+    if h.block.ready() {
+        bits |= IRQ_BLOCK;
+    }
+    if bits != 0
         && let Some(at) = h.irqs
         && let Ok(word) = m.read_u32(at)
     {
-        let _ = m.write_u32(at, word | IRQ_CONSOLE);
+        let _ = m.write_u32(at, word | bits);
     }
 }
 
@@ -178,7 +187,7 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
             c.data_mut().yields += 1;
             c.data_mut().write_jit_log();
             c.data().check_stop()?;
-            console_irq(&mut c);
+            device_irqs(&mut c);
             Ok(wasi::ESUCCESS)
         },
     )?;
@@ -208,7 +217,8 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
     jit::add_jit_imports(linker)
 }
 
-/// The other WASI calls (arguments, input, the initrd, the idle wait), the console size, the devices.
+/// The other WASI calls (arguments, input, the initrd, the idle wait), the console size, the disks,
+/// the other devices.
 fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.func_wrap(
         W,
@@ -323,13 +333,38 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             };
             // The wait ends on a stop with ESUCCESS, so the stop is looked at here.
             c.data().check_stop()?;
-            console_irq(&mut c);
+            device_irqs(&mut c);
             Ok(r)
         },
     )?;
     linker.func_wrap(U, "wasm_driver_console_size", |c: Caller<'_, HostState>| {
         c.data().shared.control.size_word()
     })?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_block_info",
+        |mut c: Caller<'_, HostState>, dev: i32, at: i64| {
+            let (mut m, h) = guest(&mut c);
+            h.block.info(&mut m, dev as u32, at as u64)
+        },
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_block_submit",
+        |mut c: Caller<'_, HostState>, req: i64| {
+            let (mut m, h) = guest(&mut c);
+            h.block
+                .submit(&mut m, req as u64, &|l| h.shared.log_line(l))
+        },
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_block_reap",
+        |mut c: Caller<'_, HostState>| {
+            let (mut m, h) = guest(&mut c);
+            h.block.reap(&mut m, &|l| h.shared.log_line(l)) as i64
+        },
+    )?;
     devices::add_device_stubs(linker)
 }
 
@@ -421,6 +456,7 @@ impl Cpu {
         pages: u32,
         wasi: WasiState,
         jit: JitHost,
+        block: BlockHost,
     ) -> Result<Cpu, String> {
         let initrd_len = wasi.initrd.as_ref().map_or(0, |i| i.len() as u64);
         let state = HostState {
@@ -431,6 +467,7 @@ impl Cpu {
             jit,
             yields: 0,
             irqs: None,
+            block,
         };
         let mut store = Store::new(engine, state);
         jit::limit_instances(&mut store);

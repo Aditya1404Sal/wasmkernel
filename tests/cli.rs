@@ -136,12 +136,12 @@ fn help_prints_usage() {
 fn refused_flag_exits_255() {
     let dir = TempDir::new();
     let d = wait(
-        host(&dir, &["k.wasm", "--disk", "a.img"]).spawn().unwrap(),
+        host(&dir, &["k.wasm", "--mount", "a:b"]).spawn().unwrap(),
         Duration::from_secs(20),
     );
     assert_eq!(d.status.code(), Some(255), "{d:?}");
     assert!(
-        d.err.contains("[host]") && d.err.contains("--disk"),
+        d.err.contains("[host]") && d.err.contains("--mount"),
         "{d:?}"
     );
     assert!(d.out.is_empty(), "{d:?}");

@@ -3,10 +3,10 @@
 
 //! The command line: the flags, the `--input` script and the usage text.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use unkernel_wasmtime::{Initrd, Options};
+use unkernel_wasmtime::{DiskArg, Initrd, MAX_DISKS, Options};
 
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm] [--initrd none|NAME|FILE]
        [--append "cmdline"] [--user NAME] [--mem MiB] [--timeout seconds]
@@ -80,7 +80,6 @@ pub(crate) enum Step {
 const NOT_YET: &[&str] = &[
     "data",
     "data-template",
-    "disk",
     "display",
     "forward",
     "gpu",
@@ -148,6 +147,20 @@ fn initrd_of(v: &str) -> Result<Initrd, String> {
     })
 }
 
+/// `V:ro` is V read-only, unless a file has the whole name (js/cli.ts:481-484).
+fn disk_of(arg: &str, exists: impl Fn(&str) -> bool) -> DiskArg {
+    match arg.strip_suffix(":ro") {
+        Some(path) if !exists(arg) => DiskArg {
+            path: path.into(),
+            read_only: true,
+        },
+        _ => DiskArg {
+            path: arg.into(),
+            read_only: false,
+        },
+    }
+}
+
 fn size_of(v: &str) -> Option<(u16, u16)> {
     let (c, r) = v.split_once('x')?;
     let (c, r) = (count::<u16>(c)?, count::<u16>(r)?);
@@ -158,6 +171,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut kernel, mut initrd, mut append, mut user) = (None, None, None, None);
     let (mut mem, mut timeout, mut input, mut delay) = (None, None, None, None);
     let (mut size, mut budget, mut jit, mut stats) = (None, None, true, false);
+    let mut disks = Vec::new();
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
         if !a.starts_with('-') {
@@ -183,6 +197,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--kernel" => once(&mut kernel, PathBuf::from(value("FILE")?), "the kernel")?,
             "--initrd" => once(&mut initrd, initrd_of(value("none|NAME|FILE")?)?, a)?,
             "--append" => once(&mut append, value("\"cmdline\"")?.to_string(), a)?,
+            "--disk" => disks.push(disk_of(value("FILE[:ro]")?, |p| Path::new(p).exists())),
             "--user" => match value("NAME")? {
                 "" => return Err("--user needs a NAME".into()),
                 v => once(&mut user, v.to_string(), a)?,
@@ -259,17 +274,31 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     if delay.is_some() && input.is_none() {
         return Err("--input-delay needs --input".into());
     }
+    if disks.len() > MAX_DISKS {
+        return Err(format!(
+            "--disk: {} disks, but the kernel takes at most {MAX_DISKS}",
+            disks.len()
+        ));
+    }
+    // Disks without --initrd boot root=/dev/wda with no initramfs, also with --append
+    // (js/cli.ts:332-333).
+    let initrd = initrd.unwrap_or(if disks.is_empty() {
+        Initrd::Bundled
+    } else {
+        Initrd::None
+    });
     let defaults = Options::default();
     Ok(Cli {
         opts: Options {
             kernel,
-            initrd: initrd.unwrap_or(Initrd::Bundled),
+            initrd,
             append,
             user,
             mem_mib: mem.unwrap_or(defaults.mem_mib),
             jit,
             jit_budget: budget,
             stats,
+            disks,
             ..defaults
         },
         timeout: timeout.filter(|&t| t > 0.0),
@@ -331,7 +360,7 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unkernel_wasmtime::Initrd;
+    use unkernel_wasmtime::{DiskArg, Initrd};
 
     fn p(a: &[&str]) -> Parsed {
         parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -432,6 +461,47 @@ mod tests {
     }
 
     #[test]
+    fn disk_flags() {
+        let run = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts,
+            _ => panic!("{a:?} was refused"),
+        };
+        let disk = |path: &str, read_only| DiskArg {
+            path: path.into(),
+            read_only,
+        };
+        let o = run(&["k", "--disk", "a.img", "--disk", "b.img:ro"]);
+        assert_eq!(o.disks, [disk("a.img", false), disk("b.img", true)]);
+        // A file whose whole name ends in ":ro" is that file, writable.
+        assert_eq!(disk_of("c:ro", |p| p == "c:ro"), disk("c:ro", false));
+        assert_eq!(disk_of("c:ro", |_| false), disk("c", true));
+        assert_eq!(
+            run(&["k", "--disk", "http://h/x:ro"]).disks,
+            [disk("http://h/x", true)]
+        );
+        // Disks without --initrd boot without an initramfs, also with --append.
+        assert_eq!(o.initrd, Initrd::None);
+        assert_eq!(
+            run(&["k", "--disk", "a.img", "--append", "x=1"]).initrd,
+            Initrd::None
+        );
+        assert_eq!(
+            run(&["k", "--disk", "a.img", "--initrd", "base"]).initrd,
+            Initrd::File("vendor/build/initramfs/base.cpio".into())
+        );
+        assert!(run(&["k"]).disks.is_empty());
+        let mut a = vec!["k"];
+        for _ in 0..16 {
+            a.extend(["--disk", "a.img"]);
+        }
+        assert_eq!(run(&a).disks.len(), 16);
+        a.extend(["--disk", "a.img"]);
+        let m = refused(&a);
+        assert!(m.contains("--disk") && m.contains("16"), "{m}");
+        assert!(refused(&["k", "--disk"]).contains("--disk"));
+    }
+
+    #[test]
     fn flags_that_state_what_the_host_does_anyway_are_accepted() {
         for a in [
             &["k", "--distro", "none"][..],
@@ -448,7 +518,6 @@ mod tests {
         for (a, word) in [
             (&["k", "--cpus", "2"][..], "--cpus"),
             (&["k", "--smp", "2"], "--smp"),
-            (&["k", "--disk", "a.img"], "--disk"),
             (&["k", "--distro", "alpine"], "--distro"),
             (&["k", "--data", "d"], "--data"),
             (&["k", "--net-wisp", "u"], "--net-wisp"),

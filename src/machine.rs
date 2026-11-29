@@ -5,19 +5,23 @@
 
 use std::fmt::Display;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::block::BlockHost;
 use crate::console::{Control, Exit, Output};
 use crate::cpu::Cpu;
+use crate::disk::{Completions, Disk, FileDisk};
 use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
 use crate::wasi::WasiState;
 use crate::{engine, load};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
-/// bundle has a command line.
+/// bundle has a command line, or there are disks and no initramfs.
 const DEFAULT_CMDLINE: &str = "console=hvc0 rdinit=/init";
+/// The command line with disks and `Initrd::None`, without `Options::append` (js/cli.ts:409-411).
+const DISK_CMDLINE: &str = "console=hvc0 root=/dev/wda rw";
 
 /// Where the initramfs comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,12 +32,20 @@ pub enum Initrd {
     File(PathBuf),
 }
 
+/// A `--disk`: a file path or an http(s) URL, with its `:ro` suffix already removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskArg {
+    pub path: String,
+    pub read_only: bool,
+}
+
 /// How to boot; what the flags of `cli.rs` set.
 #[derive(Clone, Debug)]
 pub struct Options {
     pub kernel: PathBuf,
     pub initrd: Initrd,
     /// The whole command line; without it the bundle's (with `Initrd::Bundled` only), else
+    /// `console=hvc0 root=/dev/wda rw` (disks and `Initrd::None`), else
     /// `console=hvc0 rdinit=/init`.
     pub append: Option<String>,
     /// Appends ` kw.user=NAME` to the command line.
@@ -47,6 +59,8 @@ pub struct Options {
     pub stats: bool,
     /// Where the compiled kernel is kept. None: compile the kernel on every start.
     pub cache_dir: Option<PathBuf>,
+    /// The disks, in order: /dev/wda, wdb, ...
+    pub disks: Vec<DiskArg>,
 }
 
 impl Default for Options {
@@ -61,6 +75,7 @@ impl Default for Options {
             jit_budget: None,
             stats: false,
             cache_dir: engine::default_cache_dir(),
+            disks: Vec::new(),
         }
     }
 }
@@ -229,19 +244,39 @@ fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String>
     // The bundle's command line only with the bundle's initramfs (js/cli.ts:346-347).
     let bundled_cmdline =
         bundled_cmdline.filter(|c| !c.is_empty() && opts.initrd == Initrd::Bundled);
+    let default = match (opts.disks.is_empty(), &opts.initrd) {
+        (false, Initrd::None) => DISK_CMDLINE,
+        _ => DEFAULT_CMDLINE,
+    };
     let mut cmdline = opts
         .append
         .clone()
         .or(bundled_cmdline)
-        .unwrap_or_else(|| DEFAULT_CMDLINE.into());
+        .unwrap_or_else(|| default.into());
     if let Some(user) = &opts.user {
         cmdline.push_str(" kw.user=");
         cmdline.push_str(user);
     }
     let wasi = WasiState::new(&cmdline, initrd, shared.t0);
     let jit = JitHost::new(opts.jit, opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET));
-    let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, jit)?;
+    let block = open_disks(&opts.disks, &shared.control)?;
+    let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, jit, block)?;
     Ok((cpu, compile))
+}
+
+/// The disks in order, /dev/wda first.
+fn open_disks(disks: &[DiskArg], control: &Arc<Control>) -> Result<BlockHost, String> {
+    let mut open: Vec<Box<dyn Disk>> = Vec::with_capacity(disks.len());
+    for d in disks {
+        if d.path.starts_with("http://") || d.path.starts_with("https://") {
+            return Err(format!(
+                "the disk {}: HTTP disks are not in this host yet",
+                d.path
+            ));
+        }
+        open.push(Box::new(FileDisk::open(Path::new(&d.path), d.read_only)?));
+    }
+    BlockHost::new(open, Completions::new(control.clone()))
 }
 
 #[cfg(test)]
@@ -324,6 +359,7 @@ mod tests {
             jit_budget: None,
             stats: false,
             cache_dir: Some(cache.to_path_buf()),
+            disks: Vec::new(),
         }
     }
 
@@ -565,6 +601,116 @@ mod tests {
         assert_eq!(
             line(&k, &|o| o.user = Some("root".into())),
             "console=hvc0 rdinit=/init kw.user=root"
+        );
+        // With a disk: root=/dev/wda without an initramfs, the initramfs's /init with one.
+        let dir = TempDir::new();
+        let img = disk_file(&dir, "d.img", vec![0; 4096]);
+        let disk = |o: &mut Options| o.disks = vec![disk_arg(&img, true)];
+        assert_eq!(line(&k, &disk), "console=hvc0 root=/dev/wda rw");
+        assert_eq!(
+            line(&k, &|o| {
+                disk(o);
+                o.initrd = Initrd::File(PathBuf::from("/dev/null"));
+            }),
+            "console=hvc0 rdinit=/init"
+        );
+    }
+
+    /// Writes `bytes` as the image `name` in `dir`.
+    fn disk_file(dir: &TempDir, name: &str, bytes: Vec<u8>) -> PathBuf {
+        let p = dir.0.join(name);
+        fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    fn disk_arg(p: &Path, read_only: bool) -> DiskArg {
+        DiskArg {
+            path: p.to_string_lossy().into_owned(),
+            read_only,
+        }
+    }
+
+    /// A tiny kernel with the three block imports and `$req`, which writes a `struct kwblk_req`
+    /// at 0x2000 (one segment, none for 0 bytes; status 0x5a5a5a5a) and submits it.
+    fn block_kernel(start: &str) -> Vec<u8> {
+        wat(&tiny(
+            r#"(import "unkernel" "wasm_driver_block_info" (func $info (param i32 i64) (result i32)))
+               (import "unkernel" "wasm_driver_block_submit" (func $submit (param i64) (result i32)))
+               (import "unkernel" "wasm_driver_block_reap" (func $reap (result i64)))
+               (func $req (param $op i32) (param $sector i64) (param $bytes i64) (param $buf i64)
+                 (result i32)
+                 (i32.store (i32.const 0x2000) (i32.const 0))
+                 (i32.store (i32.const 0x2004) (local.get $op))
+                 (i64.store (i32.const 0x2008) (local.get $sector))
+                 (i64.store (i32.const 0x2010) (local.get $bytes))
+                 (i32.store (i32.const 0x2018) (i64.ne (local.get $bytes) (i64.const 0)))
+                 (i32.store (i32.const 0x201c) (i32.const 0x5a5a5a5a))
+                 (i64.store (i32.const 0x2020) (local.get $buf))
+                 (i64.store (i32.const 0x2028) (local.get $bytes))
+                 (call $submit (i64.const 0x2000)))"#,
+            start,
+        ))
+    }
+
+    #[test]
+    fn a_tiny_kernel_reads_and_writes_a_file_disk() {
+        // Exits 0, or 10 + the number of the failed step; reap has nothing (file disks answer now).
+        let k = block_kernel(
+            r#"(if (call $info (i32.const 0) (i64.const 0x1800)) (then (call $exit (i32.const 11))))
+               (if (i64.ne (i64.load (i32.const 0x1800)) (i64.const 65536))
+                 (then (call $exit (i32.const 12))))
+               (if (call $req (i32.const 0) (i64.const 1) (i64.const 512) (i64.const 0x3000))
+                 (then (call $exit (i32.const 13))))
+               (if (i32.ne (i32.load8_u (i32.const 0x3000)) (i32.const 0x5a))
+                 (then (call $exit (i32.const 14))))
+               (memory.fill (i32.const 0x4000) (i32.const 0xa5) (i32.const 512))
+               (if (call $req (i32.const 1) (i64.const 2) (i64.const 512) (i64.const 0x4000))
+                 (then (call $exit (i32.const 15))))
+               (if (call $req (i32.const 2) (i64.const 0) (i64.const 0) (i64.const 0))
+                 (then (call $exit (i32.const 16))))
+               (if (i64.ne (call $reap) (i64.const 0)) (then (call $exit (i32.const 17))))
+               (call $exit (i32.const 0))"#,
+        );
+        let dir = TempDir::new();
+        let mut bytes = vec![0; 64 << 10];
+        bytes[512..1024].fill(0x5a);
+        let img = disk_file(&dir, "d.img", bytes);
+        let r = run_wasm(&k, |o| o.disks = vec![disk_arg(&img, false)]);
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let after = fs::read(&img).unwrap();
+        assert_eq!(after[1024..1536], [0xa5; 512]);
+        assert!(after[..512].iter().chain(&after[1536..]).all(|&b| b == 0));
+    }
+
+    #[test]
+    fn block_info_ends_after_the_last_disk() {
+        let k = block_kernel(
+            "(call $exit (i32.sub (i32.const 0) (call $info (i32.const 1) (i64.const 0x1800))))",
+        );
+        let dir = TempDir::new();
+        let img = disk_file(&dir, "d.img", vec![0; 4096]);
+        let r = run_wasm(&k, |o| o.disks = vec![disk_arg(&img, true)]);
+        assert_eq!(r.exit.code, 19, "{r:?}");
+    }
+
+    #[test]
+    fn a_disk_that_does_not_open_ends_the_boot() {
+        let k = block_kernel("(call $exit (i32.const 0))");
+        let missing = Path::new("/nonexistent/d.img");
+        let r = run_wasm(&k, |o| o.disks = vec![disk_arg(missing, true)]);
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        assert!(
+            r.exit
+                .reason
+                .starts_with("cannot open the disk /nonexistent/d.img: "),
+            "{r:?}"
+        );
+        let url = "http://127.0.0.1:1/d.img";
+        let r = run_wasm(&k, |o| o.disks = vec![disk_arg(Path::new(url), true)]);
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        assert!(
+            r.exit.reason.contains(url) && r.exit.reason.contains("not in this host yet"),
+            "{r:?}"
         );
     }
 
@@ -1071,6 +1217,16 @@ mod tests {
             cache_dir: Some(dir.cache()),
             ..Options::default()
         };
+        let r = in_the_shell(&opts, "echo ok-$((6*7))\n", "ok-42");
+        assert!(r.out.contains("ok-42"));
+        assert_eq!(r.exit.code, 0, "{:?}", r.exit);
+        assert!(!r.log.contains("unknown import"), "{}", r.log);
+        Some(r.log)
+    }
+
+    /// Runs `opts` and types `line` every 500 ms until `until` is in the output, then
+    /// `poweroff -f`; stops the machine after 60 s.
+    fn in_the_shell(opts: &Options, line: &str, until: &str) -> Run {
         let control = Control::new();
         let out = Sink {
             echo: true,
@@ -1079,10 +1235,11 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let helper = thread::spawn({
             let (control, out, done) = (control.clone(), out.clone(), done.clone());
+            let (line, until) = (line.to_string(), until.to_string());
             move || {
                 let t = Instant::now();
                 while !done.load(Ordering::Relaxed) {
-                    if out.text().contains("ok-42") {
+                    if out.text().contains(&until) {
                         control.push_input(b"poweroff -f\n");
                         return;
                     }
@@ -1093,20 +1250,43 @@ mod tests {
                         });
                         return;
                     }
-                    control.push_input(b"echo ok-$((6*7))\n");
+                    control.push_input(line.as_bytes());
                     thread::sleep(Duration::from_millis(500));
                 }
             }
         });
         let log = Sink::default();
-        let exit = run(&opts, control, Box::new(out.clone()), Box::new(log.clone()));
+        let exit = run(opts, control, Box::new(out.clone()), Box::new(log.clone()));
         done.store(true, Ordering::Relaxed);
         helper.join().unwrap();
-        let (output, log) = (out.text(), log.text());
+        let (out, log) = (out.text(), log.text());
         eprintln!("\n[test] log:\n{log}[test] exit: {exit:?}");
-        assert!(output.contains("ok-42"));
-        assert_eq!(exit.code, 0, "{exit:?}");
-        assert!(!log.contains("unknown import"), "{log}");
-        Some(log)
+        Run { exit, out, log }
+    }
+
+    #[test]
+    fn a_read_only_disk_mounts_and_refuses_writes() {
+        let var = std::env::var_os;
+        let (Some(k), Some(images)) = (var("UNKERNEL_TEST_KERNEL"), var("UNKERNEL_TEST_IMAGES"))
+        else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL and UNKERNEL_TEST_IMAGES");
+            return;
+        };
+        let dir = TempDir::new();
+        let opts = Options {
+            kernel: k.into(),
+            cache_dir: Some(dir.cache()),
+            disks: vec![disk_arg(&Path::new(&images).join("ro.ext4"), true)],
+            ..Options::default()
+        };
+        let typed = "mount /dev/wda /mnt; cat /mnt/hello; touch /mnt/x; echo done-$((6*7))\n";
+        let r = in_the_shell(&opts, typed, "done-42");
+        // ro.ext4 holds one file, hello, with "hi".
+        assert!(r.out.lines().any(|l| l.trim_end() == "hi"), "{r:?}");
+        assert!(
+            r.out.contains("touch: /mnt/x: Read-only file system"),
+            "{r:?}"
+        );
+        assert_eq!(r.exit.code, 0, "{r:?}");
     }
 }

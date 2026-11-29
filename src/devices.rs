@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The "not present" answers for every device import (`.agents/kernel.md`, Host interface), and
-//! traps for imports this host does not know.
+//! The "not present" answers for the device imports this host does not serve (`.agents/kernel.md`,
+//! Host interface), and traps for imports this host does not know.
 
 use std::io::Write;
 
@@ -20,15 +20,12 @@ pub(crate) trait HasMemory {
     fn memory(&self) -> Option<Memory>;
 }
 
-/// Every device import, kwvirtio's too, with its "not present" answer.
+/// Every device import but the disks (kwvirtio's too), each with its "not present" answer.
 pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
     linker: &mut Linker<T>,
 ) -> wasmtime::Result<()> {
     const U: &str = "unkernel";
     let nodev64 = -i64::from(ENODEV);
-    linker.func_wrap(U, "wasm_driver_block_info", |_: i32, _: i64| -ENODEV)?;
-    linker.func_wrap(U, "wasm_driver_block_submit", |_: i64| -ENODEV)?;
-    linker.func_wrap(U, "wasm_driver_block_reap", || 0i64)?;
     linker.func_wrap(U, "wasm_driver_net_init", |_: i64| -1i64)?;
     linker.func_wrap(U, "wasm_driver_net_send", |_: i64, len: i64| len)?;
     linker.func_wrap(U, "wasm_driver_net_rx_len", || 0i64)?;
@@ -198,7 +195,7 @@ mod tests {
     }
 
     const WAT: &str = r#"(module
-      (import "unkernel" "wasm_driver_block_info" (func $block (param i32 i64) (result i32)))
+      (import "unkernel" "wasm_driver_fb_init" (func $fb (result i64)))
       (import "unkernel" "wasm_driver_net_init" (func $net (param i64) (result i64)))
       (import "unkernel" "wasm_driver_virtio_queue_set"
         (func $vq (param i32 i32 i32 i64 i64 i64) (result i32)))
@@ -207,7 +204,7 @@ mod tests {
       (import "unkernel" "wasm_dump_stacktrace" (func $dump (param i64 i64)))
       (import "unkernel" "future_thing" (func $future (param i32) (result i32)))
       (memory (export "memory") 1)
-      (func (export "block") (result i32) (call $block (i32.const 0) (i64.const 0)))
+      (func (export "fb") (result i64) (call $fb))
       (func (export "net") (result i64) (call $net (i64.const 0)))
       (func (export "virtio_queue_set") (result i32)
         (call $vq (i32.const 0) (i32.const 0) (i32.const 8) (i64.const 0) (i64.const 0) (i64.const 0)))
@@ -242,12 +239,16 @@ mod tests {
                 .unwrap()
                 .call(&mut *store, ())
         };
-        assert_eq!(call(&mut store, "block").unwrap(), -19);
         assert_eq!(call(&mut store, "virtio_queue_set").unwrap(), -2);
         assert_eq!(call(&mut store, "virtio_init").unwrap(), 0);
         assert_eq!(call(&mut store, "snapshot").unwrap(), -95);
-        let net = inst.get_typed_func::<(), i64>(&mut store, "net").unwrap();
-        assert_eq!(net.call(&mut store, ()).unwrap(), -1);
+        let call64 = |store: &mut Store<Data>, name: &str| {
+            inst.get_typed_func::<(), i64>(&mut *store, name)
+                .unwrap()
+                .call(&mut *store, ())
+        };
+        assert_eq!(call64(&mut store, "fb").unwrap(), -19);
+        assert_eq!(call64(&mut store, "net").unwrap(), -1);
         let e = call(&mut store, "future").unwrap_err();
         assert!(
             format!("{e:?}").contains("unknown import unkernel.future_thing"),
