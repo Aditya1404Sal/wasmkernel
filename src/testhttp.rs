@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! A Range server on 127.0.0.1 for the HTTP disk tests: one image at `/img`, a redirect to it
+//! at `/r/img`, a log of the requests, and answers that go wrong by request index.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+/// Node's test pattern (test/block.test.ts): byte i = (i * 7 + (i >> 12)) & 255.
+pub(crate) fn img(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 7 + (i >> 12)) as u8).collect()
+}
+
+/// What is wrong with the answer to one request; the replies of one index add up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Reply {
+    /// 200 with the whole image, as a server that knows no Range.
+    NoRange,
+    /// This status and no body.
+    Status(u16),
+    /// Half of the body, then the connection closes; the Content-Length stays.
+    Short,
+    /// A Content-Range one sector after the asked one.
+    Misplaced,
+    /// 4096 bytes more than asked, and a Content-Length that says so.
+    Long,
+    /// A body of this many bytes, and a Content-Length that says so.
+    Length(u64),
+    /// No Content-Length: the body ends where the connection closes.
+    NoLength,
+    ChangeEtag,
+    NoEtag,
+    /// A total one sector larger.
+    Resized,
+    /// No answer: the connection stays open until the server is dropped.
+    Stall,
+    /// The answer waits for `release`.
+    Hold,
+    /// The body after its first bytes, this many, waits for `release`.
+    HoldAfter(u64),
+}
+
+/// One request, in the order the server read them. `range` is `[start, end)`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Entry {
+    pub method: String,
+    pub path: String,
+    pub range: Option<(u64, u64)>,
+    /// The Accept-Encoding header.
+    pub encoding: Option<String>,
+    /// 0: never answered (`Reply::Stall`).
+    pub status: u16,
+}
+
+struct State {
+    log: Vec<Entry>,
+    released: bool,
+    stop: bool,
+}
+
+struct Shared {
+    image: Vec<u8>,
+    replies: Vec<(usize, Reply)>,
+    addr: SocketAddr,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until `f` holds or the server is dropped; true when `f` holds.
+    fn wait(&self, f: impl Fn(&State) -> bool) -> bool {
+        let mut s = self.lock();
+        while !f(&s) && !s.stop {
+            s = self.changed.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+        f(&s)
+    }
+}
+
+pub(crate) struct Server(Arc<Shared>);
+
+impl Server {
+    /// Serves `image`; `replies` are `(request index, what is wrong with its answer)`.
+    pub(crate) fn new(image: Vec<u8>, replies: &[(usize, Reply)]) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let shared = Arc::new(Shared {
+            image,
+            replies: replies.to_vec(),
+            addr: listener.local_addr().unwrap(),
+            state: Mutex::new(State {
+                log: Vec::new(),
+                released: false,
+                stop: false,
+            }),
+            changed: Condvar::new(),
+        });
+        let s = shared.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                if s.lock().stop {
+                    break;
+                }
+                if let Ok(conn) = conn {
+                    let s = s.clone();
+                    thread::spawn(move || serve(conn, &s));
+                }
+            }
+        });
+        Server(shared)
+    }
+
+    /// `http://127.0.0.1:PORT`.
+    pub(crate) fn origin(&self) -> String {
+        format!("http://{}", self.0.addr)
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!("{}/img", self.origin())
+    }
+
+    /// Answers 302 to `url()`.
+    pub(crate) fn redirect_url(&self) -> String {
+        format!("{}/r/img", self.origin())
+    }
+
+    pub(crate) fn image(&self) -> &[u8] {
+        &self.0.image
+    }
+
+    pub(crate) fn log(&self) -> Vec<Entry> {
+        self.0.lock().log.clone()
+    }
+
+    /// The `[start, end)` of every request that had a Range, in the order they came.
+    pub(crate) fn ranges(&self) -> Vec<(u64, u64)> {
+        self.log().iter().filter_map(|e| e.range).collect()
+    }
+
+    /// Waits until the server has read `n` requests; fails after 5 s.
+    pub(crate) fn seen(&self, n: usize) {
+        let s = self.0.lock();
+        let wait = Duration::from_secs(5);
+        let r = self
+            .0
+            .changed
+            .wait_timeout_while(s, wait, |s| s.log.len() < n);
+        let (s, _) = r.unwrap_or_else(PoisonError::into_inner);
+        assert!(s.log.len() >= n, "{} of {n} requests in 5 s", s.log.len());
+    }
+
+    /// Lets every held answer go, now and later.
+    pub(crate) fn release(&self) {
+        self.0.lock().released = true;
+        self.0.changed.notify_all();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.0.lock().stop = true;
+        self.0.changed.notify_all();
+        // Ends the accept loop.
+        let _ = TcpStream::connect(self.0.addr);
+    }
+}
+
+/// An answer before it is written; `length` is the Content-Length header.
+struct Answer {
+    status: u16,
+    content_range: Option<String>,
+    length: Option<u64>,
+    etag: Option<&'static str>,
+    location: Option<String>,
+    body: Vec<u8>,
+    hold: Option<u64>,
+    stall: bool,
+}
+
+/// `bytes=A-B` as `[A, B + 1)`, cut at `size`.
+fn asked(value: &str, size: u64) -> Option<(u64, u64)> {
+    let (a, b) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let (a, b): (u64, u64) = (a.parse().ok()?, b.parse().ok()?);
+    Some((a, b.checked_add(1)?.min(size)))
+}
+
+/// The image bytes `[a, b)`, zeros past the end.
+fn bytes(image: &[u8], a: u64, b: u64) -> Vec<u8> {
+    (a..b)
+        .map(|i| image.get(i as usize).copied().unwrap_or(0))
+        .collect()
+}
+
+fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) -> Answer {
+    let size = s.image.len() as u64;
+    let mut a = Answer {
+        status: 404,
+        content_range: None,
+        length: Some(0),
+        etag: None,
+        location: None,
+        body: Vec::new(),
+        hold: None,
+        stall: false,
+    };
+    let range = range.filter(|_| !replies.contains(&Reply::NoRange));
+    match (path, range) {
+        ("/r/img", _) => {
+            a.status = 302;
+            a.location = Some(format!("http://{}/img", s.addr));
+        }
+        ("/img", Some((start, end))) if start < end => {
+            a.status = 206;
+            a.content_range = Some(format!("bytes {start}-{}/{size}", end - 1));
+            a.body = bytes(&s.image, start, end);
+            a.etag = Some("\"img\"");
+        }
+        ("/img", Some(_)) => {
+            a.status = 416;
+            a.content_range = Some(format!("bytes */{size}"));
+        }
+        ("/img", None) => {
+            a.status = 200;
+            a.body = s.image.clone();
+            a.etag = Some("\"img\"");
+        }
+        _ => {}
+    }
+    a.length = Some(a.body.len() as u64);
+    let (start, end) = range.unwrap_or((0, size));
+    let sized = |a: &mut Answer, n: u64| {
+        a.body = bytes(&s.image, start, start + n);
+        a.length = Some(n);
+    };
+    for r in replies {
+        match *r {
+            Reply::NoRange => {}
+            Reply::Status(n) => {
+                a.status = n;
+                a.content_range = None;
+                a.body.clear();
+                a.length = Some(0);
+            }
+            Reply::Short => a.body.truncate(a.body.len() / 2),
+            Reply::Misplaced => {
+                a.content_range = Some(format!("bytes {}-{}/{size}", start + 512, end + 511));
+            }
+            Reply::Long => sized(&mut a, end - start + 4096),
+            Reply::Length(n) => sized(&mut a, n),
+            Reply::NoLength => {}
+            Reply::ChangeEtag => a.etag = Some("\"other\""),
+            Reply::NoEtag => a.etag = None,
+            Reply::Resized => {
+                a.content_range = Some(format!("bytes {start}-{}/{}", end - 1, size + 512));
+            }
+            Reply::Stall => a.stall = true,
+            Reply::Hold => a.hold = Some(0),
+            Reply::HoldAfter(n) => a.hold = Some(n),
+        }
+    }
+    if replies.contains(&Reply::NoLength) {
+        a.length = None;
+    }
+    a
+}
+
+fn serve(mut conn: TcpStream, s: &Shared) {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+    let Ok(read) = conn.try_clone() else {
+        return;
+    };
+    let mut lines = BufReader::new(read).lines().map_while(Result::ok);
+    // None: the connection that ends the accept loop.
+    let Some(first) = lines.next() else {
+        return;
+    };
+    let mut words = first.split_whitespace();
+    let method = words.next().unwrap_or_default().to_string();
+    let path = words.next().unwrap_or_default().to_string();
+    let size = s.image.len() as u64;
+    let (mut range, mut encoding) = (None, None);
+    for line in lines.take_while(|l| !l.is_empty()) {
+        let (name, value) = line.split_once(':').unwrap_or_default();
+        match name.to_ascii_lowercase().as_str() {
+            "range" => range = asked(value, size),
+            "accept-encoding" => encoding = Some(value.trim().to_string()),
+            _ => {}
+        }
+    }
+    let a = {
+        let mut st = s.lock();
+        let index = st.log.len();
+        let replies: Vec<Reply> = s
+            .replies
+            .iter()
+            .filter(|(i, _)| *i == index)
+            .map(|(_, r)| *r)
+            .collect();
+        let a = answer(s, &path, range, &replies);
+        st.log.push(Entry {
+            method,
+            path,
+            range,
+            encoding,
+            status: if a.stall { 0 } else { a.status },
+        });
+        a
+    };
+    s.changed.notify_all();
+    if a.stall {
+        s.wait(|_| false);
+        return;
+    }
+    let mut head = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", a.status);
+    for (name, value) in [
+        ("Content-Range", a.content_range),
+        ("Content-Length", a.length.map(|n| n.to_string())),
+        ("ETag", a.etag.map(String::from)),
+        ("Location", a.location),
+    ] {
+        if let Some(v) = value {
+            head.push_str(&format!("{name}: {v}\r\n"));
+        }
+    }
+    head.push_str("\r\n");
+    let first = a
+        .hold
+        .map_or(a.body.len(), |n| (n as usize).min(a.body.len()));
+    if a.hold == Some(0) && !s.wait(|st| st.released) {
+        return;
+    }
+    // A client that left makes these fail.
+    let _ = conn
+        .write_all(head.as_bytes())
+        .and_then(|()| conn.write_all(&a.body[..first]))
+        .and_then(|()| conn.flush());
+    if a.hold.is_some_and(|n| n > 0) && !s.wait(|st| st.released) {
+        return;
+    }
+    let _ = conn.write_all(&a.body[first..]);
+}

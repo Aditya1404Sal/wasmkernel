@@ -9,6 +9,7 @@ mod cpu;
 mod devices;
 mod disk;
 mod engine;
+mod http;
 mod images;
 mod jit;
 mod kwsparse;
@@ -18,6 +19,8 @@ mod mem;
 mod tasks;
 #[cfg(test)]
 mod testdir;
+#[cfg(test)]
+mod testhttp;
 mod wasi;
 
 pub use block::MAX_DISKS;

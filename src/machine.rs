@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use crate::block::{BlockHost, MAX_DISKS};
 use crate::console::{Control, Exit, Output};
 use crate::cpu::Cpu;
-use crate::disk::{Completions, Disk, FileDisk, Overlay, Ticket};
+use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
+use crate::http::{HttpConfig, HttpDisk};
 use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
 use crate::wasi::WasiState;
 use crate::{engine, images, kwsparse, load};
@@ -328,7 +329,7 @@ fn open_disks(
     opts: &Options,
     kernel: &[u8],
     bundled: Option<Vec<u8>>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) -> Result<BlockHost, String> {
     let done = Completions::new(shared.control.clone());
     let mut open = Vec::with_capacity(opts.disks.len() + 2);
@@ -336,14 +337,20 @@ fn open_disks(
     if let Some((file, shown)) = images::distro_file(&opts.distro, &opts.cwd, kernel, &log)? {
         open.push(open_distro(&file, &shown, &done, &log)?);
     }
+    // HTTP disks log from their fetch threads.
+    let http_log: Log = {
+        let shared = shared.clone();
+        Arc::new(move |l: &str| shared.log_line(l))
+    };
     for d in &opts.disks {
-        open.push(open_disk(d, opts.snapshot)?);
+        open.push(open_disk(d, opts.snapshot, &http_log)?);
     }
     let data_at = open.len();
     if let Some(data) = &opts.data {
         open.push(open_disk(
             &data_disk(data, bundled, &opts.cwd, shared)?,
             opts.snapshot,
+            &http_log,
         )?);
     }
     let block = BlockHost::new(open, done)?;
@@ -372,13 +379,18 @@ fn open_distro(
     Ok(Box::new(disk))
 }
 
-/// With `snapshot`, a writable file is opened read-only under an in-memory overlay.
-fn open_disk(d: &DiskArg, snapshot: bool) -> Result<Box<dyn Disk>, String> {
+/// With `snapshot`, a writable file is opened read-only under an in-memory overlay. A URL is
+/// never written: without `:ro` it always has the overlay.
+fn open_disk(d: &DiskArg, snapshot: bool, log: &Log) -> Result<Box<dyn Disk>, String> {
     if d.path.starts_with("http://") || d.path.starts_with("https://") {
-        return Err(format!(
-            "the disk {}: HTTP disks are not in this host yet",
-            d.path
-        ));
+        // Its errors start with the URL.
+        let http = HttpDisk::open(&d.path, d.read_only, &HttpConfig::default(), log.clone())
+            .map_err(|e| format!("cannot open the disk {e}"))?;
+        return Ok(if d.read_only {
+            Box::new(http)
+        } else {
+            Box::new(Overlay::new(Box::new(http)))
+        });
     }
     let wrap = snapshot && !d.read_only;
     let file = FileDisk::open(Path::new(&d.path), d.read_only || wrap)?;
@@ -485,6 +497,7 @@ mod tests {
     use crate::images::tests::head;
     use crate::kwsparse::tests::{gz, img, tmp_files};
     use crate::testdir::{NoWrites, TempDir};
+    use crate::testhttp::{self, Reply, Server};
     use sha2::Digest;
 
     #[test]
@@ -1027,8 +1040,12 @@ mod tests {
     /// A tiny kernel with the three block imports and `$req`, which writes a `struct kwblk_req`
     /// at 0x2000 (one segment, none for 0 bytes; status 0x5a5a5a5a) and submits it.
     fn block_kernel(start: &str) -> Vec<u8> {
-        wat(&tiny(
-            r#"(import "unkernel" "wasm_driver_block_info" (func $info (param i32 i64) (result i32)))
+        block_kernel_with("", start)
+    }
+
+    /// `block_kernel` with more imports.
+    fn block_kernel_with(imports: &str, start: &str) -> Vec<u8> {
+        let block = r#"(import "unkernel" "wasm_driver_block_info" (func $info (param i32 i64) (result i32)))
                (import "unkernel" "wasm_driver_block_submit" (func $submit (param i64) (result i32)))
                (import "unkernel" "wasm_driver_block_reap" (func $reap (result i64)))
                (func $req (param $op i32) (param $sector i64) (param $bytes i64) (param $buf i64)
@@ -1041,9 +1058,8 @@ mod tests {
                  (i32.store (i32.const 0x201c) (i32.const 0x5a5a5a5a))
                  (i64.store (i32.const 0x2020) (local.get $buf))
                  (i64.store (i32.const 0x2028) (local.get $bytes))
-                 (call $submit (i64.const 0x2000)))"#,
-            start,
-        ))
+                 (call $submit (i64.const 0x2000)))"#;
+        wat(&tiny(&format!("{imports} {block}"), start))
     }
 
     #[test]
@@ -1129,13 +1145,170 @@ mod tests {
                 .starts_with("cannot open the disk /nonexistent/d.img: "),
             "{r:?}"
         );
-        let url = "http://127.0.0.1:1/d.img";
-        let r = run_wasm(&k, |o| o.disks = vec![disk_arg(Path::new(url), true)]);
-        assert_eq!(r.exit.code, 1, "{r:?}");
-        assert!(
-            r.exit.reason.contains(url) && r.exit.reason.contains("not in this host yet"),
-            "{r:?}"
+        for read_only in [true, false] {
+            let s = Server::new(testhttp::img(4096), &[(0, Reply::Status(500))]);
+            let r = run_wasm(&k, |o| o.disks = vec![url_arg(&s, read_only)]);
+            let want = format!("cannot open the disk {}: HTTP 500", s.url());
+            assert_eq!((r.exit.code, r.exit.reason.as_str()), (1, want.as_str()));
+            assert_eq!(s.log().len(), 1);
+        }
+    }
+
+    fn url_arg(s: &Server, read_only: bool) -> DiskArg {
+        DiskArg {
+            path: s.url(),
+            read_only,
+        }
+    }
+
+    const POLL: &str = r#"(import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))"#;
+    /// Submits a READ of 4096 bytes at chunk 1 of disk 0 into 0x3000, which must wait (exit 11),
+    /// and writes the subscription of a 30 s idle wait at 0.
+    const PENDING_READ: &str = r#"
+        (if (i32.ne (call $req (i32.const 0) (i64.const 512) (i64.const 4096) (i64.const 0x3000))
+                    (i32.const 1))
+          (then (call $exit (i32.const 11))))
+        (i32.store (i32.const 16) (i32.const 1))
+        (i64.store (i32.const 24) (i64.const 30000000000))"#;
+    /// Idles until bit 3 of `wasm_host_irqs` is up, then reaps the request (else exit 12).
+    const REAP_AT_BIT_3: &str = r#"
+        (block $up
+          (loop $idle
+            (br_if $up (i32.and (i32.load (i32.const 1024)) (i32.const 8)))
+            (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+            (br $idle)))
+        (if (i64.ne (call $reap) (i64.const 0x2000)) (then (call $exit (i32.const 12))))"#;
+
+    #[test]
+    fn a_pending_read_raises_bit_3_and_reap_returns_it() {
+        // Two chunks: chunk 1 is the only request after the open, and the server holds it.
+        let image = testhttp::img(512 << 10);
+        let (first, last) = (image[256 << 10], image[(256 << 10) + 4095]);
+        let s = Arc::new(Server::new(image, &[(1, Reply::Hold)]));
+        // The reaped request has status 0 and the bytes, and nothing else is ready.
+        let k = block_kernel_with(
+            POLL,
+            &format!(
+                r#"{PENDING_READ} {REAP_AT_BIT_3}
+                   (if (i32.load (i32.const 0x201c)) (then (call $exit (i32.const 13))))
+                   (if (i32.ne (i32.load8_u (i32.const 0x3000)) (i32.const {first}))
+                     (then (call $exit (i32.const 14))))
+                   (if (i32.ne (i32.load8_u (i32.const 0x3fff)) (i32.const {last}))
+                     (then (call $exit (i32.const 15))))
+                   (if (i64.ne (call $reap) (i64.const 0)) (then (call $exit (i32.const 16))))
+                   (call $exit (i32.const 0))"#
+            ),
         );
+        let start = Instant::now();
+        let release = {
+            let s = s.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                s.release();
+            })
+        };
+        let r = run_wasm(&k, |o| o.disks = vec![url_arg(&s, true)]);
+        let took = start.elapsed();
+        release.join().unwrap();
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        // Not before the release, and long before the 30 s of the idle wait.
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(5),
+            "{took:?}"
+        );
+        assert_eq!(s.ranges(), [(0, 256 << 10), (256 << 10, 512 << 10)]);
+        assert_eq!(r.log, "", "{r:?}");
+    }
+
+    #[test]
+    fn a_stop_with_a_stalled_fetch_ends_at_once() {
+        // The fetch of chunk 1 never gets an answer, and its timeout is 30 s.
+        let s = Server::new(testhttp::img(512 << 10), &[(1, Reply::Stall)]);
+        let k = block_kernel_with(
+            POLL,
+            &format!(
+                r#"{PENDING_READ}
+                   (loop $idle
+                     (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+                     (br $idle))"#
+            ),
+        );
+        let control = Control::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (c, disk) = (control.clone(), url_arg(&s, true));
+        thread::spawn(move || {
+            let run = run_with(&k, c, Box::new(io::sink()), |o, _| o.disks = vec![disk]);
+            let _ = tx.send(run);
+        });
+        s.seen(2);
+        thread::sleep(Duration::from_millis(200));
+        let stopped = Instant::now();
+        control.stop(Exit {
+            code: 124,
+            reason: "timeout after 1s".into(),
+        });
+        let (exit, log) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the run did not end within 10 s of the stop");
+        let took = stopped.elapsed();
+        assert_eq!((exit.code, exit.reason.as_str()), (124, "timeout after 1s"));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(log, "");
+    }
+
+    #[test]
+    fn a_failed_fetch_is_eio_and_a_ro_url_is_held_to_its_size() {
+        // Exits with the errno of the reaped request.
+        let k = block_kernel_with(
+            POLL,
+            &format!(
+                r#"{PENDING_READ} {REAP_AT_BIT_3}
+                   (call $exit (i32.sub (i32.const 0) (i32.load (i32.const 0x201c))))"#
+            ),
+        );
+        // Opened without a validator; the answer for chunk 1 gives a larger image. Only :ro
+        // holds the image to its size then.
+        for (read_only, code) in [(true, 5), (false, 0)] {
+            let replies = [(0, Reply::NoEtag), (1, Reply::Resized)];
+            let s = Server::new(testhttp::img(512 << 10), &replies);
+            let r = run_wasm(&k, |o| o.disks = vec![url_arg(&s, read_only)]);
+            assert_eq!(r.exit.code, code, "{r:?}");
+            let line = format!(
+                "[host] block: wda op 0 @262144+4096: {}: range 262144-524287: the image changed since it was opened (size 524800, \"img\"; opened as 524288, no validator)\n",
+                s.url()
+            );
+            assert_eq!(r.log, if read_only { line.as_str() } else { "" });
+        }
+    }
+
+    #[test]
+    fn a_url_disk_is_read_only_with_ro_and_keeps_writes_in_memory_without() {
+        // Writes sector 1 and reads it back. Exits with the disk's flags, minus the status of
+        // a write that failed.
+        let k = block_kernel(
+            r#"(local $w i32)
+               (if (call $info (i32.const 0) (i64.const 0x1800)) (then (call $exit (i32.const 101))))
+               (if (i64.ne (i64.load (i32.const 0x1800)) (i64.const 1048576))
+                 (then (call $exit (i32.const 100))))
+               (memory.fill (i32.const 0x4000) (i32.const 0xa5) (i32.const 512))
+               (local.set $w (call $req (i32.const 1) (i64.const 1) (i64.const 512) (i64.const 0x4000)))
+               (if (local.get $w)
+                 (then (call $exit (i32.sub (i32.load (i32.const 0x1808)) (local.get $w)))))
+               (if (call $req (i32.const 0) (i64.const 1) (i64.const 512) (i64.const 0x3000))
+                 (then (call $exit (i32.const 102))))
+               (if (i32.ne (i32.load8_u (i32.const 0x3000)) (i32.const 0xa5))
+                 (then (call $exit (i32.const 103))))
+               (call $exit (i32.load (i32.const 0x1808)))"#,
+        );
+        // :ro: F_RO, and the write is refused with -EROFS (30). Without: the overlay's flags.
+        for (read_only, code) in [(true, 1 + 30), (false, 14)] {
+            let s = Server::new(testhttp::img(1 << 20), &[]);
+            let r = run_wasm(&k, |o| o.disks = vec![url_arg(&s, read_only)]);
+            assert_eq!(r.exit.code, code, "{r:?}");
+            let log = s.log();
+            assert_eq!(log.len(), 1, "{log:?}");
+            assert_eq!((log[0].method.as_str(), log[0].status), ("GET", 206));
+        }
     }
 
     #[test]
@@ -1887,19 +2060,25 @@ mod tests {
         Run { exit, out, log }
     }
 
-    #[test]
-    fn a_read_only_disk_mounts_and_refuses_writes() {
+    /// The kernel and the `ro.ext4` that the test variables name; without them, the skip line.
+    fn kernel_and_ro_ext4() -> Option<(PathBuf, PathBuf)> {
         let var = std::env::var_os;
         let (Some(k), Some(images)) = (var("UNKERNEL_TEST_KERNEL"), var("UNKERNEL_TEST_IMAGES"))
         else {
             eprintln!("skipped: set UNKERNEL_TEST_KERNEL and UNKERNEL_TEST_IMAGES");
-            return;
+            return None;
         };
+        Some((k.into(), Path::new(&images).join("ro.ext4")))
+    }
+
+    /// Boots with `ro_ext4` as the read-only /dev/wda, mounts it, reads its file and fails to
+    /// write one.
+    fn mount_ro_ext4(kernel: PathBuf, ro_ext4: DiskArg) {
         let dir = TempDir::new();
         let opts = Options {
-            kernel: k.into(),
+            kernel,
             cache_dir: Some(dir.cache()),
-            disks: vec![disk_arg(&Path::new(&images).join("ro.ext4"), true)],
+            disks: vec![ro_ext4],
             ..Options::default()
         };
         // Typed again every 500 ms: mount only once.
@@ -1913,6 +2092,28 @@ mod tests {
         );
         assert_eq!(r.exit.code, 0, "{r:?}");
         assert_clean_log(&r.log);
+    }
+
+    #[test]
+    fn a_read_only_disk_mounts_and_refuses_writes() {
+        if let Some((kernel, image)) = kernel_and_ro_ext4() {
+            mount_ro_ext4(kernel, disk_arg(&image, true));
+        }
+    }
+
+    #[test]
+    fn a_read_only_url_disk_mounts_and_refuses_writes() {
+        let Some((kernel, image)) = kernel_and_ro_ext4() else {
+            return;
+        };
+        let s = Server::new(fs::read(image).unwrap(), &[]);
+        mount_ro_ext4(kernel, url_arg(&s, true));
+        // The mount read past the first chunk, and every request was a Range answered with 206.
+        let log = s.log();
+        assert!(log.len() > 1, "{log:?}");
+        let ranged =
+            |e: &testhttp::Entry| e.method == "GET" && e.range.is_some() && e.status == 206;
+        assert!(log.iter().all(ranged), "{log:?}");
     }
 
     /// No unknown import and no failed disk request in the host's log.
