@@ -817,4 +817,82 @@ mod tests {
         assert_eq!(got[512..], bytes[1536..2048]);
         assert_eq!(reads(), 1);
     }
+
+    /// A base whose next read answers `Later` (buffer untouched); the retry answers `Now`.
+    struct LaterOnce(FileDisk, bool);
+
+    impl Disk for LaterOnce {
+        fn size(&self) -> u64 {
+            self.0.size()
+        }
+        fn flags(&self) -> u32 {
+            self.0.flags()
+        }
+        fn read(
+            &mut self,
+            off: u64,
+            buf: &mut [u8],
+            t: Ticket,
+            done: &Arc<Completions>,
+        ) -> io::Result<ReadDone> {
+            if std::mem::take(&mut self.1) {
+                return Ok(ReadDone::Later);
+            }
+            self.0.read(off, buf, t, done)
+        }
+        fn write(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+            self.0.write(off, data)
+        }
+    }
+
+    #[test]
+    fn a_later_base_answers_later_and_the_retry_has_the_writes_laid_over() {
+        let dir = TempDir::new();
+        let (p, bytes) = base(&dir, 65536);
+        let mut d = Overlay::new(Box::new(LaterOnce(FileDisk::open(&p, true).unwrap(), true)));
+        d.write(1024, &[7; 512]).unwrap();
+        let mut buf = vec![0xee; 2048];
+        let (t, c) = (Ticket(3), done());
+        assert_eq!(d.read(0, &mut buf, t, &c).unwrap(), ReadDone::Later);
+        // A write between the two calls shows in the retry.
+        d.write(1536, &[8; 512]).unwrap();
+        let mut buf = vec![0xee; 2048];
+        assert_eq!(d.read(0, &mut buf, t, &c).unwrap(), ReadDone::Now);
+        let mut want = bytes[..2048].to_vec();
+        want[1024..1536].fill(7);
+        want[1536..].fill(8);
+        assert_eq!(buf, want);
+    }
+
+    #[test]
+    fn a_write_across_three_blocks_keeps_each_byte_in_place() {
+        let dir = TempDir::new();
+        let (p, bytes) = base(&dir, 65536);
+        let mut d = overlay(&p);
+        let data: Vec<u8> = (0..8192).map(|i| (i * 13 + i / 256 + 5) as u8).collect();
+        d.write(4096 - 1024, &data).unwrap();
+        assert_eq!(read(&mut d, 4096 - 1024, 8192), data);
+        let mut want = bytes[..16384].to_vec();
+        want[3072..11264].copy_from_slice(&data);
+        assert_eq!(read(&mut d, 0, 16384), want);
+        assert_eq!(d.memory(), 12288);
+    }
+
+    #[test]
+    fn zeroing_written_data_reads_zeros() {
+        let dir = TempDir::new();
+        let (p, bytes) = base(&dir, 65536);
+        let mut d = overlay(&p);
+        let data: Vec<u8> = (0..16384).map(|i| (i * 13 + i / 256 + 5) as u8).collect();
+        d.write(0, &data).unwrap();
+        // A whole written block, then part of another one.
+        d.discard(4096, 4096).unwrap();
+        d.write_zeroes(8192 + 512, 1024).unwrap();
+        let mut want = data.clone();
+        want[4096..8192].fill(0);
+        want[8192 + 512..8192 + 1536].fill(0);
+        assert_eq!(read(&mut d, 0, 16384), want);
+        assert_eq!(read(&mut d, 16384, 4096), bytes[16384..20480]);
+        assert_eq!(d.memory(), 12288);
+    }
 }
