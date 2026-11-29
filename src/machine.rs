@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::block::BlockHost;
 use crate::console::{Control, Exit, Output};
 use crate::cpu::Cpu;
-use crate::disk::{Completions, Disk, FileDisk};
+use crate::disk::{Completions, Disk, FileDisk, Overlay};
 use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
 use crate::wasi::WasiState;
 use crate::{engine, kwsparse, load};
@@ -70,6 +70,8 @@ pub struct Options {
     pub disks: Vec<DiskArg>,
     /// The data disk, after `disks`.
     pub data: Option<DataArg>,
+    /// Keeps the writes of the writable disks in memory; the files are never written.
+    pub snapshot: bool,
     /// Where `vendor/build/disk/kwdata.kwsparse.gz` is looked up; empty: the current directory.
     pub cwd: PathBuf,
 }
@@ -88,6 +90,7 @@ impl Default for Options {
             cache_dir: engine::default_cache_dir(),
             disks: Vec::new(),
             data: None,
+            snapshot: false,
             cwd: PathBuf::new(),
         }
     }
@@ -290,11 +293,14 @@ fn open_disks(
 ) -> Result<BlockHost, String> {
     let mut open = Vec::with_capacity(opts.disks.len() + 1);
     for d in &opts.disks {
-        open.push(open_disk(d)?);
+        open.push(open_disk(d, opts.snapshot)?);
     }
     let data_at = open.len();
     if let Some(data) = &opts.data {
-        open.push(open_disk(&data_disk(data, bundled, &opts.cwd, shared)?)?);
+        open.push(open_disk(
+            &data_disk(data, bundled, &opts.cwd, shared)?,
+            opts.snapshot,
+        )?);
     }
     let block = BlockHost::new(open, Completions::new(shared.control.clone()))?;
     if let Some(data) = &opts.data {
@@ -307,14 +313,21 @@ fn open_disks(
     Ok(block)
 }
 
-fn open_disk(d: &DiskArg) -> Result<Box<dyn Disk>, String> {
+/// With `snapshot`, a writable file is opened read-only under an in-memory overlay.
+fn open_disk(d: &DiskArg, snapshot: bool) -> Result<Box<dyn Disk>, String> {
     if d.path.starts_with("http://") || d.path.starts_with("https://") {
         return Err(format!(
             "the disk {}: HTTP disks are not in this host yet",
             d.path
         ));
     }
-    Ok(Box::new(FileDisk::open(Path::new(&d.path), d.read_only)?))
+    let wrap = snapshot && !d.read_only;
+    let file = FileDisk::open(Path::new(&d.path), d.read_only || wrap)?;
+    Ok(if wrap {
+        Box::new(Overlay::new(Box::new(file)))
+    } else {
+        Box::new(file)
+    })
 }
 
 /// `V:ro` is V read-only, unless a file has the whole name (js/cli.ts:481-484).
@@ -402,6 +415,7 @@ mod tests {
     use crate::disk::{F_FLUSH, F_RO};
     use crate::kwsparse::tests::{gz, img, tmp_files};
     use crate::testdir::{NoWrites, TempDir};
+    use sha2::Digest;
 
     #[test]
     fn first_exit_wins() {
@@ -470,6 +484,7 @@ mod tests {
             cache_dir: Some(cache.to_path_buf()),
             disks: Vec::new(),
             data: None,
+            snapshot: false,
             cwd: cache.parent().unwrap().to_path_buf(),
         }
     }
@@ -791,6 +806,36 @@ mod tests {
         let after = fs::read(&img).unwrap();
         assert_eq!(after[1024..1536], [0xa5; 512]);
         assert!(after[..512].iter().chain(&after[1536..]).all(|&b| b == 0));
+    }
+
+    #[test]
+    fn snapshot_leaves_the_file_unchanged() {
+        let k = block_kernel(
+            r#"(if (call $info (i32.const 0) (i64.const 0x1800)) (then (call $exit (i32.const 11))))
+               (if (call $req (i32.const 0) (i64.const 1) (i64.const 512) (i64.const 0x3000))
+                 (then (call $exit (i32.const 13))))
+               (if (i32.ne (i32.load8_u (i32.const 0x3000)) (i32.const 0x5a))
+                 (then (call $exit (i32.const 14))))
+               (memory.fill (i32.const 0x4000) (i32.const 0xa5) (i32.const 512))
+               (if (call $req (i32.const 1) (i64.const 2) (i64.const 512) (i64.const 0x4000))
+                 (then (call $exit (i32.const 15))))
+               (memory.fill (i32.const 0x3000) (i32.const 0) (i32.const 512))
+               (if (call $req (i32.const 0) (i64.const 2) (i64.const 512) (i64.const 0x3000))
+                 (then (call $exit (i32.const 16))))
+               (if (i32.ne (i32.load8_u (i32.const 0x3000)) (i32.const 0xa5))
+                 (then (call $exit (i32.const 17))))
+               (call $exit (i32.const 0))"#,
+        );
+        let dir = TempDir::new();
+        let mut bytes = vec![0; 64 << 10];
+        bytes[512..1024].fill(0x5a);
+        let img = disk_file(&dir, "d.img", bytes.clone());
+        let r = run_wasm(&k, |o| {
+            o.disks = vec![disk_arg(&img, false)];
+            o.snapshot = true;
+        });
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert_eq!(fs::read(&img).unwrap(), bytes);
     }
 
     #[test]
@@ -1633,6 +1678,39 @@ mod tests {
             !r.log.contains("created") && r.log.contains(&attached),
             "{r:?}"
         );
+        assert_clean_log(&r.log);
+    }
+
+    #[test]
+    fn snapshot_writes_are_gone_next_run() {
+        let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return;
+        };
+        let dir = TempDir::new();
+        let f = dir.0.join("d.img");
+        let mut opts = Options {
+            kernel: k.into(),
+            cache_dir: Some(dir.cache()),
+            cwd: dir.0.clone(),
+            data: Some(data_arg(&f)),
+            ..Options::default()
+        };
+        // Makes the file from the bundled template.
+        let r = in_the_shell(&opts, "echo made-$((6*7))\n", "made-42");
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let sha = || sha2::Sha256::digest(fs::read(&f).unwrap());
+        let before = sha();
+        opts.snapshot = true;
+        let typed = "echo gone > /data/s; sync; echo synced-$((6*7))\n";
+        let r = in_the_shell(&opts, typed, "synced-42");
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert_clean_log(&r.log);
+        assert_eq!(sha(), before);
+        opts.snapshot = false;
+        let r = in_the_shell(&opts, "ls /data/s\n", "No such file");
+        assert!(r.out.contains("No such file"), "{r:?}");
+        assert_eq!(r.exit.code, 0, "{r:?}");
         assert_clean_log(&r.log);
     }
 }

@@ -3,7 +3,7 @@
 
 //! The disks behind kwblk: the interface, the answers that come later, and file disks.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -311,6 +311,138 @@ impl<F: Pio> Disk for FileDisk<F> {
     }
 }
 
+const BLOCK: u64 = 4096;
+const PER_BLOCK: u64 = BLOCK / SECTOR;
+
+/// One 4 KiB block of an overlay: `mask` bit i says sector i is in the overlay, and no
+/// buffer means those sectors are zeros.
+struct Block {
+    buf: Option<Box<[u8; BLOCK as usize]>>,
+    mask: u8,
+}
+
+/// Writes kept in memory over a read-only base; the base is never written and never read for a
+/// write, so every write is done now (CowDisk of js/core without a store).
+pub(crate) struct Overlay {
+    base: Box<dyn Disk>,
+    blocks: HashMap<u64, Block>,
+}
+
+impl Overlay {
+    pub(crate) fn new(base: Box<dyn Disk>) -> Overlay {
+        Overlay {
+            base,
+            blocks: HashMap::new(),
+        }
+    }
+
+    /// Bytes of block data held.
+    #[allow(dead_code)] // read by the tests
+    pub(crate) fn memory(&self) -> u64 {
+        self.blocks.values().filter(|b| b.buf.is_some()).count() as u64 * BLOCK
+    }
+
+    /// Calls `f(block number, first sector in it, sector count, byte offset into the range)`
+    /// for each block that the range touches.
+    fn each(off: u64, len: u64, mut f: impl FnMut(u64, u64, u64, usize)) {
+        let (first, end) = (off / SECTOR, (off + len) / SECTOR);
+        let mut s = first;
+        while s < end {
+            let n = (PER_BLOCK - s % PER_BLOCK).min(end - s);
+            f(
+                s / PER_BLOCK,
+                s % PER_BLOCK,
+                n,
+                ((s - first) * SECTOR) as usize,
+            );
+            s += n;
+        }
+    }
+
+    fn bits(first: u64, n: u64) -> u8 {
+        (((1u16 << n) - 1) << first) as u8
+    }
+
+    fn put(&mut self, off: u64, len: u64, data: Option<&[u8]>) {
+        Self::each(off, len, |b, first, n, at| {
+            let bits = Self::bits(first, n);
+            let (lo, hi) = ((first * SECTOR) as usize, ((first + n) * SECTOR) as usize);
+            let whole = bits == 0xff;
+            if data.is_none() && whole {
+                self.blocks.insert(
+                    b,
+                    Block {
+                        buf: None,
+                        mask: 0xff,
+                    },
+                );
+                return;
+            }
+            let blk = self.blocks.entry(b).or_insert(Block { buf: None, mask: 0 });
+            let buf = blk.buf.get_or_insert_with(|| Box::new([0; BLOCK as usize]));
+            match data {
+                Some(d) => buf[lo..hi].copy_from_slice(&d[at..at + (hi - lo)]),
+                None => buf[lo..hi].fill(0),
+            }
+            blk.mask |= bits;
+        });
+    }
+}
+
+impl Disk for Overlay {
+    fn size(&self) -> u64 {
+        self.base.size()
+    }
+
+    fn flags(&self) -> u32 {
+        F_FLUSH | F_DISCARD | F_WRITE_ZEROES
+    }
+
+    fn read(
+        &mut self,
+        off: u64,
+        buf: &mut [u8],
+        t: Ticket,
+        done: &Arc<Completions>,
+    ) -> io::Result<ReadDone> {
+        if self.base.read(off, buf, t, done)? == ReadDone::Later {
+            return Ok(ReadDone::Later);
+        }
+        Self::each(off, buf.len() as u64, |b, first, n, at| {
+            let Some(blk) = self.blocks.get(&b) else {
+                return;
+            };
+            for i in first..first + n {
+                if blk.mask >> i & 1 == 0 {
+                    continue;
+                }
+                let dst = &mut buf[at + ((i - first) * SECTOR) as usize..][..SECTOR as usize];
+                match &blk.buf {
+                    Some(src) => {
+                        dst.copy_from_slice(&src[(i * SECTOR) as usize..][..SECTOR as usize])
+                    }
+                    None => dst.fill(0),
+                }
+            }
+        });
+        Ok(ReadDone::Now)
+    }
+
+    fn write(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+        self.put(off, data.len() as u64, Some(data));
+        Ok(())
+    }
+
+    fn discard(&mut self, off: u64, len: u64) -> io::Result<()> {
+        self.write_zeroes(off, len)
+    }
+
+    fn write_zeroes(&mut self, off: u64, len: u64) -> io::Result<()> {
+        self.put(off, len, None);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,5 +676,91 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    /// A read-only file disk of `n` bytes, byte i = i * 7.
+    fn base(dir: &TempDir, n: usize) -> (PathBuf, Vec<u8>) {
+        let bytes: Vec<u8> = (0..n).map(|i| (i * 7) as u8).collect();
+        (image(dir, "base.img", &bytes), bytes)
+    }
+
+    fn overlay(p: &Path) -> Overlay {
+        Overlay::new(Box::new(FileDisk::open(p, true).unwrap()))
+    }
+
+    fn read(d: &mut Overlay, off: u64, n: usize) -> Vec<u8> {
+        let mut buf = vec![0xee; n];
+        let r = d.read(off, &mut buf, Ticket(0), &done()).unwrap();
+        assert_eq!(r, ReadDone::Now);
+        buf
+    }
+
+    #[test]
+    fn the_overlay_reads_the_base_until_written() {
+        let dir = TempDir::new();
+        let (p, bytes) = base(&dir, 65536);
+        let mut d = overlay(&p);
+        assert_eq!(d.size(), 65536);
+        assert_eq!(read(&mut d, 4096, 8192), bytes[4096..12288]);
+    }
+
+    #[test]
+    fn writes_stay_in_memory() {
+        let dir = TempDir::new();
+        let (p, bytes) = base(&dir, 65536);
+        let mut d = overlay(&p);
+        d.write(8192, &[1; 4096]).unwrap();
+        assert_eq!(read(&mut d, 8192, 4096), [1; 4096]);
+        assert_eq!(read(&mut d, 4096, 4096), bytes[4096..8192]);
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+        assert_eq!(d.memory(), 4096);
+    }
+
+    #[test]
+    fn a_partial_write_merges_with_the_base() {
+        let dir = TempDir::new();
+        let (p, bytes) = base(&dir, 65536);
+        let mut d = overlay(&p);
+        d.write(4096 + 1024, &[9; 512]).unwrap();
+        let mut want = bytes[4096..8192].to_vec();
+        want[1024..1536].fill(9);
+        assert_eq!(read(&mut d, 4096, 4096), want);
+        assert_eq!(d.memory(), 4096);
+        // A write across a block boundary sets the bits of both blocks.
+        d.write(4096 - 512, &[5; 1024]).unwrap();
+        let mut want = bytes[4096 - 512..4096 + 512].to_vec();
+        want.fill(5);
+        assert_eq!(read(&mut d, 4096 - 512, 1024), want);
+        assert_eq!(d.memory(), 8192);
+    }
+
+    #[test]
+    fn discard_and_write_zeroes_read_as_zeros() {
+        let dir = TempDir::new();
+        let (p, bytes) = base(&dir, 65536);
+        let mut d = overlay(&p);
+        d.write_zeroes(4096, 8192).unwrap();
+        d.discard(512, 1024).unwrap();
+        let mut want = bytes[..16384].to_vec();
+        want[512..1536].fill(0);
+        want[4096..12288].fill(0);
+        assert_eq!(read(&mut d, 0, 16384), want);
+        // The two whole blocks hold no buffer; the partial one does.
+        assert_eq!(d.memory(), 4096);
+        // A zeroed block written again holds a buffer, and its other sectors stay zeros.
+        d.write(4096, &[3; 512]).unwrap();
+        let got = read(&mut d, 4096, 4096);
+        assert_eq!(got[..512], [3; 512]);
+        assert!(got[512..].iter().all(|&b| b == 0));
+        assert_eq!(d.memory(), 8192);
+    }
+
+    #[test]
+    fn overlay_flags() {
+        let dir = TempDir::new();
+        let (p, _) = base(&dir, 4096);
+        let mut d = overlay(&p);
+        assert_eq!((d.flags(), d.persistent()), (14, false));
+        d.flush().unwrap();
     }
 }

@@ -31,6 +31,9 @@ It boots the base shell (busybox and the kw tools): what js/cli.ts does with
 --distro none. --distro none, --no-net, --no-vsock and --cpus 1 are accepted,
 since they state what this host does anyway.
 
+--snapshot keeps the writes of every writable --disk and --data in memory;
+the files are never written.
+
 kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
 --jit-budget N lets the host compile N JIT modules; later code runs on the
 interpreter (the default keeps JIT code under about 1 GiB). --stats prints
@@ -90,7 +93,6 @@ const NOT_YET: &[&str] = &[
     "profile-root",
     "restore",
     "shm",
-    "snapshot",
     "sound",
     "sound-wav",
     "wasi",
@@ -156,6 +158,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut mem, mut timeout, mut input, mut delay) = (None, None, None, None);
     let (mut size, mut budget, mut jit, mut stats) = (None, None, true, false);
     let (mut disks, mut data, mut template) = (Vec::new(), None, None);
+    let mut snapshot = false;
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
         if !a.starts_with('-') {
@@ -225,6 +228,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                     .ok_or_else(|| format!("--jit-budget N: a whole number, not {v:?}"))?;
                 once(&mut budget, n, a)?;
             }
+            "--snapshot" => snapshot = true,
             "--no-jit" => jit = false,
             "--stats" => stats = true,
             "--no-net" | "--no-vsock" => {}
@@ -288,6 +292,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             stats,
             disks,
             data,
+            snapshot,
             cwd: std::env::current_dir().unwrap_or_default(),
             ..defaults
         },
@@ -492,6 +497,17 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_flag() {
+        let run = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts,
+            _ => panic!("{a:?} was refused"),
+        };
+        assert!(!run(&["k"]).snapshot);
+        assert!(run(&["k", "--snapshot"]).snapshot);
+        assert!(run(&["k", "--disk", "a.img", "--snapshot"]).snapshot);
+    }
+
+    #[test]
     fn data_flags() {
         let run = |a: &[&str]| match p(a) {
             Parsed::Run(c) => c.opts,
@@ -550,7 +566,6 @@ mod tests {
             (&["k", "--forward", "1:2"], "--forward"),
             (&["k", "--wasi"], "--wasi"),
             (&["k", "--restore", "f"], "--restore"),
-            (&["k", "--snapshot"], "--snapshot"),
             (&["k", "--profile", "f"], "--profile"),
             (&["k", "--frobnicate"], "--frobnicate"),
             (&["k", "--mem"], "--mem"),
