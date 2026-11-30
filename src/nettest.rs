@@ -6,8 +6,11 @@
 //! and harnesses for a loop backend alone and for a whole network loop.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use mio::{Events, Poll, Registry};
@@ -15,7 +18,7 @@ use mio::{Events, Poll, Registry};
 use crate::console::Control;
 use crate::disk::Log;
 use crate::net::{NetBackendKind, NetShared};
-use crate::netloop::{EventSink, Loop, LoopBackend, WAKE};
+use crate::netloop::{EventSink, Loop, LoopBackend, WAKE, make_backend};
 use crate::netpolicy::Policy;
 use crate::netstack::{
     Backend, ConnId, DEFAULT_MAC, Event, FlowId, GATEWAY_MAC, GUEST, NetStack, Output, QueryId,
@@ -610,6 +613,16 @@ pub(crate) struct LoopHarness {
 impl LoopHarness {
     /// The default MAC, no MTU, seed 1.
     pub(crate) fn start(kind: NetBackendKind, policy: Policy) -> LoopHarness {
+        LoopHarness::with_backend(policy, |registry, sink, log| {
+            make_backend(&kind, registry, sink, log)
+        })
+    }
+
+    /// `start` with the backend that `make` builds from the loop's registry, sink and log.
+    pub(crate) fn with_backend(
+        policy: Policy,
+        make: impl FnOnce(Registry, EventSink, Log) -> io::Result<Box<dyn LoopBackend>>,
+    ) -> LoopHarness {
         let control = Control::new();
         let log = Arc::new(Mutex::new(Vec::new()));
         let l = log.clone();
@@ -620,7 +633,9 @@ impl LoopHarness {
             policy,
             seed: 1,
         };
-        let (lp, shared) = Loop::new(cfg, control.clone(), &kind, sink).unwrap();
+        let backend_log = sink.clone();
+        let make = |registry, events| make(registry, events, backend_log);
+        let (lp, shared) = Loop::with_backend(cfg, control.clone(), make, sink).unwrap();
         LoopHarness {
             lp,
             shared,
@@ -654,5 +669,57 @@ impl LoopHarness {
             assert!(now < end, "not done within {limit:?}: {got:?}");
             self.lp.turn(Some(end - now));
         }
+    }
+
+    /// Turns the loop for `d` and takes the guest's frames, parsed.
+    pub(crate) fn run_for(&mut self, d: Duration) -> Vec<Parsed> {
+        let end = Instant::now() + d;
+        let mut got = Vec::new();
+        loop {
+            while let Some(f) = self.shared.take_rx() {
+                got.push(parse(&f));
+            }
+            let now = Instant::now();
+            if now >= end {
+                return got;
+            }
+            self.lp.turn(Some(end - now));
+        }
+    }
+
+    /// The lines logged so far.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+/// A UDP echo server on 127.0.0.1 until dropped: every datagram goes back to its sender.
+pub(crate) struct UdpEcho {
+    pub port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+impl UdpEcho {
+    pub(crate) fn new() -> UdpEcho {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let port = s.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        thread::spawn(move || {
+            let mut b = vec![0; 65536];
+            while !done.load(Ordering::Relaxed) {
+                if let Ok((n, from)) = s.recv_from(&mut b) {
+                    let _ = s.send_to(&b[..n], from);
+                }
+            }
+        });
+        UdpEcho { port, stop }
+    }
+}
+
+impl Drop for UdpEcho {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }

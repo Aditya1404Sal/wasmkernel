@@ -20,6 +20,7 @@ use mio::{Events, Poll, Registry, Token, Waker};
 use crate::console::Control;
 use crate::disk::Log;
 use crate::net::{NetBackendKind, NetShared};
+use crate::netdirect::{DirectBackend, DirectConfig};
 use crate::netstack::{Backend, Event, NetStack, StackConfig};
 #[cfg(test)]
 use crate::netstack::{ConnId, FlowId, LookupError, NetError, QueryId};
@@ -53,7 +54,6 @@ impl EventSink {
     }
 
     /// Queues `ev`; the first event in an empty sink wakes the loop.
-    #[allow(dead_code)] // used by the direct and Wisp backends
     pub(crate) fn push(&self, ev: Event) {
         let first = {
             let mut q = lock(&self.events);
@@ -66,7 +66,7 @@ impl EventSink {
     }
 
     /// Wakes the loop; the backend's `woken` runs on its next turn.
-    #[allow(dead_code)] // used by the direct and Wisp backends
+    #[allow(dead_code)] // used by the Wisp backend
     pub(crate) fn wake(&self) {
         let _ = self.waker.wake();
     }
@@ -81,7 +81,8 @@ impl EventSink {
 pub(crate) trait LoopBackend: Backend + Send {
     /// Readiness of a token it registered.
     fn ready(&mut self, _ev: &mio::event::Event) {}
-    /// Every loop turn: take what its own threads sent.
+    /// Every loop turn, after `ready`: take what its own threads sent, and do the reads it put
+    /// off, before the stack sees the events.
     fn woken(&mut self) {}
     /// Now while it has reads or messages left over, so the loop does not sleep.
     fn next_deadline(&self) -> Option<Instant> {
@@ -90,14 +91,13 @@ pub(crate) trait LoopBackend: Backend + Send {
     fn tick(&mut self, _now: Instant) {}
     /// Host sockets it holds.
     #[cfg(test)]
-    #[allow(dead_code)] // read by the direct backend's tests
     fn sockets(&self) -> usize {
         0
     }
 }
 
 /// The backend `kind` names; an error for one this build lacks.
-#[allow(unused_variables)] // the direct and Wisp backends use them
+#[allow(unused_variables)] // the Wisp backend uses `log`
 pub(crate) fn make_backend(
     kind: &NetBackendKind,
     registry: Registry,
@@ -111,7 +111,11 @@ pub(crate) fn make_backend(
         )
     };
     match kind {
-        NetBackendKind::Direct => Err(missing("the direct backend")),
+        NetBackendKind::Direct => Ok(Box::new(DirectBackend::new(
+            registry,
+            sink,
+            DirectConfig::default(),
+        ))),
         NetBackendKind::Wisp(_) => Err(missing("the Wisp backend")),
         #[cfg(test)]
         NetBackendKind::Null(probe) => Ok(Box::new(NullBackend {
@@ -144,6 +148,18 @@ impl Loop {
         kind: &NetBackendKind,
         log: Log,
     ) -> io::Result<(Loop, Arc<NetShared>)> {
+        let backend_log = log.clone();
+        let make = |registry, sink| make_backend(kind, registry, sink, backend_log);
+        Loop::with_backend(cfg, control, make, log)
+    }
+
+    /// `new` with the backend that `make` builds from the loop's registry and sink.
+    pub(crate) fn with_backend(
+        cfg: StackConfig,
+        control: Arc<Control>,
+        make: impl FnOnce(Registry, EventSink) -> io::Result<Box<dyn LoopBackend>>,
+        log: Log,
+    ) -> io::Result<(Loop, Arc<NetShared>)> {
         let poll = Poll::new()?;
         let sink = EventSink::new(poll.registry())?;
         let waker = sink.waker.clone();
@@ -155,12 +171,7 @@ impl Loop {
                 let _ = waker.wake();
             }),
         );
-        let backend = make_backend(
-            kind,
-            poll.registry().try_clone()?,
-            sink.clone(),
-            log.clone(),
-        )?;
+        let backend = make(poll.registry().try_clone()?, sink.clone())?;
         let lp = Loop {
             stack: NetStack::new(cfg, log.clone()),
             backend,

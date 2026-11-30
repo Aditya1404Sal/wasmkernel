@@ -17,6 +17,7 @@ mod load;
 mod machine;
 mod mem;
 mod net;
+mod netdirect;
 mod netloop;
 mod netpolicy;
 mod netstack;

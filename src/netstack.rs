@@ -75,7 +75,6 @@ pub(crate) struct NetError {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // made by the direct and Wisp backends
 pub(crate) enum LookupError {
     /// NXDOMAIN.
     NotFound,
@@ -85,7 +84,6 @@ pub(crate) enum LookupError {
 
 /// What a backend reports, through the loop, for its connections, flows and lookups.
 #[derive(Debug, PartialEq)]
-#[allow(dead_code)] // made by the direct and Wisp backends
 pub(crate) enum Event {
     Connected(ConnId),
     Data(ConnId, Vec<u8>),

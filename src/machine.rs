@@ -2951,4 +2951,152 @@ mod tests {
         assert_eq!(r.exit.code, 0, "{r:?}");
         assert_clean_log(&r.log);
     }
+
+    /// The base shell of the kernel `UNKERNEL_TEST_KERNEL` names, with the network `net`;
+    /// `line` is typed as `in_the_shell` does. None without that variable.
+    fn in_the_net_shell(net: Option<Net>, line: &str, until: &str) -> Option<Run> {
+        let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return None;
+        };
+        let dir = TempDir::new();
+        let opts = Options {
+            kernel: Some(k.into()),
+            cache_dir: Some(dir.cache()),
+            net,
+            ..Options::default()
+        };
+        let r = in_the_shell(&opts, line, until);
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert_clean_log(&r.log);
+        assert!(!r.log.contains("[host] net:"), "{r:?}");
+        Some(r)
+    }
+
+    /// The CLI's network: direct, 10.0.2.2 the host's loopback.
+    fn cli_net() -> Option<Net> {
+        Some(Net::cli(NetBackendKind::Direct, None))
+    }
+
+    #[test]
+    fn the_guest_gets_a_lease_and_fetches_from_the_host() {
+        let s = Server::files(
+            vec![("hello".into(), b"hello from the host\n".to_vec())],
+            &[],
+        );
+        let origin = s.origin();
+        let port = origin.rsplit(':').next().unwrap();
+        let line = format!(
+            "/usr/lib/kw/net wait; ip -4 addr show eth0; wget -q -O - http://10.0.2.2:{port}/hello && echo fetch-ok-$((6*7))\n"
+        );
+        let Some(r) = in_the_net_shell(cli_net(), &line, "fetch-ok-42") else {
+            return;
+        };
+        for want in ["inet 10.0.2.15/24", "hello from the host", "fetch-ok-42"] {
+            assert!(r.out.contains(want), "{want}: {r:?}");
+        }
+        let log = s.log();
+        assert!(
+            log.iter().any(|e| e.path == "/hello" && e.status == 200),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn the_guest_resolves_localhost() {
+        let line = "/usr/lib/kw/net wait; nslookup localhost 10.0.2.3; echo ns-$((6*7))\n";
+        let Some(r) = in_the_net_shell(cli_net(), line, "ns-42") else {
+            return;
+        };
+        assert!(r.out.contains("Address: 127.0.0.1"), "{r:?}");
+    }
+
+    #[test]
+    fn the_guest_gets_a_udp_echo() {
+        let echo = nettest::UdpEcho::new();
+        let line = format!(
+            "/usr/lib/kw/net wait; echo udp-$((6*7)) | nc -u -w 2 10.0.2.2 {}\n",
+            echo.port
+        );
+        let Some(r) = in_the_net_shell(cli_net(), &line, "udp-42") else {
+            return;
+        };
+        assert!(r.out.lines().any(|l| l.trim_end() == "udp-42"), "{r:?}");
+    }
+
+    /// The seconds of a busybox `time` line, `real\t0m 0.00s`.
+    fn real_seconds(line: &str) -> Option<f64> {
+        let t = line.trim_end().strip_prefix("real\t")?;
+        let (m, s) = t.split_once("m ")?;
+        Some(m.parse::<f64>().ok()? * 60.0 + s.strip_suffix('s')?.parse::<f64>().ok()?)
+    }
+
+    #[test]
+    fn a_refused_port_fails_at_once() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let line = format!(
+            "/usr/lib/kw/net wait; time wget -q -O - http://10.0.2.2:{port}/; echo rc=$?\n"
+        );
+        let Some(r) = in_the_net_shell(cli_net(), &line, "rc=1") else {
+            return;
+        };
+        assert!(r.out.contains("Connection refused"), "{r:?}");
+        let times: Vec<f64> = r.out.lines().filter_map(real_seconds).collect();
+        assert!(!times.is_empty(), "{r:?}");
+        assert!(times.iter().all(|&t| t < 2.0), "{times:?}");
+        let line = format!("[net] tcp connect 10.0.2.2:{port}: ");
+        assert!(r.log.contains(&line), "{r:?}");
+    }
+
+    #[test]
+    fn no_net_means_no_eth0() {
+        let line = "ls /sys/class/net | cat; echo n6-$((6*7))\n";
+        let Some(r) = in_the_net_shell(None, line, "n6-42") else {
+            return;
+        };
+        assert!(r.out.lines().any(|l| l.trim_end() == "lo"), "{r:?}");
+        assert!(!r.out.contains("eth0"), "{r:?}");
+        assert!(r.out.contains("kwnet: no host network"), "{r:?}");
+    }
+
+    #[test]
+    fn poweroff_with_open_connections_closes_them() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let Ok((mut c, _)) = l.accept() else {
+                return;
+            };
+            let accepted = Instant::now();
+            let mut b = [0u8; 4096];
+            // Never answers: reads to the end.
+            let eof = loop {
+                match io::Read::read(&mut c, &mut b) {
+                    Ok(0) => break true,
+                    Ok(_) => {}
+                    Err(_) => break false,
+                }
+            };
+            let _ = tx.send((accepted, Instant::now(), eof));
+        });
+        // Typed again every 500 ms: one nc only, its stdin a pipe that stays open.
+        let line = format!(
+            "/usr/lib/kw/net wait; [ -e /tmp/nc ] || {{ touch /tmp/nc; sleep 600 | nc 10.0.2.2 {port} & }}; sleep 1; echo nc-$((6*7))\n"
+        );
+        let Some(_) = in_the_net_shell(cli_net(), &line, "nc-42") else {
+            return;
+        };
+        let returned = Instant::now();
+        let got = rx.recv_timeout(Duration::from_secs(1));
+        let (accepted, ended, eof) = got.expect("no end within 1 s of the return");
+        assert!(eof, "a reset, not an end");
+        assert!(ended <= returned + Duration::from_secs(1));
+        let open = ended.duration_since(accepted);
+        assert!(open >= Duration::from_secs(1), "closed after {open:?}");
+    }
 }

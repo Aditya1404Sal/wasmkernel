@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use unkernel_wasmtime::{DataArg, Distro, Initrd, Options, disk_of, is_name};
+use unkernel_wasmtime::{DataArg, Distro, Initrd, Net, NetBackendKind, Options, disk_of, is_name};
 
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm]
        [--distro NAME|FILE|URL|none] [--disk FILE|URL[:ro]]... [--data FILE]
@@ -126,7 +126,6 @@ const NOT_YET: &[&str] = &[
     "forward",
     "gpu",
     "mount",
-    "net-mtu",
     "net-wisp",
     "profile",
     "profile-hz",
@@ -136,6 +135,14 @@ const NOT_YET: &[&str] = &[
     "shm",
     "sound",
     "sound-wav",
+    "tailscale",
+    "tailscale-accept-routes",
+    "tailscale-authkey",
+    "tailscale-exit-node",
+    "tailscale-hostname",
+    "tailscale-login-server",
+    "tailscale-rewrite",
+    "tailscale-state",
     "wasi",
     "worker",
 ];
@@ -210,6 +217,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut size, mut budget, mut jit, mut stats) = (None, None, true, false);
     let (mut disks, mut data, mut template) = (Vec::new(), None, None);
     let (mut distro, mut snapshot) = (None, false);
+    let (mut no_net, mut mtu) = (false, None);
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
         if !a.starts_with('-') {
@@ -285,7 +293,16 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--snapshot" => snapshot = true,
             "--no-jit" => jit = false,
             "--stats" => stats = true,
-            "--no-net" | "--no-vsock" => {}
+            "--no-net" => no_net = true,
+            "--no-vsock" => {}
+            "--net-mtu" => {
+                let v = value("N")?;
+                let m = count::<u16>(v).filter(|&m| m > 0);
+                let m = m.ok_or_else(|| {
+                    format!("--net-mtu N: a whole number from 1 to 65535, not {v:?}")
+                })?;
+                once(&mut mtu, m, a)?;
+            }
             "--distro" => match value("NAME|FILE|URL|none")? {
                 "" => return Err("--distro needs a NAME, FILE, URL or none".into()),
                 v => once(&mut distro, distro_of(v, |p| Path::new(p).exists()), a)?,
@@ -345,6 +362,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         data,
         snapshot,
         cwd: std::env::current_dir().unwrap_or_default(),
+        // Node's network: direct, 10.0.2.2 the host's loopback; --no-net wins over its flags.
+        net: (!no_net).then(|| Net::cli(NetBackendKind::Direct, mtu)),
         ..defaults
     };
     opts.check_disk_count()?;
@@ -412,7 +431,7 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unkernel_wasmtime::{DataArg, DiskArg, Distro, Initrd};
+    use unkernel_wasmtime::{DataArg, DiskArg, Distro, Initrd, Net, NetBackendKind};
 
     fn p(a: &[&str]) -> Parsed {
         parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -671,6 +690,48 @@ mod tests {
         ] {
             assert!(matches!(p(a), Parsed::Run(_)), "{a:?}");
         }
+    }
+
+    #[test]
+    fn net_flags() {
+        let net = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts.net,
+            _ => panic!("{a:?} was refused"),
+        };
+        let direct = |mtu| Some(Net::cli(NetBackendKind::Direct, mtu));
+        assert_eq!(net(&[]), direct(None));
+        assert_eq!(net(&["k", "--no-net"]), None);
+        assert_eq!(net(&["k", "--net-mtu", "1400"]), direct(Some(1400)));
+        assert_eq!(net(&["k", "--net-mtu", "65535"]), direct(Some(65535)));
+        for v in ["0", "65536", "x", "-1", "", "1e3"] {
+            let m = refused(&["k", "--net-mtu", v]);
+            let want = format!("--net-mtu N: a whole number from 1 to 65535, not {v:?}");
+            assert_eq!(m, want);
+        }
+        let twice = refused(&["k", "--net-mtu", "1400", "--net-mtu", "1400"]);
+        assert!(
+            twice.contains("--net-mtu") && twice.contains("twice"),
+            "{twice}"
+        );
+        assert!(refused(&["k", "--net-mtu"]).contains("--net-mtu"));
+        // --no-net wins, as in js/cli.ts; the values are still checked.
+        assert_eq!(net(&["k", "--no-net", "--net-mtu", "1400"]), None);
+        assert_eq!(net(&["k", "--net-mtu", "1400", "--no-net"]), None);
+        assert!(refused(&["k", "--no-net", "--net-mtu", "0"]).contains("--net-mtu"));
+        for f in [
+            "--tailscale",
+            "--tailscale-authkey",
+            "--tailscale-state",
+            "--tailscale-login-server",
+            "--tailscale-hostname",
+            "--tailscale-accept-routes",
+            "--tailscale-rewrite",
+            "--tailscale-exit-node",
+        ] {
+            let m = refused(&["k", f, "x"]);
+            assert!(m.starts_with(&format!("{f}: ")), "{m}");
+        }
+        assert!(refused(&["k", "--forward", "1:2"]).starts_with("--forward: "));
     }
 
     #[test]
