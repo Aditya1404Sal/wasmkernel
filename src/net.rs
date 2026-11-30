@@ -1,27 +1,173 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The kwnet queues between the CPU thread and the network thread, and the answers of the
-//! `send`, `rx_len` and `recv` imports.
+//! The kwnet device of CPU 0: the queues between the CPU thread and the network thread, and the
+//! answers of the four imports.
 //!
 //! Locking: a lock is held only for one queue operation, never across `wake_loop`, a control
 //! wake or a copy of guest memory.
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::console::Control;
+use crate::disk::Log;
 use crate::mem::GuestMem;
-use crate::netstack::{MAX_FRAME, Output, StackStats};
+use crate::netloop::{self, Loop, LoopHandle};
+use crate::netpolicy::{Policy, host_addresses};
+use crate::netstack::{DEFAULT_MAC, MAX_FRAME, Output, StackConfig, StackStats};
 
 /// The kernel's IRQ bit for the network device.
 pub(crate) const IRQ_NET: u32 = 1 << 2;
 /// Frames the guest can have queued for the network thread.
 pub(crate) const SEND_QUEUE: usize = 512;
+/// Linux's EFAULT, which the kernel's driver reads.
+const EFAULT: i64 = 14;
+
+/// Where the guest's connections, flows and lookups go.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetBackendKind {
+    /// The host's own sockets and resolver.
+    Direct,
+    /// A Wisp v1 server at this `ws://` or `wss://` URL.
+    Wisp(String),
+    /// No host: see `netloop::NullBackend`.
+    #[cfg(test)]
+    Null(crate::netloop::Probe),
+}
+
+/// The guest's network device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Net {
+    pub backend: NetBackendKind,
+    pub policy: Policy,
+    /// Handed to the guest by DHCP when set.
+    pub mtu: Option<u16>,
+    /// What `wasm_driver_net_init` gives the guest.
+    pub mac: [u8; 6],
+}
+
+impl Net {
+    /// The CLI's network: Node's open policy (10.0.2.2 is not the host's loopback through Wisp)
+    /// and the default MAC.
+    pub fn cli(backend: NetBackendKind, mtu: Option<u16>) -> Net {
+        let mut policy = Policy::open();
+        policy.host_loopback = !matches!(backend, NetBackendKind::Wisp(_));
+        Net {
+            backend,
+            policy,
+            mtu,
+            mac: DEFAULT_MAC,
+        }
+    }
+}
+
+/// The device CPU 0 serves: the network thread starts at the first `init` and stops when the
+/// device is dropped (`LoopHandle`'s drop).
+pub(crate) struct NetDevice {
+    cfg: Option<Net>,
+    control: Arc<Control>,
+    log: Log,
+    running: Option<(Arc<NetShared>, LoopHandle)>,
+}
+
+impl NetDevice {
+    pub(crate) fn new(cfg: Option<Net>, control: Arc<Control>, log: Log) -> NetDevice {
+        NetDevice {
+            cfg,
+            control,
+            log,
+            running: None,
+        }
+    }
+
+    /// Writes the MAC at `mac_ptr` and starts the network thread once: 0. Without a network, or
+    /// when it cannot start, -1; a MAC outside memory, -EFAULT.
+    pub(crate) fn init(&mut self, m: &mut GuestMem, mac_ptr: u64) -> i64 {
+        let Some(cfg) = &self.cfg else {
+            return -1;
+        };
+        let Ok(dst) = m.get_mut(mac_ptr, 6) else {
+            return -EFAULT;
+        };
+        dst.copy_from_slice(&cfg.mac);
+        if self.running.is_none() {
+            match start_loop(cfg, &self.control, &self.log) {
+                Ok(r) => self.running = Some(r),
+                Err(e) => {
+                    (self.log)(&format!("[host] net: cannot start the network: {e}"));
+                    return -1;
+                }
+            }
+        }
+        0
+    }
+
+    fn shared(&self) -> Option<&NetShared> {
+        self.running.as_ref().map(|(s, _)| &**s)
+    }
+
+    /// `len`; before `init` the frame is dropped uncounted.
+    pub(crate) fn send(&self, m: &GuestMem, buf: u64, len: i64) -> i64 {
+        self.shared().map_or(len, |s| s.send(m, buf, len))
+    }
+
+    pub(crate) fn rx_len(&self) -> i64 {
+        self.shared().map_or(0, NetShared::rx_len)
+    }
+
+    pub(crate) fn recv(&self, m: &mut GuestMem, buf: u64, max: i64) -> i64 {
+        self.shared().map_or(0, |s| s.recv(m, buf, max))
+    }
+
+    /// A frame waits for the guest.
+    pub(crate) fn ready(&self) -> bool {
+        self.shared().is_some_and(NetShared::rx_ready)
+    }
+
+    /// None without a network; zeros before `init`.
+    pub(crate) fn stats(&self) -> Option<NetStats> {
+        self.cfg.as_ref()?;
+        Some(
+            self.shared()
+                .map_or_else(NetStats::default, NetShared::stats),
+        )
+    }
+}
+
+/// The loop of `cfg`, running: the host's addresses join the policy's denials when it asks.
+fn start_loop(
+    cfg: &Net,
+    control: &Arc<Control>,
+    log: &Log,
+) -> io::Result<(Arc<NetShared>, LoopHandle)> {
+    let stack = StackConfig {
+        mac: cfg.mac,
+        mtu: cfg.mtu,
+        policy: cfg.policy.clone().with_host_addresses(&host_addresses()),
+        seed: seed(),
+    };
+    let (lp, shared) = Loop::new(stack, control.clone(), &cfg.backend, log.clone())?;
+    Ok((shared, netloop::start(lp)?))
+}
+
+/// The TCP initial sequence numbers' seed: random, else the clock.
+fn seed() -> u64 {
+    let mut b = [0u8; 8];
+    // SAFETY: `b` is valid for writes of its 8 bytes, under getentropy's 256.
+    if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } == 0 {
+        return u64::from_ne_bytes(b);
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct NetStats {
@@ -248,6 +394,7 @@ impl Output for RxOut<'_> {
 mod tests {
     use super::*;
     use crate::console::Wake;
+    use crate::netloop::Probe;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
@@ -265,6 +412,38 @@ mod tests {
             }),
         );
         (n, ctl, wakes)
+    }
+
+    #[test]
+    fn the_device_answers_without_a_network_and_before_init() {
+        let mut bytes = vec![0u8; MEM];
+        let mut m = GuestMem::new(&mut bytes);
+        let log: Log = Arc::new(|_: &str| {});
+        let mut none = NetDevice::new(None, Control::new(), log.clone());
+        assert_eq!(none.init(&mut m, 0x1000), -1);
+        assert!(m.get(0x1000, 6).unwrap().iter().all(|&b| b == 0));
+        assert_eq!(none.stats(), None);
+        let net = Net::cli(NetBackendKind::Null(Probe::default()), None);
+        let dev = NetDevice::new(Some(net), Control::new(), log);
+        assert_eq!(dev.send(&m, 0x1000, 60), 60);
+        assert_eq!((dev.rx_len(), dev.recv(&mut m, 0x1000, 60)), (0, 0));
+        assert!(!dev.ready());
+        assert_eq!(dev.stats(), Some(NetStats::default()));
+    }
+
+    #[test]
+    fn the_cli_network_is_open_with_the_host_loopback_but_through_wisp() {
+        let direct = Net::cli(NetBackendKind::Direct, Some(1400));
+        assert_eq!((direct.mtu, direct.mac), (Some(1400), DEFAULT_MAC));
+        assert_eq!(direct.policy, Policy::open());
+        let wisp = Net::cli(NetBackendKind::Wisp("wss://example.com/".into()), None);
+        assert_eq!(
+            wisp.policy,
+            Policy {
+                host_loopback: false,
+                ..Policy::open()
+            }
+        );
     }
 
     #[test]

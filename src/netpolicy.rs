@@ -72,6 +72,7 @@ pub struct Policy {
     /// Open TCP connections; None: no cap.
     pub max_tcp: Option<usize>,
     pub max_udp_flows: usize,
+    /// The receive queue's cap; the device takes at least 256 KiB, so one maximum frame fits.
     pub rx_queue_bytes: usize,
 }
 

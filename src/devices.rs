@@ -20,16 +20,13 @@ pub(crate) trait HasMemory {
     fn memory(&self) -> Option<Memory>;
 }
 
-/// Every device import but the disks (kwvirtio's too), each with its "not present" answer.
+/// Every device import but the disks and the network (kwvirtio's too), each with its "not
+/// present" answer.
 pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
     linker: &mut Linker<T>,
 ) -> wasmtime::Result<()> {
     const U: &str = "unkernel";
     let nodev64 = -i64::from(ENODEV);
-    linker.func_wrap(U, "wasm_driver_net_init", |_: i64| -1i64)?;
-    linker.func_wrap(U, "wasm_driver_net_send", |_: i64, len: i64| len)?;
-    linker.func_wrap(U, "wasm_driver_net_rx_len", || 0i64)?;
-    linker.func_wrap(U, "wasm_driver_net_recv", |_: i64, _: i64| 0i64)?;
     linker.func_wrap(U, "wasm_driver_fb_init", move || nodev64)?;
     linker.func_wrap(U, "wasm_driver_fb_mode", || 0i32)?;
     linker.func_wrap(
@@ -196,7 +193,7 @@ mod tests {
 
     const WAT: &str = r#"(module
       (import "unkernel" "wasm_driver_fb_init" (func $fb (result i64)))
-      (import "unkernel" "wasm_driver_net_init" (func $net (param i64) (result i64)))
+      (import "unkernel" "wasm_driver_input_init" (func $input (result i64)))
       (import "unkernel" "wasm_driver_virtio_queue_set"
         (func $vq (param i32 i32 i32 i64 i64 i64) (result i32)))
       (import "unkernel" "wasm_driver_virtio_init" (func $vinit (param i32) (result i32)))
@@ -205,7 +202,7 @@ mod tests {
       (import "unkernel" "future_thing" (func $future (param i32) (result i32)))
       (memory (export "memory") 1)
       (func (export "fb") (result i64) (call $fb))
-      (func (export "net") (result i64) (call $net (i64.const 0)))
+      (func (export "input") (result i64) (call $input))
       (func (export "virtio_queue_set") (result i32)
         (call $vq (i32.const 0) (i32.const 0) (i32.const 8) (i64.const 0) (i64.const 0) (i64.const 0)))
       (func (export "virtio_init") (result i32) (call $vinit (i32.const 0)))
@@ -248,7 +245,7 @@ mod tests {
                 .call(&mut *store, ())
         };
         assert_eq!(call64(&mut store, "fb").unwrap(), -19);
-        assert_eq!(call64(&mut store, "net").unwrap(), -1);
+        assert_eq!(call64(&mut store, "input").unwrap(), -19);
         let e = call(&mut store, "future").unwrap_err();
         assert!(
             format!("{e:?}").contains("unknown import unkernel.future_thing"),

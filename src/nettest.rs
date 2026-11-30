@@ -2,14 +2,20 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! Test helpers for the network stack (Node's test/net-helpers.ts): synthetic guest frames, a
-//! parser that checks the stack's checksums, a fake backend and a harness that drives the stack.
+//! parser that checks the stack's checksums, a fake backend and a harness that drives the stack;
+//! and harnesses for a loop backend alone and for a whole network loop.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mio::{Events, Poll, Registry};
+
+use crate::console::Control;
 use crate::disk::Log;
+use crate::net::{NetBackendKind, NetShared};
+use crate::netloop::{EventSink, Loop, LoopBackend, WAKE};
 use crate::netpolicy::Policy;
 use crate::netstack::{
     Backend, ConnId, DEFAULT_MAC, Event, FlowId, GATEWAY_MAC, GUEST, NetStack, Output, QueryId,
@@ -537,6 +543,116 @@ impl<B: TestBackend> Harness<B> {
             for ev in evs {
                 self.stack.event(ev, self.now, &mut self.out, &mut self.be);
             }
+        }
+    }
+}
+
+/// A loop backend on the test thread, with its own Poll and sink.
+pub(crate) struct BackendHarness<B: LoopBackend> {
+    pub be: B,
+    poll: Poll,
+    events: Events,
+    sink: EventSink,
+}
+
+impl<B: LoopBackend> BackendHarness<B> {
+    pub(crate) fn new(make: impl FnOnce(Registry, EventSink) -> B) -> Self {
+        let poll = Poll::new().unwrap();
+        let sink = EventSink::new(poll.registry()).unwrap();
+        let be = make(poll.registry().try_clone().unwrap(), sink.clone());
+        BackendHarness {
+            be,
+            poll,
+            events: Events::with_capacity(64),
+            sink,
+        }
+    }
+
+    /// Polls and hands readiness, wakes and ticks to the backend until `done` holds for the
+    /// events it sent; all of them. Panics past `limit`.
+    pub(crate) fn until(
+        &mut self,
+        mut done: impl FnMut(&[Event]) -> bool,
+        limit: Duration,
+    ) -> Vec<Event> {
+        let end = Instant::now() + limit;
+        let mut got = Vec::new();
+        loop {
+            got.extend(self.sink.take());
+            if done(&got) {
+                return got;
+            }
+            let now = Instant::now();
+            assert!(now < end, "not done within {limit:?}: {got:?}");
+            let wake = self.be.next_deadline().map_or(end, |d| d.min(end));
+            let _ = self
+                .poll
+                .poll(&mut self.events, Some(wake.saturating_duration_since(now)));
+            for ev in self.events.iter() {
+                if ev.token() != WAKE {
+                    self.be.ready(ev);
+                }
+            }
+            self.be.woken();
+            self.be.tick(Instant::now());
+        }
+    }
+}
+
+/// A network loop turned on the test thread; `log` holds its lines.
+pub(crate) struct LoopHarness {
+    pub lp: Loop,
+    pub shared: Arc<NetShared>,
+    pub control: Arc<Control>,
+    pub log: Arc<Mutex<Vec<String>>>,
+}
+
+impl LoopHarness {
+    /// The default MAC, no MTU, seed 1.
+    pub(crate) fn start(kind: NetBackendKind, policy: Policy) -> LoopHarness {
+        let control = Control::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        let sink: Log = Arc::new(move |line: &str| l.lock().unwrap().push(line.to_string()));
+        let cfg = StackConfig {
+            mac: DEFAULT_MAC,
+            mtu: None,
+            policy,
+            seed: 1,
+        };
+        let (lp, shared) = Loop::new(cfg, control.clone(), &kind, sink).unwrap();
+        LoopHarness {
+            lp,
+            shared,
+            control,
+            log,
+        }
+    }
+
+    /// A frame from the guest, as its `send` import queues it.
+    pub(crate) fn send(&self, frame: Vec<u8>) {
+        self.shared.queue_tx(frame);
+    }
+
+    /// Turns the loop and takes the guest's frames until `done` holds for them; all of them,
+    /// parsed. Panics past `limit`.
+    pub(crate) fn until(
+        &mut self,
+        mut done: impl FnMut(&[Parsed]) -> bool,
+        limit: Duration,
+    ) -> Vec<Parsed> {
+        let end = Instant::now() + limit;
+        let mut got = Vec::new();
+        loop {
+            while let Some(f) = self.shared.take_rx() {
+                got.push(parse(&f));
+            }
+            if done(&got) {
+                return got;
+            }
+            let now = Instant::now();
+            assert!(now < end, "not done within {limit:?}: {got:?}");
+            self.lp.turn(Some(end - now));
         }
     }
 }

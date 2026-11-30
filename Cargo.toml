@@ -17,6 +17,7 @@ sha2 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde_json = "1"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+mio = { version = "1", default-features = false, features = ["os-poll", "net"] }
 
 [dev-dependencies]
 wasmtime = { version = "=48.0.8", default-features = false, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "threads", "wat"] }

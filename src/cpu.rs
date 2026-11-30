@@ -21,6 +21,7 @@ use crate::jit::{self, HasJit, JitHost, JitStats};
 use crate::load;
 use crate::machine::Shared;
 use crate::mem::GuestMem;
+use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks};
 use crate::wasi::{self, WasiState};
 
@@ -56,6 +57,7 @@ pub(crate) struct HostState {
     /// The address of `wasm_host_irqs`, once the instance exists.
     pub irqs: Option<u64>,
     pub block: BlockHost,
+    pub net: NetDevice,
 }
 
 impl HasSwitch for HostState {
@@ -122,8 +124,8 @@ fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostSta
 }
 
 /// Raises the console interrupt when input waits or the window was resized, the block
-/// interrupt when a pending request can be reaped, and raises or clears the sync bit as a
-/// sync asks; only from an import.
+/// interrupt when a pending request can be reaped, the network interrupt while a frame waits,
+/// and raises or clears the sync bit as a sync asks; only from an import.
 fn device_irqs(c: &mut Caller<'_, HostState>) {
     let (mut m, h) = guest(c);
     let ctl = &h.shared.control;
@@ -133,6 +135,9 @@ fn device_irqs(c: &mut Caller<'_, HostState>) {
     }
     if h.block.ready() {
         bits |= IRQ_BLOCK;
+    }
+    if h.net.ready() {
+        bits |= IRQ_NET;
     }
     match ctl.take_sync_irq() {
         Some(true) => bits |= IRQ_SYNC,
@@ -328,6 +333,11 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             let r = {
                 let (mut m, h) = guest(&mut c);
                 let ctl = &h.shared.control;
+                // The network's wake comes only for a frame into an empty queue; frames the
+                // guest left there must end the wait too.
+                if h.net.ready() {
+                    ctl.wake_net();
+                }
                 let (subs, events) = (subs as u32, events as u32);
                 wasi::poll_oneoff(
                     &mut m,
@@ -373,7 +383,40 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             h.block.reap(&mut m, &|l| h.shared.log_line(l)) as i64
         },
     )?;
+    add_net_imports(linker)?;
     devices::add_device_stubs(linker)
+}
+
+/// The kwnet device (`net.rs`).
+fn add_net_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        U,
+        "wasm_driver_net_init",
+        |mut c: Caller<'_, HostState>, mac: i64| {
+            let (mut m, h) = guest(&mut c);
+            h.net.init(&mut m, mac as u64)
+        },
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_net_send",
+        |mut c: Caller<'_, HostState>, buf: i64, len: i64| {
+            let (m, h) = guest(&mut c);
+            h.net.send(&m, buf as u64, len)
+        },
+    )?;
+    linker.func_wrap(U, "wasm_driver_net_rx_len", |c: Caller<'_, HostState>| {
+        c.data().net.rx_len()
+    })?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_net_recv",
+        |mut c: Caller<'_, HostState>, buf: i64, max: i64| {
+            let (mut m, h) = guest(&mut c);
+            h.net.recv(&mut m, buf as u64, max)
+        },
+    )?;
+    Ok(())
 }
 
 fn no_export(name: &str, what: &str) -> String {
@@ -449,6 +492,9 @@ pub(crate) struct Counts {
     pub jit: JitStats,
     /// None without disks.
     pub block: Option<BlockStats>,
+    /// None without a network.
+    #[allow(dead_code)] // read by the --stats net line
+    pub net: Option<NetStats>,
 }
 
 /// One CPU: its Store, its kernel instance and its task stacks.
@@ -459,6 +505,7 @@ pub(crate) struct Cpu {
 
 impl Cpu {
     /// Makes CPU 0: the memory of `pages` pages, both import sets, the instance, the boot task.
+    #[allow(clippy::too_many_arguments)] // one per part CPU 0 owns
     pub(crate) fn boot(
         shared: Arc<Shared>,
         engine: &Engine,
@@ -467,6 +514,7 @@ impl Cpu {
         wasi: WasiState,
         jit: JitHost,
         block: BlockHost,
+        net: NetDevice,
     ) -> Result<Cpu, String> {
         let initrd_len = wasi.initrd.as_ref().map_or(0, |i| i.len() as u64);
         let state = HostState {
@@ -478,6 +526,7 @@ impl Cpu {
             yields: 0,
             irqs: None,
             block,
+            net,
         };
         let mut store = Store::new(engine, state);
         jit::limit_instances(&mut store);
@@ -542,6 +591,7 @@ impl Cpu {
             yields: h.yields,
             jit: h.jit.stats().clone(),
             block: (!h.block.is_empty()).then(|| h.block.stats().clone()),
+            net: h.net.stats(),
         }
     }
 }

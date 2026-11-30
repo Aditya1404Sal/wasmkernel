@@ -75,6 +75,7 @@ pub(crate) struct NetError {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // made by the direct and Wisp backends
 pub(crate) enum LookupError {
     /// NXDOMAIN.
     NotFound,
@@ -84,6 +85,7 @@ pub(crate) enum LookupError {
 
 /// What a backend reports, through the loop, for its connections, flows and lookups.
 #[derive(Debug, PartialEq)]
+#[allow(dead_code)] // made by the direct and Wisp backends
 pub(crate) enum Event {
     Connected(ConnId),
     Data(ConnId, Vec<u8>),
@@ -355,19 +357,23 @@ impl NetStack {
         self.stats
     }
 
+    #[cfg(test)]
     pub(crate) fn tcp_count(&self) -> usize {
         self.conns.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn udp_count(&self) -> usize {
         self.flows.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup_count(&self) -> usize {
         self.lookups.len()
     }
 
     /// Every TCP send queue together.
+    #[cfg(test)]
     pub(crate) fn queued_bytes(&self) -> usize {
         self.conns.values().map(|c| c.sendq.len()).sum()
     }

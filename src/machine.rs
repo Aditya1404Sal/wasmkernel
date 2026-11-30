@@ -16,6 +16,7 @@ use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
 use crate::images::Finder;
 use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
+use crate::net::{Net, NetDevice};
 use crate::release::Lookup;
 use crate::wasi::WasiState;
 use crate::{engine, images, kwsparse, load};
@@ -98,6 +99,8 @@ pub struct Options {
     /// The source checkout where `vendor/build/disk/kwdata.kwsparse.gz` and a distro NAME are
     /// looked up; empty: the current directory.
     pub cwd: PathBuf,
+    /// The network device; None: no device, as Node's SDK.
+    pub net: Option<Net>,
 }
 
 impl Options {
@@ -133,6 +136,7 @@ impl Default for Options {
             data: None,
             snapshot: false,
             cwd: PathBuf::new(),
+            net: None,
         }
     }
 }
@@ -398,7 +402,22 @@ fn boot(
     }
     let wasi = WasiState::new(&cmdline, initrd, shared.t0);
     let jit = JitHost::new(opts.jit, opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET));
-    let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, jit, block)?;
+    // The network thread logs from its own thread.
+    let net_log: Log = {
+        let shared = shared.clone();
+        Arc::new(move |l: &str| shared.log_line(l))
+    };
+    let net = NetDevice::new(opts.net.clone(), shared.control.clone(), net_log);
+    let cpu = Cpu::boot(
+        shared.clone(),
+        &engine,
+        &module,
+        pages,
+        wasi,
+        jit,
+        block,
+        net,
+    )?;
     Ok((cpu, compile, kernel))
 }
 
@@ -589,6 +608,11 @@ mod tests {
     use crate::images::Fs;
     use crate::images::tests::head;
     use crate::kwsparse::tests::{gz, img, tmp_files};
+    use crate::net::NetBackendKind;
+    use crate::netloop::Probe;
+    use crate::netpolicy::Policy;
+    use crate::netstack::{DEFAULT_MAC, GATEWAY, GATEWAY_MAC};
+    use crate::nettest;
     use crate::release;
     use crate::testdir::{NoWrites, TempDir};
     use crate::testhttp::{self, Reply, Server};
@@ -688,6 +712,7 @@ mod tests {
             data: None,
             snapshot: false,
             cwd: cache.parent().unwrap().to_path_buf(),
+            net: None,
         }
     }
 
@@ -1647,6 +1672,185 @@ mod tests {
         assert!(r.exit.reason.starts_with(want), "{r:?}");
         // As in js/cli.ts, the --disk disks open before the data disk is made.
         assert!(!f.exists() && r.log.is_empty(), "{r:?}");
+    }
+
+    const NET: &str = r#"(import "unkernel" "wasm_driver_net_init" (func $net_init (param i64) (result i64)))
+        (import "unkernel" "wasm_driver_net_send" (func $net_send (param i64 i64) (result i64)))
+        (import "unkernel" "wasm_driver_net_rx_len" (func $net_rx_len (result i64)))
+        (import "unkernel" "wasm_driver_net_recv" (func $net_recv (param i64 i64) (result i64)))"#;
+    /// The subscription of a 30 s idle wait at 0.
+    const IDLE_30S: &str = r#"
+        (i32.store (i32.const 16) (i32.const 1))
+        (i64.store (i32.const 24) (i64.const 30000000000))"#;
+    /// Starts the network with its MAC at 0x1000 (else exit 9).
+    const NET_INIT: &str = r#"
+        (if (i64.ne (call $net_init (i64.const 0x1000)) (i64.const 0))
+          (then (call $exit (i32.const 9))))"#;
+    /// Sends the 42-byte frame at 0x2000.
+    const SEND_ARP: &str = "(drop (call $net_send (i64.const 0x2000) (i64.const 42)))";
+
+    /// Idles until a bit of `mask` is up in `wasm_host_irqs`.
+    fn idle_until(mask: u32) -> String {
+        format!(
+            r#"
+            (block $up
+              (loop $idle
+                (br_if $up (i32.and (i32.load (i32.const 1024)) (i32.const {mask})))
+                (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+                (br $idle)))"#
+        )
+    }
+
+    /// A tiny kernel with the network and poll imports, and the guest's ARP request for the
+    /// gateway at 0x2000.
+    fn net_kernel(start: &str) -> Vec<u8> {
+        let arp: String = nettest::arp_request(GATEWAY)
+            .iter()
+            .map(|b| format!("\\{b:02x}"))
+            .collect();
+        wat(&tiny(
+            &format!(r#"{NET} {POLL} (data (i32.const 0x2000) "{arp}")"#),
+            start,
+        ))
+    }
+
+    fn null_net(probe: &Probe, mac: [u8; 6]) -> Net {
+        Net {
+            backend: NetBackendKind::Null(probe.clone()),
+            policy: Policy::open(),
+            mtu: None,
+            mac,
+        }
+    }
+
+    #[test]
+    fn without_a_network_net_init_is_minus_1() {
+        let k = net_kernel(
+            r#"(local $r i64)
+               (local.set $r (call $net_init (i64.const 0x1000)))
+               (if (i64.ne (i64.load (i32.const 0x1000)) (i64.const 0))
+                 (then (call $exit (i32.const 9))))
+               (call $exit (i32.wrap_i64 (i64.sub (i64.const 0) (local.get $r))))"#,
+        );
+        let r = run_wasm(&k, |_| {});
+        assert_eq!((r.exit.code, r.exit.reason.as_str()), (1, "halt"), "{r:?}");
+    }
+
+    #[test]
+    fn net_init_writes_the_mac_and_returns_0() {
+        let mac = [2, 0, 0, 0, 0, 1];
+        // A MAC past the 64 MiB of memory first: -EFAULT, and the later call still starts.
+        let mut start = String::from(
+            r#"(if (i64.ne (call $net_init (i64.const 73400320)) (i64.const -14))
+                 (then (call $exit (i32.const 8))))"#,
+        );
+        start += NET_INIT;
+        for (i, b) in mac.iter().enumerate() {
+            start += &format!(
+                "(if (i32.ne (i32.load8_u (i32.const {})) (i32.const {b})) (then (call $exit (i32.const {}))))",
+                0x1000 + i,
+                10 + i
+            );
+        }
+        start += "(call $exit (i32.const 0))";
+        let probe = Probe::default();
+        let r = run_wasm(&net_kernel(&start), |o| o.net = Some(null_net(&probe, mac)));
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert!(probe.ended(), "the network thread ran and was stopped");
+        assert_eq!(r.log, "", "{r:?}");
+    }
+
+    #[test]
+    fn an_arp_reply_raises_bit_2_and_ends_the_idle_wait() {
+        let mut start = format!(
+            r#"{NET_INIT} {SEND_ARP} {IDLE_30S} {}
+               (if (i64.ne (call $net_rx_len) (i64.const 42)) (then (call $exit (i32.const 10))))
+               (if (i64.ne (call $net_recv (i64.const 0x3000) (i64.const 42)) (i64.const 42))
+                 (then (call $exit (i32.const 11))))
+               (if (i32.ne (i32.load8_u (i32.const 0x3015)) (i32.const 2))
+                 (then (call $exit (i32.const 12))))"#,
+            idle_until(4)
+        );
+        for (i, b) in GATEWAY_MAC.iter().enumerate() {
+            start += &format!(
+                "(if (i32.ne (i32.load8_u (i32.const {})) (i32.const {b})) (then (call $exit (i32.const {}))))",
+                0x3016 + i,
+                13 + i
+            );
+        }
+        start += "(call $exit (i32.const 0))";
+        let probe = Probe::default();
+        let t = Instant::now();
+        let r = run_wasm(&net_kernel(&start), |o| {
+            o.net = Some(null_net(&probe, DEFAULT_MAC))
+        });
+        let took = t.elapsed();
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn frames_left_in_the_queue_end_the_idle_wait_at_once() {
+        // The wake comes only when the queue was empty: the second reply goes behind the first,
+        // which the guest has not taken, so no wake is left for the idle call.
+        let start = format!(
+            r#"{NET_INIT} {SEND_ARP} {IDLE_30S} {idle}
+               (i32.store (i32.const 1024) (i32.const 0))
+               {SEND_ARP}
+               (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+               (if (i32.eqz (i32.and (i32.load (i32.const 1024)) (i32.const 4)))
+                 (then (call $exit (i32.const 10))))
+               (if (i64.ne (call $net_recv (i64.const 0x3000) (i64.const 42)) (i64.const 42))
+                 (then (call $exit (i32.const 11))))
+               (i32.store (i32.const 1024) (i32.const 0))
+               {idle}
+               (if (i64.ne (call $net_recv (i64.const 0x3000) (i64.const 42)) (i64.const 42))
+                 (then (call $exit (i32.const 12))))
+               (call $exit (i32.const 0))"#,
+            idle = idle_until(4)
+        );
+        let probe = Probe::default();
+        let t = Instant::now();
+        let r = run_wasm(&net_kernel(&start), |o| {
+            o.net = Some(null_net(&probe, DEFAULT_MAC))
+        });
+        let took = t.elapsed();
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn a_stop_with_the_network_running_ends_at_once() {
+        let k = net_kernel(&format!(
+            r#"{NET_INIT} {IDLE_30S}
+               (loop $idle
+                 (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+                 (br $idle))"#
+        ));
+        let probe = Probe::default();
+        let control = Control::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (c, p) = (control.clone(), probe.clone());
+        thread::spawn(move || {
+            let net = null_net(&p, DEFAULT_MAC);
+            let run = run_with(&k, c, Box::new(io::sink()), |o, _| o.net = Some(net));
+            let _ = tx.send((run, p.ended()));
+        });
+        assert!(control.wait_started());
+        thread::sleep(Duration::from_millis(200));
+        let stopped = Instant::now();
+        control.stop(Exit {
+            code: 124,
+            reason: "timeout after 1s".into(),
+        });
+        let ((exit, log), ended) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the run did not end within 10 s of the stop");
+        let took = stopped.elapsed();
+        assert_eq!((exit.code, exit.reason.as_str()), (124, "timeout after 1s"));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(ended, "the network thread ended before run returned");
+        assert_eq!(log, "");
     }
 
     fn data_arg(file: &Path) -> DataArg {
