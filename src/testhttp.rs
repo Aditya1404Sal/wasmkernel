@@ -39,6 +39,8 @@ pub(crate) enum Reply {
     Resized,
     /// This total in the Content-Range, whatever the image's size.
     Total(u64),
+    /// This Content-Encoding; the body is the same.
+    Encoding(&'static str),
     /// No answer: the connection stays open until the server is dropped.
     Stall,
     /// The answer waits for `release` or the next `pulse`.
@@ -205,6 +207,7 @@ struct Answer {
     content_range: Option<String>,
     length: Option<u64>,
     etag: Option<&'static str>,
+    encoding: Option<&'static str>,
     location: Option<String>,
     body: Vec<u8>,
     hold: Option<u64>,
@@ -235,6 +238,7 @@ fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) 
         content_range: None,
         length: Some(0),
         etag: None,
+        encoding: None,
         location: None,
         body: Vec::new(),
         hold: None,
@@ -303,6 +307,7 @@ fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) 
             Reply::Total(t) => {
                 a.content_range = Some(format!("bytes {start}-{}/{t}", end - 1));
             }
+            Reply::Encoding(e) => a.encoding = Some(e),
             Reply::Stall => a.stall = true,
             Reply::Hold => a.hold = Some(0),
             Reply::HoldAfter(n) => a.hold = Some(n),
@@ -371,6 +376,7 @@ fn serve(mut conn: TcpStream, s: &Shared) {
         ("Content-Range", a.content_range),
         ("Content-Length", a.length.map(|n| n.to_string())),
         ("ETag", a.etag.map(String::from)),
+        ("Content-Encoding", a.encoding.map(String::from)),
         ("Location", a.location),
     ] {
         if let Some(v) = value {

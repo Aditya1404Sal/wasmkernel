@@ -4,7 +4,9 @@
 //! The release: which one a run uses, and its distro images and kernel, downloaded once into
 //! Node's cache and checked against the release's indexes.
 
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -31,6 +33,8 @@ pub(crate) struct Lookup {
     pub cache: Option<PathBuf>,
     /// The newest release's `page.json`.
     pub latest: String,
+    /// Where each tag's folder is: `RELEASES/download/`.
+    pub downloads: String,
     pub http: HttpConfig,
 }
 
@@ -47,6 +51,7 @@ impl Lookup {
                 .filter(|t| !t.is_empty())
                 .map(String::from),
             latest: format!("{RELEASES}/latest/download/page.json"),
+            downloads: format!("{RELEASES}/download/"),
             http: HttpConfig::default(),
             cwd,
         }
@@ -98,6 +103,8 @@ pub(crate) struct Release {
     pub tag: String,
     pub base: String,
     pub dir: PathBuf,
+    /// The `<cache>/latest` that the tag was read from.
+    pub latest: Option<PathBuf>,
 }
 
 /// Makes `dir` (0700) when it is missing; one that others could change is refused.
@@ -129,19 +136,17 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body
     let status = resp.status();
     if !status.is_success() {
         let reason = status.canonical_reason().unwrap_or_default();
-        return Err(Fetch::Status(
-            format!("GET {url}: {} {reason}", status.as_u16())
-                .trim_end()
-                .to_string(),
-        ));
+        let why = format!("GET {url}: {} {reason}", status.as_u16());
+        return Err(Fetch::Status(why.trim_end().into(), Some(status.as_u16())));
     }
     Ok(resp)
 }
 
-/// Why a fetch failed: the network (Node's `offline`), or the server's answer.
+/// Why a fetch failed: the network (Node's `offline`), or the server's answer (with its
+/// status, when that was not 2xx).
 enum Fetch {
     Net(String),
-    Status(String),
+    Status(String, Option<u16>),
 }
 
 /// An index file is small; a server that sends more is wrong.
@@ -154,7 +159,12 @@ fn get_small(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Fetch> {
         .into_with_config()
         .limit(INDEX_LIMIT)
         .read_to_vec()
-        .map_err(|e| Fetch::Net(e.to_string()))
+        .map_err(|e| match e {
+            ureq::Error::BodyExceedsLimit(_) => {
+                Fetch::Status(format!("{url} is over 1 MiB, too large for an index"), None)
+            }
+            e => Fetch::Net(e.to_string()),
+        })
 }
 
 /// The tag in `<cache>/latest`; None when there is no such file.
@@ -179,7 +189,7 @@ fn read_latest(cache: &Path) -> Result<Option<String>, String> {
 fn fetch_latest(l: &Lookup, cache: &Path) -> Result<(String, Vec<u8>), String> {
     let url = &l.latest;
     let body = get_small(&http::agent(&l.http), url).map_err(|e| match e {
-        Fetch::Status(m) => m,
+        Fetch::Status(m, _) => m,
         Fetch::Net(m) => format!(
             "cannot read {url}: {m}; unkernel looks up its newest release there once and keeps the tag in {}; connect to the network and try again, or set UNKERNEL_RELEASE_URL",
             cache.join("latest").display()
@@ -205,14 +215,17 @@ pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String>
         .as_deref()
         .ok_or("no folder for the downloads: set UNKERNEL_CACHE_DIR, XDG_CACHE_HOME or HOME")?;
     safe_dir(cache)?;
-    let mut page = None;
+    let (mut page, mut latest) = (None, None);
     let (tag, base) = match (&l.release_url, &l.build_tag) {
         (Some(u), _) => (url_tag(u), one_slash(u)),
         (None, built) => {
             let tag = match built {
                 Some(t) => t.clone(),
                 None => match read_latest(cache)? {
-                    Some(t) => t,
+                    Some(t) => {
+                        latest = Some(cache.join("latest"));
+                        t
+                    }
                     None => {
                         let (t, body) = fetch_latest(l, cache)?;
                         page = Some(body);
@@ -223,7 +236,7 @@ pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String>
             if !is_tag(&tag) {
                 return Err(format!("the build's release tag {tag:?} is not one (v...)"));
             }
-            let base = format!("{RELEASES}/download/{tag}/");
+            let base = format!("{}{tag}/", l.downloads);
             (tag, base)
         }
     };
@@ -234,7 +247,12 @@ pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String>
         keep(&cache.join("latest"), format!("{tag}\n").as_bytes(), log);
     }
     log(&format!("[host] release {tag} ({base})"));
-    Ok(Release { tag, base, dir })
+    Ok(Release {
+        tag,
+        base,
+        dir,
+        latest,
+    })
 }
 
 const DISTROS: &str = "distros.json";
@@ -303,13 +321,42 @@ fn whole(file: &Path, size: u64) -> bool {
     engine::file_is_safe(file) && std::fs::metadata(file).is_ok_and(|m| m.len() == size)
 }
 
-/// `whole`, and its SHA-256 is the entry's.
-fn verified(file: &Path, e: &Entry) -> bool {
-    whole(file, e.size) && sha256_of(file).is_some_and(|h| h == e.sha256)
+/// What the cache holds under a file's name.
+enum Cached {
+    Missing,
+    /// `whole`, and its SHA-256 is the entry's.
+    Checked,
+    /// Something else, with its inode.
+    Failed(u64),
 }
 
-fn sha256_of(file: &Path) -> Option<String> {
-    let mut f = std::fs::File::open(file).ok()?;
+fn cache_state(file: &Path, e: &Entry) -> Cached {
+    let Ok(md) = std::fs::symlink_metadata(file) else {
+        return Cached::Missing;
+    };
+    let failed = Cached::Failed(md.ino());
+    if !whole(file, e.size) {
+        return failed;
+    }
+    // The bytes hashed are those of the file that was looked at.
+    let open = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(file);
+    let Ok(f) = open else {
+        return failed;
+    };
+    let same = f
+        .metadata()
+        .is_ok_and(|m| (m.dev(), m.ino()) == (md.dev(), md.ino()));
+    if same && sha256_of(f).is_some_and(|h| h == e.sha256) {
+        Cached::Checked
+    } else {
+        failed
+    }
+}
+
+fn sha256_of(mut f: File) -> Option<String> {
     let mut h = Sha256::new();
     std::io::copy(&mut f, &mut h).ok()?;
     Some(hex(&h.finalize()))
@@ -358,7 +405,7 @@ fn release_file(
     let help = offline_help(index, r);
     let fresh = get_small(&agent, &url).and_then(|text| {
         let list = entries(index, &text)
-            .ok_or_else(|| Fetch::Status(format!("{url} is not a {index} index")))?;
+            .ok_or_else(|| Fetch::Status(format!("{url} is not a {index} index"), None))?;
         Ok((list, text))
     });
     let list = match (fresh, cached) {
@@ -367,13 +414,24 @@ fn release_file(
             list
         }
         (Err(_), Some(list)) => list,
-        (Err(Fetch::Status(m)), None) => {
+        (Err(Fetch::Status(m, code)), None) => {
             let what = if index == PAGE {
                 "default kernel"
             } else {
                 "distro images"
             };
-            return Err(format!("{m}: no {what} for this release at {}", r.base));
+            let again = match (&r.latest, code) {
+                (Some(f), Some(404)) => format!(
+                    "; its tag {} is from {}: remove that file to look up the newest release again",
+                    r.tag,
+                    f.display()
+                ),
+                _ => String::new(),
+            };
+            return Err(format!(
+                "{m}: no {what} for this release at {}{again}",
+                r.base
+            ));
         }
         (Err(Fetch::Net(m)), None) => return Err(format!("cannot read {url}: {m}; {help}")),
     };
@@ -388,13 +446,20 @@ fn release_file(
     };
     let e = &list[i].1;
     let file = r.dir.join(&e.file);
-    if verified(&file, e) {
-        return Ok(file);
-    }
-    // A failed download leaves nothing under the file's name.
-    let _ = std::fs::remove_file(&file);
+    let failed = match cache_state(&file, e) {
+        Cached::Checked => return Ok(file),
+        Cached::Missing => None,
+        Cached::Failed(ino) => Some(ino),
+    };
     let url = format!("{}{}", r.base, e.file);
-    let got = download(&agent, &url, &file, e, index, &help)?;
+    // The download's rename replaces a file that failed the check; a failed download removes
+    // it, unless another host has put its checked one there meanwhile.
+    let got = download(&agent, &url, &file, e, index, &help).inspect_err(|_| {
+        if failed.is_some_and(|ino| std::fs::symlink_metadata(&file).is_ok_and(|m| m.ino() == ino))
+        {
+            let _ = std::fs::remove_file(&file);
+        }
+    })?;
     log(&format!(
         "[host] downloaded {url} ({got} bytes) to {}",
         file.display()
@@ -414,7 +479,7 @@ fn download(
     help: &str,
 ) -> Result<u64, String> {
     let resp = get(agent, url).map_err(|f| match f {
-        Fetch::Status(m) => m,
+        Fetch::Status(m, _) => m,
         Fetch::Net(m) => format!("cannot download {url}: {m}; {help}"),
     })?;
     let mut part = Temp::new(file, ".part-", 0o600)
@@ -556,6 +621,7 @@ pub(crate) mod tests {
             build_tag: None,
             cache: Some(dir.cache()),
             latest: "http://127.0.0.1:1/page.json".into(),
+            downloads: "http://127.0.0.1:1/download/".into(),
             http: HttpConfig::default(),
         }
     }
@@ -638,6 +704,7 @@ pub(crate) mod tests {
                     tag: tag.clone(),
                     base: format!("{}/", s.origin()),
                     dir: dir.cache().join(&tag),
+                    latest: None,
                 }
             );
             release_distro(&l, r, "alpine", log)
@@ -699,11 +766,12 @@ pub(crate) mod tests {
             ..lk(&dir, None)
         };
         let (r, lines) = logged(|log| release(&l, log));
-        let base = format!("{RELEASES}/download/{TAG}/");
+        let base = format!("http://127.0.0.1:1/download/{TAG}/");
         let want = Release {
             tag: TAG.into(),
             base: base.clone(),
             dir: dir.cache().join(TAG),
+            latest: None,
         };
         assert_eq!(r, Ok(want));
         assert_eq!(lines, [format!("[host] release {TAG} ({base})")]);
@@ -721,7 +789,7 @@ pub(crate) mod tests {
             ..l.clone()
         };
         let (r, _) = logged(|log| release(&built, log));
-        assert_eq!(r.unwrap().base, format!("{RELEASES}/download/v1.2.3/"));
+        assert_eq!(r.unwrap().base, "http://127.0.0.1:1/download/v1.2.3/");
         assert_eq!(s.log().len(), 1);
     }
 
@@ -1022,6 +1090,125 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_cached_file_that_fails_the_check_stays_until_a_checked_one_replaces_it() {
+        // Request 0 is distros.json, 1 the image.
+        const FIRST: u64 = 64 << 10;
+        let bad = |r: &Release| {
+            let f = r.dir.join("alpine.erofs");
+            fs::write(&f, "bad").unwrap();
+            f
+        };
+        let (dir, s) = (
+            TempDir::new(),
+            mirror(|_| {}, &[(1, Reply::HoldAfter(FIRST))]),
+        );
+        let l = lk(&dir, at(&s));
+        let tag = dir.cache().join(url_tag(&s.origin()));
+        let (r, _) = with_release(&l, |r, _| Ok(bad(r)));
+        let f = r.unwrap();
+        let run = {
+            let l = l.clone();
+            std::thread::spawn(move || {
+                with_release(&l, |r, log| release_distro(&l, r, "alpine", log)).0
+            })
+        };
+        until("the part has its first bytes", || {
+            parts(&tag).iter().any(|&(_, n)| n == FIRST)
+        });
+        assert_eq!(fs::read(&f).unwrap(), b"bad", "removed before the download");
+        s.release();
+        assert_eq!(run.join().unwrap(), Ok(f.clone()));
+        assert_eq!(fs::read(&f).unwrap(), image());
+        // A download that fails removes it, the name that failed the check.
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[(1, Reply::Status(500))]));
+        let l = lk(&dir, at(&s));
+        let (r, _) = with_release(&l, |r, log| {
+            let f = bad(r);
+            assert!(release_distro(&l, r, "alpine", log).is_err());
+            Ok(f)
+        });
+        assert!(!r.unwrap().exists());
+        // Not when another host has put a checked one there meanwhile.
+        let replies = [(1, Reply::HoldAfter(FIRST)), (1, Reply::Short)];
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &replies));
+        let l = lk(&dir, at(&s));
+        let tag = dir.cache().join(url_tag(&s.origin()));
+        let f = with_release(&l, |r, _| Ok(bad(r))).0.unwrap();
+        let run = {
+            let l = l.clone();
+            std::thread::spawn(move || {
+                with_release(&l, |r, log| release_distro(&l, r, "alpine", log)).0
+            })
+        };
+        until("the part has its first bytes", || {
+            parts(&tag).iter().any(|&(_, n)| n == FIRST)
+        });
+        let theirs = dir.0.join("theirs");
+        fs::write(&theirs, image()).unwrap();
+        fs::rename(&theirs, &f).unwrap();
+        s.release();
+        assert!(run.join().unwrap().is_err());
+        assert_eq!(fs::read(&f).unwrap(), image());
+    }
+
+    #[test]
+    fn an_index_over_1_mib_is_the_servers_fault_not_the_networks() {
+        let big = vec![b' '; (1 << 20) + 1];
+        let s = mirror(|f| *served(f, "distros.json") = big.clone(), &[]);
+        let dir = TempDir::new();
+        let l = lk(&dir, at(&s));
+        let (r, _) = with_release(&l, |r, log| release_distro(&l, r, "alpine", log));
+        let url = format!("{}/distros.json", s.origin());
+        let want = format!(
+            "{url} is over 1 MiB, too large for an index: no distro images for this release at {}/",
+            s.origin()
+        );
+        assert_eq!(r, Err(want));
+        // The newest release's page.json.
+        let s = mirror(|f| *served(f, "page.json") = big.clone(), &[]);
+        let dir = TempDir::new();
+        let url = format!("{}/page.json", s.origin());
+        let l = Lookup {
+            latest: url.clone(),
+            ..lk(&dir, None)
+        };
+        let (r, _) = logged(|log| release(&l, log));
+        assert_eq!(
+            r,
+            Err(format!("{url} is over 1 MiB, too large for an index"))
+        );
+    }
+
+    #[test]
+    fn a_tag_from_latest_that_has_no_release_says_how_to_look_up_again() {
+        let s = mirror(|_| {}, &[]);
+        let dir = TempDir::new();
+        let l = Lookup {
+            downloads: format!("{}/download/", s.origin()),
+            ..lk(&dir, None)
+        };
+        let latest = dir.cache().join("latest");
+        fs::write(&latest, "v1.2.3\n").unwrap();
+        let (r, _) = with_release(&l, |r, log| release_distro(&l, r, "alpine", log));
+        let base = format!("{}/download/v1.2.3/", s.origin());
+        let want = format!(
+            "GET {base}distros.json: 404 Not Found: no distro images for this release at {base}; its tag v1.2.3 is from {}: remove that file to look up the newest release again",
+            latest.display()
+        );
+        assert_eq!(r, Err(want));
+        // The build's tag gets no such hint.
+        let built = Lookup {
+            build_tag: Some("v1.2.3".into()),
+            ..l.clone()
+        };
+        let (r, _) = with_release(&built, |r, log| release_kernel(&built, r, log));
+        let want = format!(
+            "GET {base}page.json: 404 Not Found: no default kernel for this release at {base}"
+        );
+        assert_eq!(r, Err(want));
     }
 
     #[test]

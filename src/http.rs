@@ -321,6 +321,17 @@ fn validator(resp: &Response<Body>) -> &str {
         .unwrap_or("")
 }
 
+/// A body the server encoded (gzip, ...) is not the image's bytes; `identity` is none.
+fn encoded(resp: &Response<Body>) -> Result<(), String> {
+    match resp.headers().get("content-encoding") {
+        Some(v) if !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity") => {
+            let v = String::from_utf8_lossy(v.as_bytes());
+            Err(format!("the server encoded the body ({v})"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn not_asked(range: Option<&str>) -> String {
     match range {
         Some(r) => format!("Content-Range {r:?} is not the asked range"),
@@ -430,6 +441,10 @@ impl Inner {
             waiters
         };
         let Err(why) = result else {
+            // A chunk of its own that it did not bring: the retry asks for it again.
+            for (t, done) in waiters {
+                done.ready(t);
+            }
             return;
         };
         let (url, last) = (&self.url, end - 1);
@@ -512,6 +527,9 @@ impl Inner {
         opened: Option<&str>,
     ) -> Result<(), String> {
         let status = resp.status().as_u16();
+        if matches!(status, 200 | 206) {
+            encoded(resp)?;
+        }
         let total = match asked {
             // A body of unknown length is held to its end by read_body.
             None if status == 200 => Some(resp.body().content_length().unwrap_or(self.total)),
@@ -569,6 +587,9 @@ impl HttpDisk {
         let status = resp.status();
         if !status.is_success() {
             return Err(fail(&format_args!("HTTP {}", status.as_u16())));
+        }
+        if matches!(status.as_u16(), 200 | 206) {
+            encoded(&resp).map_err(|e| fail(&e))?;
         }
         let range = header(&resp, "content-range").filter(|_| status.as_u16() == 206);
         let Some((a, b, Some(total))) = range.and_then(content_range) else {
@@ -1208,6 +1229,76 @@ mod tests {
             s.url()
         );
         assert_eq!(why, want);
+    }
+
+    #[test]
+    fn a_body_the_server_encoded_is_refused() {
+        let gzip = Reply::Encoding("gzip");
+        // At the open, before the length is looked at.
+        for replies in [&[(0, gzip)][..], &[(0, gzip), (0, Reply::Long)]] {
+            let s = Server::new(img(2 * MIB), replies);
+            let want = format!("{}: the server encoded the body (gzip)", s.url());
+            assert_eq!(open_err(&s), want, "{replies:?}");
+        }
+        // A lazy read, and the whole-image prefetch.
+        let s = Server::new(img(2 * MIB), &[(1, gzip)]);
+        let mut d = open(&s, true);
+        let why = failure(&mut d, 3 * C, 4096, &Done::new());
+        let want = format!(
+            "{}: range 786432-1048575: the server encoded the body (gzip)",
+            s.url()
+        );
+        assert_eq!(why, want);
+        assert!(!here(&d, 3));
+        let s = Server::new(
+            distro_img(4 * MIB, 16 * C, 0),
+            &[(1, Reply::Encoding("br"))],
+        );
+        let (d, lines) = open_url(&s.url(), true, &HttpConfig::default());
+        settled(&d);
+        let line = format!(
+            "[host] {}: prefetch failed (the server encoded the body (br)); reading lazily",
+            s.url()
+        );
+        assert_eq!(logged(&lines), [line]);
+        assert_eq!(d.inner.lock().chunks.len(), 1);
+        // identity is no encoding.
+        let id = Reply::Encoding("identity");
+        let s = Server::new(img(2 * MIB), &[(0, id), (1, id)]);
+        let mut d = open(&s, true);
+        assert_eq!(
+            fetch(&mut d, 3 * C, 4096, &Done::new()),
+            slice(&s, 3 * C, 4096)
+        );
+    }
+
+    #[test]
+    fn a_job_that_succeeds_answers_the_waiters_of_chunks_it_did_not_bring() {
+        // Job 99 was to bring chunks 3 and 5; it brings 3, and the read that waits for 5 is
+        // answered (its retry asks again), not forgotten.
+        let s = Server::new(img(2 * MIB), &[]);
+        let d = open(&s, true);
+        let done = Done::new();
+        {
+            let mut st = d.inner.lock();
+            st.flying.extend([(3, 99), (5, 99)]);
+            let waiter = Waiter {
+                missing: vec![5],
+                done: done.1.clone(),
+            };
+            st.waiters.insert(Ticket(4), waiter);
+        }
+        let job = Job {
+            id: 99,
+            c0: 3,
+            c1: 4,
+            kind: Kind::Lazy,
+        };
+        d.inner.fetch(&job);
+        assert_eq!(done.1.take(), Some((Ticket(4), Ok(()))));
+        let st = d.inner.lock();
+        assert!(st.waiters.is_empty() && st.flying.is_empty());
+        assert!(st.chunks.contains_key(&3));
     }
 
     #[test]

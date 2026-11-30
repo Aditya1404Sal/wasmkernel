@@ -249,6 +249,18 @@ pub(crate) fn run_in(
     exit
 }
 
+/// `n / div` with `digits` decimals, as JavaScript's `toFixed` prints the quotient: a half
+/// rounds up (Rust's `{:.N}` rounds it to even). Exact for integers, as these counters are.
+fn to_fixed(n: u64, div: u64, digits: u32) -> String {
+    let scale = 10_u128.pow(digits);
+    let (n, div) = (u128::from(n) * scale, u128::from(div));
+    let q = n / div + u128::from(2 * (n % div) >= div);
+    match digits {
+        0 => q.to_string(),
+        d => format!("{}.{:0w$}", q / scale, q % scale, w = d as usize),
+    }
+}
+
 /// The JIT line of `--stats`, in the format of `js/cli.ts` where both hosts have the number.
 fn jit_line(on: bool, j: &JitStats) -> String {
     if !j.asked {
@@ -258,24 +270,24 @@ fn jit_line(on: bool, j: &JitStats) -> String {
         return "[host] jit: off".into();
     }
     format!(
-        "[host] jit: {} compiled, {} live (max {}), {} freed, {} failed, {:.0} ms compiling {:.0} KiB (longest {:.2} ms); {} refused",
+        "[host] jit: {} compiled, {} live (max {}), {} freed, {} failed, {} ms compiling {} KiB (longest {} ms); {} refused",
         j.compiled,
         j.live,
         j.max_live,
         j.freed,
         j.failed,
-        j.compile_ns as f64 / 1e6,
-        j.bytes as f64 / 1024.0,
-        j.max_compile_ns as f64 / 1e6,
+        to_fixed(j.compile_ns, 1_000_000, 0),
+        to_fixed(j.bytes, 1024, 0),
+        to_fixed(j.max_compile_ns, 1_000_000, 2),
         j.refused
     )
 }
 
 /// The block line of `--stats`, as `js/cli.ts` prints it for a machine with disks.
 fn block_line(b: &BlockStats) -> String {
-    let mib = |n: u64| n as f64 / 1048576.0;
+    let mib = |n: u64| to_fixed(n, 1 << 20, 1);
     format!(
-        "[host] block: {} reads ({:.1} MiB), {} writes ({:.1} MiB), {} flushes, {} discards, {} async",
+        "[host] block: {} reads ({} MiB), {} writes ({} MiB), {} flushes, {} discards, {} async",
         b.reads,
         mib(b.bytes_read),
         b.writes,
@@ -653,6 +665,7 @@ mod tests {
             build_tag: None,
             cache: opts.cache_dir.as_ref().map(|d| d.join("release")),
             latest: "http://127.0.0.1:1/page.json".into(),
+            downloads: "http://127.0.0.1:1/download/".into(),
             http: HttpConfig::default(),
         }
     }
@@ -2151,6 +2164,18 @@ mod tests {
             jit_line(true, &j),
             "[host] jit: 420 compiled, 300 live (max 310), 120 freed, 1 failed, 1235 ms compiling 2441 KiB (longest 9.88 ms); 7 refused"
         );
+        // Halves round up, as JavaScript's toFixed rounds them.
+        let j = JitStats {
+            compile_ns: 2_500_000,
+            max_compile_ns: 125_000,
+            bytes: 2560,
+            ..j
+        };
+        let line = jit_line(true, &j);
+        assert!(
+            line.contains(" 3 ms compiling 3 KiB (longest 0.13 ms);"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -2187,6 +2212,17 @@ mod tests {
         assert_eq!(
             block_line(&s),
             "[host] block: 7 reads (5.3 MiB), 2 writes (3.0 MiB), 4 flushes, 5 discards, 6 async"
+        );
+        // Halves round up, as JavaScript's toFixed(1) rounds them.
+        let s = BlockStats {
+            bytes_read: 256 << 10,
+            bytes_written: (1 << 20) + (256 << 10),
+            ..s
+        };
+        assert!(
+            block_line(&s).contains("(0.3 MiB), 2 writes (1.3 MiB)"),
+            "{}",
+            block_line(&s)
         );
     }
 

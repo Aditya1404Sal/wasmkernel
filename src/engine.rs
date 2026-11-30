@@ -28,18 +28,23 @@ pub(crate) fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Only a real directory (not a symlink) that is ours and that others cannot write is trusted.
+/// Ours or root's, and neither the group nor others can write it: a cache that the image of a
+/// container brings (root's) is read, and nothing can be written there.
+fn trusted(uid: u32, mode: u32) -> bool {
+    (uid == euid() || uid == 0) && mode & 0o022 == 0
+}
+
+/// Only a real directory (not a symlink) that is trusted is used.
 pub(crate) fn dir_is_safe(dir: &Path) -> bool {
     let Ok(md) = std::fs::symlink_metadata(dir) else {
         return false;
     };
-    md.is_dir() && md.uid() == euid() && md.mode() & 0o022 == 0
+    md.is_dir() && trusted(md.uid(), md.mode())
 }
 
-/// A cache file is loaded only when it is a regular file (not a symlink) that we own and only we can write.
+/// A cache file is loaded only when it is a regular file (not a symlink) that is trusted.
 pub(crate) fn file_is_safe(file: &Path) -> bool {
-    std::fs::symlink_metadata(file)
-        .is_ok_and(|md| md.is_file() && md.uid() == euid() && md.mode() & 0o022 == 0)
+    std::fs::symlink_metadata(file).is_ok_and(|md| md.is_file() && trusted(md.uid(), md.mode()))
 }
 
 fn cache_file(engine: &wasmtime::Engine, wasm: &[u8], dir: &Path) -> PathBuf {
@@ -298,6 +303,26 @@ mod tests {
         assert_eq!(call_f(&e, &m), 7);
         assert_eq!(list(&dir), [name.file_name().unwrap().to_str().unwrap()]);
     }
+    #[test]
+    fn a_cache_of_root_is_trusted_when_others_cannot_write_it() {
+        // Root's files cannot be made without root; these are root's, mode 0755, on macOS
+        // and Linux.
+        assert!(dir_is_safe(Path::new("/")));
+        assert!(file_is_safe(Path::new("/usr/bin/env")));
+        // The rule itself: ours or root's, and neither the group nor others can write.
+        let me = euid();
+        let other = me.wrapping_add(1).max(1);
+        for (uid, mode, ok) in [
+            (me, 0o700, true),
+            (0, 0o755, true),
+            (me, 0o720, false),
+            (0, 0o757, false),
+            (other, 0o700, other == me),
+        ] {
+            assert_eq!(trusted(uid, mode), ok, "uid {uid} mode {mode:o}");
+        }
+    }
+
     #[test]
     fn a_relative_xdg_cache_home_is_ignored() {
         let p = |s: &str| Some(PathBuf::from(s));
