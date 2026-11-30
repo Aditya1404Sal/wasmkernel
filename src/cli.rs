@@ -13,6 +13,7 @@ pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kern
        [--data-template TPL] [--snapshot] [--initrd none|NAME|FILE]
        [--append "cmdline"] [--user NAME] [--mem MiB] [--timeout seconds]
        [--input "text"] [--input-delay seconds] [--size COLSxROWS]
+       [--no-net | --net-wisp URL] [--net-mtu N]
        [--no-jit] [--stats] [--jit-budget N] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU,
@@ -51,10 +52,15 @@ else the kernel's bundled template, else vendor/build/disk/kwdata.kwsparse.gz.
 --snapshot keeps the guest's writes to image files in memory (discarded at
 exit).
 
+Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
+default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
+The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
+--net-wisp URL sends the guest's TCP and UDP through a Wisp server instead.
+
 kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
 --jit-budget N lets the host compile N JIT modules; later code runs on the
 interpreter (the default keeps JIT code under about 1 GiB). --stats prints
-the counters at exit, with disks also the block counters.
+the counters at exit, with disks and a network also theirs.
 
 Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
 the text is typed into the console (\n = Enter, ^C = Ctrl-C, {N} = pause N
@@ -64,8 +70,8 @@ seconds after the kernel has started; otherwise a piped stdin is the console
 input. The console gets the window size of stdout when it is a terminal and
 follows its resizes; --size COLSxROWS sets a fixed size instead. --timeout
 stops the machine that many seconds after the kernel has started (loaded,
-compiled and instantiated). --no-net, --no-vsock and --cpus 1 are accepted,
-since they state what this host does anyway.
+compiled and instantiated). --no-vsock and --cpus 1 are accepted, since they
+state what this host does anyway.
 
 Exit codes: 0 power off (or Ctrl-]), 1 halt or boot failure, 2 restart,
 124 --timeout, 129/130/131/143 SIGHUP/SIGINT/SIGQUIT/SIGTERM, 253 kernel
@@ -88,9 +94,17 @@ Where this host differs from js/cli.ts:
   attaches F read-only.
 - Disk requests are checked more strictly; FLUSH on macOS has no fallback
   where F_FULLFSYNC fails.
+- --net-mtu outside 1 to 65535 and a --net-wisp URL other than ws:// or
+  wss:// exit 255, also with --no-net. --stats adds a "[host] net:" line.
+- Frames for the guest wait in a queue of 16 MiB: past it they are dropped
+  and TCP waits. At most 256 DNS lookups are in flight; more get SERVFAIL.
+- With --net-wisp, data to the server waits while 1 MiB is unsent, the
+  WebSocket is not read while 4 MiB waits for the guest, a message over 4 MiB
+  ends it, and wss:// trusts the bundled Mozilla roots only.
 
-The other flags of js/cli.ts (network, display, sound, mounts, saved
-snapshots ({save}, --restore), more CPUs, ...) are not in this host yet.
+The other flags of js/cli.ts (port forwards, Tailscale, display, sound,
+mounts, saved snapshots ({save}, --restore), more CPUs, ...) are not in this
+host yet.
 "#;
 
 /// What `main` runs: the boot options and what the CLI does around the boot.
@@ -838,6 +852,10 @@ mod tests {
         assert!(matches!(p(&["--help"]), Parsed::Help));
         assert!(matches!(p(&["k", "-h"]), Parsed::Help));
         assert!(USAGE.starts_with("Usage: unkernel-wasmtime "));
+        // The network's flags, as js/cli.ts lists them; --no-net is not among the no-ops.
+        assert!(USAGE.contains("[--no-net | --net-wisp URL] [--net-mtu N]"));
+        assert!(USAGE.contains("--no-vsock and --cpus 1 are accepted"));
+        assert!(!USAGE.contains("--no-net, --no-vsock"));
     }
 
     #[test]

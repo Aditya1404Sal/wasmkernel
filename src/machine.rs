@@ -16,7 +16,7 @@ use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
 use crate::images::Finder;
 use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
-use crate::net::{Net, NetDevice};
+use crate::net::{Net, NetDevice, NetStats};
 use crate::release::Lookup;
 use crate::wasi::WasiState;
 use crate::{engine, images, kwsparse, load};
@@ -240,6 +240,7 @@ pub(crate) fn run_in(
             let lines = opts.stats.then(|| {
                 let mut lines = vec![stats, jit_line(opts.jit, &c.jit)];
                 lines.extend(c.block.as_ref().map(block_line));
+                lines.extend(c.net.as_ref().map(net_line));
                 lines
             });
             (exit, lines)
@@ -299,6 +300,15 @@ fn block_line(b: &BlockStats) -> String {
         b.flushes,
         b.discards,
         b.asyncs
+    )
+}
+
+/// The network line of `--stats`, which `js/cli.ts` does not have: frames the guest sent and
+/// took, frames dropped either way, and the TCP connections and UDP flows it opened.
+fn net_line(n: &NetStats) -> String {
+    format!(
+        "[host] net: {} frames out, {} frames in, {} dropped, {} TCP connections, {} UDP flows",
+        n.frames_out, n.frames_in, n.dropped, n.tcp, n.udp
     )
 }
 
@@ -2480,6 +2490,55 @@ mod tests {
             block_line(&s).contains("(0.3 MiB), 2 writes (1.3 MiB)"),
             "{}",
             block_line(&s)
+        );
+    }
+
+    #[test]
+    fn the_stats_have_a_net_line() {
+        // The guest's ARP request out, the gateway's reply in.
+        let start = format!(
+            r#"{NET_INIT} {SEND_ARP} {IDLE_30S} {}
+               (if (i64.ne (call $net_recv (i64.const 0x3000) (i64.const 42)) (i64.const 42))
+                 (then (call $exit (i32.const 11))))
+               (call $exit (i32.const 0))"#,
+            idle_until(4)
+        );
+        let probe = Probe::default();
+        let r = run_wasm(&net_kernel(&start), |o| {
+            o.net = Some(null_net(&probe, DEFAULT_MAC));
+            o.stats = true;
+        });
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let lines: Vec<&str> = r.log.lines().collect();
+        assert_eq!(lines.len(), 3, "{r:?}");
+        assert!(lines[1].starts_with("[host] jit: "), "{r:?}");
+        let want =
+            "[host] net: 1 frames out, 1 frames in, 0 dropped, 0 TCP connections, 0 UDP flows";
+        assert_eq!(lines[2], want);
+        // A network the kernel never started counts zeros; without one there is no line.
+        let quiet = wat(&tiny("", "(call $exit (i32.const 0))"));
+        let r = run_wasm(&quiet, |o| {
+            o.net = Some(null_net(&probe, DEFAULT_MAC));
+            o.stats = true;
+        });
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let last = r.log.lines().last().unwrap_or_default();
+        let zeros =
+            "[host] net: 0 frames out, 0 frames in, 0 dropped, 0 TCP connections, 0 UDP flows";
+        assert_eq!(last, zeros, "{r:?}");
+        let r = run_wasm(&quiet, |o| o.stats = true);
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert!(!r.log.contains("[host] net:"), "{r:?}");
+        let n = NetStats {
+            frames_out: 1,
+            frames_in: 2,
+            dropped: 3,
+            tcp: 4,
+            udp: 5,
+        };
+        assert_eq!(
+            net_line(&n),
+            "[host] net: 1 frames out, 2 frames in, 3 dropped, 4 TCP connections, 5 UDP flows"
         );
     }
 

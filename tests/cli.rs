@@ -154,6 +154,22 @@ fn refused_flag_exits_255() {
 }
 
 #[test]
+fn net_flags_are_checked_by_the_binary() {
+    let dir = TempDir::new();
+    for (flag, value) in [("--net-mtu", "0"), ("--net-wisp", "http://x")] {
+        let d = wait(
+            host(&dir, &["k.wasm", flag, value]).spawn().unwrap(),
+            Duration::from_secs(20),
+        );
+        assert_eq!(d.status.code(), Some(255), "{d:?}");
+        let lines: Vec<&str> = d.err.lines().collect();
+        assert_eq!(lines.len(), 1, "{d:?}");
+        assert!(lines[0].starts_with(&format!("[host] {flag} ")), "{d:?}");
+        assert!(d.out.is_empty(), "{d:?}");
+    }
+}
+
+#[test]
 fn missing_kernel_file_exits_1() {
     let dir = TempDir::new();
     let d = wait(

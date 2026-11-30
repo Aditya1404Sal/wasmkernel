@@ -488,7 +488,6 @@ pub(crate) struct Counts {
     /// None without disks.
     pub block: Option<BlockStats>,
     /// None without a network.
-    #[allow(dead_code)] // read by the --stats net line
     pub net: Option<NetStats>,
 }
 
