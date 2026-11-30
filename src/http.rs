@@ -15,10 +15,13 @@ use ureq::Body;
 use ureq::http::Response;
 
 use crate::disk::{Completions, Disk, F_RO, Log, ReadDone, SECTOR, Ticket};
+use crate::images;
 
 pub(crate) const CHUNK: u64 = 256 << 10;
 /// The chunks of one request at most (4 MiB); also the largest read-ahead window.
 pub(crate) const MAX_RUN: u64 = 16;
+/// The bytes of one piece of the warm set.
+const PIECE: u64 = MAX_RUN * CHUNK;
 /// The chunks of a reader's first read-ahead window (1 MiB).
 const FIRST_WINDOW: u64 = 4;
 
@@ -71,18 +74,33 @@ struct Waiter {
     done: Arc<Completions>,
 }
 
-/// One Range request for the chunks `[c0, c1)`.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Chunks a read missed, and chunks ahead of a sequential reader.
+    Lazy,
+    Ahead,
+    /// The distro header's prefetch: a range, or one GET of the whole image without a Range.
+    Prefetch,
+    Whole,
+    /// A piece of the warm set.
+    Warm,
+}
+
+/// One request for the chunks `[c0, c1)`. Lazy and ahead runs bring only chunks not coming
+/// yet; the other kinds may span chunks that are here or in another request.
 struct Job {
+    id: u64,
     c0: u64,
     c1: u64,
-    ahead: bool,
+    kind: Kind,
 }
 
 struct State {
     /// Chunk index -> data, kept for the whole run; the last chunk may be short.
     chunks: HashMap<u64, Arc<[u8]>>,
-    /// The chunks of the requests queued or running.
-    flying: HashSet<u64>,
+    /// The chunks of the requests queued or running -> the job that brings each.
+    flying: HashMap<u64, u64>,
+    next_job: u64,
     waiters: HashMap<Ticket, Waiter>,
     jobs: VecDeque<Job>,
     closed: bool,
@@ -90,22 +108,127 @@ struct State {
     /// The chunk after the last read-ahead window, and that window's size (0: no window yet).
     ahead_end: u64,
     ahead_win: u64,
+    /// The header's prefetch is queued or running.
+    prefetching: bool,
+    warm: Warm,
+}
+
+/// The warm set of a distro header (Node's background tier), in bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Warm {
+    /// None, or over.
+    Off,
+    /// `[from, to)` waits for a read in it (`go`) and for the prefetch to settle.
+    Waiting { from: u64, to: u64, go: bool },
+    /// A piece is queued or running; the next one starts at `next`.
+    Piece { next: u64, to: u64 },
 }
 
 impl State {
     /// Chunk `c` is here or on its way.
     fn coming(&self, c: u64) -> bool {
-        self.chunks.contains_key(&c) || self.flying.contains(&c)
+        self.chunks.contains_key(&c) || self.flying.contains_key(&c)
     }
 
-    fn queue(&mut self, c0: u64, c1: u64, ahead: bool) {
-        self.flying.extend(c0..c1);
-        self.jobs.push_back(Job { c0, c1, ahead });
+    /// The chunks of `[c0, c1)` that are not coming yet become the new job's.
+    fn queue(&mut self, c0: u64, c1: u64, kind: Kind) {
+        let id = self.next_job;
+        self.next_job += 1;
+        for c in c0..c1 {
+            if !self.coming(c) {
+                self.flying.insert(c, id);
+            }
+        }
+        self.jobs.push_back(Job { id, c0, c1, kind });
         self.stats.requests += 1;
-        if ahead {
-            self.stats.ahead += 1;
+        match kind {
+            Kind::Lazy => self.stats.lazy += 1,
+            Kind::Ahead => self.stats.ahead += 1,
+            _ => {}
+        }
+    }
+
+    /// Node's #stream: the chunks of the bytes `[start, end)` from the first to the last one
+    /// not coming; None when all are.
+    fn trim(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        let (mut c0, mut c1) = (start / CHUNK, end.div_ceil(CHUNK));
+        while c0 < c1 && self.coming(c0) {
+            c0 += 1;
+        }
+        while c1 > c0 && self.coming(c1 - 1) {
+            c1 -= 1;
+        }
+        (c0 < c1).then_some((c0, c1))
+    }
+
+    /// The distro header's prefetch `[0, prefetch)` and warm set `[prefetch, background)`.
+    fn plan(&mut self, prefetch: u64, background: u64, total: u64) {
+        let job = if prefetch == total {
+            Some((0, total.div_ceil(CHUNK), Kind::Whole))
         } else {
-            self.stats.lazy += 1;
+            self.trim(0, prefetch)
+                .map(|(c0, c1)| (c0, c1, Kind::Prefetch))
+        };
+        if let Some((c0, c1, kind)) = job {
+            self.queue(c0, c1, kind);
+            self.prefetching = true;
+        }
+        if background > prefetch {
+            let (from, to) = (prefetch, background);
+            self.warm = Warm::Waiting {
+                from,
+                to,
+                go: false,
+            };
+        }
+    }
+
+    /// A read of the chunks `c0..=c1`: the first in the warm set starts it, at once when the
+    /// prefetch has settled.
+    fn touch(&mut self, c0: u64, c1: u64) {
+        if let Warm::Waiting {
+            from,
+            to,
+            go: false,
+        } = self.warm
+            && c1 >= from / CHUNK
+            && c0 < to.div_ceil(CHUNK)
+        {
+            if self.prefetching {
+                self.warm = Warm::Waiting { from, to, go: true };
+            } else {
+                self.piece(from, to);
+            }
+        }
+    }
+
+    /// Queues the warm set's next piece that has chunks to bring, from byte `at` on.
+    fn piece(&mut self, mut at: u64, to: u64) {
+        self.warm = Warm::Off;
+        while at < to {
+            let end = to.min(at + PIECE);
+            if let Some((c0, c1)) = self.trim(at, end) {
+                self.queue(c0, c1, Kind::Warm);
+                self.warm = Warm::Piece { next: end, to };
+                return;
+            }
+            at = end;
+        }
+    }
+
+    /// After a job: a settled prefetch starts a warm set that a read asked for; a piece that
+    /// came starts the next, one that failed ends the warm set.
+    fn after(&mut self, kind: Kind, came: bool) {
+        match (kind, self.warm) {
+            (Kind::Prefetch | Kind::Whole, warm) => {
+                self.prefetching = false;
+                if let Warm::Waiting { from, to, go: true } = warm {
+                    self.piece(from, to);
+                }
+            }
+            (Kind::Warm, Warm::Piece { next, to }) if came => self.piece(next, to),
+            (Kind::Warm, _) => self.warm = Warm::Off,
+            _ => {}
         }
     }
 
@@ -128,7 +251,7 @@ impl State {
         }
         if to > from {
             (self.ahead_end, self.ahead_win) = (to, win);
-            self.queue(from, to, true);
+            self.queue(from, to, Kind::Ahead);
         }
     }
 
@@ -279,54 +402,79 @@ impl Inner {
         }
     }
 
-    /// Runs one request. The chunks a failed one did not bring are no longer on their way: a
-    /// read's waiters fail, a read-ahead's are ready and their retries ask again.
+    /// Runs one request. The chunks of its own that a failed one did not bring are no longer on
+    /// their way: a read's waiters fail, the others' are ready and their retries ask again.
     fn fetch(&self, job: &Job) {
         let (start, end) = (job.c0 * CHUNK, job.c1.saturating_mul(CHUNK).min(self.total));
-        let kind = if job.ahead { "read-ahead" } else { "range" };
-        let what = format!("{kind} {start}-{}", end - 1);
-        let Err(why) = self.stream(job.c0, start, end) else {
-            return;
-        };
-        let why = format!("{}: {what}: {why}", self.url);
+        let result = self.stream(job, start, end);
         let waiters = {
             let mut s = self.lock();
             // A closed disk has nobody to answer.
             if s.closed {
                 return;
             }
-            // The chunks that did come are neither flying nor missing any more.
-            let run = job.c0..job.c1;
-            s.flying.retain(|c| !run.contains(c));
-            s.take_waiters(|w| w.missing.iter().any(|c| run.contains(c)))
+            let lost: HashSet<u64> = s
+                .flying
+                .extract_if(|_, id| *id == job.id)
+                .map(|(c, _)| c)
+                .collect();
+            let waiters = s.take_waiters(|w| w.missing.iter().any(|c| lost.contains(c)));
+            // A job it queues needs no wake: this thread takes a job next.
+            s.after(job.kind, result.is_ok());
+            waiters
         };
-        if job.ahead {
-            (self.log)(&format!(
-                "[host] {}: {what} failed ({why}); reading lazily",
-                self.url
-            ));
+        let Err(why) = result else {
+            return;
+        };
+        let (url, last) = (&self.url, end - 1);
+        let line = match job.kind {
+            Kind::Lazy => None,
+            Kind::Ahead => Some(format!(
+                "read-ahead {start}-{last} failed ({url}: read-ahead {start}-{last}: {why})"
+            )),
+            Kind::Prefetch | Kind::Whole => Some(format!("prefetch failed ({why})")),
+            Kind::Warm => Some(format!("background fetch failed ({why})")),
+        };
+        if let Some(line) = line {
+            (self.log)(&format!("[host] {url}: {line}; reading lazily"));
         }
         for (t, done) in waiters {
-            if job.ahead {
-                done.ready(t);
+            if job.kind == Kind::Lazy {
+                done.fail(t, format!("{url}: range {start}-{last}: {why}"));
             } else {
-                done.fail(t, why.clone());
+                done.ready(t);
             }
         }
     }
 
-    /// Asks for the bytes `[start, end)`, which start chunk `next`, and keeps each chunk when
-    /// it has come whole.
-    fn stream(&self, mut next: u64, start: u64, end: u64) -> Result<(), String> {
-        let resp = self
-            .agent
-            .get(&self.url)
-            .header("Range", format!("bytes={start}-{}", end - 1))
-            .call()
-            .map_err(|e| e.to_string())?;
-        self.check(&resp, start, end)?;
+    /// Asks for the bytes `[start, end)` of `job` (all of the image without a Range for
+    /// `Kind::Whole`) and keeps each chunk when it has come whole.
+    fn stream(&self, job: &Job, start: u64, end: u64) -> Result<(), String> {
+        let get = self.agent.get(&self.url);
+        let whole = job.kind == Kind::Whole;
+        let get = if whole {
+            get
+        } else {
+            get.header("Range", format!("bytes={start}-{}", end - 1))
+        };
+        let resp = get.call().map_err(|e| e.to_string())?;
+        // The prefetch and the warm set always hold the image to what open saw (Node's #stream).
+        let opened = match job.kind {
+            Kind::Lazy | Kind::Ahead => self.validator.as_deref(),
+            _ => Some(self.validator.as_deref().unwrap_or("")),
+        };
+        self.check(&resp, (!whole).then_some((start, end)), opened)?;
         let length = resp.body().content_length();
-        let seen = |n| self.lock().stats.bytes += n;
+        let seen = |n| {
+            let st = &mut self.lock().stats;
+            st.bytes += n;
+            match job.kind {
+                Kind::Prefetch | Kind::Whole => st.prefetch_bytes += n,
+                Kind::Warm => st.background_bytes += n,
+                Kind::Lazy | Kind::Ahead => {}
+            }
+        };
+        let mut next = job.c0;
         let keep = |chunk| {
             let (ready, open) = {
                 let mut s = self.lock();
@@ -349,18 +497,28 @@ impl Inner {
         )
     }
 
-    /// A later response: 206 for the asked interval, and the image that open saw.
-    fn check(&self, resp: &Response<Body>, start: u64, end: u64) -> Result<(), String> {
+    /// A later response: 206 for the `asked` bytes, or 200 for the whole image (None), of the
+    /// image that open saw as `opened` (None: not held).
+    fn check(
+        &self,
+        resp: &Response<Body>,
+        asked: Option<(u64, u64)>,
+        opened: Option<&str>,
+    ) -> Result<(), String> {
         let status = resp.status().as_u16();
-        if status != 206 {
-            return Err(format!("HTTP {status}"));
-        }
-        let range = header(resp, "content-range");
-        let total = match range.and_then(content_range) {
-            Some((a, b, total)) if (a, b) == (start, end - 1) => total,
-            _ => return Err(not_asked(range)),
+        let total = match asked {
+            // A body of unknown length is held to its end by read_body.
+            None if status == 200 => Some(resp.body().content_length().unwrap_or(self.total)),
+            Some((start, end)) if status == 206 => {
+                let range = header(resp, "content-range");
+                match range.and_then(content_range) {
+                    Some((a, b, total)) if (a, b) == (start, end - 1) => total,
+                    _ => return Err(not_asked(range)),
+                }
+            }
+            _ => return Err(format!("HTTP {status}")),
         };
-        let Some(opened) = &self.validator else {
+        let Some(opened) = opened else {
             return Ok(());
         };
         let v = validator(resp);
@@ -386,8 +544,9 @@ pub(crate) struct HttpDisk {
 }
 
 impl HttpDisk {
-    /// One request for the first chunk, which also tells the size and the validator. `strict`
-    /// holds every later response to them; without it, only when there is a validator.
+    /// One request for the first chunk, which also tells the size, the validator and the
+    /// distro header, whose prefetch then starts. `strict` holds every later response to the
+    /// size and the validator; without it, only when there is a validator.
     pub(crate) fn open(
         url: &str,
         strict: bool,
@@ -430,26 +589,33 @@ impl HttpDisk {
         )
         .map_err(|e| fail(&format_args!("range 0-{}: {e}", len - 1)))?;
         let identity = format!("{url} {total} {seen}");
+        let mut state = State {
+            chunks: HashMap::from([(0, head.clone())]),
+            flying: HashMap::new(),
+            next_job: 0,
+            waiters: HashMap::new(),
+            jobs: VecDeque::new(),
+            closed: false,
+            stats: HttpStats {
+                requests: 1,
+                bytes,
+                ..HttpStats::default()
+            },
+            ahead_end: 0,
+            ahead_win: 0,
+            prefetching: false,
+            warm: Warm::Off,
+        };
+        if let Some(h) = images::distro_header(&head, total) {
+            state.plan(h.prefetch, h.background, total);
+        }
         let inner = Arc::new(Inner {
             url: url.to_string(),
             total,
             validator: (strict || !seen.is_empty()).then_some(seen),
             agent,
             log,
-            state: Mutex::new(State {
-                chunks: HashMap::from([(0, head.clone())]),
-                flying: HashSet::new(),
-                waiters: HashMap::new(),
-                jobs: VecDeque::new(),
-                closed: false,
-                stats: HttpStats {
-                    requests: 1,
-                    bytes,
-                    ..HttpStats::default()
-                },
-                ahead_end: 0,
-                ahead_win: 0,
-            }),
+            state: Mutex::new(state),
             wake: Condvar::new(),
         });
         // Made before the threads: its drop ends those that did start.
@@ -469,7 +635,6 @@ impl HttpDisk {
     }
 
     /// The first bytes of the image, a chunk at most: what the open's request brought.
-    #[allow(dead_code)] // for the check of a distro image, which takes no URL yet
     pub(crate) fn head(&self) -> &[u8] {
         &self.head
     }
@@ -512,6 +677,8 @@ impl Disk for HttpDisk {
         let (c0, c1) = (off / CHUNK, (end - 1) / CHUNK);
         let mut s = self.inner.lock();
         let queued = s.jobs.len();
+        // Before the read's own runs: a read in a warm set's first piece waits for it.
+        s.touch(c0, c1);
         // Chunks not here are waited for; those not on their way go out in runs.
         let (mut missing, mut miss, mut run) = (Vec::new(), None, None);
         for c in c0..=c1 {
@@ -520,19 +687,19 @@ impl Disk for HttpDisk {
             }
             if s.coming(c) {
                 if let Some(first) = run.take() {
-                    s.queue(first, c, false);
+                    s.queue(first, c, Kind::Lazy);
                 }
                 continue;
             }
             miss.get_or_insert(c);
             let first = *run.get_or_insert(c);
             if c + 1 - first >= MAX_RUN {
-                s.queue(first, c + 1, false);
+                s.queue(first, c + 1, Kind::Lazy);
                 run = None;
             }
         }
         if let Some(first) = run {
-            s.queue(first, c1 + 1, false);
+            s.queue(first, c1 + 1, Kind::Lazy);
         }
         s.read_ahead(miss, c1, self.inner.total.div_ceil(CHUNK));
         let wake = s.jobs.len() > queued;
@@ -574,6 +741,7 @@ mod tests {
     use super::*;
     use crate::console::Control;
     use crate::disk::Overlay;
+    use crate::images::tests::kwdistro;
     use crate::testhttp::{Entry, Reply, Server, img};
     use std::process::Command;
     use std::sync::Weak;
@@ -652,16 +820,27 @@ mod tests {
         answer.unwrap_err()
     }
 
-    /// Waits until no fetch is queued or running.
+    /// Waits until no fetch is queued or running, the prefetch and the warm set's pieces too.
     fn settled(d: &HttpDisk) {
         let start = Instant::now();
-        while !d.inner.lock().flying.is_empty() {
+        let busy = |s: &State| {
+            !s.flying.is_empty() || s.prefetching || matches!(s.warm, Warm::Piece { .. })
+        };
+        while busy(&d.inner.lock()) {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "fetches never end"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// `img(n)` with a distro header that asks for the prefetch `[0, prefetch)` and the warm
+    /// set up to `background`.
+    fn distro_img(n: usize, prefetch: u64, background: u64) -> Vec<u8> {
+        let mut image = img(n);
+        image[..256].copy_from_slice(&kwdistro(136, n as u64, prefetch, background));
+        image
     }
 
     fn here(d: &HttpDisk, c: u64) -> bool {
@@ -1178,6 +1357,225 @@ mod tests {
         assert_eq!(done.wait(), (Ticket(2), Ok(())));
         assert_eq!(fetch(&mut d, 7 * C, 4096, &done), slice(&s, 7 * C, 4096));
         assert_eq!(s.ranges().len(), 4);
+    }
+
+    #[test]
+    fn a_whole_image_prefetch_is_one_get_and_no_range_after() {
+        let s = Server::new(distro_img(4 * MIB, 16 * C, 0), &[]);
+        let mut d = open(&s, true);
+        settled(&d);
+        let entry = |range, status| Entry {
+            method: "GET".into(),
+            path: "/img".into(),
+            range,
+            encoding: Some("identity".into()),
+            status,
+        };
+        assert_eq!(s.log(), [entry(Some((0, C)), 206), entry(None, 200)]);
+        // Chunk 0 is still the probe's.
+        assert!(Arc::ptr_eq(&d.inner.lock().chunks[&0], &d.head));
+        let done = Done::new();
+        for off in (0..16 * C).step_by(C as usize / 2) {
+            let (r, buf) = read(&mut d, off, 4096, 0, &done);
+            assert_eq!(
+                (r, &buf[..]),
+                (ReadDone::Now, slice(&s, off, 4096)),
+                "{off}"
+            );
+        }
+        assert_eq!(s.log().len(), 2);
+        let want = HttpStats {
+            requests: 2,
+            bytes: 17 * C,
+            prefetch_bytes: 16 * C,
+            ..HttpStats::default()
+        };
+        assert_eq!(d.stats(), want);
+    }
+
+    #[test]
+    fn reads_inside_the_prefetch_wait_for_it() {
+        let s = Server::new(distro_img(8 * MIB, 8 * C, 0), &[(1, Reply::Hold)]);
+        let mut d = open(&s, true);
+        s.seen(2);
+        assert_eq!(s.ranges(), [(0, C), (C, 8 * C)]);
+        let done = Done::new();
+        assert_eq!(read(&mut d, 4 * C, 4096, 1, &done).0, ReadDone::Later);
+        assert!(d.inner.lock().jobs.is_empty() && !done.1.any());
+        s.release();
+        assert_eq!(done.wait(), (Ticket(1), Ok(())));
+        let (r, buf) = read(&mut d, 4 * C, 4096, 1, &done);
+        assert_eq!((r, &buf[..]), (ReadDone::Now, slice(&s, 4 * C, 4096)));
+        settled(&d);
+        assert_eq!(s.log().len(), 2);
+        let st = d.stats();
+        assert_eq!((st.lazy, st.ahead, st.prefetch_bytes), (0, 0, 7 * C));
+    }
+
+    #[test]
+    fn the_warm_set_waits_for_a_read_in_it() {
+        // Requests: the probe, the prefetch, a read past the warm set, then the two pieces.
+        let s = Server::new(distro_img(16 * MIB, 4 * C, 36 * C), &[(3, Reply::Hold)]);
+        let mut d = open(&s, true);
+        settled(&d);
+        assert_eq!(s.ranges(), [(0, C), (C, 4 * C)]);
+        let done = Done::new();
+        // Reads in the prefetch or past the warm set do not start it.
+        assert_eq!(read(&mut d, 4096, 4096, 0, &done).0, ReadDone::Now);
+        assert_eq!(fetch(&mut d, 48 * C, 4096, &done), slice(&s, 48 * C, 4096));
+        settled(&d);
+        assert_eq!(s.ranges(), [(0, C), (C, 4 * C), (48 * C, 49 * C)]);
+        // A read in it waits for the first piece, and the second waits for the first.
+        assert_eq!(read(&mut d, 8 * C, 4096, 1, &done).0, ReadDone::Later);
+        s.seen(4);
+        assert_eq!(s.ranges()[3..], [(4 * C, 20 * C)]);
+        assert!(d.inner.lock().jobs.is_empty());
+        s.release();
+        assert_eq!(done.wait(), (Ticket(1), Ok(())));
+        settled(&d);
+        assert_eq!(s.ranges()[3..], [(4 * C, 20 * C), (20 * C, 36 * C)]);
+        for off in [4 * C, 20 * C - 100, 36 * C - 4096] {
+            let (r, buf) = read(&mut d, off, 4096, 2, &done);
+            assert_eq!(
+                (r, &buf[..]),
+                (ReadDone::Now, slice(&s, off, 4096)),
+                "{off}"
+            );
+        }
+        assert_eq!(s.log().len(), 5);
+        let st = d.stats();
+        assert_eq!((st.lazy, st.ahead, st.background_bytes), (1, 0, 32 * C));
+    }
+
+    #[test]
+    fn a_warm_set_read_during_the_prefetch_starts_it_after() {
+        // Node's test: chunk 4 comes lazily, chunks 5..9 ahead of it, and the piece skips them.
+        let s = Server::new(distro_img(8 * MIB, 4 * C, 16 * C), &[(1, Reply::Hold)]);
+        let mut d = open(&s, true);
+        s.seen(2);
+        let done = Done::new();
+        assert_eq!(fetch(&mut d, 4 * C, 4096, &done), slice(&s, 4 * C, 4096));
+        s.seen(4);
+        let mut ranges = s.ranges()[2..].to_vec();
+        ranges.sort();
+        assert_eq!(ranges, [(4 * C, 5 * C), (5 * C, 9 * C)]);
+        let warm = d.inner.lock().warm;
+        let (from, to) = (4 * C, 16 * C);
+        assert_eq!(warm, Warm::Waiting { from, to, go: true });
+        s.release();
+        settled(&d);
+        assert_eq!(s.ranges()[4..], [(9 * C, 16 * C)]);
+        assert_eq!(d.stats().background_bytes, 7 * C);
+        assert_eq!(read(&mut d, 16 * C - 4096, 4096, 0, &done).0, ReadDone::Now);
+    }
+
+    #[test]
+    fn a_failed_prefetch_leaves_reads_lazy() {
+        // A range prefetch, and one GET of the whole image.
+        for (n, prefetch, asked) in [(8 * MIB, 8 * C, Some((C, 8 * C))), (4 * MIB, 16 * C, None)] {
+            let replies = [(1, Reply::Hold), (1, Reply::Status(500))];
+            let s = Server::new(distro_img(n, prefetch, 0), &replies);
+            let (mut d, lines) = open_url(&s.url(), true, &HttpConfig::default());
+            s.seen(2);
+            assert_eq!(s.log()[1].range, asked);
+            let done = Done::new();
+            assert_eq!(read(&mut d, 4 * C, 4096, 1, &done).0, ReadDone::Later);
+            s.release();
+            // Ready, not failed: the retry asks for the chunk itself.
+            assert_eq!(done.wait(), (Ticket(1), Ok(())));
+            assert!(d.inner.lock().waiters.is_empty());
+            assert_eq!(fetch(&mut d, 4 * C, 4096, &done), slice(&s, 4 * C, 4096));
+            settled(&d);
+            let url = s.url();
+            let line = format!("[host] {url}: prefetch failed (HTTP 500); reading lazily");
+            assert_eq!(*lines.lock().unwrap(), [line]);
+            assert_eq!(s.ranges().last(), Some(&(4 * C, 5 * C)));
+            assert_eq!(s.log().len(), 3);
+        }
+    }
+
+    #[test]
+    fn the_whole_image_get_is_held_to_the_image_open_saw() {
+        let changed = "the image changed since it was opened (size";
+        let cases: [(&[(usize, Reply)], String); 5] = [
+            (
+                &[(1, Reply::ChangeEtag)],
+                format!("{changed} 4194304, \"other\"; opened as 4194304, \"img\")"),
+            ),
+            (
+                &[(1, Reply::Long)],
+                format!("{changed} 4198400, \"img\"; opened as 4194304, \"img\")"),
+            ),
+            (
+                &[(1, Reply::Long), (1, Reply::NoLength)],
+                "longer than asked".into(),
+            ),
+            (&[(1, Reply::Status(206))], "HTTP 206".into()),
+            // Not strict, and open saw no validator: the size is still held.
+            (
+                &[(0, Reply::NoEtag), (1, Reply::NoEtag), (1, Reply::Long)],
+                format!("{changed} 4198400, no validator; opened as 4194304, no validator)"),
+            ),
+        ];
+        for (replies, why) in cases {
+            let s = Server::new(distro_img(4 * MIB, 16 * C, 0), replies);
+            let (d, lines) = open_url(&s.url(), false, &HttpConfig::default());
+            settled(&d);
+            let line = format!(
+                "[host] {}: prefetch failed ({why}); reading lazily",
+                s.url()
+            );
+            assert_eq!(*lines.lock().unwrap(), [line], "{replies:?}");
+            // Only the probe's chunk is here.
+            assert_eq!(d.inner.lock().chunks.len(), 1, "{replies:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_piece_ends_the_warm_set() {
+        let replies = [(2, Reply::Hold), (2, Reply::Status(500))];
+        let s = Server::new(distro_img(16 * MIB, 4 * C, 36 * C), &replies);
+        let (mut d, lines) = open_url(&s.url(), true, &HttpConfig::default());
+        settled(&d);
+        let done = Done::new();
+        assert_eq!(read(&mut d, 8 * C, 4096, 1, &done).0, ReadDone::Later);
+        s.seen(3);
+        s.release();
+        assert_eq!(done.wait(), (Ticket(1), Ok(())));
+        settled(&d);
+        let url = s.url();
+        let line = format!("[host] {url}: background fetch failed (HTTP 500); reading lazily");
+        assert_eq!(*lines.lock().unwrap(), [line]);
+        // No second piece: the rest of the warm set is read lazily.
+        assert_eq!(fetch(&mut d, 8 * C, 4096, &done), slice(&s, 8 * C, 4096));
+        assert_eq!(fetch(&mut d, 24 * C, 4096, &done), slice(&s, 24 * C, 4096));
+        let want = [(4 * C, 20 * C), (8 * C, 9 * C), (24 * C, 25 * C)];
+        assert_eq!(s.ranges()[2..], want);
+    }
+
+    #[test]
+    fn a_failed_piece_leaves_the_chunks_of_other_requests_on_their_way() {
+        // The prefetch is held, chunk 8's own request never answers, the piece around it fails.
+        let replies = [(1, Reply::Hold), (2, Reply::Stall), (3, Reply::Status(500))];
+        let s = Server::new(distro_img(16 * MIB, 4 * C, 36 * C), &replies);
+        let (mut d, lines) = open_url(&s.url(), true, &HttpConfig::default());
+        s.seen(2);
+        let done = Done::new();
+        assert_eq!(read(&mut d, 8 * C, 4096, 1, &done).0, ReadDone::Later);
+        s.seen(3);
+        s.release();
+        let start = Instant::now();
+        while lines.lock().unwrap().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no failure line");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(s.ranges()[3..], [(4 * C, 20 * C)]);
+        // The read still waits for chunk 8, which its own request brings.
+        let st = d.inner.lock();
+        assert_eq!(st.flying.keys().collect::<Vec<_>>(), [&8]);
+        assert_eq!(st.waiters.len(), 1);
+        drop(st);
+        assert!(!done.1.any());
     }
 
     #[test]

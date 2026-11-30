@@ -18,15 +18,61 @@ const SB: usize = 1024;
 /// What the host reads of a distro image to check it.
 pub(crate) const HEAD: u64 = 64 << 10;
 
+/// The bytes before the first NUL, as text.
+fn label(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+/// The `KWDISTRO` header at the start of a distro image (js/core/block.ts:990-1000).
+#[derive(Debug, PartialEq)]
+pub(crate) struct DistroHeader {
+    pub size: u64,
+    /// The bytes from the start that a boot reads; the size: the whole image.
+    pub prefetch: u64,
+    /// The end of the warm set `[prefetch, background)`; 0: none.
+    pub background: u64,
+    pub distro: String,
+    pub image: String,
+}
+
+/// The distro header of an image of `size` bytes; None without one, or of another version or
+/// size (js/core/block.ts:1011-1023).
+pub(crate) fn distro_header(head: &[u8], size: u64) -> Option<DistroHeader> {
+    // A little-endian number.
+    let le = |a: usize, b: usize| {
+        (a..b)
+            .rev()
+            .fold(0, |n: u64, i| n << 8 | u64::from(head[i]))
+    };
+    if head.len() < 128 || !head.starts_with(b"KWDISTRO") {
+        return None;
+    }
+    let len = le(12, 16);
+    if le(8, 12) != 1 || len < 128 || le(16, 24) != size {
+        return None;
+    }
+    let prefetch = le(24, 32).min(size);
+    // A 136-byte header adds the warm set's end; one not past the prefetch is none.
+    let end = if len >= 136 && head.len() >= 136 {
+        le(128, 136).min(size)
+    } else {
+        0
+    };
+    Some(DistroHeader {
+        size,
+        prefetch,
+        background: if end > prefetch { end } else { 0 },
+        distro: label(&head[32..64]),
+        image: label(&head[64..128]),
+    })
+}
+
 /// The file system in the first bytes of an image and its label (js/core/distro.ts:120-131).
 pub(crate) fn probe(head: &[u8]) -> Option<(Fs, String)> {
     if head.len() < SB + 136 {
         return None;
     }
-    let label = |b: &[u8]| {
-        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-        String::from_utf8_lossy(&b[..end]).into_owned()
-    };
     let le32 = u32::from_le_bytes([head[SB], head[SB + 1], head[SB + 2], head[SB + 3]]);
     if le32 == 0xe0f5_e1e2 {
         return Some((Fs::Erofs, label(&head[SB + 64..SB + 80])));
@@ -95,8 +141,8 @@ pub(crate) fn checkout_distro(
     Ok(dir.join(found))
 }
 
-/// The image file of `distro` and its name for messages; None without a distro. `cwd` is the
-/// checkout of a NAME, `kernel` the kernel file's bytes.
+/// The image file of `distro` and its name for messages; None without a distro or for a URL,
+/// which is no file. `cwd` is the checkout of a NAME, `kernel` the kernel file's bytes.
 pub(crate) fn distro_file(
     distro: &Distro,
     cwd: &Path,
@@ -104,12 +150,9 @@ pub(crate) fn distro_file(
     log: &dyn Fn(&str),
 ) -> Result<Option<(PathBuf, String)>, String> {
     match distro {
-        Distro::None => Ok(None),
+        Distro::None | Distro::Url(_) => Ok(None),
         Distro::File(f) if !f.exists() => Err(format!("--distro: no file {}", f.display())),
         Distro::File(f) => Ok(Some((f.clone(), f.display().to_string()))),
-        Distro::Url(u) => Err(format!(
-            "distro {u}: images over HTTP are not in this host yet"
-        )),
         Distro::Name(n) if !is_checkout(cwd) => Err(format!(
             "distro {n}: a distro NAME outside a source checkout comes from the release: not in this host yet; pass --distro FILE"
         )),
@@ -145,6 +188,61 @@ pub(crate) mod tests {
         let l = &label.as_bytes()[..label.len().min(16)];
         h[at..at + l.len()].copy_from_slice(l);
         h
+    }
+
+    /// Node's test header (test/block.test.ts:677-688): 256 bytes, `background` at 128.
+    pub(crate) fn kwdistro(len: u32, size: u64, prefetch: u64, background: u64) -> Vec<u8> {
+        let mut b = vec![0; 256];
+        b[..8].copy_from_slice(b"KWDISTRO");
+        b[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        b[12..16].copy_from_slice(&len.to_le_bytes());
+        b[16..24].copy_from_slice(&size.to_le_bytes());
+        b[24..32].copy_from_slice(&prefetch.to_le_bytes());
+        b[32..38].copy_from_slice(b"debian");
+        b[64..75].copy_from_slice(b"debian-13-x");
+        b[128..136].copy_from_slice(&background.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn distro_header_rules() {
+        // Node's values (test/block.test.ts:675-696).
+        const MIB: u64 = 1 << 20;
+        let h = |len, prefetch, background| kwdistro(len, 72 * MIB, prefetch, background);
+        let want = DistroHeader {
+            size: 72 * MIB,
+            prefetch: 3 * MIB,
+            background: 0,
+            distro: "debian".into(),
+            image: "debian-13-x".into(),
+        };
+        assert_eq!(
+            distro_header(&h(128, 3 * MIB, 20 * MIB), 72 * MIB),
+            Some(want)
+        );
+        let warm = |head: &[u8]| distro_header(head, 72 * MIB).map(|d| d.background);
+        assert_eq!(warm(&h(136, 3 * MIB, 20 * MIB)), Some(20 * MIB));
+        assert_eq!(warm(&h(136, 3 * MIB, 99 * MIB)), Some(72 * MIB));
+        assert_eq!(warm(&h(136, 3 * MIB, 2 * MIB)), Some(0));
+        assert_eq!(warm(&h(136, 3 * MIB, 20 * MIB)[..128]), Some(0));
+        let prefetch = |head: &[u8]| distro_header(head, 72 * MIB).map(|d| d.prefetch);
+        assert_eq!(prefetch(&h(128, 99 * MIB, 0)), Some(72 * MIB));
+        // Another version, a short length, another size, no magic, fewer than 128 bytes.
+        let mut v2 = h(128, 3 * MIB, 0);
+        v2[8] = 2;
+        let mut short = h(128, 3 * MIB, 0);
+        short[12] = 127;
+        let mut magic = h(128, 3 * MIB, 0);
+        magic[0] = b'k';
+        for head in [&v2[..], &short, &magic, &h(128, 3 * MIB, 0)[..127]] {
+            assert_eq!(distro_header(head, 72 * MIB), None);
+        }
+        assert_eq!(distro_header(&h(128, 3 * MIB, 0), 71 * MIB), None);
+        // A string without a NUL is all its bytes.
+        let mut full = h(128, 3 * MIB, 0);
+        full[32..64].fill(b'x');
+        let d = distro_header(&full, 72 * MIB).unwrap();
+        assert_eq!((d.distro.len(), d.image.as_str()), (32, "debian-13-x"));
     }
 
     /// Runs `f` with a log that keeps its lines.

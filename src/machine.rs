@@ -334,14 +334,17 @@ fn open_disks(
     let done = Completions::new(shared.control.clone());
     let mut open = Vec::with_capacity(opts.disks.len() + 2);
     let log = |l: &str| shared.log_line(l);
-    if let Some((file, shown)) = images::distro_file(&opts.distro, &opts.cwd, kernel, &log)? {
-        open.push(open_distro(&file, &shown, &done, &log)?);
-    }
     // HTTP disks log from their fetch threads.
     let http_log: Log = {
         let shared = shared.clone();
         Arc::new(move |l: &str| shared.log_line(l))
     };
+    if let Distro::Url(url) = &opts.distro {
+        open.push(open_distro_url(url, &http_log)?);
+    } else if let Some((file, shown)) = images::distro_file(&opts.distro, &opts.cwd, kernel, &log)?
+    {
+        open.push(open_distro(&file, &shown, &done, &log)?);
+    }
     for d in &opts.disks {
         open.push(open_disk(d, opts.snapshot, &http_log)?);
     }
@@ -376,6 +379,15 @@ fn open_distro(
     disk.read(0, &mut head, Ticket(0), done)
         .map_err(|e| format!("cannot read the distro {shown}: {e}"))?;
     images::check_distro(&head, shown, log)?;
+    Ok(Box::new(disk))
+}
+
+/// A distro URL: strict and without an overlay, checked by the probe's chunk 0.
+fn open_distro_url(url: &str, log: &Log) -> Result<Box<dyn Disk>, String> {
+    // Its errors start with the URL.
+    let disk = HttpDisk::open(url, true, &HttpConfig::default(), log.clone())
+        .map_err(|e| format!("cannot open the distro {e}"))?;
+    images::check_distro(disk.head(), url, &**log)?;
     Ok(Box::new(disk))
 }
 
@@ -858,32 +870,52 @@ mod tests {
         disk_file(dir, name, bytes)
     }
 
-    #[test]
-    fn the_distro_is_disk_0_and_read_only() {
-        // Exits 0, or 10 + the number of the failed step.
-        let k = block_kernel(
+    /// Exits 0 when disk 0 has `size` bytes and is read-only and disk 1 has 4096, else 10 +
+    /// the number of the failed step.
+    fn distro_kernel(size: u64) -> Vec<u8> {
+        block_kernel(&format!(
             r#"(if (call $info (i32.const 0) (i64.const 0x1800)) (then (call $exit (i32.const 11))))
-               (if (i64.ne (i64.load (i32.const 0x1800)) (i64.const 65536))
+               (if (i64.ne (i64.load (i32.const 0x1800)) (i64.const {size}))
                  (then (call $exit (i32.const 12))))
                (if (i32.eqz (i32.and (i32.load (i32.const 0x1808)) (i32.const 1)))
                  (then (call $exit (i32.const 13))))
                (if (call $info (i32.const 1) (i64.const 0x1800)) (then (call $exit (i32.const 14))))
                (if (i64.ne (i64.load (i32.const 0x1800)) (i64.const 4096))
                  (then (call $exit (i32.const 15))))
-               (call $exit (i32.const 0))"#,
-        );
+               (call $exit (i32.const 0))"#
+        ))
+    }
+
+    /// Boots `distro_kernel(size)` on `distro` and a 4096-byte disk, with and without
+    /// `--snapshot`.
+    fn distro_is_disk_0(distro: Distro, size: u64) {
         let dir = TempDir::new();
-        let image = distro_file(&dir, "d.erofs");
         let other = disk_file(&dir, "d.img", vec![0; 4096]);
         for snapshot in [false, true] {
-            let r = run_wasm(&k, |o| {
-                o.distro = Distro::File(image.clone());
+            let r = run_wasm(&distro_kernel(size), |o| {
+                o.distro = distro.clone();
                 o.disks = vec![disk_arg(&other, false)];
                 o.snapshot = snapshot;
             });
             assert_eq!(r.exit.code, 0, "snapshot {snapshot}: {r:?}");
             assert!(r.log.is_empty(), "{r:?}");
         }
+    }
+
+    #[test]
+    fn the_distro_is_disk_0_and_read_only() {
+        let dir = TempDir::new();
+        distro_is_disk_0(Distro::File(distro_file(&dir, "d.erofs")), 65536);
+    }
+
+    #[test]
+    fn a_distro_url_is_disk_0() {
+        let mut bytes = head(Fs::Erofs, "kwroot");
+        bytes.resize(1 << 20, 0);
+        let s = Server::new(bytes, &[]);
+        distro_is_disk_0(Distro::Url(s.url()), 1 << 20);
+        // The probe of each run alone: no distro header, and the kernel reads nothing.
+        assert_eq!(s.ranges(), [(0, 256 << 10), (0, 256 << 10)]);
     }
 
     #[test]
@@ -905,6 +937,7 @@ mod tests {
         fs::create_dir_all(checkout.join("kernel")).unwrap();
         fs::write(checkout.join("kernel/build.sh"), "").unwrap();
         let name = || Distro::Name("alpine".into());
+        let zeros = Server::new(vec![0; 64 << 10], &[]);
         let rows = [
             (
                 Distro::File(junk.clone()),
@@ -920,7 +953,12 @@ mod tests {
             (
                 Distro::Url("http://127.0.0.1:1/d.erofs".into()),
                 &dir.0,
-                "not in this host yet",
+                "cannot open the distro http://127.0.0.1:1/d.erofs: ",
+            ),
+            (
+                Distro::Url(zeros.url()),
+                &dir.0,
+                "is neither an erofs nor an ext4 image",
             ),
         ];
         let f = dir.0.join("d.img");
@@ -2060,15 +2098,21 @@ mod tests {
         Run { exit, out, log }
     }
 
-    /// The kernel and the `ro.ext4` that the test variables name; without them, the skip line.
-    fn kernel_and_ro_ext4() -> Option<(PathBuf, PathBuf)> {
+    /// The kernel and the image folder that the test variables name; without them, the skip
+    /// line.
+    fn kernel_and_images() -> Option<(PathBuf, PathBuf)> {
         let var = std::env::var_os;
         let (Some(k), Some(images)) = (var("UNKERNEL_TEST_KERNEL"), var("UNKERNEL_TEST_IMAGES"))
         else {
             eprintln!("skipped: set UNKERNEL_TEST_KERNEL and UNKERNEL_TEST_IMAGES");
             return None;
         };
-        Some((k.into(), Path::new(&images).join("ro.ext4")))
+        Some((k.into(), images.into()))
+    }
+
+    /// The kernel and the `ro.ext4` that the test variables name; without them, the skip line.
+    fn kernel_and_ro_ext4() -> Option<(PathBuf, PathBuf)> {
+        kernel_and_images().map(|(k, images)| (k, images.join("ro.ext4")))
     }
 
     /// Boots with `ro_ext4` as the read-only /dev/wda, mounts it, reads its file and fails to
@@ -2132,20 +2176,56 @@ mod tests {
         boots_a_distro_from_a_file("debian.erofs", 300);
     }
 
+    #[test]
+    fn boots_alpine_from_a_url() {
+        // Its header asks for the whole image: the probe, one GET without a range, nothing after.
+        let Some((log, _)) = boots_a_distro_from_a_url("alpine.erofs", 120) else {
+            return;
+        };
+        let seen: Vec<_> = log.iter().map(|e| (e.range, e.status)).collect();
+        assert_eq!(seen, [(Some((0, 256 << 10)), 206), (None, 200)]);
+    }
+
+    #[test]
+    fn boots_debian_from_a_url() {
+        // Its header asks for 4 MiB and a warm set: range requests only, less than the image.
+        let Some((log, size)) = boots_a_distro_from_a_url("debian.erofs", 300) else {
+            return;
+        };
+        assert!(
+            log.iter().all(|e| e.range.is_some() && e.status == 206),
+            "{log:?}"
+        );
+        assert_eq!(log[1].range, Some((256 << 10, 4 << 20)));
+        let fetched: u64 = log.iter().filter_map(|e| e.range).map(|(a, b)| b - a).sum();
+        assert!(fetched < size, "{fetched} of {size}");
+    }
+
     /// Boots the image `file` of `UNKERNEL_TEST_IMAGES` on the bundle and runs `echo` in its
     /// shell; the test gives up after `secs`.
     fn boots_a_distro_from_a_file(file: &str, secs: u64) {
-        let var = std::env::var_os;
-        let (Some(k), Some(images)) = (var("UNKERNEL_TEST_KERNEL"), var("UNKERNEL_TEST_IMAGES"))
-        else {
-            eprintln!("skipped: set UNKERNEL_TEST_KERNEL and UNKERNEL_TEST_IMAGES");
-            return;
-        };
+        if let Some((kernel, images)) = kernel_and_images() {
+            boot_a_distro(kernel, Distro::File(images.join(file)), secs);
+        }
+    }
+
+    /// `boots_a_distro_from_a_file` with the image served over HTTP: the server's log and the
+    /// image's size.
+    fn boots_a_distro_from_a_url(file: &str, secs: u64) -> Option<(Vec<testhttp::Entry>, u64)> {
+        let (kernel, images) = kernel_and_images()?;
+        let image = fs::read(images.join(file)).unwrap();
+        let size = image.len() as u64;
+        let s = Server::new(image, &[]);
+        boot_a_distro(kernel, Distro::Url(s.url()), secs);
+        Some((s.log(), size))
+    }
+
+    fn boot_a_distro(kernel: PathBuf, distro: Distro, secs: u64) {
         let dir = TempDir::new();
         let opts = Options {
-            kernel: k.into(),
+            kernel,
             cache_dir: Some(dir.cache()),
-            distro: Distro::File(Path::new(&images).join(file)),
+            distro,
             ..Options::default()
         };
         let give_up = Duration::from_secs(secs);
