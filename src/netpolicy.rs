@@ -71,6 +71,7 @@ pub struct Policy {
     pub host_loopback: bool,
     /// Open TCP connections; None: no cap.
     pub max_tcp: Option<usize>,
+    /// Open UDP flows; past it the least recently used closes. 0: none opens (port unreachable).
     pub max_udp_flows: usize,
     /// The receive queue's cap; the device takes at least four maximum frames (about 256 KiB).
     pub rx_queue_bytes: usize,
