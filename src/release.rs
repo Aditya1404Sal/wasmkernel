@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::engine;
 use crate::http::{self, HttpConfig};
 use crate::images::is_name;
-use crate::tmpfile::Temp;
+use crate::tmpfile::{self, Temp};
 
 /// Upstream's releases.
 pub(crate) const RELEASES: &str = "https://github.com/pithings/unkernel/releases";
@@ -257,6 +257,8 @@ pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String>
 
 const DISTROS: &str = "distros.json";
 const PAGE: &str = "page.json";
+/// The tag of a download's part file, `FILE.part-<pid>-<nonce>`.
+const PART: &str = ".part-";
 
 /// A file that an index lists.
 struct Entry {
@@ -397,6 +399,8 @@ fn release_file(
     {
         let file = r.dir.join(&list[i].1.file);
         if whole(&file, list[i].1.size) {
+            // A download that was killed leaves a part even when another run has the file.
+            tmpfile::remove_leftovers(&file, PART);
             return Ok(file);
         }
     }
@@ -447,7 +451,10 @@ fn release_file(
     let e = &list[i].1;
     let file = r.dir.join(&e.file);
     let failed = match cache_state(&file, e) {
-        Cached::Checked => return Ok(file),
+        Cached::Checked => {
+            tmpfile::remove_leftovers(&file, PART);
+            return Ok(file);
+        }
         Cached::Missing => None,
         Cached::Failed(ino) => Some(ino),
     };
@@ -482,7 +489,7 @@ fn download(
         Fetch::Status(m, _) => m,
         Fetch::Net(m) => format!("cannot download {url}: {m}; {help}"),
     })?;
-    let mut part = Temp::new(file, ".part-", 0o600)
+    let mut part = Temp::new(file, PART, 0o600)
         .map_err(|err| format!("cannot make the part file of {}: {err}", file.display()))?;
     let cannot = {
         let p = part.path().display().to_string();
@@ -958,6 +965,15 @@ pub(crate) mod tests {
             }
             let lock = locked(&held);
             release_distro(&l, r, "alpine", log)?;
+            assert!(stale.iter().all(|p| !p.exists()), "{:?}", names(&r.dir));
+            assert!(others.iter().all(|p| p.exists()), "{:?}", names(&r.dir));
+            // A run that takes the file from the cache removes them too, with no request.
+            let asked = s.log().len();
+            for p in &stale {
+                fs::write(p, "old").unwrap();
+            }
+            release_distro(&l, r, "alpine", log)?;
+            assert_eq!(s.log().len(), asked);
             assert!(stale.iter().all(|p| !p.exists()), "{:?}", names(&r.dir));
             assert!(others.iter().all(|p| p.exists()), "{:?}", names(&r.dir));
             drop(lock);

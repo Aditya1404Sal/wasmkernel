@@ -142,7 +142,7 @@ fn is_temp_suffix(rest: &str) -> bool {
 }
 
 /// Removes `target`'s temporary files with this tag that are ours and that nobody holds.
-fn remove_leftovers(target: &Path, tag: &str) {
+pub(crate) fn remove_leftovers(target: &Path, tag: &str) {
     let (Some(dir), Some(name)) = (target.parent(), target.file_name().and_then(|n| n.to_str()))
     else {
         return;
