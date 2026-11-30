@@ -1688,6 +1688,20 @@ mod tests {
         h.until(|_| t.elapsed() >= d, d + Duration::from_millis(100))
     }
 
+    /// Turns the backend until `f` holds, for up to 10 s; no events may come meanwhile.
+    fn turn_until(h: &mut BackendHarness<WispBackend>, f: impl Fn(&WispBackend) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f(&h.be) {
+            assert!(
+                Instant::now() < end,
+                "not within 10 s; {} held",
+                h.be.held()
+            );
+            let more = turn(h, Duration::from_millis(20));
+            assert!(more.is_empty(), "{more:?}");
+        }
+    }
+
     /// `id`'s Data until its Closed, which must be `Closed(None)`; nothing else may come.
     fn read_to_end(h: &mut BackendHarness<WispBackend>, id: ConnId, got: &mut Vec<u8>) {
         let end = Instant::now() + Duration::from_secs(30);
@@ -1734,9 +1748,12 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        // The rest of A's first MiB is read and held; A gets no Data while paused.
+        let rest = FIRST - a_got.len();
+        turn_until(&mut h, |be| be.held() >= rest);
         let more = turn(&mut h, Duration::from_millis(300));
         assert!(more.is_empty(), "{more:?}");
-        // Below the cap, another stream flows while the paused one holds the rest of A's 1 MiB.
+        // Below the cap, another stream flows while the paused one holds it.
         h.be.connect(C2, SocketAddrV4::new(ip, b_port));
         let got = h.until(|e| !e.is_empty(), Duration::from_secs(5));
         assert_eq!(got, [Event::Connected(C2)]);
@@ -1744,10 +1761,11 @@ mod tests {
         read_to_end(&mut h, C2, &mut b_got);
         assert!(b_got == b_data, "B in order");
         let held = h.be.held();
-        assert!(held >= FIRST - a_got.len() && held < WAITING_MAX, "{held}");
+        assert!(held >= rest && held < WAITING_MAX, "{held}");
 
-        // At the cap the reads stop: A's source stalls short of its end.
+        // The reads go on to the cap and stop there: A's source then stalls short of its end.
         go_a.send(()).unwrap();
+        turn_until(&mut h, |be| be.held() >= WAITING_MAX);
         let mut last = (written.load(SeqCst), Instant::now());
         let end = Instant::now() + Duration::from_secs(10);
         while last.1.elapsed() < Duration::from_millis(300) {
