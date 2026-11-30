@@ -129,6 +129,8 @@ pub(crate) trait Backend {
     fn end(&mut self, id: ConnId);
     /// No events follow.
     fn destroy(&mut self, id: ConnId);
+    /// After it, at most one more `Data` (the read in progress) until `resume`; the stack resets
+    /// a connection that gets a second.
     fn pause(&mut self, id: ConnId);
     fn resume(&mut self, id: ConnId);
     /// Bytes written, not yet sent.
@@ -312,6 +314,8 @@ struct Conn {
     fin_acked: bool,
     guest_fin: bool,
     paused: bool,
+    /// A `Data` came while paused: the one read the pause contract allows.
+    late_data: bool,
     rto: Duration,
     retries: u32,
     timer: Option<Instant>,
@@ -344,6 +348,7 @@ impl Conn {
             fin_acked: false,
             guest_fin: false,
             paused: false,
+            late_data: false,
             rto: RTO_MIN,
             retries: 0,
             timer: None,
@@ -1352,8 +1357,17 @@ impl NetStack {
                 c.state = TcpState::SynRcvd;
                 self.syn_ack(c, now, out, be);
             }
+            Event::Data(..) if c.paused && c.late_data => {
+                self.log(&format!(
+                    "[net] tcp {}: the backend ignored pause, resetting",
+                    c.remote
+                ));
+                self.tcp_control(c, RST | ACK, out, be);
+                self.end_conn(c, be, true);
+            }
             // Data after the end would follow the FIN: dropped.
             Event::Data(_, d) if !c.remote_eof => {
+                c.late_data = c.paused;
                 c.sendq.extend(&d);
                 if !c.paused && c.sendq.len() >= SNDBUF_HIGH {
                     c.paused = true;
@@ -1482,6 +1496,7 @@ impl NetStack {
         }
         if c.paused && c.sendq.len() < SNDBUF_HIGH / 2 {
             c.paused = false;
+            c.late_data = false;
             be.resume(c.id);
         }
     }
@@ -3188,5 +3203,51 @@ mod tests {
         assert_eq!((r.len(), r[0].flags, r[0].ack), (1, Some(ACK), Some(3)));
         assert_eq!(h.stack.tcp_count(), 0);
         assert_eq!(h.be.destroyed, [C1]);
+    }
+
+    #[test]
+    fn a_backend_that_ignores_pause_is_reset() {
+        let mut h = open();
+        established(&mut h, &[2, 4, 5, 0xb4], 65535);
+        h.event(Event::Data(C1, vec![1; SNDBUF_HIGH]));
+        assert_eq!(h.be.paused, [C1]);
+        h.take();
+        // The read in progress when the pause came is taken.
+        h.event(Event::Data(C1, vec![2; 1000]));
+        assert!(h.take().is_empty());
+        assert_eq!(h.stack.queued_bytes(), SNDBUF_HIGH + 1000);
+        assert!(h.be.destroyed.is_empty());
+        // One more: the backend ignored the pause.
+        h.event(Event::Data(C1, vec![3; 1000]));
+        let r = h.take();
+        assert_eq!((r.len(), r[0].flags), (1, Some(RST | ACK)));
+        assert_eq!(
+            h.lines(),
+            ["[net] tcp 93.184.215.14:80: the backend ignored pause, resetting"]
+        );
+        assert_eq!(h.be.destroyed, [C1]);
+        assert_eq!(h.stack.tcp_count(), 0);
+    }
+
+    #[test]
+    fn one_late_read_is_allowed_per_pause() {
+        let mut h = open();
+        established(&mut h, &[2, 4, 5, 0xb4, 1, 3, 3, 7], 65535);
+        for round in 1..=2 {
+            h.event(Event::Data(C1, vec![1; SNDBUF_HIGH]));
+            assert_eq!(h.be.paused.len(), round);
+            h.event(Event::Data(C1, vec![2; 1000]));
+            for _ in 0..10 {
+                let r = h.take();
+                let Some(last) = r.last() else { break };
+                assert_eq!(last.flags.unwrap() & RST, 0, "round {round}");
+                let hi = last.seq.unwrap().wrapping_add(last.payload.len() as u32);
+                h.send(&seg(2, hi, ACK, &[]));
+            }
+            assert_eq!(h.be.resumed.len(), round);
+        }
+        assert!(h.lines().is_empty());
+        assert!(h.be.destroyed.is_empty());
+        assert_eq!(h.stack.tcp_count(), 1);
     }
 }
