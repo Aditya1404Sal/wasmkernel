@@ -6,13 +6,13 @@
 //! which the server resolves.
 //!
 //! The pause contract of `Backend` holds: one DATA per stream per loop turn, a paused stream's
-//! held until `resume`; the thread stops reading while a TCP stream is paused or 4 MiB wait.
+//! held until `resume`; the thread stops reading while 4 MiB wait, for every stream.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{
-    AtomicBool, AtomicUsize,
+    AtomicUsize,
     Ordering::{AcqRel, Acquire},
 };
 use std::sync::mpsc::{self, TryRecvError};
@@ -189,8 +189,6 @@ struct Link {
     unsent: AtomicUsize,
     /// Bytes the thread read that the network thread has not passed on.
     waiting: AtomicUsize,
-    /// A TCP stream is paused: the thread does not read.
-    paused: AtomicBool,
 }
 
 #[derive(Default)]
@@ -228,7 +226,7 @@ impl Link {
     }
 
     fn may_read(&self) -> bool {
-        !self.paused.load(Acquire) && self.waiting.load(Acquire) < WAITING_MAX
+        self.waiting.load(Acquire) < WAITING_MAX
     }
 
     /// `n` read bytes were passed on; the thread may read again.
@@ -376,8 +374,6 @@ pub(crate) struct WispBackend {
     ready: BTreeSet<u32>,
     /// TCP streams whose data waits until the WebSocket thread is under `UNSENT_MAX`.
     room: BTreeSet<u32>,
-    /// Open TCP streams that are paused.
-    paused: BTreeSet<u32>,
     /// The last turn took `TURN_MESSAGES` messages: more may wait.
     more: bool,
     threads: Arc<AtomicUsize>,
@@ -401,7 +397,6 @@ impl WispBackend {
             names: Names::default(),
             ready: BTreeSet::new(),
             room: BTreeSet::new(),
-            paused: BTreeSet::new(),
             more: false,
             threads: Arc::default(),
         }
@@ -467,7 +462,6 @@ impl WispBackend {
             ctl: Mutex::default(),
             unsent: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
-            paused: AtomicBool::new(false),
         });
         let (to, out) = mpsc::channel();
         let (back, from) = mpsc::channel();
@@ -630,9 +624,6 @@ impl WispBackend {
         }
         self.ready.remove(&sid);
         self.room.remove(&sid);
-        if self.paused.remove(&sid) {
-            self.sync_paused();
-        }
         Some(st)
     }
 
@@ -658,15 +649,6 @@ impl WispBackend {
     fn passed(&self, n: usize) {
         if let Some(ws) = &self.ws {
             ws.link.passed(n);
-        }
-    }
-
-    /// The thread reads while no open TCP stream is paused.
-    fn sync_paused(&self) {
-        let Some(ws) = &self.ws else { return };
-        let any = !self.paused.is_empty();
-        if ws.link.paused.swap(any, AcqRel) && !any {
-            let _ = ws.link.waker.wake();
         }
     }
 
@@ -727,9 +709,6 @@ impl WispBackend {
                 t.inq.push_back(In::Close(err));
                 if !t.paused {
                     self.ready.insert(sid);
-                }
-                if self.paused.remove(&sid) {
-                    self.sync_paused();
                 }
             }
             Kind::Udp(_) => {
@@ -866,19 +845,14 @@ impl Backend for WispBackend {
             return;
         };
         let Some(Stream {
-            phase,
-            kind: Kind::Tcp(t),
-            ..
+            kind: Kind::Tcp(t), ..
         }) = self.streams.get_mut(&sid)
         else {
             return;
         };
+        // Its messages wait in `inq`; the thread reads on for the other streams.
         t.paused = true;
-        let open = *phase == Phase::Open;
         self.ready.remove(&sid);
-        if open && self.paused.insert(sid) {
-            self.sync_paused();
-        }
     }
 
     fn resume(&mut self, id: ConnId) {
@@ -895,9 +869,6 @@ impl Backend for WispBackend {
         // Passed on from the next turn.
         if !t.inq.is_empty() {
             self.ready.insert(sid);
-        }
-        if self.paused.remove(&sid) {
-            self.sync_paused();
         }
     }
 
@@ -990,7 +961,6 @@ impl Backend for WispBackend {
         self.flows.clear();
         self.ready.clear();
         self.room.clear();
-        self.paused.clear();
         self.more = false;
     }
 }
@@ -1679,79 +1649,119 @@ mod tests {
         assert_eq!(up, 2);
     }
 
-    #[test]
-    fn a_paused_stream_stops_the_reads() {
-        const TOTAL: usize = 32 << 20;
-        let data = pattern(TOTAL);
-        let sent = data.clone();
-        let written = Arc::new(AtomicUsize::new(0));
-        let w = written.clone();
+    /// A TCP server on 127.0.0.1 that sends `first` bytes of `data`, then the rest after `go`,
+    /// counting them in `written`; then its end.
+    fn source(
+        data: Vec<u8>,
+        first: usize,
+        go: mpsc::Receiver<()>,
+        written: &Arc<AtomicUsize>,
+    ) -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        // 64 KiB per 2 ms at most, so that a pause finds little read ahead of it.
+        let w = written.clone();
         thread::spawn(move || {
             let Ok((mut c, _)) = l.accept() else { return };
-            for chunk in sent.chunks(64 * 1024) {
+            let (head, rest) = data.split_at(first);
+            if c.write_all(head).is_err() || go.recv().is_err() {
+                return;
+            }
+            for chunk in rest.chunks(64 * 1024) {
                 if c.write_all(chunk).is_err() {
                     return;
                 }
                 w.fetch_add(chunk.len(), SeqCst);
-                thread::sleep(Duration::from_millis(2));
             }
         });
-        let srv = WispServer::start(Mode::Proxy);
-        let (mut h, _) = backend(&srv.url, WispConfig::default());
-        let ip = lookup(&mut h, "localhost");
-        h.be.connect(C1, SocketAddrV4::new(ip, port));
-        let is_data = |e: &Event| matches!(e, Event::Data(..));
-        let got = h.until(|e| e.iter().any(is_data), Duration::from_secs(5));
-        h.be.pause(C1);
-        let mut got_data = Vec::new();
-        for e in got {
-            match e {
-                Event::Connected(C1) => {}
-                Event::Data(C1, d) => got_data.extend(d),
-                other => panic!("{other:?}"),
-            }
-        }
-        // No Data while paused.
-        let quiet = Instant::now();
-        let more = h.until(
-            |_| quiet.elapsed() >= Duration::from_millis(300),
-            Duration::from_millis(400),
-        );
-        assert!(!more.iter().any(is_data), "{} more", more.len());
-        assert!(got_data.len() < 16 << 20);
-        // The reads stopped: the source stalls short of its end, little waits in the backend.
-        let mut last = (written.load(SeqCst), Instant::now());
-        let stalled = wait_for(Duration::from_secs(10), || {
-            let now = written.load(SeqCst);
-            if now != last.0 {
-                last = (now, Instant::now());
-            }
-            last.1.elapsed() >= Duration::from_millis(300)
-        });
-        let (stopped_at, held) = (written.load(SeqCst), h.be.held());
-        eprintln!("[test] the source wrote {stopped_at} bytes; {held} wait in the backend");
-        assert!(stalled && stopped_at < TOTAL, "{stopped_at}");
-        assert!(held < 2 << 20, "{held}");
+        port
+    }
 
-        h.be.resume(C1);
+    /// Turns the backend for `d`: the events it sent.
+    fn turn(h: &mut BackendHarness<WispBackend>, d: Duration) -> Vec<Event> {
+        let t = Instant::now();
+        h.until(|_| t.elapsed() >= d, d + Duration::from_millis(100))
+    }
+
+    /// `id`'s Data until its Closed, which must be `Closed(None)`; nothing else may come.
+    fn read_to_end(h: &mut BackendHarness<WispBackend>, id: ConnId, got: &mut Vec<u8>) {
         let end = Instant::now() + Duration::from_secs(30);
         let mut closed = None;
         while closed.is_none() {
             let left = end.saturating_duration_since(Instant::now());
             for e in h.until(|e| !e.is_empty(), left) {
                 match e {
-                    Event::Data(C1, d) => got_data.extend(d),
-                    Event::Closed(C1, err) => closed = Some(err),
+                    Event::Data(i, d) if i == id => got.extend(d),
+                    Event::Closed(i, err) if i == id => closed = Some(err),
                     other => panic!("{other:?}"),
                 }
             }
         }
         assert_eq!(closed, Some(None));
-        assert_eq!(got_data.len(), TOTAL);
-        assert!(got_data == data, "in order");
+    }
+
+    #[test]
+    fn a_paused_stream_holds_up_to_the_cap() {
+        const TOTAL: usize = 32 << 20;
+        const FIRST: usize = 1 << 20;
+        let a_data = pattern(TOTAL);
+        let b_data: Vec<u8> = pattern(2 << 20).iter().map(|b| !b).collect();
+        let (go_a, wait_a) = mpsc::channel();
+        // B's rest is empty and its `go` gone: it ends after its 2 MiB.
+        let wait_b = mpsc::channel().1;
+        let written = Arc::new(AtomicUsize::new(0));
+        let a_port = source(a_data.clone(), FIRST, wait_a, &written);
+        let b_port = source(b_data.clone(), b_data.len(), wait_b, &Arc::default());
+        let srv = WispServer::start(Mode::Proxy);
+        let (mut h, _) = backend(&srv.url, WispConfig::default());
+        let ip = lookup(&mut h, "localhost");
+
+        h.be.connect(C1, SocketAddrV4::new(ip, a_port));
+        let is_a = |e: &Event| matches!(e, Event::Data(C1, _));
+        let got = h.until(|e| e.iter().any(is_a), Duration::from_secs(5));
+        h.be.pause(C1);
+        let mut a_got = Vec::new();
+        for e in got {
+            match e {
+                Event::Connected(C1) => {}
+                Event::Data(C1, d) => a_got.extend(d),
+                other => panic!("{other:?}"),
+            }
+        }
+        let more = turn(&mut h, Duration::from_millis(300));
+        assert!(more.is_empty(), "{more:?}");
+        // Below the cap, another stream flows while the paused one holds the rest of A's 1 MiB.
+        h.be.connect(C2, SocketAddrV4::new(ip, b_port));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(5));
+        assert_eq!(got, [Event::Connected(C2)]);
+        let mut b_got = Vec::new();
+        read_to_end(&mut h, C2, &mut b_got);
+        assert!(b_got == b_data, "B in order");
+        let held = h.be.held();
+        assert!(held >= FIRST - a_got.len() && held < WAITING_MAX, "{held}");
+
+        // At the cap the reads stop: A's source stalls short of its end.
+        go_a.send(()).unwrap();
+        let mut last = (written.load(SeqCst), Instant::now());
+        let end = Instant::now() + Duration::from_secs(10);
+        while last.1.elapsed() < Duration::from_millis(300) {
+            assert!(Instant::now() < end, "the source never stalled");
+            let more = turn(&mut h, Duration::from_millis(20));
+            assert!(more.is_empty(), "{more:?}");
+            let now = written.load(SeqCst);
+            if now != last.0 {
+                last = (now, Instant::now());
+            }
+        }
+        let (stopped_at, held) = (written.load(SeqCst), h.be.held());
+        eprintln!("[test] the source wrote {stopped_at} more bytes; {held} wait in the backend");
+        assert!(stopped_at < TOTAL - FIRST, "{stopped_at}");
+        let most = WAITING_MAX + 5 + MAX_PACKET + MESSAGE_COST;
+        assert!((WAITING_MAX..most).contains(&held), "{held}");
+
+        h.be.resume(C1);
+        read_to_end(&mut h, C1, &mut a_got);
+        assert_eq!(a_got.len(), TOTAL);
+        assert!(a_got == a_data, "A in order");
     }
 
     #[test]
