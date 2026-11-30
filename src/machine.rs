@@ -14,8 +14,9 @@ use crate::console::{Control, Exit, Output};
 use crate::cpu::Cpu;
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
-use crate::images::{Finder, Lookup};
+use crate::images::Finder;
 use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
+use crate::release::Lookup;
 use crate::wasi::WasiState;
 use crate::{engine, images, kwsparse, load};
 
@@ -558,6 +559,7 @@ mod tests {
     use crate::images::Fs;
     use crate::images::tests::head;
     use crate::kwsparse::tests::{gz, img, tmp_files};
+    use crate::release;
     use crate::testdir::{NoWrites, TempDir};
     use crate::testhttp::{self, Reply, Server};
     use sha2::Digest;
@@ -1122,7 +1124,7 @@ mod tests {
         let mut image = head(Fs::Erofs, "kwroot");
         image.resize(64 << 10, 0);
         let k = distro_kernel(64 << 10);
-        let s = Server::files(images::tests::release_folder("v1", &k, &image), &[]);
+        let s = Server::files(release::tests::release_folder("v1", &k, &image), &[]);
         let dir = TempDir::new();
         let other = disk_file(&dir, "d.img", vec![0; 4096]);
         let opts = Options {
@@ -1147,7 +1149,7 @@ mod tests {
         let tag = dir
             .cache()
             .join("release")
-            .join(images::url_tag(&s.origin()));
+            .join(release::url_tag(&s.origin()));
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.len(), 3, "{log}");
         assert!(lines[0].starts_with("[host] release url-"), "{log}");

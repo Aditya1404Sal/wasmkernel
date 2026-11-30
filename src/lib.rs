@@ -16,6 +16,7 @@ mod kwsparse;
 mod load;
 mod machine;
 mod mem;
+mod release;
 mod tasks;
 #[cfg(test)]
 mod testdir;
