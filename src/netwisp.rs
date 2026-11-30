@@ -1101,6 +1101,13 @@ fn tls_config() -> Option<Arc<ClientConfig>> {
         let roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
+        // Test builds also trust the test server's certificate.
+        #[cfg(test)]
+        let roots = {
+            let mut roots = roots;
+            roots.add(crate::testwisp::CERT.into()).ok()?;
+            roots
+        };
         let cfg = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(rustls::ALL_VERSIONS)
             .ok()?
@@ -1770,23 +1777,27 @@ mod tests {
 
     #[test]
     fn a_server_that_does_not_read_holds_writes_at_1_mib() {
-        let srv = WispServer::start(Mode::Deaf);
-        let (mut h, _) = backend(&srv.url, WispConfig::default());
-        h.be.connect(C1, SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 80));
-        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
-        assert_eq!(got, [Event::Connected(C1)]);
-        const TOTAL: usize = 32 << 20;
-        h.be.write(C1, &vec![7; TOTAL]);
-        // The thread writes what the sockets take, then nothing moves.
-        let quiet = Instant::now();
-        h.until(
-            |_| quiet.elapsed() >= Duration::from_millis(300),
-            Duration::from_millis(400),
-        );
-        let (queued, unsent) = (h.be.buffered(C1), h.be.unsent());
-        eprintln!("[test] {queued} bytes queued, {unsent} with the thread");
-        assert!(unsent <= UNSENT_MAX + 5 + MAX_PACKET, "{unsent}");
-        assert!(queued > 0 && queued < TOTAL, "{queued}");
+        // Over TLS too: writes that would block, on the thread's non-blocking TLS stream.
+        for mode in [Mode::Deaf, Mode::TlsDeaf] {
+            let srv = WispServer::start(mode);
+            let (mut h, _) = backend(&srv.url, WispConfig::default());
+            h.be.connect(C1, SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 80));
+            let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+            assert_eq!(got, [Event::Connected(C1)], "{mode:?}");
+            const TOTAL: usize = 32 << 20;
+            h.be.write(C1, &vec![7; TOTAL]);
+            // The thread writes what the sockets take, then nothing moves.
+            let quiet = Instant::now();
+            let more = h.until(
+                |_| quiet.elapsed() >= Duration::from_millis(300),
+                Duration::from_millis(400),
+            );
+            assert!(more.iter().all(|e| *e == Event::Drained(C1)), "{more:?}");
+            let (queued, unsent) = (h.be.buffered(C1), h.be.unsent());
+            eprintln!("[test] {mode:?}: {queued} bytes queued, {unsent} with the thread");
+            assert!(unsent <= UNSENT_MAX + 5 + MAX_PACKET, "{unsent}");
+            assert!(queued > 0 && queued < TOTAL, "{queued}");
+        }
     }
 
     #[test]
@@ -1872,6 +1883,59 @@ mod tests {
         assert!(got.len() == 1 && unavailable(&got[0]), "{got:?}");
         let off = format!("[net] wisp server {url} unavailable; guest network offline");
         assert_eq!(*lines.lock().unwrap(), [off]);
+    }
+
+    #[test]
+    fn a_wss_server_carries_the_streams_both_ways() {
+        let srv = WispServer::start(Mode::TlsEcho);
+        assert!(srv.url.starts_with("wss://127.0.0.1:"), "{}", srv.url);
+        let (mut h, lines) = backend(&srv.url, WispConfig::default());
+        let ip = lookup(&mut h, "echo.test");
+        let to = SocketAddrV4::new(ip, 7);
+        h.be.connect(C1, to);
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(5));
+        assert_eq!(got, [Event::Connected(C1)]);
+        let up = format!("[net] wisp connected: {} (", srv.url);
+        let up = lines.lock().unwrap().iter().any(|l| l.starts_with(&up));
+        assert!(up, "{lines:?}");
+        // 2 MiB each way in 64 KiB packets, each over several TLS records; "bye" ends it.
+        let data = pattern(2 << 20);
+        h.be.write(C1, &data);
+        h.be.write(C1, b"bye");
+        let (mut back, mut closed) = (Vec::new(), None);
+        let end = Instant::now() + Duration::from_secs(30);
+        while closed.is_none() {
+            let left = end.saturating_duration_since(Instant::now());
+            for e in h.until(|e| !e.is_empty(), left) {
+                match e {
+                    Event::Data(C1, d) => back.extend(d),
+                    Event::Drained(C1) => {}
+                    Event::Closed(C1, err) => closed = Some(err),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!(closed, Some(None));
+        assert_eq!(back.len(), data.len() + 3);
+        assert!(
+            back[..data.len()] == data[..] && back.ends_with(b"bye"),
+            "in order"
+        );
+        assert_eq!(srv.packets(), 33);
+
+        h.be.udp_open(FlowId(1), SocketAddrV4::new(ip, 4242));
+        h.be.udp_send(FlowId(1), b"u");
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(5));
+        assert_eq!(got, [Event::Datagram(FlowId(1), b"u".to_vec())]);
+        h.be.connect(C2, to);
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(5));
+        assert_eq!(got, [Event::Connected(C2)]);
+        h.be.destroy(C2);
+        h.be.udp_close(FlowId(1));
+        assert!(wait_for(Duration::from_secs(3), || srv.closes() == 2));
+        let hosts = ["echo.test:7", "udp:echo.test:4242", "echo.test:7"];
+        assert_eq!(srv.hosts(), hosts);
+        assert_eq!(srv.connections(), 1);
     }
 
     #[test]
