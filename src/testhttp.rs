@@ -37,6 +37,8 @@ pub(crate) enum Reply {
     NoEtag,
     /// A total one sector larger.
     Resized,
+    /// This total in the Content-Range, whatever the image's size.
+    Total(u64),
     /// No answer: the connection stays open until the server is dropped.
     Stall,
     /// The answer waits for `release`.
@@ -287,6 +289,9 @@ fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) 
             Reply::NoEtag => a.etag = None,
             Reply::Resized => {
                 a.content_range = Some(format!("bytes {start}-{}/{}", end - 1, size + 512));
+            }
+            Reply::Total(t) => {
+                a.content_range = Some(format!("bytes {start}-{}/{t}", end - 1));
             }
             Reply::Stall => a.stall = true,
             Reply::Hold => a.hold = Some(0),

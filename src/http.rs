@@ -24,6 +24,9 @@ pub(crate) const MAX_RUN: u64 = 16;
 const PIECE: u64 = MAX_RUN * CHUNK;
 /// The chunks of a reader's first read-ahead window (1 MiB).
 const FIRST_WINDOW: u64 = 4;
+/// The largest header prefetch that is fetched: the server chose it, and the real images ask
+/// for 4 MiB at most.
+const MAX_PREFETCH: u64 = 64 << 20;
 
 #[derive(Clone)]
 pub(crate) struct HttpConfig {
@@ -161,9 +164,12 @@ impl State {
         (c0 < c1).then_some((c0, c1))
     }
 
-    /// The distro header's prefetch `[0, prefetch)` and warm set `[prefetch, background)`.
+    /// The distro header's prefetch `[0, prefetch)` (none over `MAX_PREFETCH`) and warm set
+    /// `[prefetch, background)`.
     fn plan(&mut self, prefetch: u64, background: u64, total: u64) {
-        let job = if prefetch == total {
+        let job = if prefetch > MAX_PREFETCH {
+            None
+        } else if prefetch == total {
             Some((0, total.div_ceil(CHUNK), Kind::Whole))
         } else {
             self.trim(0, prefetch)
@@ -206,7 +212,7 @@ impl State {
     fn piece(&mut self, mut at: u64, to: u64) {
         self.warm = Warm::Off;
         while at < to {
-            let end = to.min(at + PIECE);
+            let end = to.min(at.saturating_add(PIECE));
             if let Some((c0, c1)) = self.trim(at, end) {
                 self.queue(c0, c1, Kind::Warm);
                 self.warm = Warm::Piece { next: end, to };
@@ -607,6 +613,12 @@ impl HttpDisk {
             warm: Warm::Off,
         };
         if let Some(h) = images::distro_header(&head, total) {
+            if h.prefetch > MAX_PREFETCH {
+                let mib = h.prefetch.div_ceil(1 << 20);
+                log(&format!(
+                    "[host] {url}: header prefetch {mib} MiB is over 64 MiB; reading lazily"
+                ));
+            }
             state.plan(h.prefetch, h.background, total);
         }
         let inner = Arc::new(Inner {
@@ -1480,6 +1492,32 @@ mod tests {
         assert_eq!(s.ranges()[4..], [(9 * C, 16 * C)]);
         assert_eq!(d.stats().background_bytes, 7 * C);
         assert_eq!(read(&mut d, 16 * C - 4096, 4096, 0, &done).0, ReadDone::Now);
+    }
+
+    #[test]
+    fn a_prefetch_over_64_mib_is_not_fetched() {
+        // The header claims 2^62 bytes: its prefetch is the whole image (one GET without a
+        // Range), or 65 MiB of it.
+        const HUGE: u64 = 1 << 62;
+        for (prefetch, mib) in [(HUGE, 1_u64 << 42), (65 << 20, 65)] {
+            let mut image = img(MIB);
+            image[..256].copy_from_slice(&kwdistro(136, HUGE, prefetch, 0));
+            let replies: Vec<_> = (0..3).map(|i| (i, Reply::Total(HUGE))).collect();
+            let s = Server::new(image, &replies);
+            let (mut d, lines) = open_url(&s.url(), true, &HttpConfig::default());
+            assert_eq!(d.size(), HUGE);
+            let url = s.url();
+            let line =
+                format!("[host] {url}: header prefetch {mib} MiB is over 64 MiB; reading lazily");
+            assert_eq!(*lines.lock().unwrap(), [line]);
+            settled(&d);
+            assert_eq!(s.log().len(), 1, "{:?}", s.log());
+            let got = fetch(&mut d, 3 * C, 4096, &Done::new());
+            assert_eq!(got, slice(&s, 3 * C, 4096));
+            assert_eq!(s.ranges(), [(0, C), (3 * C, 4 * C)]);
+            let st = d.inner.lock();
+            assert!(st.waiters.is_empty() && st.flying.is_empty());
+        }
     }
 
     #[test]
