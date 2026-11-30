@@ -260,9 +260,11 @@ pub(crate) fn parse(f: &[u8]) -> Parsed {
     r
 }
 
-/// An `Output` that keeps the frames, up to `cap` bytes.
+/// An `Output` that keeps the frames, up to `cap` bytes; the guest takes them from the front.
 pub(crate) struct VecOutput {
-    pub frames: Vec<Vec<u8>>,
+    frames: Vec<Vec<u8>>,
+    /// The frames' bytes, kept as they come and go: `fits` runs once per segment.
+    bytes: usize,
     pub cap: usize,
     pub dropped: u64,
     pub wants_room: bool,
@@ -272,6 +274,7 @@ impl VecOutput {
     pub(crate) fn new(cap: usize) -> VecOutput {
         VecOutput {
             frames: Vec::new(),
+            bytes: 0,
             cap,
             dropped: 0,
             wants_room: false,
@@ -279,7 +282,18 @@ impl VecOutput {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.frames.iter().map(Vec::len).sum()
+        self.bytes
+    }
+
+    pub(crate) fn frames(&self) -> &[Vec<u8>] {
+        &self.frames
+    }
+
+    /// The first `n` frames (all of them if fewer), as the guest takes them.
+    pub(crate) fn take_front(&mut self, n: usize) -> Vec<Vec<u8>> {
+        let taken: Vec<Vec<u8>> = self.frames.drain(..n.min(self.frames.len())).collect();
+        self.bytes -= taken.iter().map(Vec::len).sum::<usize>();
+        taken
     }
 }
 
@@ -289,6 +303,7 @@ impl Output for VecOutput {
             self.dropped += 1;
             return false;
         }
+        self.bytes += frame.len();
         self.frames.push(frame);
         true
     }
@@ -501,7 +516,8 @@ impl<B: TestBackend> Harness<B> {
 
     /// Every frame the stack put out since the last call, parsed.
     pub(crate) fn take(&mut self) -> Vec<Parsed> {
-        std::mem::take(&mut self.out.frames)
+        self.out
+            .take_front(usize::MAX)
             .iter()
             .map(|f| parse(f))
             .collect()

@@ -160,6 +160,7 @@ struct RandomBackend {
     destroyed: Vec<ConnId>,
     pauses: u64,
     resumes: u64,
+    udp_closes: u64,
 }
 
 impl Backend for RandomBackend {
@@ -212,6 +213,7 @@ impl Backend for RandomBackend {
     fn udp_send(&mut self, _id: FlowId, _data: &[u8]) {}
 
     fn udp_close(&mut self, id: FlowId) {
+        self.udp_closes += 1;
         self.flows.remove(&id);
     }
 
@@ -244,6 +246,8 @@ struct GConn {
     acked: u32,
     /// The next sequence number from the stack, once its SYN-ACK came.
     rcv: Option<u32>,
+    /// The end of the furthest data or FIN taken: a segment before it is a resend.
+    top: Option<u32>,
 }
 
 #[derive(Default)]
@@ -268,6 +272,16 @@ struct Stats {
     held: u64,
     advances: u64,
     breaks: u64,
+    /// The guest's answers to the SYN-ACKs and data it takes.
+    acks: u64,
+    /// Connections that sent the guest data: only an established one does.
+    established: u64,
+    /// Data or FIN the guest took again: only the retransmit timer goes back.
+    resends: u64,
+    retry_resets: u64,
+    connect_timeouts: u64,
+    /// Flows the backend was told to close while time went on: idle expiry.
+    udp_expiries: u64,
     max_tcp: usize,
     max_udp: usize,
     max_lookups: usize,
@@ -280,7 +294,9 @@ impl fmt::Display for Stats {
             f,
             "frames arp {} dhcp {} dns {} icmp {} udp {} syn {} segment {} stray {} random {}; \
              mutated truncated {} extended {} fields {}; events {}; data {}; floods {}; \
-             takes {} (held {}); advances {}; breaks {}; max tcp {} udp {} lookups {} queued {}",
+             takes {} (held {}); advances {}; breaks {}; acks {}; established {}; resends {}; \
+             retry resets {}; connect timeouts {}; udp expiries {}; max tcp {} udp {} lookups {} \
+             queued {}",
             self.arp,
             self.dhcp,
             self.dns,
@@ -300,6 +316,12 @@ impl fmt::Display for Stats {
             self.held,
             self.advances,
             self.breaks,
+            self.acks,
+            self.established,
+            self.resends,
+            self.retry_resets,
+            self.connect_timeouts,
+            self.udp_expiries,
             self.max_tcp,
             self.max_udp,
             self.max_lookups,
@@ -316,6 +338,11 @@ struct Fuzz {
     guest: BTreeMap<Key, GConn>,
     /// The guest connection that last got data: the guest answers it more than the others.
     busy: Option<Key>,
+    /// Connections whose SYN-ACK or data the guest took since its last answer.
+    answers: BTreeSet<Key>,
+    /// The key of the SYN being sent, and the connection each such SYN opened.
+    last_syn: Option<Key>,
+    ids: BTreeMap<ConnId, Key>,
     /// The connection most `Data` goes to, so that some reach the pause.
     hot: Option<ConnId>,
     /// The largest `Data` event so far.
@@ -330,7 +357,6 @@ impl Fuzz {
     fn new(seed: u64, run: String, policy: Policy) -> Fuzz {
         let mut rng = Rng::new(seed);
         let be = RandomBackend {
-            udp: !rng.one_in(8),
             names: if rng.one_in(2) {
                 vec![Ipv4Addr::new(10, 9, 9, 9), Ipv4Addr::new(198, 18, 0, 1)]
             } else {
@@ -351,6 +377,9 @@ impl Fuzz {
             step: 0,
             guest: BTreeMap::new(),
             busy: None,
+            answers: BTreeSet::new(),
+            last_syn: None,
+            ids: BTreeMap::new(),
             hot: None,
             largest: 0,
             asleep: false,
@@ -365,6 +394,9 @@ impl Fuzz {
             if i % 400 == 0 {
                 self.asleep = self.rng.one_in(3);
                 self.slow = self.rng.one_in(3);
+                self.h.be.udp = !self.rng.one_in(8);
+                let be = &self.h.be;
+                self.ids.retain(|id, _| be.conns.contains_key(id));
             }
             let broke = self.one_step();
             self.check(broke);
@@ -381,6 +413,19 @@ impl Fuzz {
             self.h.be.pauses,
             self.h.be.resumes
         );
+        // Floors: the deep paths were reached, not only the caps.
+        let (st, be) = (&self.stats, &self.h.be);
+        for (what, n) in [
+            ("connections established", st.established),
+            ("pauses", be.pauses),
+            ("resumes", be.resumes),
+            ("retransmits", st.resends),
+            ("retry-limit resets", st.retry_resets),
+            ("connect timeouts", st.connect_timeouts),
+            ("udp flow expiries", st.udp_expiries),
+        ] {
+            assert!(n > 0, "{}: no {what}", self.run);
+        }
     }
 
     /// One random step; the id of a connection whose pause it broke on purpose.
@@ -390,7 +435,7 @@ impl Fuzz {
             0..400 => {
                 let f = self.valid_frame();
                 let f = self.mutate(f);
-                self.h.send(&f);
+                self.send_frame(&f);
             }
             400..440 => {
                 let f = self.random_frame();
@@ -411,6 +456,7 @@ impl Fuzz {
     // --- The guest's frames -------------------------------------------------------
 
     fn valid_frame(&mut self) -> Vec<u8> {
+        self.last_syn = None;
         match self.rng.below(100) {
             0..40 => self.segment(),
             40..52 => self.syn(),
@@ -423,16 +469,28 @@ impl Fuzz {
         }
     }
 
+    /// A guest frame; a SYN that opened a connection is remembered with its id.
+    fn send_frame(&mut self, f: &[u8]) {
+        let before = self.h.be.last_conn;
+        self.h.send(f);
+        if let Some(key) = self.last_syn.take()
+            && self.h.be.last_conn == before + 1
+        {
+            self.ids.insert(ConnId(self.h.be.last_conn), key);
+        }
+    }
+
     /// Many frames of one kind at once, to reach the caps.
     fn burst(&mut self) {
         let kind = self.rng.below(3);
         for _ in 0..self.rng.range(50, 300) {
+            self.last_syn = None;
             let f = match kind {
                 0 => self.syn(),
                 1 => self.dns(),
                 _ => self.udp(),
             };
-            self.h.send(&f);
+            self.send_frame(&f);
         }
     }
 
@@ -484,6 +542,7 @@ impl Fuzz {
             self.guest.pop_first();
         }
         let next = isn.wrapping_add(1);
+        self.last_syn = Some(key);
         self.guest.insert(
             key,
             GConn {
@@ -491,6 +550,7 @@ impl Fuzz {
                 snd: next,
                 acked: next,
                 rcv: None,
+                top: None,
             },
         );
         tcp(key.0, key.1, key.2, isn, ack, flags, &data, &opts)
@@ -820,15 +880,28 @@ impl Fuzz {
     /// them, and the loop calls `on_room` as it would.
     fn take(&mut self) {
         self.stats.takes += 1;
-        let n = self.h.out.frames.len();
+        let n = self.h.out.frames().len();
         let k = if self.rng.one_in(3) {
             self.rng.below(n + 1)
         } else {
             n
         };
-        let taken: Vec<Vec<u8>> = self.h.out.frames.drain(..k).collect();
+        let taken = self.h.out.take_front(k);
         for f in &taken {
             self.learn(&parse(f));
+        }
+        // The guest's own TCP answers what it took, most of the time.
+        for key in std::mem::take(&mut self.answers) {
+            let Some(g) = self.guest.get(&key) else {
+                continue;
+            };
+            if let Some(rcv) = g.rcv
+                && !self.rng.one_in(8)
+            {
+                self.stats.acks += 1;
+                let f = tcp(key.0, key.1, key.2, g.snd, rcv, ACK, &[], &[]);
+                self.h.send(&f);
+            }
         }
         let wanted = std::mem::take(&mut self.h.out.wants_room);
         self.stats.held += u64::from(wanted);
@@ -860,10 +933,22 @@ impl Fuzz {
         }
         if flags & SYN != 0 {
             g.rcv = Some(seq.wrapping_add(1));
+            self.answers.insert(key);
             return;
         }
         // In order only, as a guest that drops what is out of order.
         let end = seq.wrapping_add(p.payload.len() as u32 + u32::from(flags & FIN));
+        if end != seq {
+            self.answers.insert(key);
+            match g.top {
+                None => self.stats.established += 1,
+                Some(t) if (seq.wrapping_sub(t) as i32) < 0 => self.stats.resends += 1,
+                _ => {}
+            }
+            if g.top.is_none_or(|t| end.wrapping_sub(t) as i32 > 0) {
+                g.top = Some(end);
+            }
+        }
         if !p.payload.is_empty() {
             self.busy = Some(key);
         }
@@ -887,7 +972,9 @@ impl Fuzz {
                 _ => r.below(70_001),
             } as u64),
         };
+        let closes = self.h.be.udp_closes;
         self.h.advance(d);
+        self.stats.udp_expiries += self.h.be.udp_closes - closes;
     }
 
     // --- The backend's events -----------------------------------------------------
@@ -1030,7 +1117,23 @@ impl Fuzz {
         match self.hot.filter(|id| self.h.be.conns.contains_key(id)) {
             Some(id) if !self.rng.one_in(3) => id,
             _ => {
-                let id = self.conn_id(|c| c.connected);
+                // Mostly one whose SYN-ACK the guest took, so that its data can flow and resume.
+                let (guest, ids) = (&self.guest, &self.ids);
+                let ready: Vec<ConnId> = (self.h.be.conns.iter())
+                    .filter(|&(id, c)| {
+                        c.connected
+                            && ids
+                                .get(id)
+                                .and_then(|k| guest.get(k))
+                                .is_some_and(|g| g.rcv.is_some())
+                    })
+                    .map(|(&id, _)| id)
+                    .collect();
+                let id = if !ready.is_empty() && !self.rng.one_in(3) {
+                    self.rng.pick(&ready)
+                } else {
+                    self.conn_id(|c| c.connected)
+                };
                 if self.h.be.conns.contains_key(&id) {
                     self.hot = Some(id);
                 }
@@ -1130,6 +1233,13 @@ impl Fuzz {
         let resets = (lines.iter())
             .filter(|l| l.ends_with("the backend ignored pause, resetting"))
             .count();
+        for l in &lines {
+            if l.ends_with(": guest unresponsive, resetting") {
+                self.stats.retry_resets += 1;
+            } else if l.starts_with("[net] tcp connect ") && l.ends_with(": timed out") {
+                self.stats.connect_timeouts += 1;
+            }
+        }
         match broke {
             Some(id) => {
                 assert_eq!(resets, 1, "{at}: the pause broken on {id:?}");
@@ -1137,6 +1247,11 @@ impl Fuzz {
                 assert!(!s.conns.contains_key(&id), "{at}: {id:?} forgotten");
             }
             None => assert_eq!(resets, 0, "{at}: a reset without a broken pause"),
+        }
+        // A pause the stack should have lifted: under SNDBUF_HIGH / 2 it resumes the backend.
+        for (id, _) in be.conns.iter().filter(|(_, c)| c.paused) {
+            let q = s.conns.get(id).map_or(0, |c| c.sendq.len());
+            assert!(q >= SNDBUF_HIGH / 2, "{at}: {id:?} paused with {q} queued");
         }
 
         let st = &mut self.stats;

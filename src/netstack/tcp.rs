@@ -1287,14 +1287,18 @@ mod tests {
         h.event(Event::Data(C1, data.clone()));
         assert!(h.out.bytes() <= 16384);
         assert!(h.out.wants_room);
-        let held = h.out.frames.len();
+        let held = h.out.frames().len();
         for _ in 0..30 {
             h.advance(Duration::from_secs(1));
             assert!(h.out.bytes() <= 16384);
         }
-        assert_eq!(h.out.frames.len(), held, "nothing resent into a full queue");
+        assert_eq!(
+            h.out.frames().len(),
+            held,
+            "nothing resent into a full queue"
+        );
         assert!(h.lines().is_empty());
-        let queued: Vec<Parsed> = h.out.frames.iter().map(|f| parse(f)).collect();
+        let queued: Vec<Parsed> = h.out.frames().iter().map(|f| parse(f)).collect();
         assert!(queued.iter().all(|f| f.flags.unwrap() & RST == 0));
         let seqs: std::collections::BTreeSet<u32> = queued.iter().map(|f| f.seq.unwrap()).collect();
         assert_eq!(seqs.len(), queued.len(), "no two copies of a segment");
@@ -1446,7 +1450,7 @@ mod tests {
         assert_eq!(h.take()[0].win, Some(0));
         // C2 downloads and fills the queue; the guest takes no frames.
         h.event(Event::Data(ConnId(2), vec![7; 10 * 1460]));
-        assert_eq!(h.out.frames.len(), 3);
+        assert_eq!(h.out.frames().len(), 3);
         h.out.wants_room = false;
         // The backend drains: the update does not fit and is owed.
         h.be.buffered.insert(C1, 0);
@@ -1535,11 +1539,16 @@ mod tests {
         let iss = established(&mut h, &[2, 4, 5, 0xb4, 1, 3, 3, 7], 65535);
         let una = iss.wrapping_add(1);
         h.event(Event::Data(C1, vec![5; 4 * 1460]));
-        assert_eq!(h.out.frames.len(), 4);
+        assert_eq!(h.out.frames().len(), 4);
         // The guest takes two frames; the timer finds room for two resends only.
-        h.out.frames.drain(..2);
+        h.out.take_front(2);
         h.advance(Duration::from_secs(1));
-        let seqs: Vec<u32> = h.out.frames.iter().map(|f| parse(f).seq.unwrap()).collect();
+        let seqs: Vec<u32> = h
+            .out
+            .frames()
+            .iter()
+            .map(|f| parse(f).seq.unwrap())
+            .collect();
         let at = |n: u32| una.wrapping_add(n * 1460);
         assert_eq!(seqs, [at(2), at(3), at(0), at(1)]);
         // The guest has every first copy and acknowledges all of them.
@@ -1574,9 +1583,14 @@ mod tests {
         let data: Vec<u8> = (0..40 * 1024).map(|i| (i % 253) as u8).collect();
         h.event(Event::Data(C1, data.clone()));
         // A go-back cut short across the wrap, then an ACK past the rewound snd_nxt.
-        h.out.frames.drain(..2);
+        h.out.take_front(2);
         h.advance(Duration::from_secs(1));
-        let seqs: Vec<u32> = h.out.frames.iter().map(|f| parse(f).seq.unwrap()).collect();
+        let seqs: Vec<u32> = h
+            .out
+            .frames()
+            .iter()
+            .map(|f| parse(f).seq.unwrap())
+            .collect();
         assert_eq!(seqs, [at(2), at(3), at(0), at(1)]);
         assert!(at(3) < at(2), "the fourth segment starts past the wrap");
         h.take();
@@ -1610,10 +1624,15 @@ mod tests {
         let at = |n: u32| iss.wrapping_add(1 + n * 1460);
         h.event(Event::Data(C1, vec![5; 2 * 1460]));
         h.event(Event::End(C1));
-        assert_eq!(h.out.frames.len(), 3, "two segments and the FIN");
-        h.out.frames.drain(..1);
+        assert_eq!(h.out.frames().len(), 3, "two segments and the FIN");
+        h.out.take_front(1);
         h.advance(Duration::from_secs(1));
-        let seqs: Vec<u32> = h.out.frames.iter().map(|f| parse(f).seq.unwrap()).collect();
+        let seqs: Vec<u32> = h
+            .out
+            .frames()
+            .iter()
+            .map(|f| parse(f).seq.unwrap())
+            .collect();
         assert_eq!(
             seqs,
             [at(1), at(2), at(0)],
