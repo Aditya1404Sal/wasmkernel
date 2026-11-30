@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The guest and the backend at random (design 7's anti-goal): no panic, no hang, and memory
-//! within the caps after every step.
+//! The guest and the backend at random: whatever their frames and events, no panic, no hang, and
+//! memory within the caps after every step.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

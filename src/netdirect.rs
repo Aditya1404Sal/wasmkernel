@@ -33,7 +33,8 @@ use crate::netstack::{
 const READ_MAX: usize = 64 * 1024;
 /// What a datagram counts toward a turn's `READ_MAX` beyond its bytes, so that empty ones add up.
 const DATAGRAM_COST: usize = 64;
-/// Datagrams a flow keeps while its socket cannot send, and their bytes (Plan call).
+/// Datagrams a flow keeps while its socket cannot send (Node keeps 64), and their bytes, since 64
+/// datagrams alone could be 4 MiB.
 pub(crate) const UDP_QUEUE: usize = 64;
 pub(crate) const UDP_QUEUE_BYTES: usize = 256 * 1024;
 

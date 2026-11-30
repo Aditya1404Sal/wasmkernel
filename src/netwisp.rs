@@ -44,15 +44,17 @@ const UDP: u8 = 0x02;
 const CLOSE_OK: u8 = 0x02;
 /// Guest bytes in one DATA packet at most: queued writes are coalesced up to it.
 const MAX_PACKET: usize = 64 * 1024;
-/// Bytes the WebSocket thread has not written past which TCP data waits and UDP is dropped
-/// (Plan call).
+/// Bytes the WebSocket thread has not written past which UDP is dropped, as in Node, and TCP data
+/// waits, so that a slow link cannot fill the host's memory.
 const UNSENT_MAX: usize = 1 << 20;
-/// Bytes read and not yet passed on past which the WebSocket thread stops reading (Plan call).
+/// Bytes read and not yet passed on past which the WebSocket thread stops reading: the bound
+/// against a server faster than the guest.
 const WAITING_MAX: usize = 4 << 20;
 /// Room above the most data (one DATA past `UNSENT_MAX`) that only CONNECTs use, so that new
 /// streams open during an upload while a spray of them stays bounded.
 const CONNECT_ROOM: usize = 64 * 1024;
-/// The largest message the WebSocket takes (Plan call).
+/// The largest message the WebSocket takes, so that one message holds no more than the bound
+/// on what waits.
 const MAX_MESSAGE: usize = 4 << 20;
 /// What a received message counts in `waiting` beyond its bytes, so that tiny ones add up too.
 const MESSAGE_COST: usize = 64;
