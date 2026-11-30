@@ -21,7 +21,7 @@ use crate::console::Control;
 use crate::disk::Log;
 use crate::net::{NetBackendKind, NetShared};
 use crate::netdirect::{DirectBackend, DirectConfig};
-use crate::netstack::{Backend, Event, NetStack, StackConfig};
+use crate::netstack::{Backend, Event, MAX_FRAME, NetStack, StackConfig};
 #[cfg(test)]
 use crate::netstack::{ConnId, FlowId, LookupError, NetError, QueryId};
 use crate::netwisp::{WispBackend, WispConfig};
@@ -30,8 +30,9 @@ use std::net::SocketAddrV4;
 
 /// The waker's token; backends register their sockets from `Token(1)` on.
 pub(crate) const WAKE: Token = Token(0);
-/// The least receive-queue cap: one maximum frame always fits an empty queue.
-pub(crate) const MIN_RX_QUEUE: usize = 256 * 1024;
+/// The least receive-queue cap, four maximum frames: a frame that waits for room fits once the
+/// guest has taken the queue down to three quarters.
+pub(crate) const MIN_RX_QUEUE: usize = 4 * MAX_FRAME;
 /// How long a stop waits for the thread before it leaves it running.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -187,16 +188,7 @@ impl Loop {
     /// One poll, until the earliest of `limit` and the stack's and the backend's deadlines or a
     /// wake, and all it made ready.
     pub(crate) fn turn(&mut self, limit: Option<Duration>) {
-        let now = Instant::now();
-        let deadline = [
-            limit.and_then(|l| now.checked_add(l)),
-            self.stack.next_deadline(),
-            self.backend.next_deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        let timeout = deadline.map(|d| d.saturating_duration_since(now));
+        let timeout = self.timeout(limit);
         if let Err(e) = self.poll.poll(&mut self.events, timeout)
             && e.kind() != io::ErrorKind::Interrupted
         {
@@ -234,6 +226,23 @@ impl Loop {
         be.tick(now);
         self.stack.on_timer(now, &mut out, be);
         self.shared.publish(&self.stack.stats());
+    }
+
+    /// The poll's timeout: until the earliest of `limit` and the stack's and the backend's
+    /// deadlines.
+    fn timeout(&self, limit: Option<Duration>) -> Option<Duration> {
+        let start = Instant::now();
+        let deadline = [
+            limit.and_then(|l| start.checked_add(l)),
+            self.stack.next_deadline(),
+            self.backend.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        // Read after the deadlines, so that a deadline of now is a zero timeout.
+        let now = Instant::now();
+        deadline.map(|d| d.saturating_duration_since(now))
     }
 
     /// Closes every connection, flow and lookup, then the backend.
@@ -304,6 +313,8 @@ pub(crate) fn start(lp: Loop) -> io::Result<LoopHandle> {
 pub struct Probe {
     /// Connects succeed; else they are refused.
     pub accept: bool,
+    /// Its deadline is always now, as a backend with work left over.
+    pub busy: bool,
     closed: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
 }
@@ -312,6 +323,7 @@ pub struct Probe {
 impl PartialEq for Probe {
     fn eq(&self, o: &Probe) -> bool {
         self.accept == o.accept
+            && self.busy == o.busy
             && Arc::ptr_eq(&self.closed, &o.closed)
             && Arc::ptr_eq(&self.ended, &o.ended)
     }
@@ -392,7 +404,11 @@ impl Backend for NullBackend {
 }
 
 #[cfg(test)]
-impl LoopBackend for NullBackend {}
+impl LoopBackend for NullBackend {
+    fn next_deadline(&self) -> Option<Instant> {
+        self.probe.busy.then(Instant::now)
+    }
+}
 
 #[cfg(test)]
 impl Drop for NullBackend {
@@ -409,7 +425,9 @@ mod tests {
     use crate::console::Wake;
     use crate::netpolicy::Policy;
     use crate::netstack::{DEFAULT_MAC, DNS, GATEWAY, GATEWAY_MAC, Output};
-    use crate::nettest::{BackendHarness, LoopHarness, arp_request, dns_query, parse, tcp, udp};
+    use crate::nettest::{
+        BackendHarness, Guest, LoopHarness, arp_request, dns_query, parse, tcp, udp,
+    };
 
     const SYN: u8 = 2;
     const RST: u8 = 4;
@@ -520,6 +538,57 @@ mod tests {
             assert!(h.shared.output().fits(cap), "{asked}");
             assert!(!h.shared.output().fits(cap + 1), "{asked}");
         }
+    }
+
+    #[test]
+    fn a_deadline_of_now_polls_without_waiting() {
+        let p = Probe {
+            busy: true,
+            ..Probe::default()
+        };
+        let h = LoopHarness::start(NetBackendKind::Null(p), Policy::open());
+        // Linux's epoll rounds a timeout under 1 ms up to 1 ms.
+        for limit in [None, Some(Duration::from_secs(1))] {
+            for _ in 0..100 {
+                assert_eq!(h.lp.timeout(limit), Some(Duration::ZERO), "{limit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_frame_at_the_least_queue_does_not_spin_the_loop() {
+        let cell = Arc::new(Mutex::new(None));
+        let c = cell.clone();
+        let (kind, _) = null(true);
+        let policy = Policy {
+            rx_queue_bytes: 0,
+            ..Policy::open()
+        };
+        let mut h = LoopHarness::with_backend(policy, move |registry, sink, log| {
+            *c.lock().unwrap() = Some(sink.clone());
+            make_backend(&kind, registry, sink, log)
+        });
+        let sink = cell.lock().unwrap().take().unwrap();
+        // MSS 65495 and window scale 7: one segment as large as a frame goes, in the window.
+        let opts = [2, 4, 0xff, 0xd7, 1, 3, 3, 7];
+        Guest::connect(&mut h, 40000, (Ipv4Addr::new(192, 0, 2, 1), 80), &opts);
+        assert!(h.run_for(Duration::from_millis(20)).is_empty());
+        // The queue just under three quarters full: the room test passes, the frame does not fit.
+        let mut fill = MIN_RX_QUEUE / 4 * 3 - 8;
+        let mut out = h.shared.output();
+        while fill > 0 {
+            let n = fill.min(MAX_FRAME);
+            assert!(out.push(vec![0; n]));
+            fill -= n;
+        }
+        sink.push(Event::Data(ConnId(1), vec![1; 64 * 1024]));
+        let end = Instant::now() + Duration::from_millis(200);
+        let mut turns = 0;
+        while Instant::now() < end {
+            h.lp.turn(Some(end.saturating_duration_since(Instant::now())));
+            turns += 1;
+        }
+        assert!(turns < 20, "{turns} turns in 200 ms");
     }
 
     #[test]

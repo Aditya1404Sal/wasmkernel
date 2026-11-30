@@ -28,8 +28,11 @@ use crate::netstack::{
     Backend, ConnId, Event, FlowId, KEEP_CAPACITY, LookupError, NetError, QueryId,
 };
 
-/// The most one read takes; a read that fills it may leave more for the next turn.
+/// The most one read takes; a read that fills it may leave more for the next turn. A flow's
+/// datagrams are read up to it per turn too.
 const READ_MAX: usize = 64 * 1024;
+/// What a datagram counts toward a turn's `READ_MAX` beyond its bytes, so that empty ones add up.
+const DATAGRAM_COST: usize = 64;
 /// Datagrams a flow keeps while its socket cannot send, and their bytes (Plan call).
 pub(crate) const UDP_QUEUE: usize = 64;
 pub(crate) const UDP_QUEUE_BYTES: usize = 256 * 1024;
@@ -174,6 +177,8 @@ pub(crate) struct DirectBackend {
     deadlines: BTreeSet<(Instant, ConnId)>,
     /// Connections to read on the next turn: marked readable and not paused.
     to_read: BTreeSet<ConnId>,
+    /// Flows to read on the next turn: marked readable, or the last turn's reads ran out.
+    flows_to_read: BTreeSet<FlowId>,
     pool: Option<Pool>,
     buf: Vec<u8>,
 }
@@ -188,6 +193,7 @@ impl DirectBackend {
             flows: HashMap::new(),
             deadlines: BTreeSet::new(),
             to_read: BTreeSet::new(),
+            flows_to_read: BTreeSet::new(),
             pool: None,
             buf: vec![0; READ_MAX],
         }
@@ -214,6 +220,7 @@ impl DirectBackend {
     }
 
     fn close_flow(&mut self, id: FlowId, err: NetError) {
+        self.flows_to_read.remove(&id);
         if let Some(mut fl) = self.flows.remove(&id) {
             let _ = self.registry.deregister(&mut fl.sock);
             self.sink.push(Event::FlowClosed(id, Some(err)));
@@ -348,24 +355,30 @@ impl DirectBackend {
         if ev.is_writable() || ev.is_error() {
             self.flow_flush(id);
         }
-        if ev.is_readable() || ev.is_error() {
-            self.flow_read(id);
+        if (ev.is_readable() || ev.is_error()) && self.flows.contains_key(&id) {
+            self.flows_to_read.insert(id);
         }
     }
 
-    /// Every datagram that waits, each a `Datagram`.
+    /// The datagrams that wait, each a `Datagram`, up to `READ_MAX` a turn; the next turn reads
+    /// on, since no edge comes for what is left.
     fn flow_read(&mut self, id: FlowId) {
-        loop {
+        let mut taken = 0;
+        while taken < READ_MAX {
             let Some(fl) = self.flows.get_mut(&id) else {
                 return;
             };
             match fl.sock.recv(&mut self.buf) {
-                Ok(n) => self.sink.push(Event::Datagram(id, self.buf[..n].to_vec())),
+                Ok(n) => {
+                    taken += n + DATAGRAM_COST;
+                    self.sink.push(Event::Datagram(id, self.buf[..n].to_vec()));
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return self.close_flow(id, net_error(&e)),
             }
         }
+        self.flows_to_read.insert(id);
     }
 
     /// Sends what the flow queued while its socket was full.
@@ -409,15 +422,31 @@ pub(crate) fn connect_done(s: &TcpStream) -> io::Result<bool> {
     }
 }
 
-/// One datagram; false when the socket is full.
+/// One datagram, sent or dropped; false when the socket is full.
 fn send(s: &UdpSocket, d: &[u8]) -> io::Result<bool> {
     loop {
         match s.send(d) {
             Ok(_) => return Ok(true),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                if let Some(r) = send_failed(e) {
+                    return r;
+                }
+            }
         }
+    }
+}
+
+/// What a failed send means: false when the socket is full, an error that ends the flow, or
+/// None to try again at once. ENOBUFS drops the datagram, as a full link would, and keeps the
+/// flow and its port.
+fn send_failed(e: io::Error) -> Option<io::Result<bool>> {
+    if e.raw_os_error() == Some(libc::ENOBUFS) {
+        return Some(Ok(true));
+    }
+    match e.kind() {
+        ErrorKind::WouldBlock => Some(Ok(false)),
+        ErrorKind::Interrupted => None,
+        _ => Some(Err(e)),
     }
 }
 
@@ -577,6 +606,7 @@ impl Backend for DirectBackend {
     }
 
     fn udp_close(&mut self, id: FlowId) {
+        self.flows_to_read.remove(&id);
         if let Some(mut fl) = self.flows.remove(&id) {
             let _ = self.registry.deregister(&mut fl.sock);
         }
@@ -604,6 +634,7 @@ impl Backend for DirectBackend {
         }
         self.deadlines.clear();
         self.to_read.clear();
+        self.flows_to_read.clear();
         self.pool = None;
     }
 }
@@ -622,10 +653,13 @@ impl LoopBackend for DirectBackend {
         for id in std::mem::take(&mut self.to_read) {
             self.read_once(id);
         }
+        for id in std::mem::take(&mut self.flows_to_read) {
+            self.flow_read(id);
+        }
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        if !self.to_read.is_empty() {
+        if !self.to_read.is_empty() || !self.flows_to_read.is_empty() {
             return Some(Instant::now());
         }
         self.deadlines.first().map(|&(at, _)| at)
@@ -1002,6 +1036,52 @@ mod tests {
         let p = &got[0].payload;
         assert_eq!((p[0], p[1], p[3] & 15), (0, 7, 0), "{got:?}");
         assert_eq!(p[p.len() - 4..], [127, 0, 0, 1], "{got:?}");
+    }
+
+    #[test]
+    fn a_full_interface_drops_the_datagram_and_keeps_the_flow() {
+        let errno = |n| io::Error::from_raw_os_error(n);
+        // ENOBUFS: the interface's queue is full, not the socket; no writable edge follows.
+        assert!(matches!(send_failed(errno(libc::ENOBUFS)), Some(Ok(true))));
+        assert!(matches!(send_failed(errno(libc::EAGAIN)), Some(Ok(false))));
+        assert!(send_failed(errno(libc::EINTR)).is_none());
+        let refused = send_failed(errno(libc::ECONNREFUSED));
+        assert!(matches!(refused, Some(Err(e)) if e.kind() == ErrorKind::ConnectionRefused));
+    }
+
+    #[test]
+    fn a_flooding_udp_peer_gets_64_kib_a_turn() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, peer.local_addr().unwrap().port());
+        let mut h = BackendHarness::new(|r, s| DirectBackend::new(r, s, DirectConfig::default()));
+        h.be.udp_open(FlowId(1), to);
+        h.be.udp_send(FlowId(1), b"go");
+        let (_, from) = peer.recv_from(&mut [0; 16]).unwrap();
+        // More than a turn takes, all in the flow's socket before the turn.
+        const N: usize = 70;
+        const SIZE: usize = 1000;
+        for i in 0..N {
+            peer.send_to(&[i as u8; SIZE], from).unwrap();
+        }
+        thread::sleep(Duration::from_millis(50));
+        let one = |e: &Event| match e {
+            Event::Datagram(FlowId(1), d) if d.len() == SIZE => d[0],
+            other => panic!("{other:?}"),
+        };
+        let first: Vec<u8> = h
+            .until(|e| !e.is_empty(), Duration::from_secs(3))
+            .iter()
+            .map(one)
+            .collect();
+        let n = first.len() * SIZE;
+        assert!(
+            n <= READ_MAX + SIZE && first.len() < N,
+            "{n} bytes in one turn"
+        );
+        let rest = h.until(|e| first.len() + e.len() == N, Duration::from_secs(3));
+        let got: Vec<u8> = first.into_iter().chain(rest.iter().map(one)).collect();
+        assert_eq!(got, (0..N).map(|i| i as u8).collect::<Vec<_>>());
     }
 
     static ENTERED: AtomicUsize = AtomicUsize::new(0);

@@ -473,11 +473,16 @@ impl WispBackend {
 
     fn spawn(&self) -> io::Result<Ws> {
         let poll = Poll::new()?;
+        // Streams the last WebSocket closed cleanly may still hold its messages.
+        let held = |st: &Stream| match &st.kind {
+            Kind::Tcp(t) => t.held,
+            Kind::Udp(_) => 0,
+        };
         let link = Arc::new(Link {
             waker: Waker::new(poll.registry(), WS_WAKE)?,
             ctl: Mutex::default(),
             unsent: AtomicUsize::new(0),
-            waiting: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(self.streams.values().map(held).sum()),
             #[cfg(test)]
             hold: std::sync::atomic::AtomicBool::new(false),
         });
@@ -543,12 +548,14 @@ impl WispBackend {
         }
     }
 
-    /// The WebSocket ended after it was up: every stream is closed.
+    /// The WebSocket ended after it was up: every open stream is reset; one the server closed
+    /// cleanly passes on what it holds, then its end.
     fn closed(&mut self) {
         self.end_ws();
         (self.log)("[net] wisp connection closed");
-        let all: Vec<u32> = self.streams.keys().copied().collect();
-        for sid in all {
+        let open = |(&sid, st): (&u32, &Stream)| (st.phase != Phase::Closing).then_some(sid);
+        let open: Vec<u32> = self.streams.iter().filter_map(open).collect();
+        for sid in open {
             self.finish(sid, error(CONNECTION_CLOSED));
         }
         self.more = false;
@@ -654,7 +661,7 @@ impl WispBackend {
     /// While the send side has room, the streams that wait for it send one DATA each in turn,
     /// from the one after the last to send, so that one upload does not hold back the others.
     fn pump_room(&mut self) {
-        let mut drained = Vec::new();
+        let mut drained = BTreeSet::new();
         while !self.send_full() {
             let after = self
                 .room
@@ -665,9 +672,7 @@ impl WispBackend {
             };
             self.room.remove(&sid);
             if let Some(id) = self.send_one(sid) {
-                if !drained.contains(&id) {
-                    drained.push(id);
-                }
+                drained.insert(id);
                 if self.waits(sid) {
                     self.room.insert(sid);
                 }
@@ -1058,7 +1063,7 @@ impl LoopBackend for WispBackend {
     /// Takes up to `TURN_MESSAGES` of the thread's messages, then passes one DATA of each ready
     /// stream on and sends what waited for room.
     fn woken(&mut self) {
-        let mut taken = 0;
+        let (mut taken, mut ended) = (0, false);
         while taken < TURN_MESSAGES {
             let Some(ws) = &self.ws else { break };
             let m = match ws.from.try_recv() {
@@ -1066,7 +1071,7 @@ impl LoopBackend for WispBackend {
                 Err(TryRecvError::Empty) => break,
                 // The thread is gone without a word.
                 Err(TryRecvError::Disconnected) if ws.credit.is_some() => {
-                    self.closed();
+                    ended = true;
                     break;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -1079,11 +1084,18 @@ impl LoopBackend for WispBackend {
                 FromWs::Up { credit, ms } => self.up(credit, ms),
                 FromWs::Failed => self.fail(),
                 FromWs::Packet(p) => self.packet(p),
-                FromWs::Closed => self.closed(),
+                FromWs::Closed => {
+                    ended = true;
+                    break;
+                }
             }
         }
         self.more = taken == TURN_MESSAGES;
+        // What came before the end goes on first.
         self.deliver();
+        if ended {
+            self.closed();
+        }
         self.pump_room();
     }
 
@@ -1898,6 +1910,68 @@ mod tests {
         assert!(kept <= KEEP_CAPACITY, "{kept} bytes kept");
     }
 
+    /// `manual(2)` with C2 connected too, as stream 2.
+    fn manual_two() -> (WispServer, BackendHarness<WispBackend>, Arc<AtomicUsize>) {
+        let (srv, mut h) = manual(2);
+        h.be.connect(C2, SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 81));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(C2)]);
+        let threads = h.be.threads();
+        (srv, h, threads)
+    }
+
+    fn gone() -> Option<NetError> {
+        error(CONNECTION_CLOSED)
+    }
+
+    #[test]
+    fn a_clean_close_before_the_websocket_ends_finishes_its_stream() {
+        let (srv, mut h, threads) = manual_two();
+        // DATA, a clean CLOSE and the WebSocket's end, all taken in one turn.
+        let data = pattern(100 << 10);
+        assert!(srv.send(DATA, 1, &data));
+        assert!(srv.send(DATA, 1, b"end"));
+        assert!(srv.send(CLOSE, 1, &[CLOSE_OK]));
+        srv.drop_all();
+        assert!(wait_for(Duration::from_secs(3), || threads.load(SeqCst) == 0));
+        let c1_closed = |e: &[Event]| e.iter().any(|e| matches!(e, Event::Closed(C1, _)));
+        let got = h.until(c1_closed, Duration::from_secs(3));
+        let mut c1 = Vec::new();
+        for e in &got {
+            match e {
+                Event::Data(C1, d) => c1.extend_from_slice(d),
+                Event::Closed(C1, err) => assert_eq!(*err, None, "{got:?}"),
+                Event::Closed(C2, err) => assert_eq!(*err, gone()),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(got.contains(&Event::Closed(C2, gone())), "{got:?}");
+        assert_eq!(c1, [&data[..], b"end"].concat());
+    }
+
+    #[test]
+    fn a_closed_stream_held_past_the_websocket_end_stays_counted() {
+        let (srv, mut h, threads) = manual_two();
+        h.be.pause(C1);
+        let data = pattern(100 << 10);
+        assert!(srv.send(DATA, 1, &data));
+        assert!(srv.send(CLOSE, 1, &[CLOSE_OK]));
+        srv.drop_all();
+        assert!(wait_for(Duration::from_secs(3), || threads.load(SeqCst) == 0));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Closed(C2, gone())]);
+        // The next WebSocket counts what the paused stream still holds.
+        h.be.connect(C3, SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 82));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(C3)]);
+        assert_eq!(h.be.held(), data.len() + 5 + MESSAGE_COST);
+        h.be.resume(C1);
+        let mut c1 = Vec::new();
+        read_to_end(&mut h, C1, &mut c1);
+        assert!(c1 == data);
+        assert_eq!(h.be.held(), 0);
+    }
+
     #[test]
     fn a_paused_stream_holds_up_to_the_cap() {
         // More than the sockets on the way hold, so that the source stalls.
@@ -2134,6 +2208,39 @@ mod tests {
         };
         assert!(of(1) == up, "C1 whole and in order");
         assert_eq!(of(2), b"hello");
+    }
+
+    #[test]
+    fn a_refill_across_many_waiting_streams_takes_linear_time() {
+        let srv = WispServer::start(Mode::Deaf);
+        let (mut h, _) = backend(&srv.url, WispConfig::default());
+        let ip = Ipv4Addr::new(1, 2, 3, 4);
+        h.be.connect(C1, SocketAddrV4::new(ip, 80));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(C1)]);
+        h.be.hold_writes(true);
+        // The send side's count, set by hand: the thread writes nothing meanwhile.
+        let empty = |be: &WispBackend| be.ws.as_ref().unwrap().link.unsent.store(0, SeqCst);
+        const N: u64 = 50_000;
+        for i in 0..N {
+            empty(&h.be);
+            h.be.connect(ConnId(10 + i), SocketAddrV4::new(ip, 443));
+        }
+        // C1's upload fills the send side; then each stream queues a byte behind it.
+        empty(&h.be);
+        h.be.write(C1, &vec![7; 2 << 20]);
+        for i in 0..N {
+            h.be.write(ConnId(10 + i), b"x");
+        }
+        assert_eq!(h.be.room.len() as u64, N + 1);
+        // Room for all of them: one DATA each, in turn, in one refill.
+        empty(&h.be);
+        let t = Instant::now();
+        h.be.pump_room();
+        let took = t.elapsed();
+        eprintln!("[test] one refill across {N} streams took {took:?}");
+        assert_eq!(h.be.room.len(), 1, "C1 still waits");
+        assert!(took < Duration::from_secs(1), "{took:?}");
     }
 
     #[test]
