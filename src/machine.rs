@@ -14,6 +14,7 @@ use crate::console::{Control, Exit, Output};
 use crate::cpu::Cpu;
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
+use crate::images::{Finder, Lookup};
 use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
 use crate::wasi::WasiState;
 use crate::{engine, images, kwsparse, load};
@@ -39,7 +40,8 @@ pub enum Initrd {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Distro {
     None,
-    /// `vendor/build/distro/NAME.{erofs,ext4}` of the source checkout at `Options::cwd`.
+    /// `vendor/build/distro/NAME.{erofs,ext4}` under `Options::cwd`, else, outside a source
+    /// checkout, the release's image, downloaded once.
     Name(String),
     File(PathBuf),
     Url(String),
@@ -62,7 +64,9 @@ pub struct DataArg {
 /// How to boot; what the flags of `cli.rs` set.
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub kernel: PathBuf,
+    /// None: the default kernel, `vendor/build/bundle/unkernel.wasm` under `cwd` when it is
+    /// there or `cwd` is a source checkout, else the release's `unkernel-up.wasm`, downloaded once.
+    pub kernel: Option<PathBuf>,
     pub initrd: Initrd,
     /// The whole command line; without it the bundle's (with `Initrd::Bundled` only), else
     /// with `Initrd::None` `console=hvc0 root=/dev/wda ro` (a distro) or `... rw` (disks),
@@ -81,6 +85,8 @@ pub struct Options {
     pub cache_dir: Option<PathBuf>,
     /// The first disk; the default is none (the CLI's default is alpine).
     pub distro: Distro,
+    /// `distro` is the CLI's default, not a `--distro`: the messages say which (js/cli.ts:427).
+    pub distro_is_default: bool,
     /// The disks after the distro, in order: /dev/wda, wdb, ...
     pub disks: Vec<DiskArg>,
     /// The data disk, after `disks`.
@@ -110,7 +116,7 @@ impl Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            kernel: PathBuf::new(),
+            kernel: None,
             initrd: Initrd::Bundled,
             append: None,
             user: None,
@@ -120,6 +126,7 @@ impl Default for Options {
             stats: false,
             cache_dir: engine::default_cache_dir(),
             distro: Distro::None,
+            distro_is_default: false,
             disks: Vec::new(),
             data: None,
             snapshot: false,
@@ -181,24 +188,40 @@ impl Shared {
 }
 
 /// Boots the kernel and returns when it has exited. `out` gets the console output, `log` the
-/// host's own lines, each as it happens.
+/// host's own lines, each as it happens. The release, when a NAME or the default kernel needs
+/// it, is the one the environment names (`Lookup::from_env`).
 pub fn run(
     opts: &Options,
     control: Arc<Control>,
     out: Box<dyn Write + Send>,
     log: Box<dyn Write + Send>,
 ) -> Exit {
+    let lookup = Lookup {
+        cwd: opts.cwd.clone(),
+        ..Lookup::from_env()
+    };
+    run_in(opts, &lookup, control, out, log)
+}
+
+/// `run` with the release lookup `l`, whose `cwd` is `opts.cwd`.
+pub(crate) fn run_in(
+    opts: &Options,
+    l: &Lookup,
+    control: Arc<Control>,
+    out: Box<dyn Write + Send>,
+    log: Box<dyn Write + Send>,
+) -> Exit {
     let shared = Arc::new(Shared::new(control.clone(), out, log));
-    let (exit, stats) = match boot(opts, &shared) {
+    let (exit, stats) = match boot(opts, l, &shared) {
         Err(reason) => (Exit { code: 1, reason }, None),
-        Ok((mut cpu, compile)) => {
+        Ok((mut cpu, compile, kernel)) => {
             // The CLI's --timeout and --input clocks start here, as in js/cli.ts.
             control.mark_started();
             let ran = Instant::now();
             let exit = cpu.run();
             let ran = ran.elapsed();
             let c = cpu.counts();
-            let name = opts.kernel.file_name().unwrap_or(opts.kernel.as_os_str());
+            let name = kernel.file_name().unwrap_or(kernel.as_os_str());
             let stats = format!(
                 "[host] {} (32-bit memory), compile {:.0} ms, ran {:.2} s, switches {}, idles {}, yields {}",
                 name.to_string_lossy(),
@@ -244,13 +267,38 @@ fn jit_line(on: bool, j: &JitStats) -> String {
     )
 }
 
-/// Everything before the first task runs; an error is the reason of exit code 1.
-fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String> {
+/// Everything before the first task runs; an error is the reason of exit code 1. Also returns
+/// the compile time and the kernel file.
+fn boot(
+    opts: &Options,
+    l: &Lookup,
+    shared: &Arc<Shared>,
+) -> Result<(Cpu, Duration, PathBuf), String> {
     opts.check_disk_count()?;
-    let path = opts.kernel.display();
+    let log = |line: &str| shared.log_line(line);
+    let mut find = Finder::new(l);
+    let kernel = match &opts.kernel {
+        Some(k) => k.clone(),
+        None => find
+            .kernel(&log)
+            .map_err(|e| format!("the default kernel: {e}"))?,
+    };
+    let path = match &opts.kernel {
+        Some(k) => k.display(),
+        None => kernel.strip_prefix(&l.cwd).unwrap_or(&kernel).display(),
+    };
     let cannot = |e: &dyn Display| format!("cannot load the kernel {path}: {e}");
     let t = Instant::now();
-    let bytes = std::fs::read(&opts.kernel).map_err(|e| cannot(&e))?;
+    let bytes = std::fs::read(&kernel).map_err(|e| {
+        // js/cli.ts:391: a missing default kernel says how to make one.
+        let missing = e.kind() == std::io::ErrorKind::NotFound && opts.kernel.is_none();
+        let hint = if missing {
+            " (build it with kernel/build.sh base, or pass --kernel)"
+        } else {
+            ""
+        };
+        format!("{}{hint}", cannot(&e))
+    })?;
     let load::KernelFile {
         wasm,
         initrd: bundled_initrd,
@@ -269,7 +317,7 @@ fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String>
         ),
     };
     // Before the compile, so a bad disk fails at once.
-    let block = open_disks(opts, &wasm, datadisk, shared)?;
+    let block = open_disks(opts, &mut find, &wasm, datadisk, shared)?;
     let t = Instant::now();
     let engine = wasmtime::Engine::new(&engine::config())
         .map_err(|e| format!("cannot set up wasmtime: {e:#}"))?;
@@ -320,13 +368,14 @@ fn boot(opts: &Options, shared: &Arc<Shared>) -> Result<(Cpu, Duration), String>
     let wasi = WasiState::new(&cmdline, initrd, shared.t0);
     let jit = JitHost::new(opts.jit, opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET));
     let cpu = Cpu::boot(shared.clone(), &engine, &module, pages, wasi, jit, block)?;
-    Ok((cpu, compile))
+    Ok((cpu, compile, kernel))
 }
 
 /// The disks in order, /dev/wda first: the distro, the `--disk` disks, then the data disk.
-/// `kernel` is the kernel file, `bundled` its data disk template.
+/// `find` finds a distro NAME, `kernel` is the kernel file, `bundled` its data disk template.
 fn open_disks(
     opts: &Options,
+    find: &mut Finder,
     kernel: &[u8],
     bundled: Option<Vec<u8>>,
     shared: &Arc<Shared>,
@@ -341,7 +390,8 @@ fn open_disks(
     };
     if let Distro::Url(url) = &opts.distro {
         open.push(open_distro_url(url, &http_log)?);
-    } else if let Some((file, shown)) = images::distro_file(&opts.distro, &opts.cwd, kernel, &log)?
+    } else if let Some((file, shown)) =
+        images::distro_file(&opts.distro, opts.distro_is_default, find, kernel, &log)?
     {
         open.push(open_distro(&file, &shown, &done, &log)?);
     }
@@ -565,10 +615,32 @@ mod tests {
         log: String,
     }
 
+    /// `super::run` with the lookup `lookup` makes: the tests never read the environment.
+    fn run(
+        opts: &Options,
+        control: Arc<Control>,
+        out: Box<dyn Write + Send>,
+        log: Box<dyn Write + Send>,
+    ) -> Exit {
+        run_in(opts, &lookup(opts), control, out, log)
+    }
+
+    /// A release that nobody serves, kept beside the compile cache (a temporary folder).
+    fn lookup(opts: &Options) -> Lookup {
+        Lookup {
+            cwd: opts.cwd.clone(),
+            release_url: Some("http://127.0.0.1:1/".into()),
+            build_tag: None,
+            cache: opts.cache_dir.as_ref().map(|d| d.join("release")),
+            latest: "http://127.0.0.1:1/page.json".into(),
+            http: HttpConfig::default(),
+        }
+    }
+
     /// Options for a tiny kernel: no initrd, 64 MiB (an initrd needs 32 MiB free), a temporary cache directory.
     fn options(kernel: PathBuf, cache: &Path) -> Options {
         Options {
-            kernel,
+            kernel: Some(kernel),
             initrd: Initrd::None,
             append: None,
             user: None,
@@ -578,6 +650,7 @@ mod tests {
             stats: false,
             cache_dir: Some(cache.to_path_buf()),
             distro: Distro::None,
+            distro_is_default: false,
             disks: Vec::new(),
             data: None,
             snapshot: false,
@@ -685,7 +758,7 @@ mod tests {
         assert_eq!(e.code, 1);
         assert!(!e.reason.is_empty());
         let r = run_wasm(b"", |o| {
-            o.kernel = PathBuf::from("/nonexistent/kernel.wasm")
+            o.kernel = Some(PathBuf::from("/nonexistent/kernel.wasm"))
         });
         assert_eq!(r.exit.code, 1);
         assert!(r.exit.reason.contains("/nonexistent/kernel.wasm"), "{r:?}");
@@ -944,7 +1017,11 @@ mod tests {
                 &dir.0,
                 "is neither an erofs nor an ext4 image",
             ),
-            (name(), &dir.0, "outside a source checkout"),
+            (
+                name(),
+                &dir.0,
+                "--distro alpine: cannot read http://127.0.0.1:1/distros.json: ",
+            ),
             (
                 name(),
                 &checkout,
@@ -971,8 +1048,122 @@ mod tests {
             assert_eq!(r.exit.code, 1, "{distro:?}: {r:?}");
             assert!(r.exit.reason.contains(want), "{distro:?}: {r:?}");
             assert!(!r.exit.reason.contains('\n'), "{r:?}");
-            assert!(!f.exists() && r.log.is_empty(), "{distro:?}: {r:?}");
+            // The release's line is the one line a NAME outside a checkout logs.
+            let release = r.log.lines().all(|l| l.starts_with("[host] release url-"));
+            assert!(!f.exists() && release, "{distro:?}: {r:?}");
         }
+    }
+
+    /// Makes `dir` a source checkout.
+    fn checkout(dir: &Path) {
+        fs::create_dir_all(dir.join("kernel")).unwrap();
+        fs::write(dir.join("kernel/build.sh"), "").unwrap();
+    }
+
+    #[test]
+    fn the_distro_messages_say_whether_the_name_was_the_default() {
+        // js/cli.ts:427 and 432: the --distro none hint only for the default.
+        let k = wat(&tiny("", "(call $exit (i32.const 0))"));
+        let dir = TempDir::new();
+        checkout(&dir.0);
+        let tail = "no image vendor/build/distro/alpine.erofs: build it with kernel/build.sh distro alpine, or pass an image file or URL; --distro FILE boots an image file";
+        for (default, want) in [
+            (
+                true,
+                format!(
+                    "the default distro, alpine: {tail}, --distro none the base shell without a distro"
+                ),
+            ),
+            (false, format!("--distro alpine: {tail}")),
+        ] {
+            let r = run_wasm(&k, |o| {
+                o.distro = Distro::Name("alpine".into());
+                o.distro_is_default = default;
+                o.cwd = dir.0.clone();
+            });
+            assert_eq!((r.exit.code, r.exit.reason.as_str()), (1, want.as_str()));
+            assert!(r.log.is_empty(), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_kernel_of_a_checkout_is_its_bundle() {
+        let dir = TempDir::new();
+        checkout(&dir.0);
+        let boot = |cwd: &Path| {
+            run_wasm(b"", |o| {
+                o.kernel = None;
+                o.cwd = cwd.to_path_buf();
+                o.stats = true;
+            })
+        };
+        let r = boot(&dir.0);
+        let want = "cannot load the kernel vendor/build/bundle/unkernel.wasm: No such file or directory (os error 2) (build it with kernel/build.sh base, or pass --kernel)";
+        assert_eq!((r.exit.code, r.exit.reason.as_str()), (1, want));
+        assert!(r.log.is_empty(), "{r:?}");
+        let bundle = dir.0.join(images::CHECKOUT_KERNEL);
+        fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        fs::write(&bundle, wat(&tiny("", "(call $exit (i32.const 0))"))).unwrap();
+        let r = boot(&dir.0);
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert!(
+            r.log.starts_with("[host] unkernel.wasm (32-bit memory), "),
+            "{r:?}"
+        );
+        // Outside a checkout: the release's, which nobody serves here.
+        let r = boot(&dir.0.join("vendor"));
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        let want = "the default kernel: cannot read http://127.0.0.1:1/page.json: ";
+        assert!(r.exit.reason.starts_with(want), "{r:?}");
+    }
+
+    #[test]
+    fn the_default_kernel_and_distro_come_from_one_release() {
+        let mut image = head(Fs::Erofs, "kwroot");
+        image.resize(64 << 10, 0);
+        let k = distro_kernel(64 << 10);
+        let s = Server::files(images::tests::release_folder("v1", &k, &image), &[]);
+        let dir = TempDir::new();
+        let other = disk_file(&dir, "d.img", vec![0; 4096]);
+        let opts = Options {
+            kernel: None,
+            distro: Distro::Name("alpine".into()),
+            distro_is_default: true,
+            disks: vec![disk_arg(&other, false)],
+            ..options(PathBuf::new(), &dir.cache())
+        };
+        let l = Lookup {
+            release_url: Some(format!("{}/", s.origin())),
+            ..lookup(&opts)
+        };
+        let boot = || {
+            let log = Sink::default();
+            let out = Box::new(io::sink());
+            let exit = run_in(&opts, &l, Control::new(), out, Box::new(log.clone()));
+            (exit, log.text())
+        };
+        let (exit, log) = boot();
+        assert_eq!(exit.code, 0, "{exit:?}: {log}");
+        let tag = dir
+            .cache()
+            .join("release")
+            .join(images::url_tag(&s.origin()));
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert!(lines[0].starts_with("[host] release url-"), "{log}");
+        for (line, file) in lines[1..].iter().zip(["unkernel-up.wasm", "alpine.erofs"]) {
+            let to = format!(" to {}", tag.join(file).display());
+            assert!(
+                line.starts_with("[host] downloaded ") && line.ends_with(&to),
+                "{log}"
+            );
+        }
+        assert_eq!(s.log().len(), 4, "{:?}", s.log());
+        // The next run takes both from the cache.
+        let (exit, log) = boot();
+        assert_eq!(exit.code, 0, "{exit:?}: {log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert_eq!(s.log().len(), 4, "a request with the files in the cache");
     }
 
     #[test]
@@ -2040,7 +2231,7 @@ mod tests {
         };
         let dir = TempDir::new();
         let opts = Options {
-            kernel: k.into(),
+            kernel: Some(k.into()),
             jit,
             stats: true,
             cache_dir: Some(dir.cache()),
@@ -2120,7 +2311,7 @@ mod tests {
     fn mount_ro_ext4(kernel: PathBuf, ro_ext4: DiskArg) {
         let dir = TempDir::new();
         let opts = Options {
-            kernel,
+            kernel: Some(kernel),
             cache_dir: Some(dir.cache()),
             disks: vec![ro_ext4],
             ..Options::default()
@@ -2223,7 +2414,7 @@ mod tests {
     fn boot_a_distro(kernel: PathBuf, distro: Distro, secs: u64) {
         let dir = TempDir::new();
         let opts = Options {
-            kernel,
+            kernel: Some(kernel),
             cache_dir: Some(dir.cache()),
             distro,
             ..Options::default()
@@ -2244,7 +2435,7 @@ mod tests {
         let dir = TempDir::new();
         let f = dir.0.join("d.img");
         let opts = Options {
-            kernel: k.into(),
+            kernel: Some(k.into()),
             cache_dir: Some(dir.cache()),
             cwd: dir.0.clone(),
             data: Some(data_arg(&f)),
@@ -2282,7 +2473,7 @@ mod tests {
         let dir = TempDir::new();
         let f = dir.0.join("d.img");
         let mut opts = Options {
-            kernel: k.into(),
+            kernel: Some(k.into()),
             cache_dir: Some(dir.cache()),
             cwd: dir.0.clone(),
             data: Some(data_arg(&f)),

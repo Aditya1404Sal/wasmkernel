@@ -36,7 +36,7 @@ pub(crate) fn dir_is_safe(dir: &Path) -> bool {
 }
 
 /// A cache file is loaded only when it is a regular file (not a symlink) that we own and only we can write.
-fn file_is_safe(file: &Path) -> bool {
+pub(crate) fn file_is_safe(file: &Path) -> bool {
     std::fs::symlink_metadata(file)
         .is_ok_and(|md| md.is_file() && md.uid() == euid() && md.mode() & 0o022 == 0)
 }
@@ -93,7 +93,7 @@ pub(crate) fn kernel_module(
 }
 
 /// Writes `file` through a new temporary file of mode 0600 and a rename, whatever the umask.
-fn store(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn store(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let tmp = file.with_extension(format!("tmp{}-{n}", std::process::id()));

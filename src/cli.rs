@@ -249,10 +249,10 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--no-jit" => jit = false,
             "--stats" => stats = true,
             "--no-net" | "--no-vsock" => {}
-            "--distro" => {
-                let v = value("NAME|FILE|URL|none")?;
-                once(&mut distro, distro_of(v, |p| Path::new(p).exists()), a)?;
-            }
+            "--distro" => match value("NAME|FILE|URL|none")? {
+                "" => return Err("--distro needs a NAME, FILE, URL or none".into()),
+                v => once(&mut distro, distro_of(v, |p| Path::new(p).exists()), a)?,
+            },
             "--cpus" => match value("N")? {
                 v if count::<u32>(v) == Some(1) => {}
                 v => {
@@ -270,8 +270,6 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             _ => return Err(format!("unknown flag {a} (see --help)")),
         }
     }
-    let kernel = kernel
-        .ok_or("no kernel: give kernel.wasm or --kernel FILE (this host has no bundled kernel)")?;
     // An empty --input is no --input, as in js/cli.ts.
     let input = input.filter(|i| !i.is_empty());
     if delay.is_some() && input.is_none() {
@@ -281,6 +279,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let data = data.map(|file| DataArg { file, template });
     // Alpine, unless the boot is a custom one (js/cli.ts:327-330).
     let custom = initrd.is_some() || append.is_some() || !disks.is_empty();
+    let distro_is_default = distro.is_none() && !custom;
     let distro = distro.unwrap_or(if custom {
         Distro::None
     } else {
@@ -304,6 +303,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         jit_budget: budget,
         stats,
         distro,
+        distro_is_default,
         disks,
         data,
         snapshot,
@@ -409,7 +409,7 @@ mod tests {
         ]) else {
             panic!()
         };
-        assert_eq!(c.opts.kernel, std::path::PathBuf::from("k.wasm"));
+        assert_eq!(c.opts.kernel, Some(std::path::PathBuf::from("k.wasm")));
         assert!(
             matches!(&c.opts.initrd, Initrd::File(f) if f == std::path::Path::new("vendor/build/initramfs/base-test.cpio"))
         );
@@ -438,7 +438,7 @@ mod tests {
         };
         assert_eq!((c.opts.mem_mib, c.opts.jit), (512, true));
         assert!(matches!(c.opts.initrd, Initrd::Bundled));
-        assert_eq!(c.opts.kernel, std::path::PathBuf::from("k.wasm"));
+        assert_eq!(c.opts.kernel, Some(std::path::PathBuf::from("k.wasm")));
         assert_eq!(
             (c.timeout, c.input.as_deref(), c.input_delay, c.size),
             (None, None, 0.0, None)
@@ -452,6 +452,13 @@ mod tests {
             ),
             (None, None, false, None)
         );
+        // No kernel: the default one, from the checkout or the release.
+        let Parsed::Run(c) = p(&[]) else { panic!() };
+        assert_eq!(c.opts.kernel, None);
+        let Parsed::Run(c) = p(&["--distro", "none"]) else {
+            panic!()
+        };
+        assert_eq!((c.opts.kernel, c.opts.distro), (None, Distro::None));
     }
 
     #[test]
@@ -565,6 +572,10 @@ mod tests {
         let distro = |a: &[&str]| run(a).distro;
         let name = |n: &str| Distro::Name(n.into());
         assert_eq!(distro(&["k"]), name("alpine"));
+        // The messages say whether the NAME was the default (js/cli.ts:427).
+        assert!(run(&["k"]).distro_is_default);
+        assert!(!run(&["k", "--distro", "alpine"]).distro_is_default);
+        assert!(!run(&["k", "--distro", "none"]).distro_is_default);
         assert_eq!(run(&["k"]).initrd, Initrd::Bundled);
         // A custom boot has no default distro (js/cli.ts:327-330); --data is not one.
         for a in [
@@ -641,7 +652,6 @@ mod tests {
             (&["k", "--mem"], "--mem"),
             (&["k", "--mem", "x"], "--mem"),
             (&["k", "--size", "80"], "--size"),
-            (&[][..], "kernel"),
         ] {
             let m = refused(a);
             assert!(m.contains(word), "{m}");
@@ -658,6 +668,7 @@ mod tests {
             (&["k", "--no-jit", "j"], "\"j\""),
             (&["k", "--user", ""], "--user"),
             (&["k", "--data", ""], "--data"),
+            (&["k", "--distro", ""], "--distro"),
             (&["k", "--timeout", "-1"], "--timeout"),
             (&["k", "--timeout", "inf"], "--timeout"),
             (&["k", "--input-delay", "x"], "--input-delay"),

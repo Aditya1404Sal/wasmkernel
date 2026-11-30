@@ -2,7 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! A Range server on 127.0.0.1 for the HTTP disk tests: one image at `/img`, a redirect to it
-//! at `/r/img`, a log of the requests, and answers that go wrong by request index.
+//! at `/r/img`, named files at `/NAME` (a release folder), a log of the requests, and answers
+//! that go wrong by request index.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -64,6 +65,8 @@ struct State {
 
 struct Shared {
     image: Vec<u8>,
+    /// `/NAME` -> its bytes, answered whole (200).
+    files: Vec<(String, Vec<u8>)>,
     replies: Vec<(usize, Reply)>,
     addr: SocketAddr,
     state: Mutex<State>,
@@ -90,9 +93,19 @@ pub(crate) struct Server(Arc<Shared>);
 impl Server {
     /// Serves `image`; `replies` are `(request index, what is wrong with its answer)`.
     pub(crate) fn new(image: Vec<u8>, replies: &[(usize, Reply)]) -> Server {
+        Server::start(image, Vec::new(), replies)
+    }
+
+    /// Serves each `(NAME, bytes)` at `/NAME`, as a release folder.
+    pub(crate) fn files(files: Vec<(String, Vec<u8>)>, replies: &[(usize, Reply)]) -> Server {
+        Server::start(Vec::new(), files, replies)
+    }
+
+    fn start(image: Vec<u8>, files: Vec<(String, Vec<u8>)>, replies: &[(usize, Reply)]) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let shared = Arc::new(Shared {
             image,
+            files,
             replies: replies.to_vec(),
             addr: listener.local_addr().unwrap(),
             state: Mutex::new(State {
@@ -211,7 +224,16 @@ fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) 
         stall: false,
     };
     let range = range.filter(|_| !replies.contains(&Reply::NoRange));
+    let file = s
+        .files
+        .iter()
+        .find(|(n, _)| path.strip_prefix('/') == Some(n));
+    if let Some((_, body)) = file {
+        a.status = 200;
+        a.body = body.clone();
+    }
     match (path, range) {
+        _ if file.is_some() => {}
         ("/r/img", _) => {
             a.status = 302;
             a.location = Some(format!("http://{}/img", s.addr));

@@ -44,11 +44,17 @@ impl Drop for TempDir {
     }
 }
 
-/// The host with a cache directory inside `dir`, so that the tests leave nothing in the user's cache.
+/// A release URL that nobody serves.
+const UNREACHABLE: &str = "http://127.0.0.1:1/";
+
+/// The host with its caches inside `dir`, so that the tests leave nothing in the user's caches,
+/// and a release that fails at once instead of reaching GitHub.
 fn host(dir: &TempDir, args: &[&str]) -> Command {
     let mut c = Command::new(BIN);
     c.args(args)
         .env("XDG_CACHE_HOME", &dir.0)
+        .env("UNKERNEL_CACHE_DIR", dir.0.join("release"))
+        .env("UNKERNEL_RELEASE_URL", UNREACHABLE)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -162,6 +168,25 @@ fn missing_kernel_file_exits_1() {
     assert!(!d.err.contains("panicked"), "{d:?}");
     // The flags' defaults make no directory: only a boot that gets to the compile does.
     assert!(!dir.0.join("unkernel-wasmtime").exists(), "{d:?}");
+}
+
+#[test]
+fn no_kernel_and_an_unreachable_release_exits_1() {
+    // Outside a checkout the default kernel comes from the release, which nobody serves.
+    let dir = TempDir::new();
+    let t = Instant::now();
+    let child = host(&dir, &["--timeout", "5"])
+        .current_dir(&dir.0)
+        .spawn()
+        .unwrap();
+    let d = wait(child, Duration::from_secs(40));
+    assert_eq!(d.status.code(), Some(1), "{d:?}");
+    assert!(d.err.contains(UNREACHABLE), "{d:?}");
+    assert!(!d.err.contains("panicked"), "{d:?}");
+    assert!(t.elapsed() < Duration::from_secs(40));
+    // The release's folder is in the test's cache.
+    let tags: Vec<_> = fs::read_dir(dir.0.join("release")).unwrap().collect();
+    assert_eq!(tags.len(), 1, "{d:?}");
 }
 
 /// The `.cwasm` files of the host's compile cache in `dir`.
