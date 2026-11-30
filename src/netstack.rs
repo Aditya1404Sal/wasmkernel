@@ -4,8 +4,8 @@
 //! The guest's network stack (Node's js/core/net.ts without its tunnel): it answers the guest's
 //! frames and reaches the host only through `Backend`, so it does no I/O of its own.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Instant;
 
@@ -21,6 +21,10 @@ pub(crate) const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 pub(crate) const MAX_FRAME: usize = 14 + 65535;
 /// DNS lookups in flight; a query past it gets SERVFAIL at once.
 pub(crate) const MAX_LOOKUPS: usize = 256;
+/// The longest DNS label in bytes (RFC 1035 2.3.4); a query with a longer one is dropped.
+pub(crate) const MAX_LABEL: usize = 63;
+/// The longest dotted DNS name in bytes; a query for a longer one is dropped.
+pub(crate) const MAX_NAME: usize = 255;
 
 const SUBNET: u32 = 0x0a00_0200;
 const NETMASK: u32 = 0xffff_ff00;
@@ -131,7 +135,7 @@ pub(crate) struct StackConfig {
 pub(crate) struct StackStats {
     /// Frames from the guest.
     pub frames: u64,
-    /// IPv4 frames whose header lengths do not parse.
+    /// Frames dropped for a length that does not parse: an IPv4 header's, a DNS name's.
     pub malformed: u64,
     pub tcp_opened: u64,
     pub udp_opened: u64,
@@ -150,7 +154,8 @@ struct Query {
 }
 
 struct Pending {
-    name: String,
+    /// The dotted name as the guest sent it.
+    name: Vec<u8>,
     query: Query,
 }
 
@@ -541,7 +546,8 @@ impl NetStack {
         }
     }
 
-    /// A query from the guest's address and port to `server`, port 53.
+    /// A query from the guest's address and port to `server`, port 53. A name past `MAX_NAME` or
+    /// with a label past `MAX_LABEL` is dropped and counted malformed.
     fn dns_query(
         &mut self,
         q: &[u8],
@@ -553,14 +559,25 @@ impl NetStack {
         if q.len() < 12 || q[2] & 0x80 != 0 || be16(q, 4) != 1 {
             return; // one question, queries only
         }
-        let mut labels: Vec<Cow<'_, str>> = Vec::new();
+        let mut name = Vec::new();
         let mut i = 12;
         while i < q.len() && q[i] != 0 {
             let n = usize::from(q[i]);
-            if n & 0xc0 != 0 || i + 1 + n > q.len() {
+            if n & 0xc0 == 0xc0 {
+                return; // a compressed name: unsupported
+            }
+            let dot = usize::from(!name.is_empty());
+            if n > MAX_LABEL || name.len() + dot + n > MAX_NAME {
+                self.stats.malformed += 1;
                 return;
             }
-            labels.push(String::from_utf8_lossy(&q[i + 1..i + 1 + n]));
+            if i + 1 + n > q.len() {
+                return;
+            }
+            if dot == 1 {
+                name.push(b'.');
+            }
+            name.extend_from_slice(&q[i + 1..i + 1 + n]);
             i += 1 + n;
         }
         if i + 5 > q.len() {
@@ -588,13 +605,12 @@ impl NetStack {
         if self.lookups.len() >= MAX_LOOKUPS {
             return self.dns_answer(out, &query, SERVFAIL, &[]);
         }
-        let name = labels.join(".");
-        if name.contains('\0') {
+        if name.contains(&0) {
             return self.dns_answer(out, &query, NXDOMAIN, &[]);
         }
         self.last_query += 1;
         let id = QueryId(self.last_query);
-        be.lookup(id, &name);
+        be.lookup(id, &String::from_utf8_lossy(&name));
         self.lookups.insert(id, Pending { name, query });
     }
 
@@ -608,6 +624,7 @@ impl NetStack {
         let Some(Pending { name, query }) = self.lookups.remove(&id) else {
             return;
         };
+        let name = escape(&name);
         let (rcode, kept) = match res {
             Ok(addrs) => {
                 let mut kept = Vec::new();
@@ -655,6 +672,27 @@ impl NetStack {
         let mac = self.guest_mac;
         self.send_udp(out, (q.server, 53), (q.guest, q.port), &r, mac);
     }
+}
+
+/// Guest-supplied bytes for a log line: control characters (`char::is_control`, C1 too) and bytes
+/// that are not UTF-8 as `\xNN` per UTF-8 byte (U+0085 is `\xc2\x85`); the rest as it is.
+pub(crate) fn escape(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len());
+    for chunk in b.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c.is_control() {
+                for x in c.encode_utf8(&mut [0; 4]).bytes() {
+                    let _ = write!(s, "\\x{x:02x}");
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        for x in chunk.invalid() {
+            let _ = write!(s, "\\x{x:02x}");
+        }
+    }
+    s
 }
 
 fn in_subnet(a: Ipv4Addr) -> bool {
@@ -971,6 +1009,65 @@ mod tests {
         assert_eq!((a[3] & 15, be16(a, 6)), (0, 1));
         assert_eq!(a[a.len() - 4..], [198, 18, 0, 1]);
         assert!(h.lines().is_empty());
+    }
+
+    #[test]
+    fn guest_names_are_escaped_in_log_lines() {
+        assert_eq!(escape("ok.test é".as_bytes()), "ok.test é");
+        assert_eq!(escape(b"a\x00\x7f\\b\xff\xc3"), "a\\x00\\x7f\\b\\xff\\xc3");
+        assert_eq!(
+            escape("a\u{85}b\u{9b}".as_bytes()),
+            "a\\xc2\\x85b\\xc2\\x9b"
+        );
+        let mut q = dns_query("a\nb\x1bX.test", 1, 1);
+        let x = q.iter().position(|&b| b == b'X').unwrap();
+        q[x] = 0xff;
+        let shown = "a\\x0ab\\x1b\\xff.test";
+        let mut p = Policy::open();
+        p.deny = vec![Range::parse("10.0.0.0/8").unwrap()];
+        let mut h = Harness::new(FakeBackend::default(), p);
+        h.send(&udp(5353, DNS, 53, &q));
+        h.send(&udp(5353, DNS, 53, &q));
+        assert_eq!(
+            h.be.lookups[0].1, "a\nb\x1b\u{fffd}.test",
+            "the backend gets the name"
+        );
+        h.event(Event::Lookup(
+            QueryId(1),
+            Err(LookupError::Failed("boom".into())),
+        ));
+        h.event(Event::Lookup(QueryId(2), Ok(vec![ip(10, 1, 1, 1)])));
+        let lines = h.lines();
+        assert_eq!(
+            lines,
+            [
+                format!("[net] dns {shown}: boom"),
+                format!("[net] dns {shown}: 10.1.1.1 denied by the network policy"),
+            ]
+        );
+        assert!(lines.iter().all(|l| !l.chars().any(char::is_control)));
+    }
+
+    #[test]
+    fn dns_names_past_the_limits_are_dropped() {
+        let mut h = open();
+        let l63 = "a".repeat(63);
+        let exact = [l63.as_str(); 4].join(".");
+        assert_eq!(exact.len(), MAX_NAME);
+        let over = format!("{l63}.{l63}.{l63}.{}.b", "a".repeat(62));
+        assert_eq!(over.len(), MAX_NAME + 1);
+        let label64 = format!("{}.test", "a".repeat(64));
+        h.send(&udp(5353, DNS, 53, &dns_query(&label64, 1, 1)));
+        h.send(&udp(5353, DNS, 53, &dns_query(&over, 1, 2)));
+        assert!(h.take().is_empty());
+        assert!(h.be.lookups.is_empty());
+        let s = h.stack.stats();
+        assert_eq!((s.malformed, s.dns), (2, 0));
+        h.send(&udp(5353, DNS, 53, &dns_query(&exact, 1, 3)));
+        assert_eq!(h.be.lookups, [(QueryId(1), exact)]);
+        h.event(Event::Lookup(QueryId(1), Ok(vec![ip(1, 2, 3, 4)])));
+        let r = h.take();
+        assert_eq!((be16(&r[0].payload, 0), be16(&r[0].payload, 6)), (3, 1));
     }
 
     #[test]
