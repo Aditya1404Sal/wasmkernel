@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use crate::disk::Log;
 use crate::netpolicy::{Kind, Policy, Refusals};
 
+#[cfg(test)]
+mod random;
 mod tcp;
 use tcp::{ACK, Conn};
 
