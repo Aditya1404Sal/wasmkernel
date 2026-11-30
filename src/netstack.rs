@@ -311,8 +311,10 @@ struct Conn {
     rto: Duration,
     retries: u32,
     timer: Option<Instant>,
-    /// The last window sent, in bytes.
+    /// The last window queued for the guest, in bytes.
     last_wnd: usize,
+    /// An ACK did not fit in the receive queue: `on_room` sends it.
+    ack_owed: bool,
 }
 
 impl Conn {
@@ -340,6 +342,7 @@ impl Conn {
             retries: 0,
             timer: None,
             last_wnd: 0,
+            ack_owed: false,
         }
     }
 
@@ -358,10 +361,9 @@ impl Conn {
         }
     }
 
-    /// A header with the window left by the backend's `buffered` bytes, which it remembers.
-    fn head(&mut self, flags: u8, seq: u32, buffered: usize) -> Head {
+    /// A header with the window left by the backend's `buffered` bytes.
+    fn head(&self, flags: u8, seq: u32, buffered: usize) -> Head {
         let wnd = (RCVBUF.saturating_sub(buffered) >> self.rcv_wscale).min(0xffff) as u16;
-        self.last_wnd = usize::from(wnd) << self.rcv_wscale;
         Head {
             from: self.remote,
             gport: self.gport,
@@ -513,6 +515,9 @@ impl NetStack {
         for id in ids {
             if let Some(mut c) = self.take_conn(id) {
                 self.flush(&mut c, now, out, be);
+                if c.ack_owed {
+                    self.tcp_control(&mut c, ACK, out, be);
+                }
                 self.put_conn(c);
             }
         }
@@ -1292,7 +1297,8 @@ impl NetStack {
             c.retries = 0; // a window probe answered
         }
         let fin = s.flags & FIN != 0;
-        let need_ack = !payload.is_empty() || fin;
+        // A zero-length segment before rcv_nxt (a window probe, a keepalive) is answered too.
+        let need_ack = !payload.is_empty() || fin || seq_lt(s.seq, c.rcv_nxt);
         if need_ack {
             // In order only: a segment past rcv_nxt, or wholly before it, gets a duplicate ACK.
             let skip = seq_diff(c.rcv_nxt, s.seq);
@@ -1411,7 +1417,7 @@ impl NetStack {
         } else if !c.sendq.is_empty() {
             // A zero-window probe: a byte before the window makes the guest ACK.
             let h = c.head(ACK, c.snd_una.wrapping_sub(1), be.buffered(c.id));
-            self.push_tcp(out, h, &[], NO_DATA);
+            self.conn_push(c, h, &[], (0, 0), out);
             c.arm(now);
         }
     }
@@ -1437,7 +1443,7 @@ impl NetStack {
                 break;
             }
             let h = c.head(ACK | PSH, c.snd_nxt, be.buffered(c.id));
-            self.push_tcp(out, h, &[], queued(&c.sendq, off, n));
+            self.conn_push(c, h, &[], (off, n), out);
             c.snd_nxt = c.snd_nxt.wrapping_add(n as u32);
             sent = true;
         }
@@ -1473,25 +1479,53 @@ impl NetStack {
             4
         };
         let h = c.head(SYN | ACK, c.iss, be.buffered(c.id));
-        self.push_tcp(out, h, &opts[..n], NO_DATA);
+        self.conn_push(c, h, &opts[..n], (0, 0), out);
         c.snd_nxt = c.iss.wrapping_add(1);
         c.arm(now);
     }
 
-    /// A segment without data at `snd_nxt`: an ACK, a FIN or a RST.
+    /// A segment without data at `snd_nxt`: an ACK, a FIN or a RST. An ACK that does not fit
+    /// is owed until the guest takes frames.
     fn tcp_control(&mut self, c: &mut Conn, flags: u8, out: &mut dyn Output, be: &dyn Backend) {
         let h = c.head(flags, c.snd_nxt, be.buffered(c.id));
-        self.push_tcp(out, h, &[], NO_DATA);
+        if !self.conn_push(c, h, &[], (0, 0), out) && flags == ACK {
+            c.ack_owed = true;
+            out.want_room();
+        }
+    }
+
+    /// A segment of `c` with `data` = (offset, length) of its send queue. Only a queued frame
+    /// tells the guest its window and ACK.
+    fn conn_push(
+        &mut self,
+        c: &mut Conn,
+        h: Head,
+        opts: &[u8],
+        (off, n): (usize, usize),
+        out: &mut dyn Output,
+    ) -> bool {
+        if !self.push_tcp(out, h, opts, queued(&c.sendq, off, n)) {
+            return false;
+        }
+        c.last_wnd = usize::from(h.wnd) << c.rcv_wscale;
+        c.ack_owed = false;
+        true
     }
 
     /// A segment to the guest; `data` is its payload in two parts (the halves of a send queue).
-    fn push_tcp(&mut self, out: &mut dyn Output, h: Head, opts: &[u8], data: (&[u8], &[u8])) {
+    fn push_tcp(
+        &mut self,
+        out: &mut dyn Output,
+        h: Head,
+        opts: &[u8],
+        data: (&[u8], &[u8]),
+    ) -> bool {
         let hl = 20 + opts.len();
         let len = hl + data.0.len() + data.1.len();
         let mac = self.guest_mac;
         let from = *h.from.ip();
         let Some(mut f) = self.ip_frame(from, GUEST, PROTO_TCP, len, mac) else {
-            return;
+            return false;
         };
         put16(&mut f, 34, h.from.port());
         put16(&mut f, 36, h.gport);
@@ -1507,7 +1541,7 @@ impl NetStack {
         f[d + data.0.len()..].copy_from_slice(data.1);
         let c = checksum(&f[34..], pseudo(from, GUEST, PROTO_TCP, len));
         put16(&mut f, 50, c);
-        out.push(f);
+        out.push(f)
     }
 }
 
@@ -2319,23 +2353,25 @@ mod tests {
 
     /// Opens C1 from guest port 40005 (its ISN 1) to D:80 and ACKs the SYN-ACK with `win`.
     fn established<B: TestBackend>(h: &mut Harness<B>, opts: &[u8], win: u16) -> u32 {
-        h.send(&syn(40005, 1, opts));
-        h.event(Event::Connected(C1));
+        established_on(h, 40005, C1, opts, win)
+    }
+
+    /// Opens `id` from guest `port` (its ISN 1) to D:80 and ACKs the SYN-ACK with `win`.
+    fn established_on<B: TestBackend>(
+        h: &mut Harness<B>,
+        port: u16,
+        id: ConnId,
+        opts: &[u8],
+        win: u16,
+    ) -> u32 {
+        h.send(&syn(port, 1, opts));
+        h.event(Event::Connected(id));
         let r = h.take();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].flags, Some(SYN | ACK));
         let iss = r[0].seq.unwrap();
-        h.send(&tcp_win(
-            40005,
-            D,
-            80,
-            2,
-            iss.wrapping_add(1),
-            ACK,
-            &[],
-            &[],
-            win,
-        ));
+        let ack = iss.wrapping_add(1);
+        h.send(&tcp_win(port, D, 80, 2, ack, ACK, &[], &[], win));
         assert!(h.take().is_empty());
         iss
     }
@@ -2937,5 +2973,100 @@ mod tests {
         assert_eq!(h.stack.tcp_count(), 0);
         assert_eq!(h.stack.next_deadline(), None);
         assert!(h.take().is_empty());
+    }
+
+    #[test]
+    fn a_window_update_dropped_at_the_cap_is_owed_until_room() {
+        let mut h = open();
+        h.out.cap = 3 * 1514;
+        let ws = [2, 4, 5, 0xb4, 1, 3, 3, 7];
+        let iss = established(&mut h, &ws, 65535);
+        let iss2 = established_on(&mut h, 40006, ConnId(2), &ws, 65535);
+        // C1 uploads into a full backend: window 0.
+        h.be.buffered.insert(C1, RCVBUF);
+        h.send(&seg(2, iss.wrapping_add(1), ACK, b"x"));
+        assert_eq!(h.take()[0].win, Some(0));
+        // C2 downloads and fills the queue; the guest takes no frames.
+        h.event(Event::Data(ConnId(2), vec![7; 10 * 1460]));
+        assert_eq!(h.out.frames.len(), 3);
+        h.out.wants_room = false;
+        // The backend drains: the update does not fit and is owed.
+        h.be.buffered.insert(C1, 0);
+        h.event(Event::Drained(C1));
+        assert_eq!(h.out.dropped, 1);
+        assert!(h.out.wants_room);
+        h.event(Event::Drained(C1));
+        assert_eq!(
+            h.out.dropped, 2,
+            "the window 0 sent before is still the last one queued"
+        );
+        h.take();
+        h.room();
+        let r = h.take();
+        assert_eq!(r.len(), 3);
+        assert_eq!((r[0].dport, r[0].flags), (Some(40005), Some(ACK)));
+        assert_eq!((r[0].ack, r[0].win), (Some(2), Some(16384)));
+        let next = iss2.wrapping_add(1 + 3 * 1460);
+        assert_eq!((r[1].dport, r[1].seq), (Some(40006), Some(next)));
+        // A zero-window probe (zero length, one before rcv_nxt) gets the open window.
+        h.send(&seg(1, iss.wrapping_add(1), ACK, &[]));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            (r[0].flags, r[0].ack, r[0].win),
+            (Some(ACK), Some(2), Some(16384))
+        );
+    }
+
+    #[test]
+    fn a_zero_length_segment_before_rcv_nxt_gets_an_ack() {
+        let mut h = open();
+        let iss = established(&mut h, &[2, 4, 5, 0xb4, 1, 3, 3, 7], 65535);
+        let una = iss.wrapping_add(1);
+        h.be.buffered.insert(C1, RCVBUF);
+        h.send(&seg(2, una, ACK, b"abc"));
+        assert_eq!(h.take()[0].win, Some(0));
+        // The backend drained without a word: the guest's probe learns the window.
+        h.be.buffered.insert(C1, 0);
+        h.send(&seg(1, una, ACK, &[]));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            (r[0].seq, r[0].ack, r[0].win),
+            (Some(una), Some(2), Some(16384))
+        );
+        // A keepalive gets an ACK too; a plain ACK at rcv_nxt gets nothing.
+        h.send(&seg(1, una, ACK, &[]));
+        assert_eq!(h.take().len(), 1);
+        h.send(&seg(2, una, ACK, &[]));
+        assert!(h.take().is_empty());
+    }
+
+    #[test]
+    fn on_room_goes_on_with_held_connections_in_id_order() {
+        let mut h = open();
+        h.out.cap = 4 * 1514;
+        let ws = [2, 4, 5, 0xb4, 1, 3, 3, 7];
+        let iss1 = established(&mut h, &ws, 65535);
+        let iss2 = established_on(&mut h, 40006, ConnId(2), &ws, 65535);
+        h.event(Event::Data(C1, vec![1; 6 * 1460]));
+        h.event(Event::Data(ConnId(2), vec![2; 6 * 1460]));
+        let r = h.take();
+        assert_eq!(r.len(), 4);
+        assert!(r.iter().all(|f| f.dport == Some(40005)));
+        // The guest took the frames but sent no ACK: on_room alone goes on.
+        h.room();
+        let r = h.take();
+        let got: Vec<(Option<u16>, Option<u32>)> = r.iter().map(|f| (f.dport, f.seq)).collect();
+        let at = |iss: u32, n: u32| Some(iss.wrapping_add(1 + n * 1460));
+        assert_eq!(
+            got,
+            [
+                (Some(40005), at(iss1, 4)),
+                (Some(40005), at(iss1, 5)),
+                (Some(40006), at(iss2, 0)),
+                (Some(40006), at(iss2, 1)),
+            ]
+        );
     }
 }
