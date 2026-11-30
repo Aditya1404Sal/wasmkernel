@@ -192,6 +192,9 @@ struct Link {
     unsent: AtomicUsize,
     /// Bytes the thread read that the network thread has not passed on.
     waiting: AtomicUsize,
+    /// Tests: the thread writes nothing, as over a link that takes nothing.
+    #[cfg(test)]
+    hold: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -470,6 +473,8 @@ impl WispBackend {
             ctl: Mutex::default(),
             unsent: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
+            #[cfg(test)]
+            hold: std::sync::atomic::AtomicBool::new(false),
         });
         let (to, out) = mpsc::channel();
         let (back, from) = mpsc::channel();
@@ -784,6 +789,16 @@ impl WispBackend {
     #[cfg(test)]
     fn unsent(&self) -> usize {
         self.ws.as_ref().map_or(0, |w| w.link.unsent.load(Acquire))
+    }
+
+    /// Stops the WebSocket thread's writes for good: what it is handed stays unsent.
+    #[cfg(test)]
+    fn hold_writes(&self) {
+        if let Some(ws) = &self.ws {
+            ws.link
+                .hold
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Messages the TCP streams hold for the stack, CLOSEs included.
@@ -1272,6 +1287,10 @@ impl Attempt {
         taken: &mut usize,
         blocked: &mut bool,
     ) -> Option<()> {
+        #[cfg(test)]
+        if self.link.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(());
+        }
         loop {
             while !*blocked {
                 let p = match self.out.try_recv() {
@@ -1843,9 +1862,12 @@ mod tests {
         h.be.connect(C1, SocketAddrV4::new(ip, 80));
         let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
         assert_eq!(got, [Event::Connected(C1)]);
-        // An upload the server does not take: its data stops at the bound.
+        // An upload over a link that takes nothing (the kernel's buffers vary): data stops at
+        // the bound.
+        h.be.hold_writes();
         h.be.write(C1, &vec![7; 32 << 20]);
-        turn(&mut h, Duration::from_millis(300));
+        let got = h.until(|_| true, Duration::from_secs(1));
+        assert_eq!(got, [Event::Drained(C1)]);
         let (full, queued) = (h.be.unsent(), h.be.buffered(C1));
         assert!(
             (UNSENT_MAX..UNSENT_MAX + 5 + MAX_PACKET).contains(&full),
