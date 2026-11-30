@@ -88,7 +88,7 @@ pub struct Options {
     pub distro: Distro,
     /// `distro` is the CLI's default, not a `--distro`: the messages say which (js/cli.ts:427).
     pub distro_is_default: bool,
-    /// The disks after the distro, in order: /dev/wda, wdb, ...
+    /// The disks, in order, after the distro (/dev/wda without one).
     pub disks: Vec<DiskArg>,
     /// The data disk, after `disks`.
     pub data: Option<DataArg>,

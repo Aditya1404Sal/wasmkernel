@@ -18,7 +18,8 @@ use crate::disk::{Completions, Disk, F_RO, Log, ReadDone, SECTOR, Ticket};
 use crate::images;
 
 pub(crate) const CHUNK: u64 = 256 << 10;
-/// The chunks of one request at most (4 MiB); also the largest read-ahead window.
+/// The chunks of a lazy run and of a read-ahead window at most (4 MiB); not a bound of the
+/// prefetch, the whole-image GET or a piece of the warm set.
 pub(crate) const MAX_RUN: u64 = 16;
 /// The bytes of one piece of the warm set.
 const PIECE: u64 = MAX_RUN * CHUNK;

@@ -37,8 +37,9 @@ http(s) URL served with Range support. A NAME is vendor/build/distro/NAME.erofs
 that is missing, it is downloaded once from the GitHub release (checked
 against its distros.json) and kept in ~/.cache/unkernel
 ($XDG_CACHE_HOME/unkernel; UNKERNEL_CACHE_DIR overrides it,
-UNKERNEL_RELEASE_URL the release). With --initrd, --append or --disk there is
-no default distro.
+UNKERNEL_RELEASE_URL the release; XDG_CACHE_HOME and HOME count only when
+they are absolute). With --initrd, --append or --disk there is no default
+distro.
 
 --disk attaches a disk (after the distro: /dev/wda, wdb, ...; repeatable): an
 image file, read and written in place, or an http(s) URL served with Range
@@ -80,16 +81,16 @@ Where this host differs from js/cli.ts:
   release: UNKERNEL_RELEASE_URL, else the one this host was built for, else
   the newest, looked up once and kept in the cache's "latest".
 - The cache is used first: no request while its files are there. Without
-  UNKERNEL_CACHE_DIR, XDG_CACHE_HOME or HOME there is no cache; a cache folder
-  that others can write is refused.
+  UNKERNEL_CACHE_DIR, an absolute XDG_CACHE_HOME or an absolute HOME there is
+  no cache; a cache folder that the group or others can write is refused.
 - HTTP connects and reads time out after 30 s.
 - An unreadable FILE.kwsnap refuses the disk; --data F:ro with an existing F
   attaches F read-only.
 - Disk requests are checked more strictly; FLUSH on macOS has no fallback
   where F_FULLFSYNC fails.
 
-The other flags of js/cli.ts (network, display, sound, mounts, snapshots,
-more CPUs, ...) are not in this host yet.
+The other flags of js/cli.ts (network, display, sound, mounts, saved
+snapshots ({save}, --restore), more CPUs, ...) are not in this host yet.
 "#;
 
 /// What `main` runs: the boot options and what the CLI does around the boot.

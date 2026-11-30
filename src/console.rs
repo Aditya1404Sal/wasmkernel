@@ -54,7 +54,8 @@ struct State {
     persistent: Vec<(usize, u64)>,
     /// The raises of bit 4 so far.
     raised: u64,
-    /// What the CPU thread does to bit 4 at its next stop point: raise it, or clear it.
+    /// What the CPU thread does to bit 4 at its next `sched_yield` or `poll_oneoff`: raise it,
+    /// or clear it.
     sync_irq: Option<bool>,
     /// The syncs that wait.
     syncs: usize,
@@ -209,8 +210,9 @@ impl Control {
         self.lock().stop.clone()
     }
 
-    /// Raises IRQ_SYNC at the next stop point and waits for a flush of every persistent disk
-    /// issued after the call; the time it took. Without persistent disks it is `Ok` at once.
+    /// Raises IRQ_SYNC at the next `sched_yield` or `poll_oneoff` and waits for a flush of every
+    /// persistent disk issued after the call; the time it took. Without persistent disks it is
+    /// `Ok` at once.
     pub fn sync(&self, timeout: Duration) -> Result<Duration, SyncEnd> {
         let t = Instant::now();
         let deadline = t.checked_add(timeout);
@@ -564,7 +566,7 @@ mod tests {
 
     #[test]
     fn a_flush_before_the_raise_does_not_count() {
-        // One that was running at the call ends before the CPU thread's next stop point.
+        // One that was running at the call ends before the CPU thread's next poll_oneoff.
         let ctl = Control::new();
         ctl.set_persistent(vec![0, 1]);
         let rx = syncing(&ctl, Duration::from_secs(5));

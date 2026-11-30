@@ -43,7 +43,10 @@ pub(crate) trait Disk: Send {
     fn persistent(&self) -> bool {
         false
     }
-    /// Later: the disk calls `done.ready(t)` when a retry can finish now, or `done.fail(t, why)`.
+    /// Now: `buf` holds the bytes. Later: `buf` is unspecified, and the disk answers `t` once,
+    /// with `done.ready(t)` (a retry of the read can finish now) or `done.fail(t, why)`; the
+    /// retry may never come (an overlay may answer it from memory). The disk never calls
+    /// `ready` or `fail` while it holds a lock that `read` takes.
     fn read(
         &mut self,
         off: u64,
