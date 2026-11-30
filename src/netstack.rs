@@ -629,6 +629,11 @@ impl NetStack {
         }
         let id = match self.flow_keys.get(&key) {
             Some(&id) => id,
+            // No flow may open: as a port that does not answer.
+            None if self.policy.max_udp_flows == 0 => {
+                self.icmp_unreachable(out, dst, GUEST, 3, quote);
+                return;
+            }
             None => {
                 let oldest = self.lru.first_key_value().map(|(_, &old)| old);
                 if let Some(old) = oldest.filter(|_| self.flows.len() >= self.policy.max_udp_flows)
@@ -1464,6 +1469,27 @@ mod tests {
         assert_eq!(r[0].f[35], 3);
         assert_eq!((r[0].src, r[0].dst), (Some(ip(1, 1, 1, 1)), Some(GUEST)));
         assert!(h.be.flows.is_empty());
+    }
+
+    #[test]
+    fn no_udp_flows_allowed_is_port_unreachable() {
+        let be = FakeBackend {
+            udp: true,
+            ..FakeBackend::default()
+        };
+        let p = Policy {
+            max_udp_flows: 0,
+            ..Policy::open()
+        };
+        let mut h = Harness::new(be, p);
+        for port in [5000, 5001] {
+            h.send(&udp(port, ip(1, 1, 1, 1), 123, b"x"));
+            let r = h.take();
+            assert_eq!(r.len(), 1, "{r:?}");
+            assert_eq!((r[0].icmp_type, r[0].f[35]), (Some(3), 3));
+        }
+        assert!(h.be.flows.is_empty());
+        assert_eq!(h.stack.udp_count(), 0);
     }
 
     #[test]

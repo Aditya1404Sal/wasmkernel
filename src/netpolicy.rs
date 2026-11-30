@@ -91,9 +91,10 @@ impl Policy {
         }
     }
 
-    /// The library's preset: no private, loopback, link-local or special-use range.
+    /// The library's preset: no private, loopback, link-local or special-use range, and no cloud
+    /// platform address in public space.
     pub fn closed() -> Policy {
-        const DENY: [&str; 16] = [
+        const DENY: [&str; 17] = [
             "0.0.0.0/8",
             "10.0.0.0/8",
             "100.64.0.0/10",
@@ -110,6 +111,8 @@ impl Policy {
             "224.0.0.0/4",
             "240.0.0.0/4",
             "255.255.255.255/32",
+            // Azure's platform address (WireServer), reachable from inside an Azure VM only.
+            "168.63.129.16/32",
         ];
         Policy {
             deny: DENY.iter().filter_map(|s| Range::parse(s).ok()).collect(),
@@ -250,6 +253,7 @@ mod tests {
             "224.0.0.0/4",
             "240.0.0.0/4",
             "255.255.255.255/32",
+            "168.63.129.16/32",
         ];
         let want: Vec<Range> = listed.iter().map(|s| Range::parse(s).unwrap()).collect();
         assert_eq!(p.deny, want);
@@ -268,6 +272,13 @@ mod tests {
             "172.32.0.0",
         ] {
             assert!(p.allows(ip(a), 80, Kind::Tcp), "{a}");
+        }
+        // Cloud platform addresses: Azure's WireServer, Alibaba Cloud's metadata service.
+        for a in ["168.63.129.16", "100.100.100.200"] {
+            for k in KINDS {
+                assert!(!p.allows(ip(a), 80, k), "{a} {k:?}");
+                assert!(Policy::open().allows(ip(a), 80, k), "{a} {k:?}");
+            }
         }
         assert!(p.allow.is_empty() && p.deny_host_addresses && p.dns && !p.host_loopback);
         assert_eq!(p.max_tcp, Some(256));
