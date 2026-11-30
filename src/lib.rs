@@ -18,6 +18,10 @@ mod machine;
 mod mem;
 #[allow(dead_code)] // used by the network stack
 mod netpolicy;
+#[allow(dead_code)] // used by the network thread
+mod netstack;
+#[cfg(test)]
+mod nettest;
 mod release;
 mod tasks;
 #[cfg(test)]

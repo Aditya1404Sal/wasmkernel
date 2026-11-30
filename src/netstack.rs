@@ -1,0 +1,1111 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! The guest's network stack (Node's js/core/net.ts without its tunnel): it answers the guest's
+//! frames and reaches the host only through `Backend`, so it does no I/O of its own.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::time::Instant;
+
+use crate::disk::Log;
+use crate::netpolicy::{Kind, Policy, Refusals};
+
+pub(crate) const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+pub(crate) const DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+/// The address DHCP hands out, in the subnet 10.0.2.0/24.
+pub(crate) const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+pub(crate) const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+pub(crate) const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+pub(crate) const MAX_FRAME: usize = 14 + 65535;
+/// DNS lookups in flight; a query past it gets SERVFAIL at once.
+pub(crate) const MAX_LOOKUPS: usize = 256;
+
+const SUBNET: u32 = 0x0a00_0200;
+const NETMASK: u32 = 0xffff_ff00;
+const ETH_ARP: u16 = 0x0806;
+const ETH_IP: u16 = 0x0800;
+const PROTO_ICMP: u8 = 1;
+const PROTO_TCP: u8 = 6;
+const PROTO_UDP: u8 = 17;
+const DHCP_MAGIC: u32 = 0x6382_5363;
+const LEASE_SECS: u32 = 86400;
+const DNS_TTL: u32 = 60;
+const NOERROR: u8 = 0;
+const SERVFAIL: u8 = 2;
+const NXDOMAIN: u8 = 3;
+/// The largest UDP payload an IPv4 packet carries.
+const MAX_UDP_PAYLOAD: usize = 65535 - 20 - 8;
+
+/// A TCP connection, numbered from 1; never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ConnId(pub u64);
+
+/// A UDP flow, numbered from 1; never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct FlowId(pub u64);
+
+/// A DNS lookup, numbered from 1; never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct QueryId(pub u64);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NetError {
+    /// ECONNREFUSED: the remote port is closed.
+    pub refused: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LookupError {
+    /// NXDOMAIN.
+    NotFound,
+    /// SERVFAIL, with the reason for the log.
+    Failed(String),
+}
+
+/// What a backend reports, through the loop, for its connections, flows and lookups.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Event {
+    Connected(ConnId),
+    Data(ConnId, Vec<u8>),
+    /// The remote side half-closed.
+    End(ConnId),
+    /// Data written earlier was sent; `buffered` went down.
+    Drained(ConnId),
+    /// The last event of a connection; None for a clean close.
+    Closed(ConnId, Option<NetError>),
+    Datagram(FlowId, Vec<u8>),
+    /// The last event of a flow.
+    FlowClosed(FlowId, Option<NetError>),
+    Lookup(QueryId, Result<Vec<Ipv4Addr>, LookupError>),
+}
+
+/// Node's NetBackend (net.ts:102-123). Calls never block; answers come back as `Event`s, never
+/// inside the call. A call with an unknown or closed id does nothing.
+pub(crate) trait Backend {
+    fn connect(&mut self, id: ConnId, to: SocketAddrV4);
+    fn write(&mut self, id: ConnId, data: &[u8]);
+    /// Half-close.
+    fn end(&mut self, id: ConnId);
+    /// No events follow.
+    fn destroy(&mut self, id: ConnId);
+    fn pause(&mut self, id: ConnId);
+    fn resume(&mut self, id: ConnId);
+    /// Bytes written, not yet sent.
+    fn buffered(&self, id: ConnId) -> usize;
+    fn has_udp(&self) -> bool;
+    fn udp_open(&mut self, id: FlowId, to: SocketAddrV4);
+    fn udp_send(&mut self, id: FlowId, data: &[u8]);
+    fn udp_close(&mut self, id: FlowId);
+    fn lookup(&mut self, id: QueryId, name: &str);
+    /// The address stands for a name the backend resolves itself (Wisp's): no address rule applies.
+    fn is_name_address(&self, _a: Ipv4Addr) -> bool {
+        false
+    }
+    fn close_all(&mut self);
+}
+
+/// The receive queue, as the stack sees it.
+pub(crate) trait Output {
+    /// False: over the cap, dropped and counted.
+    fn push(&mut self, frame: Vec<u8>) -> bool;
+    fn fits(&self, len: usize) -> bool;
+    /// TCP held back: call `NetStack::on_room` after the guest takes frames.
+    fn want_room(&mut self);
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StackConfig {
+    /// The guest's MAC until its frames say otherwise.
+    pub mac: [u8; 6],
+    /// Handed out by DHCP (option 26) when set.
+    pub mtu: Option<u16>,
+    pub policy: Policy,
+    /// Seeds the TCP initial sequence numbers.
+    pub seed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct StackStats {
+    /// Frames from the guest.
+    pub frames: u64,
+    /// IPv4 frames whose header lengths do not parse.
+    pub malformed: u64,
+    pub tcp_opened: u64,
+    pub udp_opened: u64,
+    /// DNS queries that parsed.
+    pub dns: u64,
+}
+
+/// What a DNS reply needs of its query.
+struct Query {
+    /// The header and the question, which the reply repeats.
+    head: Vec<u8>,
+    guest: Ipv4Addr,
+    port: u16,
+    /// The address the guest asked, which answers.
+    server: Ipv4Addr,
+}
+
+struct Pending {
+    name: String,
+    query: Query,
+}
+
+pub(crate) struct NetStack {
+    mtu: Option<u16>,
+    policy: Policy,
+    log: Log,
+    /// Where replies go: the source of the guest's last IPv4 frame, ARP request or DHCP ACK.
+    guest_mac: [u8; 6],
+    ip_id: u16,
+    stats: StackStats,
+    refusals: Refusals,
+    dns_off_logged: bool,
+    last_query: u64,
+    lookups: BTreeMap<QueryId, Pending>,
+}
+
+impl NetStack {
+    pub(crate) fn new(cfg: StackConfig, log: Log) -> NetStack {
+        NetStack {
+            mtu: cfg.mtu,
+            policy: cfg.policy,
+            log,
+            guest_mac: cfg.mac,
+            ip_id: 1,
+            stats: StackStats::default(),
+            refusals: Refusals::new(),
+            dns_off_logged: false,
+            last_query: 0,
+            lookups: BTreeMap::new(),
+        }
+    }
+
+    /// A frame from the guest.
+    pub(crate) fn input(
+        &mut self,
+        f: &[u8],
+        _now: Instant,
+        out: &mut dyn Output,
+        be: &mut dyn Backend,
+    ) {
+        self.stats.frames += 1;
+        if f.len() < 14 {
+            return;
+        }
+        match be16(f, 12) {
+            ETH_ARP => self.arp(f, out),
+            ETH_IP => self.ipv4(f, out, be),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn event(
+        &mut self,
+        ev: Event,
+        _now: Instant,
+        out: &mut dyn Output,
+        be: &mut dyn Backend,
+    ) {
+        match ev {
+            Event::Lookup(id, res) => self.lookup_done(id, res, out, be),
+            // No connection or flow is open yet, so their events find none.
+            Event::Connected(_)
+            | Event::Data(..)
+            | Event::End(_)
+            | Event::Drained(_)
+            | Event::Closed(..)
+            | Event::Datagram(..)
+            | Event::FlowClosed(..) => {}
+        }
+    }
+
+    pub(crate) fn on_timer(&mut self, _now: Instant, _out: &mut dyn Output, _be: &mut dyn Backend) {
+    }
+
+    pub(crate) fn on_room(&mut self, _now: Instant, _out: &mut dyn Output, _be: &mut dyn Backend) {}
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Forgets every lookup in flight; their answers find nothing.
+    pub(crate) fn close(&mut self, _be: &mut dyn Backend) {
+        self.lookups.clear();
+    }
+
+    pub(crate) fn stats(&self) -> StackStats {
+        self.stats
+    }
+
+    pub(crate) fn tcp_count(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn udp_count(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn lookup_count(&self) -> usize {
+        self.lookups.len()
+    }
+
+    /// Every TCP send queue together.
+    pub(crate) fn queued_bytes(&self) -> usize {
+        0
+    }
+
+    /// The host address for a guest destination; None for what is never remote (net.ts:692-698).
+    fn backend_host(&self, dst: Ipv4Addr) -> Option<Ipv4Addr> {
+        if dst == GATEWAY {
+            return self.policy.host_loopback.then_some(Ipv4Addr::LOCALHOST);
+        }
+        let first = dst.octets()[0];
+        if in_subnet(dst)
+            || dst == Ipv4Addr::BROADCAST
+            || first >> 4 == 14
+            || first == 0
+            || first == 127
+        {
+            return None;
+        }
+        Some(dst)
+    }
+
+    fn log(&self, line: &str) {
+        (self.log)(line);
+    }
+
+    // --- ARP and IPv4 -------------------------------------------------------------
+
+    fn arp(&mut self, f: &[u8], out: &mut dyn Output) {
+        if f.len() < 42 || be16(f, 20) != 1 {
+            return;
+        }
+        let tip = ip_at(f, 38);
+        let sip = ip_at(f, 28);
+        if tip == sip || tip == GUEST || !in_subnet(tip) {
+            return;
+        }
+        let mut mac = [0u8; 6];
+        mac.copy_from_slice(&f[22..28]);
+        self.guest_mac = mac;
+        let mut r = vec![0u8; 42];
+        r[0..6].copy_from_slice(&mac);
+        r[6..12].copy_from_slice(&GATEWAY_MAC);
+        put16(&mut r, 12, ETH_ARP);
+        put16(&mut r, 14, 1);
+        put16(&mut r, 16, ETH_IP);
+        r[18] = 6;
+        r[19] = 4;
+        put16(&mut r, 20, 2);
+        r[22..28].copy_from_slice(&GATEWAY_MAC);
+        r[28..32].copy_from_slice(&tip.octets());
+        r[32..38].copy_from_slice(&mac);
+        r[38..42].copy_from_slice(&sip.octets());
+        out.push(r);
+    }
+
+    fn ipv4(&mut self, f: &[u8], out: &mut dyn Output, be: &mut dyn Backend) {
+        if f.len() < 34 || f[14] >> 4 != 4 {
+            return;
+        }
+        let ihl = usize::from(f[14] & 15) * 4;
+        let total = usize::from(be16(f, 16));
+        let end = if total == 0 {
+            f.len()
+        } else {
+            f.len().min(14 + total)
+        };
+        let l4 = 14 + ihl;
+        if ihl < 20 || l4 > end {
+            self.stats.malformed += 1;
+            return;
+        }
+        if be16(f, 20) & 0x3fff != 0 {
+            return; // fragments: unsupported
+        }
+        self.guest_mac.copy_from_slice(&f[6..12]);
+        let (src, dst) = (ip_at(f, 26), ip_at(f, 30));
+        let ip = &f[14..end];
+        match f[23] {
+            PROTO_UDP => self.udp_input(ip, ihl, src, dst, out, be),
+            PROTO_ICMP => self.icmp_input(ip, ihl, src, dst, out),
+            // Not terminated yet: dropped.
+            PROTO_TCP => {}
+            _ => {}
+        }
+    }
+
+    /// An Ethernet and IPv4 header to `mac` with `l4len` zero bytes after it; None when the
+    /// packet would pass 65535 bytes.
+    fn ip_frame(
+        &mut self,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        proto: u8,
+        l4len: usize,
+        mac: [u8; 6],
+    ) -> Option<Vec<u8>> {
+        let total = u16::try_from(20 + l4len).ok()?;
+        let mut f = vec![0u8; 34 + l4len];
+        f[0..6].copy_from_slice(&mac);
+        f[6..12].copy_from_slice(&GATEWAY_MAC);
+        put16(&mut f, 12, ETH_IP);
+        f[14] = 0x45;
+        put16(&mut f, 16, total);
+        self.ip_id = self.ip_id.wrapping_add(1);
+        put16(&mut f, 18, self.ip_id);
+        put16(&mut f, 20, 0x4000); // DF
+        f[22] = 64;
+        f[23] = proto;
+        f[26..30].copy_from_slice(&src.octets());
+        f[30..34].copy_from_slice(&dst.octets());
+        let c = checksum(&f[14..34], 0);
+        put16(&mut f, 24, c);
+        Some(f)
+    }
+
+    fn send_udp(
+        &mut self,
+        out: &mut dyn Output,
+        (src, sport): (Ipv4Addr, u16),
+        (dst, dport): (Ipv4Addr, u16),
+        payload: &[u8],
+        mac: [u8; 6],
+    ) {
+        let len = 8 + payload.len();
+        let Some(mut f) = self.ip_frame(src, dst, PROTO_UDP, len, mac) else {
+            return;
+        };
+        put16(&mut f, 34, sport);
+        put16(&mut f, 36, dport);
+        put16(&mut f, 38, len as u16);
+        f[42..].copy_from_slice(payload);
+        let c = checksum(&f[34..], pseudo(src, dst, PROTO_UDP, len));
+        put16(&mut f, 40, if c == 0 { 0xffff } else { c });
+        out.push(f);
+    }
+
+    // --- ICMP ----------------------------------------------------------------------
+
+    /// `ip` is the packet (to its total length) and `ihl` its header's length.
+    fn icmp_input(
+        &mut self,
+        ip: &[u8],
+        ihl: usize,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        out: &mut dyn Output,
+    ) {
+        let msg = &ip[ihl..];
+        if msg.len() < 8 || msg[0] != 8 {
+            return; // echo requests only
+        }
+        if dst == GATEWAY || dst == DNS {
+            return self.echo_reply(out, msg, dst, src);
+        }
+        if self.backend_host(dst).is_none() {
+            return;
+        }
+        // Neither backend can ping: administratively prohibited.
+        self.icmp_unreachable(out, GATEWAY, src, 13, &ip[..ihl + 8]);
+    }
+
+    /// An echo reply from `from` with the request's id, sequence and data.
+    fn echo_reply(&mut self, out: &mut dyn Output, msg: &[u8], from: Ipv4Addr, to: Ipv4Addr) {
+        let mac = self.guest_mac;
+        let Some(mut f) = self.ip_frame(from, to, PROTO_ICMP, msg.len(), mac) else {
+            return;
+        };
+        f[34..].copy_from_slice(msg);
+        f[34] = 0;
+        put16(&mut f, 36, 0);
+        let c = checksum(&f[34..], 0);
+        put16(&mut f, 36, c);
+        out.push(f);
+    }
+
+    /// Destination unreachable from `from` to `to`; `quote` is the packet's IP header and first
+    /// 8 bytes.
+    fn icmp_unreachable(
+        &mut self,
+        out: &mut dyn Output,
+        from: Ipv4Addr,
+        to: Ipv4Addr,
+        code: u8,
+        quote: &[u8],
+    ) {
+        let mac = self.guest_mac;
+        let Some(mut f) = self.ip_frame(from, to, PROTO_ICMP, 8 + quote.len(), mac) else {
+            return;
+        };
+        f[34] = 3;
+        f[35] = code;
+        f[42..].copy_from_slice(quote);
+        let c = checksum(&f[34..], 0);
+        put16(&mut f, 36, c);
+        out.push(f);
+    }
+
+    // --- UDP: DHCP and DNS ----------------------------------------------------------
+
+    /// `ip` is the packet (to its total length) and `ihl` its header's length.
+    fn udp_input(
+        &mut self,
+        ip: &[u8],
+        ihl: usize,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        out: &mut dyn Output,
+        be: &mut dyn Backend,
+    ) {
+        let l4 = &ip[ihl..];
+        if l4.len() < 8 {
+            return;
+        }
+        let (sport, dport) = (be16(l4, 0), be16(l4, 2));
+        let len = usize::from(be16(l4, 4)).clamp(8, l4.len());
+        let payload = &l4[8..len];
+        if dport == 67 {
+            self.dhcp(payload, out);
+        } else if dport == 53 && (dst == DNS || dst == GATEWAY) {
+            self.dns_query(payload, (src, sport), dst, out, be);
+        }
+        // Other UDP is not forwarded yet: dropped.
+    }
+
+    fn dhcp(&mut self, p: &[u8], out: &mut dyn Output) {
+        if p.len() < 240 || p[0] != 1 || be32(p, 236) != DHCP_MAGIC {
+            return;
+        }
+        let mut ty = 0;
+        let mut i = 240;
+        while i < p.len() && p[i] != 255 {
+            if p[i] == 0 {
+                i += 1;
+                continue;
+            }
+            if p[i] == 53 {
+                ty = p.get(i + 2).copied().unwrap_or(0);
+            }
+            let Some(&n) = p.get(i + 1) else { break };
+            i += 2 + usize::from(n);
+        }
+        // DISCOVER -> OFFER, REQUEST and INFORM -> ACK.
+        let reply = match ty {
+            1 => 2,
+            3 | 8 => 5,
+            _ => return,
+        };
+        let inform = ty == 8;
+        let mut opts = vec![53, 1, reply, 54, 4];
+        opts.extend_from_slice(&GATEWAY.octets());
+        if !inform {
+            opts.extend_from_slice(&[51, 4]);
+            opts.extend_from_slice(&LEASE_SECS.to_be_bytes());
+        }
+        for (code, v) in [
+            (1, NETMASK),
+            (3, u32::from(GATEWAY)),
+            (6, u32::from(DNS)),
+            (28, SUBNET | !NETMASK),
+        ] {
+            opts.extend_from_slice(&[code, 4]);
+            opts.extend_from_slice(&v.to_be_bytes());
+        }
+        if let Some(mtu) = self.mtu.filter(|&m| m != 0) {
+            opts.extend_from_slice(&[26, 2]);
+            opts.extend_from_slice(&mtu.to_be_bytes());
+        }
+        opts.push(255);
+        let mut r = vec![0u8; 240];
+        r[0] = 2;
+        r[1] = 1;
+        r[2] = 6;
+        r[4..8].copy_from_slice(&p[4..8]); // xid
+        r[10..16].copy_from_slice(&p[10..16]); // flags, ciaddr
+        if !inform {
+            r[16..20].copy_from_slice(&GUEST.octets()); // yiaddr
+        }
+        r[20..24].copy_from_slice(&GATEWAY.octets()); // siaddr
+        r[28..44].copy_from_slice(&p[28..44]); // chaddr
+        r[236..240].copy_from_slice(&DHCP_MAGIC.to_be_bytes());
+        r.extend_from_slice(&opts);
+        self.send_udp(out, (GATEWAY, 67), (Ipv4Addr::BROADCAST, 68), &r, [0xff; 6]);
+        if reply == 5 {
+            self.guest_mac.copy_from_slice(&p[28..34]);
+        }
+    }
+
+    /// A query from the guest's address and port to `server`, port 53.
+    fn dns_query(
+        &mut self,
+        q: &[u8],
+        (guest, port): (Ipv4Addr, u16),
+        server: Ipv4Addr,
+        out: &mut dyn Output,
+        be: &mut dyn Backend,
+    ) {
+        if q.len() < 12 || q[2] & 0x80 != 0 || be16(q, 4) != 1 {
+            return; // one question, queries only
+        }
+        let mut labels: Vec<Cow<'_, str>> = Vec::new();
+        let mut i = 12;
+        while i < q.len() && q[i] != 0 {
+            let n = usize::from(q[i]);
+            if n & 0xc0 != 0 || i + 1 + n > q.len() {
+                return;
+            }
+            labels.push(String::from_utf8_lossy(&q[i + 1..i + 1 + n]));
+            i += 1 + n;
+        }
+        if i + 5 > q.len() {
+            return;
+        }
+        let (qtype, qclass) = (be16(q, i + 1), be16(q, i + 3));
+        let query = Query {
+            head: q[..i + 5].to_vec(),
+            guest,
+            port,
+            server,
+        };
+        self.stats.dns += 1;
+        // Other types and classes (AAAA, ...): NOERROR without answers.
+        if qtype != 1 || qclass != 1 {
+            return self.dns_answer(out, &query, NOERROR, &[]);
+        }
+        if !self.policy.dns {
+            if !self.dns_off_logged {
+                self.dns_off_logged = true;
+                self.log("[net] dns: lookups are off by the network policy");
+            }
+            return self.dns_answer(out, &query, SERVFAIL, &[]);
+        }
+        if self.lookups.len() >= MAX_LOOKUPS {
+            return self.dns_answer(out, &query, SERVFAIL, &[]);
+        }
+        let name = labels.join(".");
+        if name.contains('\0') {
+            return self.dns_answer(out, &query, NXDOMAIN, &[]);
+        }
+        self.last_query += 1;
+        let id = QueryId(self.last_query);
+        be.lookup(id, &name);
+        self.lookups.insert(id, Pending { name, query });
+    }
+
+    fn lookup_done(
+        &mut self,
+        id: QueryId,
+        res: Result<Vec<Ipv4Addr>, LookupError>,
+        out: &mut dyn Output,
+        be: &dyn Backend,
+    ) {
+        let Some(Pending { name, query }) = self.lookups.remove(&id) else {
+            return;
+        };
+        let (rcode, kept) = match res {
+            Ok(addrs) => {
+                let mut kept = Vec::new();
+                for a in addrs {
+                    if be.is_name_address(a) || self.policy.allows(a, 0, Kind::Dns) {
+                        kept.push(a);
+                    } else if self.refusals.first(Kind::Dns, a, 0) {
+                        self.log(&format!(
+                            "[net] dns {name}: {a} denied by the network policy"
+                        ));
+                    }
+                }
+                (if kept.is_empty() { NXDOMAIN } else { NOERROR }, kept)
+            }
+            Err(LookupError::NotFound) => (NXDOMAIN, Vec::new()),
+            Err(LookupError::Failed(why)) => {
+                self.log(&format!("[net] dns {name}: {why}"));
+                (SERVFAIL, Vec::new())
+            }
+        };
+        self.dns_answer(out, &query, rcode, &kept);
+    }
+
+    /// The reply: the query's header and question, then A records with TTL 60 (as many as fit).
+    fn dns_answer(&mut self, out: &mut dyn Output, q: &Query, rcode: u8, addrs: &[Ipv4Addr]) {
+        let n = addrs
+            .len()
+            .min(MAX_UDP_PAYLOAD.saturating_sub(q.head.len()) / 16);
+        let mut r = Vec::with_capacity(q.head.len() + n * 16);
+        r.extend_from_slice(&q.head);
+        // QR, RD copied, RA.
+        put16(
+            &mut r,
+            2,
+            0x8000 | (u16::from(q.head[2] & 1) << 8) | 0x80 | u16::from(rcode),
+        );
+        put16(&mut r, 6, n as u16);
+        r[8..12].fill(0);
+        for a in &addrs[..n] {
+            r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+            r.extend_from_slice(&DNS_TTL.to_be_bytes());
+            r.extend_from_slice(&[0, 4]);
+            r.extend_from_slice(&a.octets());
+        }
+        let mac = self.guest_mac;
+        self.send_udp(out, (q.server, 53), (q.guest, q.port), &r, mac);
+    }
+}
+
+fn in_subnet(a: Ipv4Addr) -> bool {
+    u32::from(a) & NETMASK == SUBNET
+}
+
+// The readers index without checks: their callers check the length first.
+fn be16(b: &[u8], i: usize) -> u16 {
+    u16::from_be_bytes([b[i], b[i + 1]])
+}
+
+fn be32(b: &[u8], i: usize) -> u32 {
+    u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+}
+
+fn ip_at(b: &[u8], i: usize) -> Ipv4Addr {
+    Ipv4Addr::from(be32(b, i))
+}
+
+fn put16(b: &mut [u8], i: usize, v: u16) {
+    b[i..i + 2].copy_from_slice(&v.to_be_bytes());
+}
+
+/// The internet checksum of `b` on top of the partial sum `s`.
+fn checksum(b: &[u8], mut s: u64) -> u16 {
+    let (words, rest) = b.as_chunks::<2>();
+    for w in words {
+        s += u64::from(u16::from_be_bytes(*w));
+    }
+    if let [last] = rest {
+        s += u64::from(*last) << 8;
+    }
+    while s > 0xffff {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    !(s as u16)
+}
+
+/// The pseudo-header's sum for a TCP or UDP checksum.
+fn pseudo(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, len: usize) -> u64 {
+    let (s, d) = (u32::from(src), u32::from(dst));
+    u64::from(s >> 16)
+        + u64::from(s & 0xffff)
+        + u64::from(d >> 16)
+        + u64::from(d & 0xffff)
+        + u64::from(proto)
+        + len as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netpolicy::Range;
+    use crate::nettest::*;
+    use std::net::Ipv4Addr;
+
+    fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+        Ipv4Addr::new(a, b, c, d)
+    }
+
+    fn be16(b: &[u8], i: usize) -> u16 {
+        u16::from_be_bytes([b[i], b[i + 1]])
+    }
+
+    fn open() -> Harness<FakeBackend> {
+        Harness::new(FakeBackend::default(), Policy::open())
+    }
+
+    /// The DHCP options of a reply, as (code, value) pairs.
+    fn options(payload: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 240;
+        while payload[i] != 255 {
+            let n = usize::from(payload[i + 1]);
+            out.push((payload[i], payload[i + 2..i + 2 + n].to_vec()));
+            i += 2 + n;
+        }
+        out
+    }
+
+    #[test]
+    fn arp_answers_the_gateway_not_the_guest() {
+        let mut h = open();
+        h.send(&arp_request(GATEWAY));
+        h.send(&arp_request(GUEST));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        let f = &r[0].f;
+        assert_eq!(f.len(), 42);
+        assert_eq!(f[0..6], GUEST_MAC);
+        assert_eq!(be16(f, 20), 2);
+        assert_eq!(f[22..28], GATEWAY_MAC);
+        assert_eq!(f[28..32], [10, 0, 2, 2]);
+        assert_eq!(f[32..38], GUEST_MAC);
+        assert_eq!(f[38..42], GUEST.octets());
+        h.send(&arp_request(ip(10, 0, 2, 9)));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].f[22..32], [0x52, 0x55, 10, 0, 2, 2, 10, 0, 2, 9]);
+        h.send(&arp_request(ip(192, 168, 1, 1)));
+        assert!(h.take().is_empty());
+    }
+
+    #[test]
+    fn dhcp_discover_gets_an_offer() {
+        let mut h = open();
+        h.send(&dhcp(1));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        let r = &r[0];
+        assert_eq!(r.f[0..6], [0xff; 6]);
+        assert_eq!((r.src, r.sport), (Some(GATEWAY), Some(67)));
+        assert_eq!((r.dst, r.dport), (Some(Ipv4Addr::BROADCAST), Some(68)));
+        assert_eq!(r.f[34 + 8 + 16..34 + 8 + 20], [10, 0, 2, 15]);
+        assert_eq!(r.payload[4..8], [1, 2, 3, 4], "xid");
+        assert_eq!(r.payload[28..34], GUEST_MAC, "chaddr");
+        let opts = &r.payload[240..];
+        assert_eq!(opts[..3], [53, 1, 2]);
+        let i = opts.iter().position(|&b| b == 6).unwrap();
+        assert_eq!(opts[i..i + 6], [6, 4, 10, 0, 2, 3]);
+    }
+
+    #[test]
+    fn dhcp_request_and_inform_get_acks() {
+        let mut h = open();
+        h.send(&dhcp(3));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        let o = options(&r[0].payload);
+        assert_eq!(o[0], (53, vec![5]));
+        assert!(o.contains(&(51, vec![0, 1, 81, 128])));
+        assert_eq!(r[0].payload[16..20], GUEST.octets());
+        assert!(o.iter().all(|(c, _)| *c != 26));
+
+        h.send(&dhcp(8));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        let o = options(&r[0].payload);
+        assert_eq!(o[0], (53, vec![5]));
+        assert!(o.iter().all(|(c, _)| *c != 51));
+        assert_eq!(r[0].payload[16..20], [0; 4]);
+
+        let cfg = StackConfig {
+            mac: DEFAULT_MAC,
+            mtu: Some(1400),
+            policy: Policy::open(),
+            seed: 1,
+        };
+        let mut h = Harness::with_config(FakeBackend::default(), cfg);
+        h.send(&dhcp(1));
+        let r = h.take();
+        assert!(r[0].payload.ends_with(&[26, 2, 5, 120, 255]));
+
+        h.send(&dhcp_with(&[53, 1]));
+        h.send(&dhcp_with(&[53]));
+        h.send(&dhcp_with(&[0, 0, 53, 1, 2]));
+        assert!(h.take().is_empty());
+        h.send(&dhcp_with(&[0, 0, 53, 1, 1]));
+        assert_eq!(
+            h.take().len(),
+            1,
+            "padding is skipped and the payload's end stops the walk"
+        );
+    }
+
+    #[test]
+    fn a_dhcp_ack_sets_the_guests_mac() {
+        let mut h = open();
+        h.send(&udp(5353, DNS, 53, &dns_query("a.test", 1, 1)));
+        let mut req = dhcp(3);
+        let chaddr = [2, 0, 0, 0, 0, 9];
+        req[42 + 28..42 + 34].copy_from_slice(&chaddr);
+        h.send(&req);
+        assert_eq!(h.take()[0].f[0..6], [0xff; 6]);
+        h.event(Event::Lookup(QueryId(1), Ok(vec![ip(1, 2, 3, 4)])));
+        assert_eq!(h.take()[0].f[0..6], chaddr);
+    }
+
+    #[test]
+    fn dns_answers_from_the_backend_and_maps_failures() {
+        let mut h = open();
+        h.send(&udp(5353, DNS, 53, &dns_query("example.com", 1, 7)));
+        assert_eq!(h.be.lookups, [(QueryId(1), "example.com".to_string())]);
+        assert!(h.take().is_empty());
+        h.event(Event::Lookup(QueryId(1), Ok(vec![ip(93, 184, 215, 14)])));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].src, r[0].sport), (Some(DNS), Some(53)));
+        assert_eq!((r[0].dst, r[0].dport), (Some(GUEST), Some(5353)));
+        let a = &r[0].payload;
+        assert_eq!(be16(a, 0), 7);
+        assert_eq!(be16(a, 2), 0x8180, "QR, RD copied, RA, NOERROR");
+        assert_eq!(
+            [be16(a, 4), be16(a, 6), be16(a, 8), be16(a, 10)],
+            [1, 1, 0, 0]
+        );
+        let n = a.len();
+        assert_eq!(
+            a[n - 16..n - 4],
+            [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]
+        );
+        assert_eq!(a[n - 4..], [93, 184, 215, 14]);
+
+        h.send(&udp(5353, DNS, 53, &dns_query("example.com", 28, 8)));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].payload[3] & 15, 0);
+        assert_eq!(be16(&r[0].payload, 6), 0);
+        assert_eq!(h.be.lookups.len(), 1);
+
+        h.send(&udp(5353, DNS, 53, &dns_query("nope.invalid", 1, 9)));
+        h.event(Event::Lookup(QueryId(2), Err(LookupError::NotFound)));
+        let r = h.take();
+        assert_eq!((be16(&r[0].payload, 0), r[0].payload[3] & 15), (9, 3));
+
+        h.send(&udp(5353, DNS, 53, &dns_query("x.test", 1, 10)));
+        h.event(Event::Lookup(
+            QueryId(3),
+            Err(LookupError::Failed("boom".into())),
+        ));
+        let r = h.take();
+        assert_eq!((be16(&r[0].payload, 0), r[0].payload[3] & 15), (10, 2));
+        assert_eq!(h.lines(), ["[net] dns x.test: boom"]);
+
+        h.send(&udp(5353, GATEWAY, 53, &dns_query("gw.test", 1, 11)));
+        h.event(Event::Lookup(QueryId(4), Ok(vec![ip(1, 1, 1, 1)])));
+        let r = h.take();
+        assert_eq!((r[0].src, r[0].sport), (Some(GATEWAY), Some(53)));
+
+        let mut compressed = dns_query("a.test", 1, 12);
+        compressed[12] = 0xc0;
+        let mut two = dns_query("a.test", 1, 13);
+        two[5] = 2;
+        let mut answer = dns_query("a.test", 1, 14);
+        answer[2] |= 0x80;
+        let long = dns_query("a.test", 1, 15);
+        let past = &long[..long.len() - 1];
+        let label = &long[..15];
+        for q in [
+            &compressed[..],
+            &two[..],
+            &answer[..],
+            past,
+            label,
+            &long[..11],
+        ] {
+            h.send(&udp(5353, DNS, 53, q));
+        }
+        assert!(h.take().is_empty());
+        assert_eq!(h.be.lookups.len(), 4);
+        assert_eq!(h.stack.stats().dns, 5);
+        h.event(Event::Lookup(QueryId(1), Ok(vec![ip(1, 1, 1, 1)])));
+        h.event(Event::Lookup(QueryId(99), Ok(vec![ip(1, 1, 1, 1)])));
+        assert!(h.take().is_empty(), "answered or unknown ids do nothing");
+    }
+
+    #[test]
+    fn dns_follows_the_policy() {
+        let mut p = Policy::open();
+        p.deny = vec![Range::parse("10.0.0.0/8").unwrap()];
+        let mut h = Harness::new(FakeBackend::default(), p.clone());
+        h.send(&udp(5353, DNS, 53, &dns_query("a.test", 1, 1)));
+        h.event(Event::Lookup(
+            QueryId(1),
+            Ok(vec![ip(10, 1, 1, 1), ip(93, 184, 215, 14)]),
+        ));
+        let r = h.take();
+        let a = &r[0].payload;
+        assert_eq!((a[3] & 15, be16(a, 6)), (0, 1));
+        assert_eq!(a[a.len() - 4..], [93, 184, 215, 14]);
+        assert_eq!(
+            h.lines(),
+            ["[net] dns a.test: 10.1.1.1 denied by the network policy"]
+        );
+        h.send(&udp(5353, DNS, 53, &dns_query("b.test", 1, 2)));
+        h.event(Event::Lookup(QueryId(2), Ok(vec![ip(10, 1, 1, 1)])));
+        h.send(&udp(5353, DNS, 53, &dns_query("c.test", 1, 3)));
+        h.event(Event::Lookup(QueryId(3), Ok(vec![])));
+        let r = h.take();
+        assert_eq!(r.len(), 2);
+        assert!(
+            r.iter()
+                .all(|r| r.payload[3] & 15 == 3 && be16(&r.payload, 6) == 0)
+        );
+        assert_eq!(h.lines().len(), 1, "logged once per address");
+
+        p.dns = false;
+        let mut h = Harness::new(FakeBackend::default(), p);
+        h.send(&udp(5353, DNS, 53, &dns_query("a.test", 1, 1)));
+        h.send(&udp(5353, DNS, 53, &dns_query("b.test", 1, 2)));
+        let r = h.take();
+        assert_eq!(r.len(), 2);
+        assert!(r.iter().all(|r| r.payload[3] & 15 == 2));
+        assert!(h.be.lookups.is_empty());
+        assert_eq!(
+            h.lines(),
+            ["[net] dns: lookups are off by the network policy"]
+        );
+
+        let mut h = open();
+        h.send(&udp(5353, DNS, 53, &dns_query("localhost", 1, 1)));
+        h.event(Event::Lookup(QueryId(1), Ok(vec![Ipv4Addr::LOCALHOST])));
+        let a = &h.take()[0].payload;
+        assert_eq!(a[a.len() - 4..], [127, 0, 0, 1]);
+
+        let be = FakeBackend {
+            names: vec![ip(198, 18, 0, 1)],
+            ..FakeBackend::default()
+        };
+        let mut h = Harness::new(be, Policy::closed());
+        h.send(&udp(5353, DNS, 53, &dns_query("echo.test", 1, 1)));
+        h.event(Event::Lookup(QueryId(1), Ok(vec![ip(198, 18, 0, 1)])));
+        let a = &h.take()[0].payload;
+        assert_eq!((a[3] & 15, be16(a, 6)), (0, 1));
+        assert_eq!(a[a.len() - 4..], [198, 18, 0, 1]);
+        assert!(h.lines().is_empty());
+    }
+
+    #[test]
+    fn a_name_with_a_nul_byte_is_nxdomain() {
+        let mut h = open();
+        h.send(&udp(5353, DNS, 53, &dns_query("a\0b.test", 1, 1)));
+        let r = h.take();
+        assert_eq!(r[0].payload[3] & 15, 3);
+        assert!(h.be.lookups.is_empty());
+    }
+
+    #[test]
+    fn a_long_answer_is_cut_to_one_datagram() {
+        let mut h = open();
+        let q = dns_query("many.test", 1, 1);
+        h.send(&udp(5353, DNS, 53, &q));
+        let addrs = (0..5000u32)
+            .map(|i| Ipv4Addr::from(0x0800_0000 + i))
+            .collect();
+        h.event(Event::Lookup(QueryId(1), Ok(addrs)));
+        let r = h.take();
+        let n = (65535 - 20 - 8 - q.len()) / 16;
+        assert_eq!(usize::from(be16(&r[0].payload, 6)), n);
+        assert_eq!(r[0].payload.len(), q.len() + n * 16);
+    }
+
+    #[test]
+    fn lookups_in_flight_are_capped() {
+        let mut h = open();
+        for i in 0..300u16 {
+            h.send(&udp(5353, DNS, 53, &dns_query("a.test", 1, i)));
+        }
+        assert_eq!(h.be.lookups.len(), MAX_LOOKUPS);
+        assert_eq!(h.stack.lookup_count(), 256);
+        let r = h.take();
+        assert_eq!(r.len(), 44);
+        assert!(r.iter().all(|r| r.payload[3] & 15 == 2));
+        assert_eq!(be16(&r[0].payload, 0), 256);
+        h.event(Event::Lookup(QueryId(1), Err(LookupError::NotFound)));
+        assert_eq!(h.stack.lookup_count(), 255);
+        h.send(&udp(5353, DNS, 53, &dns_query("a.test", 1, 300)));
+        assert_eq!(h.be.lookups.last().unwrap().0, QueryId(257));
+        h.stack.close(&mut h.be);
+        assert_eq!(h.stack.lookup_count(), 0);
+    }
+
+    #[test]
+    fn ping_the_gateway_and_the_dns_address() {
+        let mut h = open();
+        for (n, a) in [GATEWAY, DNS].into_iter().enumerate() {
+            h.send(&echo_request(a, 0x1234, n as u16, &[1, 2, 3, 4]));
+            let r = h.take();
+            assert_eq!(r.len(), 1);
+            assert_eq!(r[0].icmp_type, Some(0));
+            assert_eq!((r[0].src, r[0].dst), (Some(a), Some(GUEST)));
+            assert_eq!(r[0].f[38..], [0x12, 0x34, 0, n as u8, 1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn ping_elsewhere_is_prohibited() {
+        let mut h = open();
+        h.send(&echo_request(ip(192, 0, 2, 1), 0x1234, 6, &[9, 8, 7, 6, 5]));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        let u = &r[0];
+        assert_eq!(u.icmp_type, Some(3));
+        assert_eq!(u.f[35], 13, "administratively prohibited");
+        assert_eq!((u.src, u.dst), (Some(GATEWAY), Some(GUEST)));
+        assert_eq!(u.f[42 + 16..42 + 20], [192, 0, 2, 1], "quotes the request");
+        assert_eq!(be16(&u.f, 42 + 20 + 6), 6, "and its sequence");
+        assert_eq!(u.f.len(), 42 + 28);
+        for d in [GUEST, ip(224, 0, 0, 1), ip(10, 0, 2, 9), ip(127, 0, 0, 1)] {
+            h.send(&echo_request(d, 1, 1, &[]));
+        }
+        assert!(h.take().is_empty());
+    }
+
+    #[test]
+    fn the_gateway_is_the_hosts_loopback_only_with_host_loopback() {
+        let h = open();
+        assert_eq!(h.stack.backend_host(GATEWAY), Some(Ipv4Addr::LOCALHOST));
+        let mut p = Policy::open();
+        p.host_loopback = false;
+        let h = Harness::new(FakeBackend::default(), p);
+        assert_eq!(h.stack.backend_host(GATEWAY), None);
+        for a in [
+            DNS,
+            GUEST,
+            ip(0, 1, 2, 3),
+            ip(127, 0, 0, 2),
+            ip(239, 1, 1, 1),
+        ] {
+            assert_eq!(h.stack.backend_host(a), None, "{a}");
+        }
+        assert_eq!(h.stack.backend_host(Ipv4Addr::BROADCAST), None);
+        for a in [ip(10, 0, 3, 1), ip(240, 0, 0, 1), ip(8, 8, 8, 8)] {
+            assert_eq!(h.stack.backend_host(a), Some(a));
+        }
+    }
+
+    #[test]
+    fn bad_frames_are_dropped() {
+        let mut h = open();
+        let good = echo_request(GATEWAY, 1, 1, &[1, 2, 3]);
+        h.send(&good);
+        assert_eq!(h.take().len(), 1);
+        let mut ihl4 = good.clone();
+        ihl4[14] = 0x44;
+        let mut total10 = good.clone();
+        total10[16..18].copy_from_slice(&10u16.to_be_bytes());
+        let mut more = good.clone();
+        more[20] = 0x20;
+        let mut offset = good.clone();
+        offset[21] = 1;
+        let mut v6 = good.clone();
+        v6[14] = 0x65;
+        let short_icmp = ipv4(1, GUEST, GATEWAY, &[8, 0, 0, 0, 0, 1, 0]);
+        let frames: [&[u8]; 10] = [
+            &[0; 13],
+            &eth(0x86dd, &[0x60; 60], GATEWAY_MAC),
+            &ihl4,
+            &total10,
+            &more,
+            &offset,
+            &v6,
+            &good[..33],
+            &arp_request(GATEWAY)[..41],
+            &short_icmp,
+        ];
+        for f in frames {
+            h.send(f);
+        }
+        assert!(h.take().is_empty());
+        let s = h.stack.stats();
+        assert_eq!((s.frames, s.malformed), (11, 2));
+    }
+}

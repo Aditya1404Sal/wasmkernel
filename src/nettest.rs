@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Test helpers for the network stack (Node's test/net-helpers.ts): synthetic guest frames, a
+//! parser that checks the stack's checksums, a fake backend and a harness that drives the stack.
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::disk::Log;
+use crate::netpolicy::Policy;
+use crate::netstack::{
+    Backend, ConnId, DEFAULT_MAC, Event, FlowId, GATEWAY_MAC, GUEST, NetStack, Output, QueryId,
+    StackConfig,
+};
+
+pub(crate) const GUEST_MAC: [u8; 6] = DEFAULT_MAC;
+
+/// The internet checksum of `b` on top of the partial sum `s`; 0 over a correct one.
+fn csum(b: &[u8], mut s: u64) -> u16 {
+    for c in b.chunks(2) {
+        s += u64::from(u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)]));
+    }
+    while s > 0xffff {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    !(s as u16)
+}
+
+fn pseudo(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, len: usize) -> u64 {
+    let (s, d) = (u32::from(src), u32::from(dst));
+    u64::from(s >> 16)
+        + u64::from(s & 0xffff)
+        + u64::from(d >> 16)
+        + u64::from(d & 0xffff)
+        + u64::from(proto)
+        + len as u64
+}
+
+fn be16(b: &[u8], i: usize) -> u16 {
+    u16::from_be_bytes([b[i], b[i + 1]])
+}
+
+fn be32(b: &[u8], i: usize) -> u32 {
+    u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+}
+
+pub(crate) fn eth(ty: u16, body: &[u8], dst: [u8; 6]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(14 + body.len());
+    f.extend_from_slice(&dst);
+    f.extend_from_slice(&GUEST_MAC);
+    f.extend_from_slice(&ty.to_be_bytes());
+    f.extend_from_slice(body);
+    f
+}
+
+/// To the gateway's MAC; the IP checksum is filled, the L4 bytes go as given.
+pub(crate) fn ipv4(proto: u8, src: Ipv4Addr, dst: Ipv4Addr, l4: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 20];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&((20 + l4.len()) as u16).to_be_bytes());
+    p[8] = 64;
+    p[9] = proto;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    let c = csum(&p, 0);
+    p[10..12].copy_from_slice(&c.to_be_bytes());
+    p.extend_from_slice(l4);
+    eth(0x0800, &p, GATEWAY_MAC)
+}
+
+/// UDP checksum 0 (none).
+pub(crate) fn udp_from(
+    src: Ipv4Addr,
+    sport: u16,
+    dst: Ipv4Addr,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut u = Vec::with_capacity(8 + payload.len());
+    u.extend_from_slice(&sport.to_be_bytes());
+    u.extend_from_slice(&dport.to_be_bytes());
+    u.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    u.extend_from_slice(&[0, 0]);
+    u.extend_from_slice(payload);
+    ipv4(17, src, dst, &u)
+}
+
+pub(crate) fn udp(sport: u16, dst: Ipv4Addr, dport: u16, payload: &[u8]) -> Vec<u8> {
+    udp_from(GUEST, sport, dst, dport, payload)
+}
+
+/// From the guest, window 65535, checksum 0.
+#[allow(dead_code, clippy::too_many_arguments)] // read by the TCP tests; Node's argument order
+pub(crate) fn tcp(
+    sport: u16,
+    dst: Ipv4Addr,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+    opts: &[u8],
+) -> Vec<u8> {
+    tcp_win(sport, dst, dport, seq, ack, flags, payload, opts, 65535)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)] // read by the TCP tests; Node's argument order
+pub(crate) fn tcp_win(
+    sport: u16,
+    dst: Ipv4Addr,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+    opts: &[u8],
+    win: u16,
+) -> Vec<u8> {
+    let hl = 20 + opts.len();
+    let mut t = vec![0u8; hl];
+    t[0..2].copy_from_slice(&sport.to_be_bytes());
+    t[2..4].copy_from_slice(&dport.to_be_bytes());
+    t[4..8].copy_from_slice(&seq.to_be_bytes());
+    t[8..12].copy_from_slice(&ack.to_be_bytes());
+    t[12] = ((hl / 4) << 4) as u8;
+    t[13] = flags;
+    t[14..16].copy_from_slice(&win.to_be_bytes());
+    t[20..].copy_from_slice(opts);
+    t.extend_from_slice(payload);
+    ipv4(6, GUEST, dst, &t)
+}
+
+/// ICMP echo request from the guest, checksum filled.
+pub(crate) fn echo_request(dst: Ipv4Addr, id: u16, seq: u16, data: &[u8]) -> Vec<u8> {
+    let mut m = vec![8, 0, 0, 0];
+    m.extend_from_slice(&id.to_be_bytes());
+    m.extend_from_slice(&seq.to_be_bytes());
+    m.extend_from_slice(data);
+    let c = csum(&m, 0);
+    m[2..4].copy_from_slice(&c.to_be_bytes());
+    ipv4(1, GUEST, dst, &m)
+}
+
+/// The guest asks who has `tip`, to the broadcast MAC.
+pub(crate) fn arp_request(tip: Ipv4Addr) -> Vec<u8> {
+    let mut a = vec![0, 1, 0x08, 0x00, 6, 4, 0, 1];
+    a.extend_from_slice(&GUEST_MAC);
+    a.extend_from_slice(&GUEST.octets());
+    a.extend_from_slice(&[0; 6]);
+    a.extend_from_slice(&tip.octets());
+    eth(0x0806, &a, [0xff; 6])
+}
+
+/// A DHCP message of `msg_type` (option 53), from 0.0.0.0:68 to 255.255.255.255:67.
+pub(crate) fn dhcp(msg_type: u8) -> Vec<u8> {
+    dhcp_with(&[53, 1, msg_type, 255])
+}
+
+/// A DHCP request (xid 1.2.3.4, chaddr the guest's MAC) with these option bytes.
+pub(crate) fn dhcp_with(opts: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 240];
+    p[0] = 1;
+    p[1] = 1;
+    p[2] = 6;
+    p[4..8].copy_from_slice(&[1, 2, 3, 4]);
+    p[28..34].copy_from_slice(&GUEST_MAC);
+    p[236..240].copy_from_slice(&0x6382_5363u32.to_be_bytes());
+    p.extend_from_slice(opts);
+    udp_from(Ipv4Addr::UNSPECIFIED, 68, Ipv4Addr::BROADCAST, 67, &p)
+}
+
+/// A DNS query (RD set) for one question of class IN.
+pub(crate) fn dns_query(name: &str, qtype: u16, id: u16) -> Vec<u8> {
+    let mut q = id.to_be_bytes().to_vec();
+    q.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for l in name.split('.') {
+        q.push(l.len() as u8);
+        q.extend_from_slice(l.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&[0, 1]);
+    q
+}
+
+/// A frame from the stack, its fields read out.
+#[derive(Debug)]
+#[allow(dead_code)] // the TCP fields are read by the TCP tests
+pub(crate) struct Parsed {
+    pub ty: u16,
+    pub f: Vec<u8>,
+    pub proto: Option<u8>,
+    pub src: Option<Ipv4Addr>,
+    pub dst: Option<Ipv4Addr>,
+    pub sport: Option<u16>,
+    pub dport: Option<u16>,
+    pub seq: Option<u32>,
+    pub ack: Option<u32>,
+    pub flags: Option<u8>,
+    pub win: Option<u16>,
+    pub icmp_type: Option<u8>,
+    pub payload: Vec<u8>,
+}
+
+/// Asserts the IP, TCP, UDP (when not 0) and ICMP checksums, as net-helpers.ts.
+pub(crate) fn parse(f: &[u8]) -> Parsed {
+    let mut r = Parsed {
+        ty: be16(f, 12),
+        f: f.to_vec(),
+        proto: None,
+        src: None,
+        dst: None,
+        sport: None,
+        dport: None,
+        seq: None,
+        ack: None,
+        flags: None,
+        win: None,
+        icmp_type: None,
+        payload: Vec::new(),
+    };
+    if r.ty != 0x0800 {
+        return r;
+    }
+    let proto = f[23];
+    let src = Ipv4Addr::from(be32(f, 26));
+    let dst = Ipv4Addr::from(be32(f, 30));
+    (r.proto, r.src, r.dst) = (Some(proto), Some(src), Some(dst));
+    assert_eq!(csum(&f[14..34], 0), 0, "ip checksum");
+    let l4 = 34;
+    let len = usize::from(be16(f, 16)) - 20;
+    let seg = &f[l4..l4 + len];
+    match proto {
+        6 => {
+            assert_eq!(csum(seg, pseudo(src, dst, 6, len)), 0, "tcp checksum");
+            r.sport = Some(be16(f, l4));
+            r.dport = Some(be16(f, l4 + 2));
+            r.seq = Some(be32(f, l4 + 4));
+            r.ack = Some(be32(f, l4 + 8));
+            r.flags = Some(f[l4 + 13]);
+            r.win = Some(be16(f, l4 + 14));
+            r.payload = f[l4 + usize::from(f[l4 + 12] >> 4) * 4..l4 + len].to_vec();
+        }
+        17 => {
+            if be16(f, l4 + 6) != 0 {
+                assert_eq!(csum(seg, pseudo(src, dst, 17, len)), 0, "udp checksum");
+            }
+            r.sport = Some(be16(f, l4));
+            r.dport = Some(be16(f, l4 + 2));
+            r.payload = f[l4 + 8..l4 + usize::from(be16(f, l4 + 4))].to_vec();
+        }
+        1 => {
+            r.icmp_type = Some(f[l4]);
+            assert_eq!(csum(seg, 0), 0, "icmp checksum");
+        }
+        _ => {}
+    }
+    r
+}
+
+/// An `Output` that keeps the frames, up to `cap` bytes.
+pub(crate) struct VecOutput {
+    pub frames: Vec<Vec<u8>>,
+    pub cap: usize,
+    pub dropped: u64,
+    pub wants_room: bool,
+}
+
+impl VecOutput {
+    pub(crate) fn new(cap: usize) -> VecOutput {
+        VecOutput {
+            frames: Vec::new(),
+            cap,
+            dropped: 0,
+            wants_room: false,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.frames.iter().map(Vec::len).sum()
+    }
+}
+
+impl Output for VecOutput {
+    fn push(&mut self, frame: Vec<u8>) -> bool {
+        if !self.fits(frame.len()) {
+            self.dropped += 1;
+            return false;
+        }
+        self.frames.push(frame);
+        true
+    }
+
+    fn fits(&self, len: usize) -> bool {
+        self.bytes() + len <= self.cap
+    }
+
+    fn want_room(&mut self) {
+        self.wants_room = true;
+    }
+}
+
+/// A backend whose events the test queues; the harness hands them to the stack.
+pub(crate) trait TestBackend: Backend {
+    fn take_events(&mut self) -> Vec<Event>;
+}
+
+/// Records every call; `events` is what the test queues for the stack.
+#[derive(Default)]
+pub(crate) struct FakeBackend {
+    pub connects: Vec<(ConnId, SocketAddrV4)>,
+    pub written: BTreeMap<ConnId, Vec<u8>>,
+    pub ended: Vec<ConnId>,
+    pub destroyed: Vec<ConnId>,
+    pub paused: Vec<ConnId>,
+    pub resumed: Vec<ConnId>,
+    pub buffered: BTreeMap<ConnId, usize>,
+    pub udp: bool,
+    pub flows: Vec<(FlowId, SocketAddrV4)>,
+    pub sent: BTreeMap<FlowId, Vec<Vec<u8>>>,
+    pub flows_closed: Vec<FlowId>,
+    pub lookups: Vec<(QueryId, String)>,
+    pub names: Vec<Ipv4Addr>,
+    pub events: Vec<Event>,
+}
+
+impl Backend for FakeBackend {
+    fn connect(&mut self, id: ConnId, to: SocketAddrV4) {
+        self.connects.push((id, to));
+    }
+
+    fn write(&mut self, id: ConnId, data: &[u8]) {
+        self.written.entry(id).or_default().extend_from_slice(data);
+    }
+
+    fn end(&mut self, id: ConnId) {
+        self.ended.push(id);
+    }
+
+    fn destroy(&mut self, id: ConnId) {
+        self.destroyed.push(id);
+    }
+
+    fn pause(&mut self, id: ConnId) {
+        self.paused.push(id);
+    }
+
+    fn resume(&mut self, id: ConnId) {
+        self.resumed.push(id);
+    }
+
+    fn buffered(&self, id: ConnId) -> usize {
+        self.buffered.get(&id).copied().unwrap_or(0)
+    }
+
+    fn has_udp(&self) -> bool {
+        self.udp
+    }
+
+    fn udp_open(&mut self, id: FlowId, to: SocketAddrV4) {
+        self.flows.push((id, to));
+    }
+
+    fn udp_send(&mut self, id: FlowId, data: &[u8]) {
+        self.sent.entry(id).or_default().push(data.to_vec());
+    }
+
+    fn udp_close(&mut self, id: FlowId) {
+        self.flows_closed.push(id);
+    }
+
+    fn lookup(&mut self, id: QueryId, name: &str) {
+        self.lookups.push((id, name.to_string()));
+    }
+
+    fn is_name_address(&self, a: Ipv4Addr) -> bool {
+        self.names.contains(&a)
+    }
+
+    fn close_all(&mut self) {}
+}
+
+impl TestBackend for FakeBackend {
+    fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+}
+
+/// A stack, its output, a backend and a clock of the test's own; `log` holds the stack's lines.
+pub(crate) struct Harness<B: TestBackend> {
+    pub stack: NetStack,
+    pub out: VecOutput,
+    pub be: B,
+    pub now: Instant,
+    pub log: Arc<Mutex<Vec<String>>>,
+}
+
+impl<B: TestBackend> Harness<B> {
+    /// The default MAC, no MTU, seed 1, the output capped at the policy's receive queue.
+    pub(crate) fn new(be: B, policy: Policy) -> Self {
+        let cfg = StackConfig {
+            mac: DEFAULT_MAC,
+            mtu: None,
+            policy,
+            seed: 1,
+        };
+        Harness::with_config(be, cfg)
+    }
+
+    pub(crate) fn with_config(be: B, cfg: StackConfig) -> Self {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        let sink: Log = Arc::new(move |line: &str| l.lock().unwrap().push(line.to_string()));
+        let out = VecOutput::new(cfg.policy.rx_queue_bytes);
+        Harness {
+            stack: NetStack::new(cfg, sink),
+            out,
+            be,
+            now: Instant::now(),
+            log,
+        }
+    }
+
+    /// The frame into the stack, then every event the backend queued.
+    pub(crate) fn send(&mut self, frame: &[u8]) {
+        self.stack
+            .input(frame, self.now, &mut self.out, &mut self.be);
+        self.pump();
+    }
+
+    pub(crate) fn event(&mut self, ev: Event) {
+        self.stack.event(ev, self.now, &mut self.out, &mut self.be);
+        self.pump();
+    }
+
+    /// The clock moves on by `d`, the stack's timers run, then the queued events.
+    #[allow(dead_code)] // used by the UDP and TCP timer tests
+    pub(crate) fn advance(&mut self, d: Duration) {
+        self.now += d;
+        self.stack.on_timer(self.now, &mut self.out, &mut self.be);
+        self.pump();
+    }
+
+    /// Every frame the stack put out since the last call, parsed.
+    pub(crate) fn take(&mut self) -> Vec<Parsed> {
+        std::mem::take(&mut self.out.frames)
+            .iter()
+            .map(|f| parse(f))
+            .collect()
+    }
+
+    /// The lines the stack logged so far.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn pump(&mut self) {
+        loop {
+            let evs = self.be.take_events();
+            if evs.is_empty() {
+                return;
+            }
+            for ev in evs {
+                self.stack.event(ev, self.now, &mut self.out, &mut self.be);
+            }
+        }
+    }
+}
