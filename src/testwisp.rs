@@ -82,6 +82,8 @@ pub(crate) enum Mode {
     Deaf,
     /// `Deaf` over TLS.
     TlsDeaf,
+    /// Credit 2^20; reads one message per 2 ms and keeps each DATA's stream and bytes.
+    Slow,
 }
 
 #[derive(Default)]
@@ -89,6 +91,8 @@ struct Seen {
     hosts: Mutex<Vec<String>>,
     packets: AtomicUsize,
     closes: AtomicUsize,
+    /// `Slow`'s DATA packets in order: (stream, bytes).
+    data: Mutex<Vec<(u32, Vec<u8>)>>,
     connections: AtomicUsize,
     /// The open WebSockets' sockets, by connection number.
     socks: Mutex<HashMap<usize, TcpStream>>,
@@ -153,6 +157,16 @@ impl WispServer {
     /// CLOSE packets from clients (`Echo` and `TlsEcho`).
     pub(crate) fn closes(&self) -> usize {
         self.seen.closes.load(SeqCst)
+    }
+
+    /// `Slow`'s DATA packets in order: (stream, bytes).
+    pub(crate) fn data(&self) -> Vec<(u32, Vec<u8>)> {
+        lock(&self.seen.data).clone()
+    }
+
+    /// The bytes of `Slow`'s DATA packets.
+    pub(crate) fn data_bytes(&self) -> usize {
+        lock(&self.seen.data).iter().map(|(_, b)| b.len()).sum()
     }
 
     /// TCP connections accepted.
@@ -220,6 +234,20 @@ fn serve(mode: Mode, sock: TcpStream, seen: &Seen) {
         Mode::Silent => while ws.read().is_ok() {},
         Mode::Proxy => proxy(&mut ws, &w, seen),
         Mode::Deaf | Mode::TlsDeaf => deaf(&mut ws, seen),
+        Mode::Slow => slow(&mut ws, seen),
+    }
+}
+
+fn slow(ws: &mut WebSocket<TcpStream>, seen: &Seen) {
+    let credit = packet(CONTINUE, 0, &(1u32 << 20).to_le_bytes());
+    let _ = ws.send(Message::Binary(credit.into()));
+    while let Ok(m) = ws.read() {
+        if let Message::Binary(m) = m
+            && let Some((DATA, id, p)) = split(&m)
+        {
+            lock(&seen.data).push((id, p.to_vec()));
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 

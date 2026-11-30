@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{
     AtomicUsize,
     Ordering::{AcqRel, Acquire},
@@ -383,8 +384,10 @@ pub(crate) struct WispBackend {
     names: Names,
     /// TCP streams with messages to pass on, not paused.
     ready: BTreeSet<u32>,
-    /// TCP streams whose data waits until the WebSocket thread is under `UNSENT_MAX`.
+    /// TCP streams whose data waits for room under `UNSENT_MAX`, and their turn.
     room: BTreeSet<u32>,
+    /// The stream that sent the last DATA: the turns in `room` go on after it.
+    last_sent: u32,
     /// The last turn took `TURN_MESSAGES` messages: more may wait.
     more: bool,
     threads: Arc<AtomicUsize>,
@@ -408,6 +411,7 @@ impl WispBackend {
             names: Names::default(),
             ready: BTreeSet::new(),
             room: BTreeSet::new(),
+            last_sent: 0,
             more: false,
             threads: Arc::default(),
         }
@@ -586,38 +590,90 @@ impl WispBackend {
         self.pump(sid);
     }
 
-    /// Sends `sid`'s queued bytes while its credit lasts and the thread is under `UNSENT_MAX`.
-    fn pump(&mut self, sid: u32) {
-        let Some(ws) = self.ws.as_ref().filter(|w| w.credit.is_some()) else {
-            return;
-        };
+    /// The send side is at `UNSENT_MAX`, or there is no WebSocket.
+    fn send_full(&self) -> bool {
+        self.ws.as_ref().is_none_or(Ws::full)
+    }
+
+    /// `sid` has queued bytes and the credit to send some.
+    fn waits(&self, sid: u32) -> bool {
+        matches!(self.streams.get(&sid), Some(Stream {
+            phase: Phase::Open,
+            kind: Kind::Tcp(t),
+            ..
+        }) if !t.out.is_empty() && t.credit > 0)
+    }
+
+    /// One DATA of `sid`'s queued bytes, up to 64 KiB, if it has bytes and credit: its connection.
+    fn send_one(&mut self, sid: u32) -> Option<ConnId> {
+        let ws = self.ws.as_ref().filter(|w| w.credit.is_some())?;
         let Some(Stream {
             phase: Phase::Open,
             kind: Kind::Tcp(t),
             ..
         }) = self.streams.get_mut(&sid)
         else {
-            return;
+            return None;
         };
-        let before = t.out.len();
-        while !t.out.is_empty() && t.credit > 0 {
-            if ws.full() {
-                self.room.insert(sid);
-                break;
-            }
-            let n = t.out.len().min(MAX_PACKET);
-            let mut p = Vec::with_capacity(5 + n);
-            p.push(DATA);
-            p.extend_from_slice(&sid.to_le_bytes());
-            p.extend(t.out.drain(..n));
-            ws.send(p);
-            t.credit -= 1;
+        if t.out.is_empty() || t.credit == 0 {
+            return None;
         }
-        if t.out.len() < before {
-            self.sink.push(Event::Drained(t.id));
-        }
+        let n = t.out.len().min(MAX_PACKET);
+        let mut p = Vec::with_capacity(5 + n);
+        p.push(DATA);
+        p.extend_from_slice(&sid.to_le_bytes());
+        p.extend(t.out.drain(..n));
+        ws.send(p);
+        t.credit -= 1;
         if t.out.is_empty() && t.out.capacity() > KEEP_CAPACITY {
             t.out = VecDeque::new();
+        }
+        self.last_sent = sid;
+        Some(t.id)
+    }
+
+    /// Sends `sid`'s queued bytes while its credit lasts and the thread is under `UNSENT_MAX`;
+    /// behind streams that already wait for room, it waits its turn among them.
+    fn pump(&mut self, sid: u32) {
+        let mut sent = None;
+        if self.room.is_empty() {
+            while !self.send_full() {
+                let Some(id) = self.send_one(sid) else { break };
+                sent = Some(id);
+            }
+        }
+        if self.waits(sid) {
+            self.room.insert(sid);
+        }
+        if let Some(id) = sent {
+            self.sink.push(Event::Drained(id));
+        }
+    }
+
+    /// While the send side has room, the streams that wait for it send one DATA each in turn,
+    /// from the one after the last to send, so that one upload does not hold back the others.
+    fn pump_room(&mut self) {
+        let mut drained = Vec::new();
+        while !self.send_full() {
+            let after = self
+                .room
+                .range((Excluded(self.last_sent), Unbounded))
+                .next();
+            let Some(&sid) = after.or_else(|| self.room.first()) else {
+                break;
+            };
+            self.room.remove(&sid);
+            if let Some(id) = self.send_one(sid) {
+                if !drained.contains(&id) {
+                    drained.push(id);
+                }
+                if self.waits(sid) {
+                    self.room.insert(sid);
+                }
+            }
+        }
+        for id in drained {
+            self.sink.push(Event::Drained(id));
         }
     }
 
@@ -791,13 +847,12 @@ impl WispBackend {
         self.ws.as_ref().map_or(0, |w| w.link.unsent.load(Acquire))
     }
 
-    /// Stops the WebSocket thread's writes for good: what it is handed stays unsent.
+    /// Stops the WebSocket thread's writes (what it is handed stays unsent), or lets them go on.
     #[cfg(test)]
-    fn hold_writes(&self) {
+    fn hold_writes(&self, on: bool) {
         if let Some(ws) = &self.ws {
-            ws.link
-                .hold
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            ws.link.hold.store(on, std::sync::atomic::Ordering::SeqCst);
+            let _ = ws.link.waker.wake();
         }
     }
 
@@ -1016,15 +1071,12 @@ impl LoopBackend for WispBackend {
         }
         self.more = taken == TURN_MESSAGES;
         self.deliver();
-        if self.ws.as_ref().is_some_and(|w| !w.full()) {
-            for sid in std::mem::take(&mut self.room) {
-                self.pump(sid);
-            }
-        }
+        self.pump_room();
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        if self.more || !self.ready.is_empty() {
+        let room_to_send = !self.room.is_empty() && !self.send_full();
+        if self.more || !self.ready.is_empty() || room_to_send {
             return Some(Instant::now());
         }
         self.ws
@@ -1864,7 +1916,7 @@ mod tests {
         assert_eq!(got, [Event::Connected(C1)]);
         // An upload over a link that takes nothing (the kernel's buffers vary): data stops at
         // the bound.
-        h.be.hold_writes();
+        h.be.hold_writes(true);
         h.be.write(C1, &vec![7; 32 << 20]);
         let got = h.until(|_| true, Duration::from_secs(1));
         assert_eq!(got, [Event::Drained(C1)]);
@@ -1929,6 +1981,51 @@ mod tests {
             "[test] {} streams opened in the room; unsent {full}, then {after}",
             first
         );
+    }
+
+    #[test]
+    fn a_waiting_stream_sends_in_turn_with_an_upload() {
+        let srv = WispServer::start(Mode::Slow);
+        let (mut h, _) = backend(&srv.url, WispConfig::default());
+        let ip = Ipv4Addr::new(1, 2, 3, 4);
+        h.be.connect(C1, SocketAddrV4::new(ip, 80));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(C1)]);
+        // C1's upload fills the send side while the thread holds its writes; then C2 writes.
+        h.be.hold_writes(true);
+        let up = pattern(16 << 20);
+        h.be.write(C1, &up);
+        h.be.connect(C2, SocketAddrV4::new(ip, 443));
+        h.be.write(C2, b"hello");
+        let got = h.until(|_| true, Duration::from_secs(1));
+        assert_eq!(got, [Event::Drained(C1), Event::Connected(C2)]);
+        // C1's DATA packets handed to the thread before C2's write.
+        let before = h.be.unsent() / (5 + MAX_PACKET);
+        assert_eq!(before, 16);
+        h.be.hold_writes(false);
+        let end = Instant::now() + Duration::from_secs(30);
+        while srv.data_bytes() < up.len() + 5 {
+            assert!(Instant::now() < end, "{} bytes", srv.data_bytes());
+            let more = turn(&mut h, Duration::from_millis(20));
+            assert!(
+                more.iter().all(|e| matches!(e, Event::Drained(_))),
+                "{more:?}"
+            );
+        }
+        let data = srv.data();
+        let at = data.iter().position(|(sid, _)| *sid == 2).unwrap();
+        eprintln!(
+            "[test] C2's DATA is packet {} of {}, {before} sent before it",
+            at + 1,
+            data.len()
+        );
+        assert!(at >= before && at - before < 4, "{at}");
+        let of = |sid: u32| -> Vec<u8> {
+            let mine = data.iter().filter(|(s, _)| *s == sid);
+            mine.flat_map(|(_, b)| b.iter().copied()).collect()
+        };
+        assert!(of(1) == up, "C1 whole and in order");
+        assert_eq!(of(2), b"hello");
     }
 
     #[test]
