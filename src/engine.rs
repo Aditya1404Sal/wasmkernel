@@ -5,11 +5,12 @@
 
 use std::hash::{Hash, Hasher};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
+
+use crate::tmpfile::Temp;
 
 /// Wasm stack 1 MiB, fiber stack 4 MiB, Cranelift at speed, no native unwind info (it cost
 /// macOS about 150 ms at exit). Wasm backtraces keep wasmtime's default of 20 frames.
@@ -22,7 +23,7 @@ pub(crate) fn config() -> wasmtime::Config {
     cfg
 }
 
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -94,22 +95,10 @@ pub(crate) fn kernel_module(
 
 /// Writes `file` through a new temporary file of mode 0600 and a rename, whatever the umask.
 pub(crate) fn store(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let tmp = file.with_extension(format!("tmp{}-{n}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let written = f
-        .write_all(bytes)
-        .and_then(|()| f.sync_all())
-        .and_then(|()| std::fs::rename(&tmp, file));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    let mut tmp = Temp::new(file, ".tmp-", 0o600)?;
+    tmp.file().write_all(bytes)?;
+    tmp.file().sync_all()?;
+    tmp.rename(file)
 }
 
 /// The choice of the cache path; a relative or empty `XDG_CACHE_HOME` is ignored, as the XDG spec says.

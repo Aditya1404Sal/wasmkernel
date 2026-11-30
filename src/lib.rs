@@ -22,6 +22,7 @@ mod tasks;
 mod testdir;
 #[cfg(test)]
 mod testhttp;
+mod tmpfile;
 mod wasi;
 
 pub use block::MAX_DISKS;

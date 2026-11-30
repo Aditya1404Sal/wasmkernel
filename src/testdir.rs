@@ -3,7 +3,8 @@
 
 //! A fresh directory for one test, removed on drop.
 
-use std::fs;
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,4 +49,12 @@ impl Drop for NoWrites {
     fn drop(&mut self) {
         let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
     }
+}
+
+/// `p` opened and locked (`flock`), as a process that is still writing it holds it.
+pub(crate) fn locked(p: &Path) -> File {
+    let f = File::open(p).unwrap();
+    // SAFETY: flock on a descriptor that `f` owns.
+    assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }, 0);
+    f
 }

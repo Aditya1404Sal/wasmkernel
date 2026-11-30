@@ -4,14 +4,14 @@
 //! kwsparse, the sparse image of the data disk template (`js/core/kwsparse.ts`), and making a
 //! disk image file from one.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use flate2::read::GzDecoder;
 
-use crate::disk::tmp_path;
+use crate::tmpfile::Temp;
 
 const MAGIC: &[u8] = b"KWSPARS1";
 const HEADER: usize = 24;
@@ -113,13 +113,10 @@ fn gunzip(bytes: &[u8], max: u64) -> Result<Vec<u8>, String> {
 /// Makes the image file `path` from `img`, sparse, never over a file that exists
 /// (`createImageFromKwsparse`).
 pub(crate) fn create_image(path: &Path, img: &Kwsparse) -> io::Result<()> {
-    let tmp = tmp_path(path);
-    let f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut tmp = Temp::new(path, ".tmp-", 0o666)?;
+    write_image(tmp.file(), img)?;
     // The link fails if `path` exists, also when it appeared meanwhile.
-    let made = write_image(&f, img).and_then(|()| fs::hard_link(&tmp, path));
-    drop(f);
-    let _ = fs::remove_file(&tmp);
-    made
+    tmp.link(path)
 }
 
 fn write_image(f: &File, img: &Kwsparse) -> io::Result<()> {
@@ -262,6 +259,27 @@ pub(crate) mod tests {
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
         assert_eq!(fs::read_to_string(&p).unwrap(), "keep");
         assert!(tmp_files(&dir.0).is_empty());
+    }
+
+    #[test]
+    fn a_leftover_temporary_does_not_block_the_next_create() {
+        // A host killed while it made d.img, with this pid: a container's host is pid 1 each time.
+        let dir = TempDir::new();
+        let p = dir.0.join("d.img");
+        fs::write(
+            dir.0.join(format!("d.img.tmp-{}", std::process::id())),
+            "old",
+        )
+        .unwrap();
+        // One that a host still writes stays.
+        let held = dir.0.join("d.img.tmp-1-0123456789abcdef");
+        fs::write(&held, "held").unwrap();
+        let lock = crate::testdir::locked(&held);
+        let k = decode(&img(1 << 20, 4096, &[1])).unwrap();
+        create_image(&p, &k).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().len(), 1 << 20);
+        assert_eq!(tmp_files(&dir.0), ["d.img.tmp-1-0123456789abcdef"]);
+        drop(lock);
     }
 
     #[test]

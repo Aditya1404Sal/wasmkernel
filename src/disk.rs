@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::console::Control;
+use crate::tmpfile::{Temp, suffixed};
 
 pub(crate) const SECTOR: u64 = 512;
 pub(crate) const F_RO: u32 = 1;
@@ -135,18 +136,6 @@ impl Pio for File {
 /// The largest `gen` of a `.kwsnap`: Node's safe integers.
 const MAX_GEN: u64 = (1 << 53) - 1;
 
-/// `P` with `s` appended to its name.
-fn suffixed(p: &Path, s: &str) -> PathBuf {
-    let mut name = p.as_os_str().to_owned();
-    name.push(s);
-    name.into()
-}
-
-/// `P.tmp-<pid>`: where a file is made before it gets its name.
-pub(crate) fn tmp_path(p: &Path) -> PathBuf {
-    suffixed(p, &format!(".tmp-{}", std::process::id()))
-}
-
 /// A writable image's `P.kwsnap` (js/node/disk.ts): its uid and write generation, if it has one.
 fn read_sidecar(image: &Path) -> io::Result<Option<(String, u64)>> {
     let side = suffixed(image, ".kwsnap");
@@ -171,26 +160,14 @@ fn read_sidecar(image: &Path) -> io::Result<Option<(String, u64)>> {
 /// disk before the data it covers.
 fn write_sidecar(image: &Path, uid: &str, generation: u64) -> io::Result<()> {
     let side = suffixed(image, ".kwsnap");
-    let tmp = tmp_path(&side);
     let text = format!(
         "{{\"uid\":{},\"gen\":{generation}}}\n",
         serde_json::Value::from(uid)
     );
-    // A leftover of a dead process with this pid.
-    let _ = fs::remove_file(&tmp);
-    let stored = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(text.as_bytes())?;
-            f.sync_data()
-        })
-        .and_then(|()| fs::rename(&tmp, &side));
-    if stored.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    stored?;
+    let mut tmp = Temp::new(&side, ".tmp-", 0o666)?;
+    tmp.file().write_all(text.as_bytes())?;
+    tmp.file().sync_data()?;
+    tmp.rename(&side)?;
     let folder = image.parent().filter(|d| !d.as_os_str().is_empty());
     File::open(folder.unwrap_or(Path::new(".")))?.sync_all()
 }

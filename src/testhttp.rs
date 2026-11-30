@@ -43,6 +43,9 @@ pub(crate) enum Reply {
     Hold,
     /// The body after its first bytes, this many, waits for `release`.
     HoldAfter(u64),
+    /// The body after its first bytes, this many, never comes: the connection stays open
+    /// until the server is dropped.
+    StallAfter(u64),
 }
 
 /// One request, in the order the server read them. `range` is `[start, end)`.
@@ -195,6 +198,8 @@ struct Answer {
     body: Vec<u8>,
     hold: Option<u64>,
     stall: bool,
+    /// The body after `hold` bytes waits for the server's drop, not for `release`.
+    stall_body: bool,
 }
 
 /// `bytes=A-B` as `[A, B + 1)`, cut at `size`.
@@ -222,6 +227,7 @@ fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) 
         body: Vec::new(),
         hold: None,
         stall: false,
+        stall_body: false,
     };
     let range = range.filter(|_| !replies.contains(&Reply::NoRange));
     let file = s
@@ -285,6 +291,10 @@ fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) 
             Reply::Stall => a.stall = true,
             Reply::Hold => a.hold = Some(0),
             Reply::HoldAfter(n) => a.hold = Some(n),
+            Reply::StallAfter(n) => {
+                a.hold = Some(n);
+                a.stall_body = true;
+            }
         }
     }
     if replies.contains(&Reply::NoLength) {
@@ -363,8 +373,14 @@ fn serve(mut conn: TcpStream, s: &Shared) {
         .write_all(head.as_bytes())
         .and_then(|()| conn.write_all(&a.body[..first]))
         .and_then(|()| conn.flush());
-    if a.hold.is_some_and(|n| n > 0) && !s.wait(|st| st.released) {
-        return;
+    if a.hold.is_some_and(|n| n > 0) {
+        if a.stall_body {
+            s.wait(|_| false);
+            return;
+        }
+        if !s.wait(|st| st.released) {
+            return;
+        }
     }
     let _ = conn.write_all(&a.body[first..]);
 }

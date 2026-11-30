@@ -5,7 +5,6 @@
 //! Node's cache and checked against the release's indexes.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -14,6 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::engine;
 use crate::http::{self, HttpConfig};
 use crate::images::is_name;
+use crate::tmpfile::Temp;
 
 /// Upstream's releases.
 pub(crate) const RELEASES: &str = "https://github.com/pithings/unkernel/releases";
@@ -112,9 +112,12 @@ fn safe_dir(dir: &Path) -> Result<(), String> {
     ))
 }
 
-/// Writes `file` whole through a temporary file and a rename.
-fn keep(file: &Path, bytes: &[u8]) -> Result<(), String> {
-    engine::store(file, bytes).map_err(|e| format!("cannot write {}: {e}", file.display()))
+/// Writes `file` whole through a temporary file and a rename. A failure is one log line: the
+/// run has the bytes, and a later one reads them again.
+fn keep(file: &Path, bytes: &[u8], log: &dyn Fn(&str)) {
+    if let Err(e) = engine::store(file, bytes) {
+        log(&format!("[host] cannot write {}: {e}", file.display()));
+    }
 }
 
 /// `GET url`; a status other than 2xx is `Fetch::Status`.
@@ -227,8 +230,8 @@ pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String>
     let dir = cache.join(&tag);
     safe_dir(&dir)?;
     if let Some(body) = page {
-        keep(&dir.join(PAGE), &body)?;
-        keep(&cache.join("latest"), format!("{tag}\n").as_bytes())?;
+        keep(&dir.join(PAGE), &body, log);
+        keep(&cache.join("latest"), format!("{tag}\n").as_bytes(), log);
     }
     log(&format!("[host] release {tag} ({base})"));
     Ok(Release { tag, base, dir })
@@ -360,7 +363,7 @@ fn release_file(
     });
     let list = match (fresh, cached) {
         (Ok((list, text)), _) => {
-            keep(&kept, &text)?;
+            keep(&kept, &text, log);
             list
         }
         (Err(_), Some(list)) => list,
@@ -399,47 +402,9 @@ fn release_file(
     Ok(file)
 }
 
-/// The `FILE.part-<pid>` of a download, removed on every way out.
-struct Part(PathBuf);
-
-impl Drop for Part {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// The process `pid` is gone.
-fn gone(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 sends nothing; kill only checks that the process exists.
-    let r = unsafe { libc::kill(pid, 0) };
-    r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-
-/// Removes the `FILE.part-<pid>` files that processes which are gone left behind.
-fn remove_stale_parts(file: &Path) {
-    let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
-        return;
-    };
-    let prefix = format!("{name}.part-");
-    let Ok(list) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for f in list.flatten() {
-        let pid = f
-            .file_name()
-            .to_str()
-            .and_then(|n| n.strip_prefix(&prefix))
-            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|p| p.parse::<libc::pid_t>().ok())
-            .filter(|&p| p > 0);
-        if pid.is_some_and(gone) {
-            let _ = std::fs::remove_file(f.path());
-        }
-    }
-}
-
-/// Streams `url` to `FILE.part-<pid>`, hashing it, and renames it to `file` when its size and
-/// SHA-256 are the entry's (js/node/distro-fetch.ts:180-215). Returns the bytes.
+/// Streams `url` to a part file of its own (`FILE.part-<pid>-<nonce>`, see `tmpfile`), hashing
+/// it, and renames it to `file` when its size and SHA-256 are the entry's
+/// (js/node/distro-fetch.ts:180-215). Returns the bytes.
 fn download(
     agent: &ureq::Agent,
     url: &str,
@@ -448,22 +413,16 @@ fn download(
     index: &str,
     help: &str,
 ) -> Result<u64, String> {
-    remove_stale_parts(file);
-    let mut part = file.as_os_str().to_owned();
-    part.push(format!(".part-{}", std::process::id()));
-    let part = Part(part.into());
-    let _ = std::fs::remove_file(&part.0);
     let resp = get(agent, url).map_err(|f| match f {
         Fetch::Status(m) => m,
         Fetch::Net(m) => format!("cannot download {url}: {m}; {help}"),
     })?;
-    let cannot = |err: std::io::Error| format!("cannot write {}: {err}", part.0.display());
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&part.0)
-        .map_err(cannot)?;
+    let mut part = Temp::new(file, ".part-", 0o600)
+        .map_err(|err| format!("cannot make the part file of {}: {err}", file.display()))?;
+    let cannot = {
+        let p = part.path().display().to_string();
+        move |err: std::io::Error| format!("cannot write {p}: {err}")
+    };
     let mut body = resp.into_body().into_reader();
     let (mut hash, mut got, mut buf) = (Sha256::new(), 0_u64, vec![0; 1 << 20]);
     let says = format!("{index} says {} bytes, {}", e.size, e.sha256);
@@ -484,14 +443,14 @@ fn download(
             return Err(format!("{url}: got more than {} bytes, {says}", e.size));
         }
         hash.update(&buf[..n]);
-        out.write_all(&buf[..n]).map_err(cannot)?;
+        part.file().write_all(&buf[..n]).map_err(&cannot)?;
     }
     let sum = hex(&hash.finalize());
     if got != e.size || sum != e.sha256 {
         return Err(format!("{url}: got {got} bytes with SHA-256 {sum}, {says}"));
     }
-    out.sync_all().map_err(cannot)?;
-    std::fs::rename(&part.0, file)
+    part.file().sync_all().map_err(&cannot)?;
+    part.rename(file)
         .map_err(|err| format!("cannot keep {}: {err}", file.display()))?;
     Ok(got)
 }
@@ -519,13 +478,13 @@ pub(crate) fn release_kernel(
 pub(crate) mod tests {
     use super::*;
     use crate::images::tests::logged;
-    use crate::testdir::TempDir;
+    use crate::testdir::{TempDir, locked};
     use crate::testhttp::{Reply, Server, img};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     fn sha(b: &[u8]) -> String {
         hex(&Sha256::digest(b))
@@ -825,31 +784,161 @@ pub(crate) mod tests {
         assert_eq!(names(&tag.join("alpine.erofs")), ["x"]);
     }
 
+    /// The inode and size of each `alpine.erofs.part-*` in `dir`.
+    fn parts(dir: &Path) -> Vec<(u64, u64)> {
+        let Ok(list) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let part = |e: &fs::DirEntry| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("alpine.erofs.part-")
+        };
+        let list = list
+            .flatten()
+            .filter(part)
+            .filter_map(|e| e.metadata().ok());
+        list.map(|m| (m.ino(), m.len())).collect()
+    }
+
+    /// Waits until `f` holds; fails after 10 s.
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !f() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "{what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
-    fn a_stale_part_of_a_dead_process_is_removed() {
+    fn two_downloads_of_one_file_never_publish_a_part() {
+        // One process, so one pid. Requests: A's index and image (held after 64 KiB), then B's
+        // index and image (stalled after 64 KiB until the server goes).
+        const FIRST: u64 = 64 << 10;
+        let replies = [(1, Reply::HoldAfter(FIRST)), (3, Reply::StallAfter(FIRST))];
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &replies));
+        let l = lk(&dir, at(&s));
+        let tag = dir.cache().join(url_tag(&s.origin()));
+        // A host reads the image as soon as it has the path.
+        let host = |l: Lookup| {
+            std::thread::spawn(move || {
+                let read = |f: PathBuf| fs::read(f).map_err(|e| e.to_string());
+                with_release(&l, |r, log| {
+                    release_distro(&l, r, "alpine", log).and_then(read)
+                })
+                .0
+            })
+        };
+        let a = host(l.clone());
+        until("A's part has its first bytes", || {
+            parts(&tag).iter().any(|&(_, n)| n == FIRST)
+        });
+        let first = parts(&tag)[0].0;
+        let b = host(l.clone());
+        until("B's part has its first bytes", || {
+            parts(&tag)
+                .iter()
+                .any(|&(ino, n)| ino != first && n == FIRST)
+        });
+        s.release();
+        assert!(a.join().unwrap() == Ok(image()), "A read another image");
+        let url = format!("{}/alpine.erofs", s.origin());
+        drop(s);
+        // B's body ends where the server went: a clean error.
+        let e = b.join().unwrap().unwrap_err();
+        assert!(
+            e.starts_with(&format!("download of {url} broke off ")),
+            "{e}"
+        );
+        assert_eq!(fs::read(tag.join("alpine.erofs")).unwrap(), image());
+        assert_eq!(names(&tag), ["alpine.erofs", "distros.json"]);
+    }
+
+    #[test]
+    fn a_leftover_part_is_removed_only_when_nobody_holds_it() {
         let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
         let l = lk(&dir, at(&s));
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
-        let parent = std::os::unix::process::parent_id();
+        let dead = || {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let id = child.id();
+            child.wait().unwrap();
+            id
+        };
+        let (dead, dead2) = (dead(), dead());
+        let alive = std::os::unix::process::parent_id();
         let (r, _) = with_release(&l, |r, log| {
-            let part = |pid: u32| r.dir.join(format!("alpine.erofs.part-{pid}"));
-            // Another image's part and a name that is no pid are left alone.
-            let others = [
-                r.dir.join(format!("debian.erofs.part-{dead}")),
-                r.dir.join("alpine.erofs.part-x1"),
-                part(parent),
+            let part = |s: &str| r.dir.join(format!("alpine.erofs.part-{s}"));
+            // Nobody holds these, whatever their pid says now.
+            let stale = [
+                part(&dead.to_string()),
+                part(&alive.to_string()),
+                part(&format!("{alive}-0123456789abcdef")),
             ];
-            for p in others.iter().chain([&part(dead)]) {
+            // A download that is still running holds its part; another image's part and a
+            // name that is no part's are left alone too.
+            let held = part(&dead2.to_string());
+            let others = [
+                held.clone(),
+                r.dir.join(format!("debian.erofs.part-{dead}")),
+                part("x1"),
+            ];
+            for p in stale.iter().chain(&others) {
                 fs::write(p, "old").unwrap();
             }
+            let lock = locked(&held);
             release_distro(&l, r, "alpine", log)?;
-            assert!(!part(dead).exists());
+            assert!(stale.iter().all(|p| !p.exists()), "{:?}", names(&r.dir));
             assert!(others.iter().all(|p| p.exists()), "{:?}", names(&r.dir));
+            drop(lock);
             Ok(())
         });
         assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_written_does_not_fail_the_run() {
+        // The index's name is a folder with a file in it: the rename fails.
+        let block = |p: &Path| {
+            let mut b = fs::DirBuilder::new();
+            b.recursive(true).mode(0o700).create(p).unwrap();
+            fs::write(p.join("x"), "").unwrap();
+        };
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let l = lk(&dir, at(&s));
+        let tag = dir.cache().join(url_tag(&s.origin()));
+        block(&tag.join("distros.json"));
+        let (r, lines) = with_release(&l, |r, log| release_distro(&l, r, "alpine", log));
+        assert_eq!(r, Ok(tag.join("alpine.erofs")));
+        assert_eq!(fs::read(tag.join("alpine.erofs")).unwrap(), image());
+        let failed = format!(
+            "[host] cannot write {}: ",
+            tag.join("distros.json").display()
+        );
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].starts_with(&failed), "{lines:?}");
+        // The newest release's page.json.
+        let s = mirror(|_| {}, &[]);
+        let dir = TempDir::new();
+        let l = Lookup {
+            latest: format!("{}/page.json", s.origin()),
+            ..lk(&dir, None)
+        };
+        block(&dir.cache().join(TAG).join("page.json"));
+        let (r, lines) = logged(|log| release(&l, log));
+        assert_eq!(r.map(|r| r.tag), Ok(TAG.to_string()));
+        let failed = format!(
+            "[host] cannot write {}: ",
+            dir.cache().join(TAG).join("page.json").display()
+        );
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with(&failed), "{lines:?}");
+        assert_eq!(
+            fs::read_to_string(dir.cache().join("latest")).unwrap(),
+            "v9.9.9-test\n"
+        );
     }
 
     #[test]
