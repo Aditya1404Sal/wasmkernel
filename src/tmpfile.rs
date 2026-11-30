@@ -3,7 +3,9 @@
 
 //! A file made under a temporary name before it gets its own: a name per attempt
 //! (`FILE<tag><pid>-<nonce>`), locked with `flock` while it is written, so that a leftover is
-//! removed only when no process holds it.
+//! removed only when no process holds it. Node's names (`FILE<tag><pid>`) have no lock: such a
+//! leftover is removed only when its pid is gone from this host's pid namespace, so a Node run
+//! in another one on the same cache (another container) can still lose its file.
 
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
@@ -124,8 +126,8 @@ fn same(p: &Path, f: &File) -> bool {
     }
 }
 
-/// What follows the tag in a temporary name: a pid, then a nonce (or nothing, as older
-/// hosts named their files).
+/// What follows the tag in a temporary name: a pid, then a nonce (or nothing, as Node and
+/// older hosts name them).
 fn is_temp_suffix(rest: &str) -> bool {
     let (pid, nonce) = rest.split_once('-').unwrap_or((rest, "0"));
     let digits = |s: &str, hex: bool| {
@@ -141,7 +143,21 @@ fn is_temp_suffix(rest: &str) -> bool {
     digits(pid, false) && digits(nonce, true)
 }
 
-/// Removes `target`'s temporary files with this tag that are ours and that nobody holds.
+/// No process has `pid` in this host's pid namespace (`kill(pid, 0)` fails with ESRCH). Never
+/// true for a pid of 0 or below, which `kill` takes for a process group or every process, nor
+/// for a form that Node does not write (a sign, leading zeros).
+fn pid_is_gone(pid: &str) -> bool {
+    let canonical = |p: &i32| *p > 0 && p.to_string() == pid;
+    let Some(n) = pid.parse::<i32>().ok().filter(canonical) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing, and the pid names one process.
+    let failed = unsafe { libc::kill(n, 0) } != 0;
+    failed && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Removes `target`'s temporary files with this tag that are ours and that nobody holds; a
+/// name without a nonce (Node's) only when its pid is gone from this host's pid namespace too.
 pub(crate) fn remove_leftovers(target: &Path, tag: &str) {
     let (Some(dir), Some(name)) = (target.parent(), target.file_name().and_then(|n| n.to_str()))
     else {
@@ -159,7 +175,11 @@ pub(crate) fn remove_leftovers(target: &Path, tag: &str) {
     for entry in list.flatten() {
         let n = entry.file_name();
         let ours = n.to_str().and_then(|n| n.strip_prefix(&prefix));
-        if !ours.is_some_and(is_temp_suffix) {
+        let Some(rest) = ours.filter(|r| is_temp_suffix(r)) else {
+            continue;
+        };
+        // A name with no nonce is Node's, which takes no lock: kept while its pid is there.
+        if !rest.contains('-') && !pid_is_gone(rest) {
             continue;
         }
         let path = entry.path();
@@ -181,7 +201,7 @@ pub(crate) fn remove_leftovers(target: &Path, tag: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::{TempDir, locked};
+    use crate::testdir::{TempDir, dead_pid, locked};
     use std::io::Write;
 
     fn names(dir: &Path) -> Vec<String> {
@@ -225,35 +245,53 @@ mod tests {
     }
 
     #[test]
+    fn a_pid_is_gone_only_in_the_form_node_writes() {
+        let dead = dead_pid();
+        assert!(pid_is_gone(&dead.to_string()));
+        assert!(!pid_is_gone(&std::process::id().to_string()));
+        // Not above 0, a sign, leading zeros, too large for an i32: kept, also for a dead pid.
+        let plus = format!("+{dead}");
+        let zero = format!("0{dead}");
+        for p in ["0", "-1", "+5", "007", "2147483648", &plus, &zero] {
+            assert!(!pid_is_gone(p), "{p}");
+        }
+    }
+
+    #[test]
     fn only_leftovers_that_nobody_holds_are_removed() {
         let dir = TempDir::new();
         let f = dir.0.join("d.img");
         let at = |n: &str| dir.0.join(n);
+        // The last is Node's name (no nonce) of a pid that is gone.
         let gone = [
-            "d.img.tmp-1",
-            "d.img.tmp-1-0123456789abcdef",
-            "d.img.tmp-77-ab",
+            "d.img.tmp-1-0123456789abcdef".to_string(),
+            "d.img.tmp-77-ab".into(),
+            format!("d.img.tmp-{}", dead_pid()),
         ];
-        // Held by a host that writes it; another tag; not a temporary name; a symlink.
+        // Node's names of live pids (1, which `kill` may not signal, and ours); held by a host
+        // that writes it; another tag; not a temporary name; a symlink.
         let kept = [
-            "d.img.tmp-2",
-            "d.img.part-1",
-            "d.img.tmp-x",
-            "d.img.tmp-1-xyz",
-            "d.img.tmp-3",
+            "d.img.tmp-1".to_string(),
+            format!("d.img.tmp-{}", std::process::id()),
+            "d.img.tmp-2-0123456789abcdef".into(),
+            "d.img.part-1".into(),
+            "d.img.tmp-x".into(),
+            "d.img.tmp-1-xyz".into(),
+            "d.img.tmp-3-0123456789abcdef".into(),
         ];
-        for n in gone.iter().chain(&kept[..4]) {
+        let (held, link) = (at(&kept[2]), at(&kept[6]));
+        for n in gone.iter().chain(&kept[..6]) {
             fs::write(at(n), "old").unwrap();
         }
-        std::os::unix::fs::symlink(at("d.img.tmp-1"), at("d.img.tmp-3")).unwrap();
-        let lock = locked(&at("d.img.tmp-2"));
+        std::os::unix::fs::symlink(at("d.img.tmp-1"), &link).unwrap();
+        let lock = locked(&held);
         remove_leftovers(&f, ".tmp-");
-        let mut want: Vec<String> = kept.iter().map(|n| n.to_string()).collect();
+        let mut want = kept.to_vec();
         want.push("cache".into());
         want.sort();
         assert_eq!(names(&dir.0), want);
         drop(lock);
         remove_leftovers(&f, ".tmp-");
-        assert!(!at("d.img.tmp-2").exists());
+        assert!(!held.exists());
     }
 }

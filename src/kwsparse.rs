@@ -267,7 +267,8 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let p = dir.0.join("d.img");
         fs::write(
-            dir.0.join(format!("d.img.tmp-{}", std::process::id())),
+            dir.0
+                .join(format!("d.img.tmp-{}-fedcba9876543210", std::process::id())),
             "old",
         )
         .unwrap();

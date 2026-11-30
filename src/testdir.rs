@@ -56,6 +56,14 @@ impl Drop for NoWrites {
     }
 }
 
+/// The pid of a child that has ended and was waited for: no process has it now.
+pub(crate) fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let id = child.id();
+    child.wait().unwrap();
+    id
+}
+
 /// `p` opened and locked (`flock`), as a process that is still writing it holds it.
 pub(crate) fn locked(p: &Path) -> File {
     let f = File::open(p).unwrap();

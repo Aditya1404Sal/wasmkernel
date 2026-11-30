@@ -358,6 +358,13 @@ fn cache_state(file: &Path, e: &Entry) -> Cached {
     }
 }
 
+/// Removes `file` while it is still the inode `ino`, not a file another host has put there since.
+fn remove_if_still(file: &Path, ino: u64) {
+    if std::fs::symlink_metadata(file).is_ok_and(|m| m.ino() == ino) {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 fn sha256_of(mut f: File) -> Option<String> {
     let mut h = Sha256::new();
     std::io::copy(&mut f, &mut h).ok()?;
@@ -458,15 +465,13 @@ fn release_file(
         Cached::Missing => None,
         Cached::Failed(ino) => Some(ino),
     };
+    // A file that failed the check is removed before the download, so that no run takes it
+    // from the cache meanwhile; not when another host has put its checked one there since.
+    if let Some(ino) = failed {
+        remove_if_still(&file, ino);
+    }
     let url = format!("{}{}", r.base, e.file);
-    // The download's rename replaces a file that failed the check; a failed download removes
-    // it, unless another host has put its checked one there meanwhile.
-    let got = download(&agent, &url, &file, e, index, &help).inspect_err(|_| {
-        if failed.is_some_and(|ino| std::fs::symlink_metadata(&file).is_ok_and(|m| m.ino() == ino))
-        {
-            let _ = std::fs::remove_file(&file);
-        }
-    })?;
+    let got = download(&agent, &url, &file, e, index, &help)?;
     log(&format!(
         "[host] downloaded {url} ({got} bytes) to {}",
         file.display()
@@ -550,7 +555,7 @@ pub(crate) fn release_kernel(
 pub(crate) mod tests {
     use super::*;
     use crate::images::tests::logged;
-    use crate::testdir::{TempDir, locked};
+    use crate::testdir::{TempDir, dead_pid, locked};
     use crate::testhttp::{Reply, Server, img};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -933,23 +938,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_leftover_part_is_removed_only_when_nobody_holds_it() {
+    fn a_leftover_part_is_removed_only_when_nobody_holds_or_writes_it() {
         let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
         let l = lk(&dir, at(&s));
-        let dead = || {
-            let mut child = std::process::Command::new("true").spawn().unwrap();
-            let id = child.id();
-            child.wait().unwrap();
-            id
-        };
-        let (dead, dead2) = (dead(), dead());
+        let (dead, dead2) = (dead_pid(), dead_pid());
         let alive = std::os::unix::process::parent_id();
         let (r, _) = with_release(&l, |r, log| {
             let part = |s: &str| r.dir.join(format!("alpine.erofs.part-{s}"));
-            // Nobody holds these, whatever their pid says now.
+            // Nobody holds these: Node's name of a pid that is gone, and ours whatever its pid.
             let stale = [
                 part(&dead.to_string()),
-                part(&alive.to_string()),
                 part(&format!("{alive}-0123456789abcdef")),
             ];
             // A download that is still running holds its part; another image's part and a
@@ -957,6 +955,8 @@ pub(crate) mod tests {
             let held = part(&dead2.to_string());
             let others = [
                 held.clone(),
+                // Node's name of a live download: it holds no lock, but its pid is there.
+                part(&alive.to_string()),
                 r.dir.join(format!("debian.erofs.part-{dead}")),
                 part("x1"),
             ];
@@ -1109,12 +1109,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_cached_file_that_fails_the_check_stays_until_a_checked_one_replaces_it() {
-        // Request 0 is distros.json, 1 the image.
+    fn a_cached_file_that_fails_the_check_is_removed_before_the_download() {
+        // Request 0 is distros.json, 1 the image. No index is cached, so the run reads one and
+        // hashes the file; the bad one has the listed size, all that the cache-first path checks.
         const FIRST: u64 = 64 << 10;
         let bad = |r: &Release| {
             let f = r.dir.join("alpine.erofs");
-            fs::write(&f, "bad").unwrap();
+            let mut b = image();
+            b[1000] ^= 1;
+            fs::write(&f, b).unwrap();
             f
         };
         let (dir, s) = (
@@ -1134,11 +1137,16 @@ pub(crate) mod tests {
         until("the part has its first bytes", || {
             parts(&tag).iter().any(|&(_, n)| n == FIRST)
         });
-        assert_eq!(fs::read(&f).unwrap(), b"bad", "removed before the download");
+        // The index is kept by now: a run would take a file there from the cache.
+        assert!(tag.join("distros.json").exists());
+        assert!(
+            !f.exists(),
+            "the file that failed the check is there during the download"
+        );
         s.release();
         assert_eq!(run.join().unwrap(), Ok(f.clone()));
         assert_eq!(fs::read(&f).unwrap(), image());
-        // A download that fails removes it, the name that failed the check.
+        // A download that fails leaves none.
         let (dir, s) = (TempDir::new(), mirror(|_| {}, &[(1, Reply::Status(500))]));
         let l = lk(&dir, at(&s));
         let (r, _) = with_release(&l, |r, log| {
@@ -1147,7 +1155,7 @@ pub(crate) mod tests {
             Ok(f)
         });
         assert!(!r.unwrap().exists());
-        // Not when another host has put a checked one there meanwhile.
+        // A checked one that another host puts there during the download stays when it fails.
         let replies = [(1, Reply::HoldAfter(FIRST)), (1, Reply::Short)];
         let (dir, s) = (TempDir::new(), mirror(|_| {}, &replies));
         let l = lk(&dir, at(&s));
@@ -1168,6 +1176,22 @@ pub(crate) mod tests {
         s.release();
         assert!(run.join().unwrap().is_err());
         assert_eq!(fs::read(&f).unwrap(), image());
+    }
+
+    #[test]
+    fn a_failed_file_is_removed_only_while_it_is_the_one_checked() {
+        let dir = TempDir::new();
+        let f = dir.0.join("alpine.erofs");
+        fs::write(&f, "bad").unwrap();
+        let ino = fs::metadata(&f).unwrap().ino();
+        // Another host renames its checked one over the name between the check and the removal.
+        let theirs = dir.0.join("theirs");
+        fs::write(&theirs, image()).unwrap();
+        fs::rename(&theirs, &f).unwrap();
+        remove_if_still(&f, ino);
+        assert_eq!(fs::read(&f).unwrap(), image());
+        remove_if_still(&f, fs::metadata(&f).unwrap().ino());
+        assert!(!f.exists());
     }
 
     #[test]
