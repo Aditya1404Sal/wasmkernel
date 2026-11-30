@@ -39,9 +39,14 @@ impl Drop for TempDir {
 pub(crate) struct NoWrites(PathBuf);
 
 impl NoWrites {
-    pub(crate) fn new(dir: &Path) -> Self {
+    /// None for root, whom the mode does not stop; the test then prints that it skips.
+    pub(crate) fn new(dir: &Path) -> Option<Self> {
+        if crate::engine::euid() == 0 {
+            eprintln!("skipped: a folder of mode 0500 does not stop root");
+            return None;
+        }
         fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
-        NoWrites(dir.to_path_buf())
+        Some(NoWrites(dir.to_path_buf()))
     }
 }
 

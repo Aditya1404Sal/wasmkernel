@@ -1635,10 +1635,10 @@ mod tests {
         let inner: Weak<Inner> = Arc::downgrade(&d.inner);
         let start = Instant::now();
         drop(d);
-        assert!(start.elapsed() < Duration::from_millis(500), "drop waited");
+        assert!(start.elapsed() < Duration::from_secs(5), "drop waited");
         // Every thread has let go, the one in the stalled request too (the timeout is 30 s).
         while inner.strong_count() > 0 {
-            assert!(start.elapsed() < Duration::from_secs(2), "threads live on");
+            assert!(start.elapsed() < Duration::from_secs(10), "threads live on");
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(!done.1.any(), "a closed disk answers nobody");

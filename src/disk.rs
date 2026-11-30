@@ -627,7 +627,9 @@ mod tests {
         let dir = TempDir::new();
         let p = with_sidecar(&dir, r#"{"uid":"ab","gen":3}"#);
         let mut d = FileDisk::open(&p, false).unwrap();
-        let closed = crate::testdir::NoWrites::new(&dir.0);
+        let Some(closed) = crate::testdir::NoWrites::new(&dir.0) else {
+            return;
+        };
         assert!(d.write(0, &[1; 512]).is_err());
         assert_eq!(fs::read(&p).unwrap(), [0; 4096]);
         assert_eq!(sidecar(&p)["gen"], 3);

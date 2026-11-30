@@ -942,6 +942,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_latest_that_is_junk_or_not_ours_is_refused() {
+        let s = mirror(|_| {}, &[]);
+        let dir = TempDir::new();
+        let l = Lookup {
+            latest: format!("{}/page.json", s.origin()),
+            ..lk(&dir, None)
+        };
+        let latest = dir.cache().join("latest");
+        let other = dir.0.join("tag");
+        fs::write(&other, "v1.2.3\n").unwrap();
+        let tag = |mode| {
+            fs::write(&latest, "v1.2.3\n").unwrap();
+            fs::set_permissions(&latest, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let cases: [(&str, &dyn Fn()); 5] = [
+            ("junk", &|| fs::write(&latest, "not a tag\n").unwrap()),
+            ("a path", &|| fs::write(&latest, "../x").unwrap()),
+            ("writable by the group", &|| tag(0o664)),
+            ("writable by others", &|| tag(0o646)),
+            ("a symlink", &|| {
+                std::os::unix::fs::symlink(&other, &latest).unwrap()
+            }),
+        ];
+        let want = format!(
+            "{} holds no release tag, or is not a file of ours: remove it to look up the newest release again",
+            latest.display()
+        );
+        for (what, make) in cases {
+            let _ = fs::remove_file(&latest);
+            make();
+            let (r, lines) = logged(|log| release(&l, log));
+            assert_eq!(r, Err(want.clone()), "{what}");
+            assert!(lines.is_empty(), "{what}: {lines:?}");
+        }
+        assert_eq!(s.log(), []);
+        fs::remove_file(&latest).unwrap();
+        tag(0o600);
+        assert_eq!(logged(|log| release(&l, log)).0.unwrap().tag, "v1.2.3");
+    }
+
+    #[test]
+    fn a_cached_file_that_is_a_symlink_or_writable_by_others_is_not_used() {
+        for (name, link) in [
+            ("alpine.erofs", true),
+            ("alpine.erofs", false),
+            ("distros.json", true),
+            ("distros.json", false),
+        ] {
+            let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+            let l = lk(&dir, at(&s));
+            let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log)).0;
+            let image = get().unwrap();
+            let f = image.parent().unwrap().join(name);
+            let bytes = fs::read(&f).unwrap();
+            let elsewhere = dir.0.join("elsewhere");
+            if link {
+                fs::rename(&f, &elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &f).unwrap();
+            } else {
+                fs::set_permissions(&f, fs::Permissions::from_mode(0o666)).unwrap();
+            }
+            let before = s.log().len();
+            assert_eq!(get(), Ok(image.clone()), "{name} {link}");
+            // Read again from the release, and now a regular file of ours.
+            let asked = paths(&s)[before..].to_vec();
+            assert!(
+                asked.contains(&format!("/{name}")),
+                "{name} {link}: {asked:?}"
+            );
+            let md = fs::symlink_metadata(&f).unwrap();
+            assert!(md.is_file() && md.mode() & 0o777 == 0o600, "{name} {link}");
+            assert_eq!(fs::read(&f).unwrap(), bytes, "{name} {link}");
+            if link {
+                assert_eq!(
+                    fs::read(&elsewhere).unwrap(),
+                    bytes,
+                    "the link's target changed"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bad_indexes_and_unsafe_folders_are_refused() {
         let index = |entry: Value| json!({ "distros": [entry] }).to_string().into_bytes();
         let good = || {

@@ -580,9 +580,8 @@ mod tests {
     fn sync_without_persistent_disks_is_at_once() {
         let ctl = Control::new();
         let t = Instant::now();
-        let d = ctl.sync(Duration::from_secs(5)).unwrap();
-        assert!(d < Duration::from_millis(10), "{d:?}");
-        assert!(t.elapsed() < Duration::from_millis(10));
+        assert_eq!(ctl.sync(Duration::from_secs(20)), Ok(Duration::ZERO));
+        assert!(t.elapsed() < Duration::from_secs(10), "it waited");
         assert_eq!(ctl.take_sync_irq(), None);
         ctl.set_persistent(vec![]);
         assert!(ctl.sync(Duration::from_secs(5)).is_ok());

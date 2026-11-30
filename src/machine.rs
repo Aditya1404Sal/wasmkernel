@@ -1372,12 +1372,15 @@ mod tests {
         let mut bytes = vec![0; 64 << 10];
         bytes[512..1024].fill(0x5a);
         let img = disk_file(&dir, "d.img", bytes.clone());
-        let r = run_wasm(&k, |o| {
-            o.disks = vec![disk_arg(&img, false)];
-            o.snapshot = true;
-        });
-        assert_eq!(r.exit.code, 0, "{r:?}");
-        assert_eq!(fs::read(&img).unwrap(), bytes);
+        // A :ro disk stays read-only: its write fails (exit 15).
+        for (read_only, code) in [(false, 0), (true, 15)] {
+            let r = run_wasm(&k, |o| {
+                o.disks = vec![disk_arg(&img, read_only)];
+                o.snapshot = true;
+            });
+            assert_eq!(r.exit.code, code, "{read_only}: {r:?}");
+            assert_eq!(fs::read(&img).unwrap(), bytes, "{read_only}");
+        }
     }
 
     #[test]
@@ -1500,6 +1503,46 @@ mod tests {
         });
         s.seen(2);
         thread::sleep(Duration::from_millis(200));
+        let stopped = Instant::now();
+        control.stop(Exit {
+            code: 124,
+            reason: "timeout after 1s".into(),
+        });
+        let (exit, log) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the run did not end within 10 s of the stop");
+        let took = stopped.elapsed();
+        assert_eq!((exit.code, exit.reason.as_str()), (124, "timeout after 1s"));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(log, "");
+    }
+
+    #[test]
+    fn a_stop_with_a_stalled_prefetch_ends_at_once() {
+        // The image's distro header asks for a prefetch at the open, which never gets an
+        // answer; the kernel only idles.
+        let mut image = testhttp::img(2 << 20);
+        let header = crate::images::tests::kwdistro(136, 2 << 20, 1 << 20, 0);
+        image[..256].copy_from_slice(&header);
+        let s = Server::new(image, &[(1, Reply::Stall)]);
+        let k = block_kernel_with(
+            POLL,
+            r#"(i32.store (i32.const 16) (i32.const 1))
+               (i64.store (i32.const 24) (i64.const 30000000000))
+               (loop $idle
+                 (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+                 (br $idle))"#,
+        );
+        let control = Control::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (c, disk) = (control.clone(), url_arg(&s, true));
+        thread::spawn(move || {
+            let run = run_with(&k, c, Box::new(io::sink()), |o, _| o.disks = vec![disk]);
+            let _ = tx.send(run);
+        });
+        s.seen(2);
+        assert_eq!(s.ranges(), [(0, 256 << 10), (256 << 10, 1 << 20)]);
+        assert!(control.wait_started());
         let stopped = Instant::now();
         control.stop(Exit {
             code: 124,
@@ -1722,7 +1765,9 @@ mod tests {
         let dir = TempDir::new();
         let closed = dir.0.join("closed");
         fs::create_dir(&closed).unwrap();
-        let _closed = NoWrites::new(&closed);
+        let Some(_closed) = NoWrites::new(&closed) else {
+            return;
+        };
         for f in [dir.0.join("missing/d.img"), closed.join("d.img")] {
             let r = run_wasm(&k, |o| o.data = Some(data_arg(&f)));
             assert_eq!(r.exit.code, 1, "{r:?}");

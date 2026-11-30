@@ -314,18 +314,18 @@ mod tests {
     use std::cell::RefCell;
     use std::io;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// What `req` puts at @28: a done-now request leaves it.
     const UNSET: u32 = 0x5a5a_5a5a;
 
-    /// A disk in memory; `later` is how often each request answers `Later` before it is `Now`.
+    /// A disk in memory; `later` is how often each read answers `Later` before it is done.
     #[derive(Default)]
     struct Mem {
         bytes: Vec<u8>,
         flags: u32,
         later: usize,
-        /// Reads and flushes fail.
+        /// Every request fails; a read after its `Later` answers.
         fail: bool,
         persistent: bool,
         /// The ticket of every read, in order.
@@ -359,36 +359,42 @@ mod tests {
             t: Ticket,
             _done: &Arc<Completions>,
         ) -> io::Result<ReadDone> {
-            if self.fail {
-                return Err(io::Error::other("boom"));
-            }
             let mut asked = self.asked.lock().unwrap();
             let before = asked.iter().filter(|&&a| a == t).count();
             asked.push(t);
             if before < self.later {
                 return Ok(ReadDone::Later);
             }
+            self.result()?;
             let off = off as usize;
             buf.copy_from_slice(&self.bytes[off..off + buf.len()]);
             Ok(ReadDone::Now)
         }
         fn write(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+            self.result()?;
             let off = off as usize;
             self.bytes[off..off + data.len()].copy_from_slice(data);
             Ok(())
         }
         fn flush(&mut self) -> io::Result<()> {
-            match self.fail {
-                true => Err(io::Error::other("boom")),
-                false => Ok(()),
-            }
+            self.result()
         }
         fn discard(&mut self, off: u64, len: u64) -> io::Result<()> {
             self.write_zeroes(off, len)
         }
         fn write_zeroes(&mut self, off: u64, len: u64) -> io::Result<()> {
+            self.result()?;
             self.bytes[off as usize..(off + len) as usize].fill(0);
             Ok(())
+        }
+    }
+
+    impl Mem {
+        fn result(&self) -> io::Result<()> {
+            match self.fail {
+                true => Err(io::Error::other("boom")),
+                false => Ok(()),
+            }
         }
     }
 
@@ -591,6 +597,67 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_flush_or_discard_is_eio_and_logged() {
+        let fail = |flags| Mem {
+            fail: true,
+            ..Mem::new(1 << 20, flags)
+        };
+        let all = F_FLUSH | F_DISCARD | F_WRITE_ZEROES;
+        let (mut h, ..) = host(vec![fail(all), fail(all), fail(all), fail(all)]);
+        let mut b = vec![0u8; 64 << 10];
+        let mut m = GuestMem::new(&mut b);
+        let lines = RefCell::new(Vec::new());
+        let log = |s: &str| lines.borrow_mut().push(s.to_string());
+        let ops = [OP_WRITE, OP_FLUSH, OP_DISCARD, OP_WRITE_ZEROES];
+        for (dev, op) in ops.into_iter().enumerate() {
+            let (bytes, segs): (u64, &[_]) = match op {
+                OP_WRITE => (4096, &[(0x4000, 4096)]),
+                OP_FLUSH => (0, &[]),
+                _ => (4096, &[]),
+            };
+            req(&mut m, 0x1000, dev as u32, op, 8, bytes, segs);
+            assert_eq!(h.submit(&mut m, 0x1000, &log), -5, "op {op}");
+            assert_eq!(m.read_u32(0x1000 + 28), Ok(UNSET), "op {op}");
+        }
+        assert_eq!(
+            lines.into_inner(),
+            [
+                "[host] block: wda op 1 @4096+4096: boom",
+                "[host] block: wdb op 2 @4096+0: boom",
+                "[host] block: wdc op 3 @4096+4096: boom",
+                "[host] block: wdd op 4 @4096+4096: boom"
+            ]
+        );
+        let s = h.stats();
+        assert_eq!((s.writes, s.flushes, s.discards), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_retry_that_fails_gets_eio_at_28() {
+        let disk = Mem {
+            later: 1,
+            fail: true,
+            ..Mem::new(1 << 20, F_FLUSH)
+        };
+        let asked = disk.asked.clone();
+        let (mut h, _, done) = host(vec![disk]);
+        let mut b = vec![0u8; 64 << 10];
+        let mut m = GuestMem::new(&mut b);
+        req(&mut m, 0x1000, 0, OP_READ, 0, 1024, &[(0x4000, 1024)]);
+        assert_eq!(h.submit(&mut m, 0x1000, &quiet), 1);
+        let t = asked.lock().unwrap()[0];
+        done.ready(t);
+        let lines = RefCell::new(Vec::new());
+        let log = |s: &str| lines.borrow_mut().push(s.to_string());
+        assert_eq!(h.reap(&mut m, &log), 0x1000);
+        assert_eq!(status(&m, 0x1000), -5);
+        assert!(m.get(0x4000, 1024).unwrap().iter().all(|&x| x == 0));
+        assert!(!h.ready() && h.pending.is_empty());
+        assert_eq!(h.reap(&mut m, &log), 0);
+        assert_eq!(lines.into_inner(), ["[host] block: wda op 0 @0+1024: boom"]);
+    }
+
+    #[test]
     fn pending_requests_complete_in_ready_order() {
         let disk = Mem {
             later: 1,
@@ -620,9 +687,11 @@ mod tests {
         assert_eq!(h.reap(&mut m, &quiet), 0, "nothing is ready");
         done.ready(tb);
         assert!(h.ready());
-        let t = Instant::now();
-        assert_eq!(control.wait_idle(Some(Duration::from_secs(1))), Wake::Block);
-        assert!(t.elapsed() < Duration::from_millis(500));
+        // The answer ends the wait, which would otherwise be a Timeout.
+        assert_eq!(
+            control.wait_idle(Some(Duration::from_secs(20))),
+            Wake::Block
+        );
         assert_eq!(h.reap(&mut m, &quiet), 0x2000);
         assert_eq!(m.get(0x5000, 512).unwrap(), &want[4096..4608]);
         assert_eq!(m.get(0x6000, 1536).unwrap(), &want[4608..6144]);

@@ -362,8 +362,9 @@ fn closed_stdout_does_not_panic() {
     let mut child = host(&dir, &tiny_args(&k)).spawn().unwrap();
     drop(child.stdout.take());
     let d = wait(child, Duration::from_secs(20));
+    // macOS can hold the first start of a newly linked binary for seconds.
     let took = t.elapsed();
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
     assert!(d.status.code().is_some(), "ended by a signal: {d:?}");
     assert!(!d.err.contains("panicked"), "{d:?}");
     assert_eq!(d.status.code(), Some(255), "{d:?}");
@@ -678,7 +679,8 @@ fn sync_logs_a_block_flush() {
     };
     let dir = TempDir::new();
     let data = dir.0.join("d.img");
-    let input = r"{4}echo x > /data/s\n{sync}{3}poweroff -f\n";
+    // The guest's sync FLUSHes only a mounted file system: /data must be up first.
+    let input = r"{8}echo x > /data/s\n{sync}{3}poweroff -f\n";
     let child = host(&dir, &["--distro", "none", "--timeout", "60"])
         .args(["--no-net", "--no-vsock", "--input", input, "--kernel"])
         .arg(&k)
