@@ -39,6 +39,8 @@ const RTO_MIN: Duration = Duration::from_secs(1);
 const RTO_MAX: Duration = Duration::from_secs(8);
 /// Retransmits without an ACK before the connection is reset.
 const MAX_RETRIES: u32 = 8;
+/// A connect the backend has not answered this long after the SYN is reset.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The MSS of our SYN-ACK; the guest's segments may be larger (TSO).
 const MSS: u16 = 1460;
 /// Our window scale, sent when the guest offered scaling.
@@ -318,6 +320,7 @@ struct Conn {
     late_data: bool,
     rto: Duration,
     retries: u32,
+    /// The connect deadline while connecting, then the retransmit timer.
     timer: Option<Instant>,
     /// The last window queued for the guest, in bytes.
     last_wnd: usize,
@@ -1144,7 +1147,7 @@ impl NetStack {
                     self.end_conn(&mut old, be, true);
                 }
             }
-            return self.tcp_open(&s, dst, out, be);
+            return self.tcp_open(&s, dst, now, out, be);
         }
         if let Some(id) = found {
             return self.conn_input(id, &s, payload, now, out, be);
@@ -1170,7 +1173,14 @@ impl NetStack {
 
     /// A SYN for a new connection: the policy's checks, then the backend's connect; the SYN-ACK
     /// waits for its answer.
-    fn tcp_open(&mut self, s: &Segment, dst: Ipv4Addr, out: &mut dyn Output, be: &mut dyn Backend) {
+    fn tcp_open(
+        &mut self,
+        s: &Segment,
+        dst: Ipv4Addr,
+        now: Instant,
+        out: &mut dyn Output,
+        be: &mut dyn Backend,
+    ) {
         let remote = SocketAddrV4::new(dst, s.dport);
         let reset = Head {
             from: remote,
@@ -1208,9 +1218,10 @@ impl NetStack {
         self.last_conn += 1;
         let id = ConnId(self.last_conn);
         let iss = (splitmix64(self.seed.wrapping_add(self.last_conn)) >> 32) as u32;
-        let c = Conn::new(id, remote, s, iss);
+        let mut c = Conn::new(id, remote, s, iss);
+        c.timer = Some(now + CONNECT_TIMEOUT);
         self.conn_keys.insert(c.key(), id);
-        self.conns.insert(id, c);
+        self.put_conn(c);
         self.stats.tcp_opened += 1;
         be.connect(id, SocketAddrV4::new(host, s.dport));
     }
@@ -1355,6 +1366,7 @@ impl NetStack {
         match ev {
             Event::Connected(_) if c.state == TcpState::Connecting => {
                 c.state = TcpState::SynRcvd;
+                c.timer = None;
                 self.syn_ack(c, now, out, be);
             }
             Event::Data(..) if c.paused && c.late_data => {
@@ -1386,15 +1398,7 @@ impl NetStack {
                 if let Some(e) = err {
                     self.log(&format!("[net] tcp connect {}: {}", c.remote, e.text));
                 }
-                let h = Head {
-                    from: c.remote,
-                    gport: c.gport,
-                    seq: 0,
-                    ack: c.rcv_nxt,
-                    flags: RST | ACK,
-                    wnd: 0,
-                };
-                self.push_tcp(out, h, &[], NO_DATA);
+                self.refuse(c, out);
                 self.end_conn(c, be, false);
             }
             Event::Closed(_, Some(e)) => {
@@ -1411,8 +1415,8 @@ impl NetStack {
         self.put_conn(conn);
     }
 
-    /// The retransmit timer (net.ts:426-450). A resend or probe that finds the receive queue
-    /// full waits one more RTO, not counted as a retry.
+    /// The connect deadline, or the retransmit timer (net.ts:426-450). A resend or probe that
+    /// finds the receive queue full waits one more RTO, not counted as a retry.
     fn conn_timer(
         &mut self,
         c: &mut Conn,
@@ -1420,6 +1424,11 @@ impl NetStack {
         out: &mut dyn Output,
         be: &mut dyn Backend,
     ) {
+        if c.state == TcpState::Connecting {
+            self.log(&format!("[net] tcp connect {}: timed out", c.remote));
+            self.refuse(c, out);
+            return self.end_conn(c, be, true);
+        }
         if let Some(len) = c.timer_frame()
             && !out.fits(len)
         {
@@ -1515,6 +1524,19 @@ impl NetStack {
         c.snd_nxt = c.iss;
         c.advance(1);
         c.arm(now);
+    }
+
+    /// The RST|ACK for a SYN whose connect failed (net.ts's refuse).
+    fn refuse(&mut self, c: &Conn, out: &mut dyn Output) {
+        let h = Head {
+            from: c.remote,
+            gport: c.gport,
+            seq: 0,
+            ack: c.rcv_nxt,
+            flags: RST | ACK,
+            wnd: 0,
+        };
+        self.push_tcp(out, h, &[], NO_DATA);
     }
 
     /// A segment without data at `snd_nxt`: an ACK, a FIN or a RST. An ACK that does not fit
@@ -3249,5 +3271,41 @@ mod tests {
         assert!(h.lines().is_empty());
         assert!(h.be.destroyed.is_empty());
         assert_eq!(h.stack.tcp_count(), 1);
+    }
+
+    #[test]
+    fn a_connect_that_never_answers_times_out() {
+        let mut h = open();
+        let t0 = h.now;
+        h.send(&syn(40005, 1, &[]));
+        assert_eq!(h.stack.next_deadline(), Some(t0 + Duration::from_secs(30)));
+        h.advance(Duration::from_millis(29_999));
+        assert!(h.take().is_empty());
+        h.advance(Duration::from_millis(1));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            (r[0].flags, r[0].seq, r[0].ack),
+            (Some(RST | ACK), Some(0), Some(2))
+        );
+        assert_eq!(h.lines(), ["[net] tcp connect 93.184.215.14:80: timed out"]);
+        assert_eq!(h.be.destroyed, [C1]);
+        assert_eq!((h.stack.tcp_count(), h.stack.next_deadline()), (0, None));
+        // A connect answered in time has no deadline left: the SYN-ACK's RTO follows.
+        h.send(&syn(40006, 1, &[]));
+        h.advance(Duration::from_secs(10));
+        h.event(Event::Connected(ConnId(2)));
+        assert_eq!(h.take()[0].flags, Some(SYN | ACK));
+        assert_eq!(
+            h.stack.next_deadline(),
+            Some(h.now + Duration::from_secs(1))
+        );
+        h.advance(Duration::from_secs(1));
+        assert_eq!(
+            h.take()[0].flags,
+            Some(SYN | ACK),
+            "the SYN-ACK again, no reset"
+        );
+        assert_eq!(h.lines().len(), 1);
     }
 }
