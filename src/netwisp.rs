@@ -59,6 +59,7 @@ const FAKE_BASE: u32 = 0xc612_0000;
 const FAKE_SIZE: u32 = 1 << 17;
 const UNAVAILABLE: &str = "wisp server unavailable";
 const CONNECTION_CLOSED: &str = "wisp connection closed";
+const NOT_TAKING: &str = "wisp: the server is not taking data";
 /// The WebSocket thread's own Poll: its waker and its socket.
 const WS_WAKE: Token = Token(0);
 const WS_SOCK: Token = Token(1);
@@ -443,8 +444,8 @@ impl WispBackend {
         sid
     }
 
-    /// A new stream opens on a WebSocket that is up, waits for one that connects, starts one,
-    /// or within `retry` of a failure is closed at once.
+    /// A new stream opens on a WebSocket that is up (or ends while 1 MiB waits to be sent), waits
+    /// for one that connects, starts one, or within `retry` of a failure is closed at once.
     fn start(&mut self, sid: u32) {
         match &self.ws {
             Some(ws) if ws.credit.is_some() => self.open(sid),
@@ -548,12 +549,18 @@ impl WispBackend {
 
     fn open(&mut self, sid: u32) {
         let Some(ws) = &self.ws else { return };
-        let (Some(credit), Some(st)) = (ws.credit, self.streams.get_mut(&sid)) else {
-            return;
-        };
-        if st.phase != Phase::Waiting {
+        let Some(credit) = ws.credit else { return };
+        let waiting = |st: &Stream| st.phase == Phase::Waiting;
+        if ws.full() {
+            // Its CONNECT would wait without a bound, so it ends as within the retry time.
+            if self.streams.get(&sid).is_some_and(waiting) {
+                self.finish(sid, error(NOT_TAKING));
+            }
             return;
         }
+        let Some(st) = self.streams.get_mut(&sid).filter(|st| waiting(st)) else {
+            return;
+        };
         st.phase = Phase::Open;
         ws.send(packet(CONNECT, sid, &st.target));
         match &mut st.kind {
@@ -672,7 +679,12 @@ impl WispBackend {
         else {
             return self.passed(n);
         };
-        let Some(st) = self.streams.get_mut(&sid) else {
+        // A closing stream takes nothing more, so that a repeated CLOSE adds nothing.
+        let Some(st) = self
+            .streams
+            .get_mut(&sid)
+            .filter(|st| st.phase != Phase::Closing)
+        else {
             return self.passed(n);
         };
         match (p[0], st.phase, &mut st.kind) {
@@ -787,6 +799,16 @@ impl WispBackend {
     #[cfg(test)]
     fn unsent(&self) -> usize {
         self.ws.as_ref().map_or(0, |w| w.link.unsent.load(Acquire))
+    }
+
+    /// Messages the TCP streams hold for the stack, CLOSEs included.
+    #[cfg(test)]
+    fn inbox(&self) -> usize {
+        let held = |st: &Stream| match &st.kind {
+            Kind::Tcp(t) => t.inq.len(),
+            Kind::Udp(_) => 0,
+        };
+        self.streams.values().map(held).sum()
     }
 }
 
@@ -1765,6 +1787,79 @@ mod tests {
         eprintln!("[test] {queued} bytes queued, {unsent} with the thread");
         assert!(unsent <= UNSENT_MAX + 5 + MAX_PACKET, "{unsent}");
         assert!(queued > 0 && queued < TOTAL, "{queued}");
+    }
+
+    #[test]
+    fn a_full_send_side_ends_new_streams_at_once() {
+        let srv = WispServer::start(Mode::Deaf);
+        let (mut h, _) = backend(&srv.url, WispConfig::default());
+        let ip = Ipv4Addr::new(1, 2, 3, 4);
+        h.be.connect(C1, SocketAddrV4::new(ip, 80));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(C1)]);
+        h.be.write(C1, &vec![7; 32 << 20]);
+        let quiet = Instant::now();
+        h.until(
+            |_| quiet.elapsed() >= Duration::from_millis(300),
+            Duration::from_millis(400),
+        );
+        let full = h.be.unsent();
+        assert!(full >= UNSENT_MAX, "{full}");
+        // A guest that opens and drops streams at its frame rate, TCP and UDP to new ports.
+        const ROUNDS: u64 = 10_000;
+        let mut got = Vec::new();
+        for i in 0..ROUNDS {
+            let (c, f) = (ConnId(100 + i), FlowId(100 + i));
+            let to = SocketAddrV4::new(ip, 1000 + i as u16);
+            h.be.connect(c, to);
+            h.be.write(c, b"x");
+            h.be.destroy(c);
+            h.be.udp_open(f, to);
+            h.be.udp_send(f, b"y");
+            h.be.udp_close(f);
+            got.extend(h.until(|_| true, Duration::from_secs(1)));
+        }
+        let after = h.be.unsent();
+        assert!(after <= full, "unsent {full}, then {after}");
+        let err = Some(NetError {
+            refused: false,
+            text: "wisp: the server is not taking data".into(),
+        });
+        assert_eq!(got.len(), 2 * ROUNDS as usize);
+        for (i, pair) in (100..).zip(got.chunks(2)) {
+            let want = [
+                Event::Closed(ConnId(i), err.clone()),
+                Event::FlowClosed(FlowId(i), err.clone()),
+            ];
+            assert_eq!(pair, want);
+        }
+    }
+
+    #[test]
+    fn a_closing_stream_takes_no_more_packets() {
+        let srv = WispServer::start(Mode::Echo);
+        let (mut h, _) = backend(&srv.url, WispConfig::default());
+        let ip = lookup(&mut h, "echo.test");
+        h.be.connect(C1, SocketAddrV4::new(ip, 7));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(C1)]);
+        h.be.pause(C1);
+        // A server that repeats its CLOSE and sends more after it; C1 is stream 1.
+        for _ in 0..1000 {
+            h.be.packet(packet(CLOSE, 1, &[CLOSE_OK]));
+            h.be.packet(packet(DATA, 1, b"late"));
+            h.be.packet(packet(CONTINUE, 1, &9u32.to_le_bytes()));
+        }
+        assert_eq!(h.be.inbox(), 1);
+        h.be.resume(C1);
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Closed(C1, None)]);
+        let quiet = Instant::now();
+        let more = h.until(
+            |_| quiet.elapsed() >= Duration::from_millis(200),
+            Duration::from_millis(300),
+        );
+        assert!(more.is_empty(), "{more:?}");
     }
 
     #[test]
