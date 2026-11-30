@@ -305,10 +305,22 @@ mod tests {
     }
     #[test]
     fn a_cache_of_root_is_trusted_when_others_cannot_write_it() {
-        // Root's files cannot be made without root; these are root's, mode 0755, on macOS
-        // and Linux.
-        assert!(dir_is_safe(Path::new("/")));
-        assert!(file_is_safe(Path::new("/usr/bin/env")));
+        // Root's files cannot be made without root: the system's are used, where they are
+        // root's and not writable by the group or others (a symlink on some systems).
+        fn roots(paths: &[&'static str], dir: bool) -> Option<&'static Path> {
+            paths.iter().map(|p| Path::new(*p)).find(|p| {
+                std::fs::symlink_metadata(p).is_ok_and(|m| {
+                    m.uid() == 0 && m.mode() & 0o022 == 0 && m.is_dir() == dir && !m.is_symlink()
+                })
+            })
+        }
+        let dir = roots(&["/", "/usr"], true);
+        let file = roots(&["/usr/bin/env", "/bin/sh", "/etc/passwd"], false);
+        assert!(
+            dir.is_some() && file.is_some(),
+            "no file of root's to look at"
+        );
+        assert!(dir_is_safe(dir.unwrap()) && file_is_safe(file.unwrap()));
         // The rule itself: ours or root's, and neither the group nor others can write.
         let me = euid();
         let other = me.wrapping_add(1).max(1);
