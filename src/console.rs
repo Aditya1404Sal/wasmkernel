@@ -29,6 +29,7 @@ pub(crate) enum Wake {
     Stop,
     Block,
     Sync,
+    Net,
 }
 
 /// Why `Control::sync` ended without the flushes.
@@ -49,6 +50,7 @@ struct State {
     input_wake: bool,
     resize_wake: bool,
     block_wake: bool,
+    net_wake: bool,
     sync_wake: bool,
     /// Each persistent disk, and the raise of bit 4 that its last flush came after (0: none).
     persistent: Vec<(usize, u64)>,
@@ -84,6 +86,7 @@ impl Control {
                 input_wake: false,
                 resize_wake: false,
                 block_wake: false,
+                net_wake: false,
                 sync_wake: false,
                 persistent: Vec::new(),
                 raised: 0,
@@ -205,6 +208,12 @@ impl Control {
         self.idle.notify_all();
     }
 
+    /// A frame is waiting in the receive queue.
+    pub(crate) fn wake_net(&self) {
+        self.lock().net_wake = true;
+        self.idle.notify_all();
+    }
+
     /// The first stop that was asked for.
     pub fn stop_requested(&self) -> Option<Exit> {
         self.lock().stop.clone()
@@ -283,7 +292,7 @@ impl Control {
         irq
     }
 
-    /// Waits for a stop, a new resize, new input, a block completion, a sync request or the
+    /// Waits for a stop, a new resize, new input, a block completion, a network frame, a sync request or the
     /// timeout.
     /// A stop stays and ends every wait.
     pub(crate) fn wait_idle(&self, timeout: Option<Duration>) -> Wake {
@@ -301,6 +310,9 @@ impl Control {
             }
             if std::mem::take(&mut s.block_wake) {
                 return Wake::Block;
+            }
+            if std::mem::take(&mut s.net_wake) {
+                return Wake::Net;
             }
             if std::mem::take(&mut s.sync_wake) {
                 return Wake::Sync;
@@ -517,6 +529,29 @@ mod tests {
         ctl.wake_block();
         let t = Instant::now();
         assert_eq!(ctl.wait_idle(long), Wake::Block);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            ctl.wait_idle(Some(Duration::from_millis(30))),
+            Wake::Timeout
+        );
+    }
+
+    #[test]
+    fn a_net_wake_ends_the_idle_wait() {
+        let ctl = Control::new();
+        let long = Some(Duration::from_secs(30));
+        let c = ctl.clone();
+        let t = Instant::now();
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            c.wake_net();
+        });
+        assert_eq!(ctl.wait_idle(long), Wake::Net);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        waker.join().unwrap();
+        ctl.wake_net();
+        let t = Instant::now();
+        assert_eq!(ctl.wait_idle(long), Wake::Net);
         assert!(t.elapsed() < Duration::from_secs(2));
         assert_eq!(
             ctl.wait_idle(Some(Duration::from_millis(30))),

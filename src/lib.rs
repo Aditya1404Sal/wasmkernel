@@ -16,6 +16,8 @@ mod kwsparse;
 mod load;
 mod machine;
 mod mem;
+#[allow(dead_code)] // used by the CPU thread and the network thread
+mod net;
 #[allow(dead_code)] // used by the network stack
 mod netpolicy;
 #[allow(dead_code)] // used by the network thread
