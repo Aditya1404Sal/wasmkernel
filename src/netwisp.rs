@@ -1701,7 +1701,8 @@ mod tests {
 
     #[test]
     fn a_paused_stream_holds_up_to_the_cap() {
-        const TOTAL: usize = 32 << 20;
+        // More than the sockets on the way hold, so that the source stalls.
+        const TOTAL: usize = 64 << 20;
         const FIRST: usize = 1 << 20;
         let a_data = pattern(TOTAL);
         let b_data: Vec<u8> = pattern(2 << 20).iter().map(|b| !b).collect();
