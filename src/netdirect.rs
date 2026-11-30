@@ -29,10 +29,10 @@ use crate::netstack::{Backend, ConnId, Event, FlowId, LookupError, NetError, Que
 /// The most one read takes; a read that fills it may leave more for the next turn.
 const READ_MAX: usize = 64 * 1024;
 /// Datagrams a flow keeps while its socket cannot send, and their bytes (Plan call).
-const UDP_QUEUE: usize = 64;
-const UDP_QUEUE_BYTES: usize = 256 * 1024;
+pub(crate) const UDP_QUEUE: usize = 64;
+pub(crate) const UDP_QUEUE_BYTES: usize = 256 * 1024;
 /// A write buffer that grew past this gives its memory back when it empties.
-const KEEP_CAPACITY: usize = 64 * 1024;
+pub(crate) const KEEP_CAPACITY: usize = 64 * 1024;
 
 pub(crate) type Resolve = fn(&str) -> Result<Vec<Ipv4Addr>, LookupError>;
 
@@ -397,7 +397,7 @@ impl DirectBackend {
 }
 
 /// Whether a connect is done: its error, or true once the socket has a peer.
-fn connect_done(s: &TcpStream) -> io::Result<bool> {
+pub(crate) fn connect_done(s: &TcpStream) -> io::Result<bool> {
     if let Some(e) = s.take_error()? {
         return Err(e);
     }
@@ -667,14 +667,13 @@ mod tests {
     use crate::netloop::{self, Loop};
     use crate::netpolicy::Policy;
     use crate::netstack::{DEFAULT_MAC, DNS, Event, GATEWAY, NetError, RCVBUF, StackConfig};
-    use crate::nettest::{BackendHarness, LoopHarness, UdpEcho, dns_query, parse, tcp_win, udp};
+    use crate::nettest::{
+        BackendHarness, Guest, LoopHarness, MSS_WS, UdpEcho, dns_query, tcp_win, udp,
+    };
 
-    const FIN: u8 = 1;
     const SYN: u8 = 2;
     const RST: u8 = 4;
     const ACK: u8 = 16;
-    /// MSS 1460 and window scale 7.
-    const MSS_WS: [u8; 8] = [2, 4, 0x05, 0xb4, 1, 3, 3, 7];
     const MSS: [u8; 4] = [2, 4, 0x05, 0xb4];
 
     /// The CLI's policy: 10.0.2.2 is the host's 127.0.0.1.
@@ -701,182 +700,6 @@ mod tests {
     fn closed_udp_port() -> u16 {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         s.local_addr().unwrap().port()
-    }
-
-    fn seq_lt(a: u32, b: u32) -> bool {
-        (a.wrapping_sub(b) as i32) < 0
-    }
-
-    /// The guest's side of one connection to 10.0.2.2: it sends `data` (then a FIN when `fin`)
-    /// from the stack's last ACK, takes what comes in order and ACKs it with window `win`.
-    struct Guest {
-        port: u16,
-        dport: u16,
-        /// The sequence of `data[0]`.
-        base: u32,
-        data: Vec<u8>,
-        fin: bool,
-        win: u16,
-        /// The next sequence to send.
-        nxt: u32,
-        /// The stack's highest ACK and its window, scaled by `shift`.
-        una: u32,
-        wnd: u32,
-        shift: u8,
-        rcv: u32,
-        got: Vec<u8>,
-        got_fin: bool,
-    }
-
-    impl Guest {
-        /// The SYN with `opts`, the SYN-ACK, the ACK.
-        fn connect(h: &mut LoopHarness, port: u16, dport: u16, opts: &[u8]) -> Guest {
-            h.send(tcp_win(
-                port,
-                GATEWAY,
-                dport,
-                1000,
-                0,
-                SYN,
-                &[],
-                opts,
-                65535,
-            ));
-            let r = h.until(|f| !f.is_empty(), Duration::from_secs(3));
-            assert_eq!(
-                (r[0].flags, r[0].ack),
-                (Some(SYN | ACK), Some(1001)),
-                "{r:?}"
-            );
-            let rcv = r[0].seq.unwrap().wrapping_add(1);
-            h.send(tcp_win(
-                port,
-                GATEWAY,
-                dport,
-                1001,
-                rcv,
-                ACK,
-                &[],
-                &[],
-                65535,
-            ));
-            Guest {
-                port,
-                dport,
-                base: 1001,
-                data: Vec::new(),
-                fin: false,
-                win: 65535,
-                nxt: 1001,
-                una: 1001,
-                wnd: u32::from(r[0].win.unwrap()),
-                shift: if opts == MSS_WS { 4 } else { 0 },
-                rcv,
-                got: Vec::new(),
-                got_fin: false,
-            }
-        }
-
-        fn data_end(&self) -> u32 {
-            self.base.wrapping_add(self.data.len() as u32)
-        }
-
-        /// What it sends ends here: past the FIN when it sends one.
-        fn end(&self) -> u32 {
-            self.data_end().wrapping_add(u32::from(self.fin))
-        }
-
-        fn segment(&self, seq: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
-            let (p, d, r, w) = (self.port, self.dport, self.rcv, self.win);
-            tcp_win(p, GATEWAY, d, seq, r, flags, payload, &[], w)
-        }
-
-        /// Takes the stack's frames, in order, and ACKs once what came.
-        fn take(&mut self, h: &mut LoopHarness) {
-            let mut came = false;
-            while let Some(f) = h.shared.take_rx() {
-                let r = parse(&f);
-                let flags = r.flags.expect("a TCP frame");
-                assert_eq!(flags & RST, 0, "unexpected RST: {r:?}");
-                if flags & ACK != 0 {
-                    let ack = r.ack.unwrap();
-                    if seq_lt(self.una, ack) {
-                        self.una = ack;
-                    }
-                    self.wnd = u32::from(r.win.unwrap()) << self.shift;
-                }
-                if !r.payload.is_empty() {
-                    assert_eq!(r.seq, Some(self.rcv), "in-order segment");
-                    self.got.extend_from_slice(&r.payload);
-                    self.rcv = self.rcv.wrapping_add(r.payload.len() as u32);
-                    came = true;
-                }
-                if flags & FIN != 0 {
-                    self.got_fin = true;
-                    self.rcv = self.rcv.wrapping_add(1);
-                    came = true;
-                }
-            }
-            if came {
-                h.send(self.segment(self.nxt, ACK, &[]));
-            }
-        }
-
-        /// Sends from `nxt` up to the stack's window (to the end of the data when `blind`), in
-        /// segments of up to 65000 bytes, then the FIN.
-        fn push(&mut self, h: &LoopHarness, blind: bool) {
-            if seq_lt(self.nxt, self.una) {
-                self.nxt = self.una;
-            }
-            let data_end = self.data_end();
-            let window = self.una.wrapping_add(self.wnd);
-            let limit = if blind || !seq_lt(window, data_end) {
-                data_end
-            } else {
-                window
-            };
-            while seq_lt(self.nxt, limit) {
-                let off = self.nxt.wrapping_sub(self.base) as usize;
-                let n = (limit.wrapping_sub(self.nxt) as usize).min(65000);
-                h.send(self.segment(self.nxt, ACK, &self.data[off..off + n]));
-                self.nxt = self.nxt.wrapping_add(n as u32);
-            }
-            if self.fin && self.nxt == data_end {
-                h.send(self.segment(self.nxt, FIN | ACK, &[]));
-                self.nxt = self.nxt.wrapping_add(1);
-            }
-        }
-
-        /// Turns the loop, takes and sends until `done`; goes back to the last ACK when nothing
-        /// moved for 200 ms.
-        fn drive(&mut self, h: &mut LoopHarness, limit: Duration, done: impl Fn(&Guest) -> bool) {
-            let end = Instant::now() + limit;
-            let mut moved = Instant::now();
-            loop {
-                let before = (self.una, self.rcv);
-                self.take(h);
-                if (self.una, self.rcv) != before {
-                    moved = Instant::now();
-                }
-                if done(self) {
-                    return;
-                }
-                assert!(
-                    Instant::now() < end,
-                    "not done within {limit:?}: sent {} of {}, got {}, fin {}",
-                    self.una.wrapping_sub(self.base),
-                    self.data.len(),
-                    self.got.len(),
-                    self.got_fin
-                );
-                if moved.elapsed() > Duration::from_millis(200) {
-                    self.nxt = self.una;
-                    moved = Instant::now();
-                }
-                self.push(h, false);
-                h.lp.turn(Some(Duration::from_millis(10)));
-            }
-        }
     }
 
     /// Accepts one connection on 127.0.0.1 and hands it to `serve` on a thread of its own.
@@ -973,7 +796,7 @@ mod tests {
     fn tcp_echo_through_the_direct_backend() {
         let port = echo_server();
         let mut h = direct();
-        let mut g = Guest::connect(&mut h, 40002, port, &MSS_WS);
+        let mut g = Guest::connect(&mut h, 40002, (GATEWAY, port), &MSS_WS);
         g.data = (0..300 * 1024).map(|i| ((i * 7) & 255) as u8).collect();
         g.fin = true;
         g.drive(&mut h, Duration::from_secs(10), |g| {
@@ -999,7 +822,7 @@ mod tests {
             let _ = tx.send(got);
         });
         let mut h = direct();
-        let mut g = Guest::connect(&mut h, 40003, port, &MSS_WS);
+        let mut g = Guest::connect(&mut h, 40003, (GATEWAY, port), &MSS_WS);
         g.data = b"hello".to_vec();
         g.fin = true;
         g.drive(&mut h, Duration::from_secs(5), |g| g.got_fin);
@@ -1020,7 +843,7 @@ mod tests {
             let _ = c.write_all(&sent);
         });
         let mut h = direct();
-        let mut g = Guest::connect(&mut h, 40004, port, &MSS);
+        let mut g = Guest::connect(&mut h, 40004, (GATEWAY, port), &MSS);
         g.win = 16384;
         h.send(g.segment(g.nxt, ACK, &[]));
         g.drive(&mut h, Duration::from_secs(60), |g| g.got_fin);
@@ -1040,7 +863,7 @@ mod tests {
             let _ = tx.send(c);
         });
         let mut h = direct();
-        let mut g = Guest::connect(&mut h, 40005, port, &MSS_WS);
+        let mut g = Guest::connect(&mut h, 40005, (GATEWAY, port), &MSS_WS);
         let _held = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         g.data = vec![9; 4 << 20];
         // Blind: the whole rest from the last ACK, until the ACK has not moved for 1 s.

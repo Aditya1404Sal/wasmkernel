@@ -24,6 +24,7 @@ use crate::netdirect::{DirectBackend, DirectConfig};
 use crate::netstack::{Backend, Event, NetStack, StackConfig};
 #[cfg(test)]
 use crate::netstack::{ConnId, FlowId, LookupError, NetError, QueryId};
+use crate::netwisp::{WispBackend, WispConfig};
 #[cfg(test)]
 use std::net::SocketAddrV4;
 
@@ -34,7 +35,7 @@ pub(crate) const MIN_RX_QUEUE: usize = 256 * 1024;
 /// How long a stop waits for the thread before it leaves it running.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -66,7 +67,6 @@ impl EventSink {
     }
 
     /// Wakes the loop; the backend's `woken` runs on its next turn.
-    #[allow(dead_code)] // used by the Wisp backend
     pub(crate) fn wake(&self) {
         let _ = self.waker.wake();
     }
@@ -96,27 +96,25 @@ pub(crate) trait LoopBackend: Backend + Send {
     }
 }
 
-/// The backend `kind` names; an error for one this build lacks.
-#[allow(unused_variables)] // the Wisp backend uses `log`
+/// The backend `kind` names.
 pub(crate) fn make_backend(
     kind: &NetBackendKind,
     registry: Registry,
     sink: EventSink,
     log: Log,
 ) -> io::Result<Box<dyn LoopBackend>> {
-    let missing = |what: &str| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("{what} is not in this build"),
-        )
-    };
     match kind {
         NetBackendKind::Direct => Ok(Box::new(DirectBackend::new(
             registry,
             sink,
             DirectConfig::default(),
         ))),
-        NetBackendKind::Wisp(_) => Err(missing("the Wisp backend")),
+        NetBackendKind::Wisp(url) => Ok(Box::new(WispBackend::new(
+            url,
+            sink,
+            log,
+            WispConfig::default(),
+        ))),
         #[cfg(test)]
         NetBackendKind::Null(probe) => Ok(Box::new(NullBackend {
             probe: probe.clone(),

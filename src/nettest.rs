@@ -723,3 +723,178 @@ impl Drop for UdpEcho {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
+
+const FIN: u8 = 1;
+const SYN: u8 = 2;
+const RST: u8 = 4;
+const ACK: u8 = 16;
+/// MSS 1460 and window scale 7.
+pub(crate) const MSS_WS: [u8; 8] = [2, 4, 0x05, 0xb4, 1, 3, 3, 7];
+
+fn seq_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+/// The guest's side of one TCP connection: it sends `data` (then a FIN when `fin`) from the
+/// stack's last ACK, takes what comes in order and ACKs it with window `win`.
+pub(crate) struct Guest {
+    pub port: u16,
+    pub dst: Ipv4Addr,
+    pub dport: u16,
+    /// The sequence of `data[0]`.
+    pub base: u32,
+    pub data: Vec<u8>,
+    pub fin: bool,
+    pub win: u16,
+    /// The next sequence to send.
+    pub nxt: u32,
+    /// The stack's highest ACK and its window, scaled by `shift`.
+    pub una: u32,
+    pub wnd: u32,
+    pub shift: u8,
+    pub rcv: u32,
+    pub got: Vec<u8>,
+    pub got_fin: bool,
+}
+
+impl Guest {
+    /// The SYN to `dst:dport` with `opts`, the SYN-ACK, the ACK.
+    pub(crate) fn connect(
+        h: &mut LoopHarness,
+        port: u16,
+        (dst, dport): (Ipv4Addr, u16),
+        opts: &[u8],
+    ) -> Guest {
+        h.send(tcp_win(port, dst, dport, 1000, 0, SYN, &[], opts, 65535));
+        let r = h.until(|f| !f.is_empty(), Duration::from_secs(3));
+        assert_eq!(
+            (r[0].flags, r[0].ack),
+            (Some(SYN | ACK), Some(1001)),
+            "{r:?}"
+        );
+        let rcv = r[0].seq.unwrap().wrapping_add(1);
+        h.send(tcp_win(port, dst, dport, 1001, rcv, ACK, &[], &[], 65535));
+        Guest {
+            port,
+            dst,
+            dport,
+            base: 1001,
+            data: Vec::new(),
+            fin: false,
+            win: 65535,
+            nxt: 1001,
+            una: 1001,
+            wnd: u32::from(r[0].win.unwrap()),
+            shift: if opts == MSS_WS { 4 } else { 0 },
+            rcv,
+            got: Vec::new(),
+            got_fin: false,
+        }
+    }
+
+    pub(crate) fn data_end(&self) -> u32 {
+        self.base.wrapping_add(self.data.len() as u32)
+    }
+
+    /// What it sends ends here: past the FIN when it sends one.
+    pub(crate) fn end(&self) -> u32 {
+        self.data_end().wrapping_add(u32::from(self.fin))
+    }
+
+    pub(crate) fn segment(&self, seq: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let (p, d, r, w) = (self.port, self.dport, self.rcv, self.win);
+        tcp_win(p, self.dst, d, seq, r, flags, payload, &[], w)
+    }
+
+    /// Takes the stack's frames, in order, and ACKs once what came.
+    pub(crate) fn take(&mut self, h: &mut LoopHarness) {
+        let mut came = false;
+        while let Some(f) = h.shared.take_rx() {
+            let r = parse(&f);
+            let flags = r.flags.expect("a TCP frame");
+            assert_eq!(flags & RST, 0, "unexpected RST: {r:?}");
+            if flags & ACK != 0 {
+                let ack = r.ack.unwrap();
+                if seq_lt(self.una, ack) {
+                    self.una = ack;
+                }
+                self.wnd = u32::from(r.win.unwrap()) << self.shift;
+            }
+            if !r.payload.is_empty() {
+                assert_eq!(r.seq, Some(self.rcv), "in-order segment");
+                self.got.extend_from_slice(&r.payload);
+                self.rcv = self.rcv.wrapping_add(r.payload.len() as u32);
+                came = true;
+            }
+            if flags & FIN != 0 {
+                self.got_fin = true;
+                self.rcv = self.rcv.wrapping_add(1);
+                came = true;
+            }
+        }
+        if came {
+            h.send(self.segment(self.nxt, ACK, &[]));
+        }
+    }
+
+    /// Sends from `nxt` up to the stack's window (to the end of the data when `blind`), in
+    /// segments of up to 65000 bytes, then the FIN.
+    pub(crate) fn push(&mut self, h: &LoopHarness, blind: bool) {
+        if seq_lt(self.nxt, self.una) {
+            self.nxt = self.una;
+        }
+        let data_end = self.data_end();
+        let window = self.una.wrapping_add(self.wnd);
+        let limit = if blind || !seq_lt(window, data_end) {
+            data_end
+        } else {
+            window
+        };
+        while seq_lt(self.nxt, limit) {
+            let off = self.nxt.wrapping_sub(self.base) as usize;
+            let n = (limit.wrapping_sub(self.nxt) as usize).min(65000);
+            h.send(self.segment(self.nxt, ACK, &self.data[off..off + n]));
+            self.nxt = self.nxt.wrapping_add(n as u32);
+        }
+        if self.fin && self.nxt == data_end {
+            h.send(self.segment(self.nxt, FIN | ACK, &[]));
+            self.nxt = self.nxt.wrapping_add(1);
+        }
+    }
+
+    /// Turns the loop, takes and sends until `done`; goes back to the last ACK when nothing
+    /// moved for 200 ms.
+    pub(crate) fn drive(
+        &mut self,
+        h: &mut LoopHarness,
+        limit: Duration,
+        done: impl Fn(&Guest) -> bool,
+    ) {
+        let end = Instant::now() + limit;
+        let mut moved = Instant::now();
+        loop {
+            let before = (self.una, self.rcv);
+            self.take(h);
+            if (self.una, self.rcv) != before {
+                moved = Instant::now();
+            }
+            if done(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "not done within {limit:?}: sent {} of {}, got {}, fin {}",
+                self.una.wrapping_sub(self.base),
+                self.data.len(),
+                self.got.len(),
+                self.got_fin
+            );
+            if moved.elapsed() > Duration::from_millis(200) {
+                self.nxt = self.una;
+                moved = Instant::now();
+            }
+            self.push(h, false);
+            h.lp.turn(Some(Duration::from_millis(10)));
+        }
+    }
+}

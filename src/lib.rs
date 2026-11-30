@@ -23,12 +23,15 @@ mod netpolicy;
 mod netstack;
 #[cfg(test)]
 mod nettest;
+mod netwisp;
 mod release;
 mod tasks;
 #[cfg(test)]
 mod testdir;
 #[cfg(test)]
 mod testhttp;
+#[cfg(test)]
+mod testwisp;
 mod tmpfile;
 mod wasi;
 

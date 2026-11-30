@@ -126,7 +126,6 @@ const NOT_YET: &[&str] = &[
     "forward",
     "gpu",
     "mount",
-    "net-wisp",
     "profile",
     "profile-hz",
     "profile-insns",
@@ -217,7 +216,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut size, mut budget, mut jit, mut stats) = (None, None, true, false);
     let (mut disks, mut data, mut template) = (Vec::new(), None, None);
     let (mut distro, mut snapshot) = (None, false);
-    let (mut no_net, mut mtu) = (false, None);
+    let (mut no_net, mut mtu, mut wisp) = (false, None, None);
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
         if !a.starts_with('-') {
@@ -303,6 +302,13 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                 })?;
                 once(&mut mtu, m, a)?;
             }
+            "--net-wisp" => {
+                let v = value("URL")?;
+                if !v.starts_with("ws://") && !v.starts_with("wss://") {
+                    return Err(format!("--net-wisp URL: a ws:// or wss:// URL, not {v:?}"));
+                }
+                once(&mut wisp, v.to_string(), a)?;
+            }
             "--distro" => match value("NAME|FILE|URL|none")? {
                 "" => return Err("--distro needs a NAME, FILE, URL or none".into()),
                 v => once(&mut distro, distro_of(v, |p| Path::new(p).exists()), a)?,
@@ -362,8 +368,14 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         data,
         snapshot,
         cwd: std::env::current_dir().unwrap_or_default(),
-        // Node's network: direct, 10.0.2.2 the host's loopback; --no-net wins over its flags.
-        net: (!no_net).then(|| Net::cli(NetBackendKind::Direct, mtu)),
+        // Node's network: direct (10.0.2.2 the host's loopback) or Wisp; --no-net wins over its
+        // flags.
+        net: (!no_net).then(|| {
+            Net::cli(
+                wisp.map_or(NetBackendKind::Direct, NetBackendKind::Wisp),
+                mtu,
+            )
+        }),
         ..defaults
     };
     opts.check_disk_count()?;
@@ -718,6 +730,28 @@ mod tests {
         assert_eq!(net(&["k", "--no-net", "--net-mtu", "1400"]), None);
         assert_eq!(net(&["k", "--net-mtu", "1400", "--no-net"]), None);
         assert!(refused(&["k", "--no-net", "--net-mtu", "0"]).contains("--net-mtu"));
+        // Wisp: 10.0.2.2 is not the host's loopback.
+        let wisp = |u: &str, mtu| Some(Net::cli(NetBackendKind::Wisp(u.into()), mtu));
+        let w = net(&["k", "--net-wisp", "ws://h/"]);
+        assert_eq!(w, wisp("ws://h/", None));
+        assert!(!w.unwrap().policy.host_loopback);
+        let w = net(&["k", "--net-mtu", "1400", "--net-wisp", "wss://h:8443/w"]);
+        assert_eq!(w, wisp("wss://h:8443/w", Some(1400)));
+        for v in ["http://h", "h", "", "WS://h/", "wsx://h"] {
+            let m = refused(&["k", "--net-wisp", v]);
+            assert_eq!(
+                m,
+                format!("--net-wisp URL: a ws:// or wss:// URL, not {v:?}")
+            );
+        }
+        let twice = refused(&["k", "--net-wisp", "ws://a/", "--net-wisp", "ws://b/"]);
+        assert!(
+            twice.contains("--net-wisp") && twice.contains("twice"),
+            "{twice}"
+        );
+        assert!(refused(&["k", "--net-wisp"]).contains("--net-wisp"));
+        assert_eq!(net(&["k", "--no-net", "--net-wisp", "ws://h/"]), None);
+        assert!(refused(&["k", "--no-net", "--net-wisp", "http://h"]).contains("--net-wisp"));
         for f in [
             "--tailscale",
             "--tailscale-authkey",
@@ -739,7 +773,6 @@ mod tests {
         for (a, word) in [
             (&["k", "--cpus", "2"][..], "--cpus"),
             (&["k", "--smp", "2"], "--smp"),
-            (&["k", "--net-wisp", "u"], "--net-wisp"),
             (&["k", "--display"], "--display"),
             (&["k", "--sound"], "--sound"),
             (&["k", "--shm"], "--shm"),

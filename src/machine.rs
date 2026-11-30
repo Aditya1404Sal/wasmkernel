@@ -616,6 +616,7 @@ mod tests {
     use crate::release;
     use crate::testdir::{NoWrites, TempDir};
     use crate::testhttp::{self, Reply, Server};
+    use crate::testwisp::{Mode, WispServer};
     use sha2::Digest;
 
     #[test]
@@ -3061,6 +3062,31 @@ mod tests {
         assert!(r.out.lines().any(|l| l.trim_end() == "lo"), "{r:?}");
         assert!(!r.out.contains("eth0"), "{r:?}");
         assert!(r.out.contains("kwnet: no host network"), "{r:?}");
+    }
+
+    #[test]
+    fn the_guest_fetches_through_wisp() {
+        let s = Server::files(
+            vec![(String::new(), b"hello from the host\n".to_vec())],
+            &[],
+        );
+        let origin = s.origin();
+        let port = origin.rsplit(':').next().unwrap();
+        let wisp = WispServer::start(Mode::Proxy);
+        let net = Some(Net::cli(NetBackendKind::Wisp(wisp.url.clone()), None));
+        // localhost is a name the Wisp server resolves: 127.0.0.1 is never remote.
+        let line = format!(
+            "/usr/lib/kw/net wait; wget -q -O - http://localhost:{port}/ && echo wisp-ok-$((6*7))\n"
+        );
+        let Some(r) = in_the_net_shell(net, &line, "wisp-ok-42") else {
+            return;
+        };
+        assert!(r.out.contains("hello from the host"), "{r:?}");
+        let connected = format!("[net] wisp connected: {}", wisp.url);
+        assert!(r.log.contains(&connected), "{r:?}");
+        let hosts = wisp.hosts();
+        assert!(hosts.contains(&format!("localhost:{port}")), "{hosts:?}");
+        assert!(s.log().iter().any(|e| e.path == "/" && e.status == 200));
     }
 
     #[test]
