@@ -16,6 +16,8 @@ mod kwsparse;
 mod load;
 mod machine;
 mod mem;
+#[allow(dead_code)] // used by the network stack
+mod netpolicy;
 mod release;
 mod tasks;
 #[cfg(test)]
@@ -29,3 +31,4 @@ pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};
 pub use images::is_name;
 pub use machine::{DataArg, DiskArg, Distro, Initrd, Options, disk_of, run};
+pub use netpolicy::{Kind, Policy, Range};
