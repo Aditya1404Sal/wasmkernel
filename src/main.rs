@@ -13,10 +13,12 @@ use std::time::Duration;
 use std::{process, thread};
 
 use cli::{Parsed, Step};
-use unkernel_wasmtime::{Control, Exit, run};
+use unkernel_wasmtime::{Control, Exit, SyncEnd, run};
 
 /// How long a stop waits for the kernel to reach a stop point.
 const GRACE: Duration = Duration::from_secs(2);
+/// How long `{sync}` waits for the block flush (js/cli.ts).
+const SYNC_WAIT: Duration = Duration::from_secs(10);
 /// Ctrl-] on a terminal quits with code 0.
 const QUIT: u8 = 0x1d;
 /// Only the signal thread takes these; every other thread blocks them.
@@ -178,7 +180,7 @@ fn secs(s: f64) -> Duration {
 }
 
 /// Types the `--input` script into the console, `delay` after the kernel's start.
-fn play(control: &Control, delay: f64, steps: Vec<Step>) {
+fn play(control: &Arc<Control>, delay: f64, steps: Vec<Step>) {
     if !control.wait_started() {
         return;
     }
@@ -187,8 +189,23 @@ fn play(control: &Control, delay: f64, steps: Vec<Step>) {
         match s {
             Step::Send(b) => control.push_input(&b),
             Step::Wait(t) => thread::sleep(secs(t)),
+            Step::Sync => sync(control),
         }
     }
+}
+
+/// `{sync}`: logs the request, and on its own thread the time to the flush; the script goes on.
+fn sync(control: &Arc<Control>) {
+    say("\n[host] sync requested");
+    let control = control.clone();
+    spawn("sync", move || match control.sync(SYNC_WAIT) {
+        Ok(d) => say(&format!(
+            "[host] sync: block flush after {:.0} ms",
+            d.as_secs_f64() * 1e3
+        )),
+        Err(SyncEnd::Timeout) => say("[host] sync: no block flush within 10 s"),
+        Err(SyncEnd::Stopped) => {}
+    });
 }
 
 /// Feeds stdin to the console; on a terminal Ctrl-] quits. The end of a pipe is no event (js/cli.ts).

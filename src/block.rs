@@ -85,6 +85,8 @@ impl BlockHost {
                 disks.len()
             ));
         }
+        let persistent = (0..disks.len()).filter(|&i| disks[i].persistent());
+        done.control().set_persistent(persistent.collect());
         Ok(BlockHost {
             disks,
             done,
@@ -143,7 +145,10 @@ impl BlockHost {
             }
             Op::Flush => {
                 self.stats.flushes += 1;
-                d.flush().map(|()| 0)
+                d.flush().map(|()| {
+                    self.done.control().flushed(r.dev);
+                    0
+                })
             }
             Op::Discard => {
                 self.stats.discards += 1;
@@ -195,13 +200,11 @@ impl BlockHost {
         !self.pending.is_empty() && self.done.any()
     }
 
-    #[allow(dead_code)] // for a --stats block line, which this host does not have yet
     pub(crate) fn stats(&self) -> &BlockStats {
         &self.stats
     }
 
     /// No disks.
-    #[allow(dead_code)] // read by tests only
     pub(crate) fn is_empty(&self) -> bool {
         self.disks.is_empty()
     }
@@ -306,7 +309,7 @@ fn moved(r: Result<(), Fault>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::{Control, Wake};
+    use crate::console::{Control, SyncEnd, Wake};
     use crate::disk::F_FLUSH;
     use std::cell::RefCell;
     use std::io;
@@ -322,7 +325,9 @@ mod tests {
         bytes: Vec<u8>,
         flags: u32,
         later: usize,
+        /// Reads and flushes fail.
         fail: bool,
+        persistent: bool,
         /// The ticket of every read, in order.
         asked: Arc<Mutex<Vec<Ticket>>>,
     }
@@ -343,6 +348,9 @@ mod tests {
         }
         fn flags(&self) -> u32 {
             self.flags
+        }
+        fn persistent(&self) -> bool {
+            self.persistent
         }
         fn read(
             &mut self,
@@ -368,6 +376,12 @@ mod tests {
             let off = off as usize;
             self.bytes[off..off + data.len()].copy_from_slice(data);
             Ok(())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            match self.fail {
+                true => Err(io::Error::other("boom")),
+                false => Ok(()),
+            }
         }
         fn discard(&mut self, off: u64, len: u64) -> io::Result<()> {
             self.write_zeroes(off, len)
@@ -670,6 +684,43 @@ mod tests {
         assert_eq!(status(&m, 0x1000), 0);
         assert_eq!(m.get(0x4000, 1024).unwrap(), &want[1024..2048]);
         assert_eq!(h.stats().asyncs, 1);
+    }
+
+    #[test]
+    fn a_flush_that_succeeds_answers_a_sync() {
+        let persistent = |fail| Mem {
+            persistent: true,
+            fail,
+            ..Mem::new(4096, F_FLUSH)
+        };
+        let mut b = vec![0u8; 64 << 10];
+        let mut m = GuestMem::new(&mut b);
+        let mut flush = |h: &mut BlockHost, dev| {
+            req(&mut m, 0x100, dev, OP_FLUSH, 0, 0, &[]);
+            h.submit(&mut m, 0x100, &quiet)
+        };
+        let raised = |control: &Control| {
+            assert_eq!(control.wait_idle(Some(Duration::from_secs(5))), Wake::Sync);
+            assert_eq!(control.take_sync_irq(), Some(true));
+        };
+        // Disk 1 is not persistent: the sync waits for disk 0 alone.
+        let (mut h, control, _) = host(vec![persistent(false), Mem::new(4096, F_FLUSH)]);
+        let c = control.clone();
+        let sync = std::thread::spawn(move || c.sync(Duration::from_secs(5)));
+        raised(&control);
+        assert_eq!(flush(&mut h, 1), 0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!sync.is_finished(), "a flush of disk 1 answered it");
+        assert_eq!(flush(&mut h, 0), 0);
+        assert!(sync.join().unwrap().is_ok());
+        // A flush that fails is no answer.
+        let (mut h, control, _) = host(vec![persistent(true)]);
+        let c = control.clone();
+        let sync = std::thread::spawn(move || c.sync(Duration::from_millis(300)));
+        raised(&control);
+        assert_eq!(flush(&mut h, 0), -5);
+        assert_eq!(sync.join().unwrap(), Err(SyncEnd::Timeout));
+        assert_eq!(h.stats().flushes, 1);
     }
 
     #[test]

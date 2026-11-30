@@ -447,7 +447,8 @@ mod tests {
             self.store.data().0.stats()
         }
 
-        /// The host's log lines so far; taken, as `Cpu::run` takes them.
+        /// The host's log lines so far; taken, as every `sched_yield`, `poll_oneoff` and
+        /// `Cpu::run` take them.
         fn log(&mut self) -> String {
             self.store.data_mut().0.take_log().join("\n")
         }

@@ -14,7 +14,7 @@ use wasmtime::{
     Caller, Engine, Instance, Linker, Memory, MemoryType, Module, Store, Val, WasmBacktrace,
 };
 
-use crate::block::{BlockHost, IRQ_BLOCK};
+use crate::block::{BlockHost, BlockStats, IRQ_BLOCK};
 use crate::console::Exit;
 use crate::devices::{self, HasMemory};
 use crate::jit::{self, HasJit, JitHost, JitStats};
@@ -28,6 +28,8 @@ const W: &str = "wasi_snapshot_preview1";
 const U: &str = "unkernel";
 /// Bit 1 of `wasm_host_irqs`: console input or a resize (`.agents/kernel.md`, IRQs and time).
 const IRQ_CONSOLE: u32 = 1 << 1;
+/// Bit 4: the host asks the kernel to sync (`js/core/kernel.ts` IRQ_SYNC); the kernel clears it.
+const IRQ_SYNC: u32 = 1 << 4;
 /// The `proc_exit` code of a kernel panic (`js/core/wasi.ts` EXIT_PANIC).
 const EXIT_PANIC: i32 = 253;
 
@@ -119,23 +121,29 @@ fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostSta
     }
 }
 
-/// Raises the console interrupt when input waits or the window was resized, and the block
-/// interrupt when a pending request can be reaped; only from an import.
+/// Raises the console interrupt when input waits or the window was resized, the block
+/// interrupt when a pending request can be reaped, and raises or clears the sync bit as a
+/// sync asks; only from an import.
 fn device_irqs(c: &mut Caller<'_, HostState>) {
     let (mut m, h) = guest(c);
     let ctl = &h.shared.control;
-    let mut bits = 0;
+    let (mut bits, mut clear) = (0, 0);
     if ctl.take_resize() || ctl.input_ready() {
         bits |= IRQ_CONSOLE;
     }
     if h.block.ready() {
         bits |= IRQ_BLOCK;
     }
-    if bits != 0
+    match ctl.take_sync_irq() {
+        Some(true) => bits |= IRQ_SYNC,
+        Some(false) => clear |= IRQ_SYNC,
+        None => {}
+    }
+    if bits | clear != 0
         && let Some(at) = h.irqs
         && let Ok(word) = m.read_u32(at)
     {
-        let _ = m.write_u32(at, word | bits);
+        let _ = m.write_u32(at, (word | bits) & !clear);
     }
 }
 
@@ -439,6 +447,8 @@ pub(crate) struct Counts {
     pub idles: u64,
     pub yields: u64,
     pub jit: JitStats,
+    /// None without disks.
+    pub block: Option<BlockStats>,
 }
 
 /// One CPU: its Store, its kernel instance and its task stacks.
@@ -531,6 +541,7 @@ impl Cpu {
             idles: h.wasi.idles,
             yields: h.yields,
             jit: h.jit.stats().clone(),
+            block: (!h.block.is_empty()).then(|| h.block.stats().clone()),
         }
     }
 }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::block::{BlockHost, MAX_DISKS};
+use crate::block::{BlockHost, BlockStats, MAX_DISKS};
 use crate::console::{Control, Exit, Output};
 use crate::cpu::Cpu;
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
@@ -92,7 +92,8 @@ pub struct Options {
     pub disks: Vec<DiskArg>,
     /// The data disk, after `disks`.
     pub data: Option<DataArg>,
-    /// Keeps the writes of the writable disks in memory; the files are never written.
+    /// Keeps the guest's writes to the writable files in memory (discarded at exit); a missing
+    /// data disk is still made.
     pub snapshot: bool,
     /// The source checkout where `vendor/build/disk/kwdata.kwsparse.gz` and a distro NAME are
     /// looked up; empty: the current directory.
@@ -232,10 +233,12 @@ pub(crate) fn run_in(
                 c.idles,
                 c.yields
             );
-            (
-                exit,
-                opts.stats.then(|| [stats, jit_line(opts.jit, &c.jit)]),
-            )
+            let lines = opts.stats.then(|| {
+                let mut lines = vec![stats, jit_line(opts.jit, &c.jit)];
+                lines.extend(c.block.as_ref().map(block_line));
+                lines
+            });
+            (exit, lines)
         }
     };
     for line in stats.into_iter().flatten() {
@@ -265,6 +268,21 @@ fn jit_line(on: bool, j: &JitStats) -> String {
         j.bytes as f64 / 1024.0,
         j.max_compile_ns as f64 / 1e6,
         j.refused
+    )
+}
+
+/// The block line of `--stats`, as `js/cli.ts` prints it for a machine with disks.
+fn block_line(b: &BlockStats) -> String {
+    let mib = |n: u64| n as f64 / 1048576.0;
+    format!(
+        "[host] block: {} reads ({:.1} MiB), {} writes ({:.1} MiB), {} flushes, {} discards, {} async",
+        b.reads,
+        mib(b.bytes_read),
+        b.writes,
+        mib(b.bytes_written),
+        b.flushes,
+        b.discards,
+        b.asyncs
     )
 }
 
@@ -554,7 +572,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::console::{Control, Exit};
+    use crate::console::{Control, Exit, SyncEnd};
     use crate::disk::{F_FLUSH, F_RO};
     use crate::images::Fs;
     use crate::images::tests::head;
@@ -1293,10 +1311,10 @@ mod tests {
         wat(&tiny(&format!("{imports} {block}"), start))
     }
 
-    #[test]
-    fn a_tiny_kernel_reads_and_writes_a_file_disk() {
-        // Exits 0, or 10 + the number of the failed step; reap has nothing (file disks answer now).
-        let k = block_kernel(
+    /// Reads sector 1 of disk 0 (0x5a), writes sector 2 (0xa5), FLUSHes; exits 0, or 10 + the
+    /// number of the failed step. Reap has nothing: file disks answer now.
+    fn rw_kernel() -> Vec<u8> {
+        block_kernel(
             r#"(if (call $info (i32.const 0) (i64.const 0x1800)) (then (call $exit (i32.const 11))))
                (if (i64.ne (i64.load (i32.const 0x1800)) (i64.const 65536))
                  (then (call $exit (i32.const 12))))
@@ -1311,12 +1329,21 @@ mod tests {
                  (then (call $exit (i32.const 16))))
                (if (i64.ne (call $reap) (i64.const 0)) (then (call $exit (i32.const 17))))
                (call $exit (i32.const 0))"#,
-        );
-        let dir = TempDir::new();
+        )
+    }
+
+    /// The 64 KiB image of `rw_kernel`.
+    fn rw_image(dir: &TempDir) -> PathBuf {
         let mut bytes = vec![0; 64 << 10];
         bytes[512..1024].fill(0x5a);
-        let img = disk_file(&dir, "d.img", bytes);
-        let r = run_wasm(&k, |o| o.disks = vec![disk_arg(&img, false)]);
+        disk_file(dir, "d.img", bytes)
+    }
+
+    #[test]
+    fn a_tiny_kernel_reads_and_writes_a_file_disk() {
+        let dir = TempDir::new();
+        let img = rw_image(&dir);
+        let r = run_wasm(&rw_kernel(), |o| o.disks = vec![disk_arg(&img, false)]);
         assert_eq!(r.exit.code, 0, "{r:?}");
         let after = fs::read(&img).unwrap();
         assert_eq!(after[1024..1536], [0xa5; 512]);
@@ -2078,6 +2105,95 @@ mod tests {
         assert_eq!(
             jit_line(true, &j),
             "[host] jit: 420 compiled, 300 live (max 310), 120 freed, 1 failed, 1235 ms compiling 2441 KiB (longest 9.88 ms); 7 refused"
+        );
+    }
+
+    #[test]
+    fn the_stats_have_a_block_line() {
+        let dir = TempDir::new();
+        let img = rw_image(&dir);
+        let r = run_wasm(&rw_kernel(), |o| {
+            o.stats = true;
+            o.disks = vec![disk_arg(&img, false)];
+        });
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let lines: Vec<&str> = r.log.lines().collect();
+        assert_eq!(lines.len(), 3, "{r:?}");
+        assert!(lines[1].starts_with("[host] jit: "), "{r:?}");
+        let want =
+            "[host] block: 1 reads (0.0 MiB), 1 writes (0.0 MiB), 1 flushes, 0 discards, 0 async";
+        assert_eq!(lines[2], want);
+        // Without disks there is none.
+        let r = run_wasm(&wat(&tiny("", "(call $exit (i32.const 0))")), |o| {
+            o.stats = true
+        });
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert!(!r.log.contains("[host] block:"), "{r:?}");
+        // MiB to one decimal.
+        let s = BlockStats {
+            reads: 7,
+            bytes_read: (5 << 20) + (300 << 10),
+            writes: 2,
+            bytes_written: 3 << 20,
+            flushes: 4,
+            discards: 5,
+            asyncs: 6,
+        };
+        assert_eq!(
+            block_line(&s),
+            "[host] block: 7 reads (5.3 MiB), 2 writes (3.0 MiB), 4 flushes, 5 discards, 6 async"
+        );
+    }
+
+    #[test]
+    fn a_sync_request_raises_bit_4() {
+        // Yields until bit 4 of wasm_host_irqs is up, then FLUSHes disk 0 and powers off.
+        let k = block_kernel_with(
+            YIELD,
+            r#"(block $up
+                 (loop $l
+                   (br_if $up (i32.and (i32.load (i32.const 1024)) (i32.const 16)))
+                   (drop (call $yield))
+                   (br $l)))
+               (if (call $req (i32.const 2) (i64.const 0) (i64.const 0) (i64.const 0))
+                 (then (call $exit (i32.const 11))))
+               (call $exit (i32.const 0))"#,
+        );
+        let dir = TempDir::new();
+        let img = disk_file(&dir, "d.img", vec![0; 4096]);
+        let control = Control::new();
+        let syncer = thread::spawn({
+            let c = control.clone();
+            move || {
+                let r = match c.wait_started() {
+                    true => c.sync(Duration::from_secs(5)),
+                    false => Err(SyncEnd::Stopped),
+                };
+                // A kernel that never sees the bit yields forever: end it.
+                if r.is_err() {
+                    c.stop(Exit {
+                        code: 99,
+                        reason: "no flush".into(),
+                    });
+                }
+                r
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let disk = disk_arg(&img, false);
+            let _ = tx.send(run_with(&k, control, Box::new(io::sink()), |o, _| {
+                o.disks = vec![disk]
+            }));
+        });
+        let (exit, log) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the kernel did not end within 10 s");
+        assert_eq!((exit.code, log.as_str()), (0, ""), "{exit:?}");
+        let r = syncer.join().unwrap();
+        assert!(
+            r.as_ref().is_ok_and(|d| *d < Duration::from_secs(5)),
+            "{r:?}"
         );
     }
 

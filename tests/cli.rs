@@ -668,3 +668,34 @@ fn exit_codes_on_the_real_kernel() {
         }
     }
 }
+
+/// N8 of upstream's host: `{sync}` with a data disk logs the time to the block flush.
+#[test]
+fn sync_logs_a_block_flush() {
+    let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+        eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+        return;
+    };
+    let dir = TempDir::new();
+    let data = dir.0.join("d.img");
+    let input = r"{4}echo x > /data/s\n{sync}{3}poweroff -f\n";
+    let child = host(&dir, &["--distro", "none", "--timeout", "60"])
+        .args(["--no-net", "--no-vsock", "--input", input, "--kernel"])
+        .arg(&k)
+        .arg("--data")
+        .arg(&data)
+        .spawn()
+        .unwrap();
+    let d = wait(child, Duration::from_secs(120));
+    let host_lines: Vec<&str> = d.err.lines().filter(|l| l.starts_with("[host]")).collect();
+    eprintln!("[test] {host_lines:#?}");
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    let at = |prefix: &str| host_lines.iter().position(|l| l.starts_with(prefix));
+    let requested = at("[host] sync requested").unwrap_or_else(|| panic!("{d:?}"));
+    let flushed = at("[host] sync: block flush after ").unwrap_or_else(|| panic!("{d:?}"));
+    assert!(requested < flushed, "{d:?}");
+    assert!(host_lines[flushed].ends_with(" ms"), "{d:?}");
+    // The line before the request is empty, as Node writes it.
+    assert!(d.err.contains("\n\n[host] sync requested\n"), "{d:?}");
+    assert!(d.out.contains("echo x > /data/s"), "{d:?}");
+}

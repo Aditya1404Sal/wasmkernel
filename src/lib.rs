@@ -25,6 +25,6 @@ mod testhttp;
 mod wasi;
 
 pub use block::MAX_DISKS;
-pub use console::{Control, Exit};
+pub use console::{Control, Exit, SyncEnd};
 pub use images::is_name;
 pub use machine::{DataArg, DiskArg, Distro, Initrd, Options, disk_of, run};

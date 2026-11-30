@@ -8,54 +8,88 @@ use std::time::Duration;
 
 use unkernel_wasmtime::{DataArg, Distro, Initrd, Options, disk_of, is_name};
 
-pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm] [--initrd none|NAME|FILE]
+pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm]
+       [--distro NAME|FILE|URL|none] [--disk FILE|URL[:ro]]... [--data FILE]
+       [--data-template TPL] [--snapshot] [--initrd none|NAME|FILE]
        [--append "cmdline"] [--user NAME] [--mem MiB] [--timeout seconds]
        [--input "text"] [--input-delay seconds] [--size COLSxROWS]
        [--no-jit] [--stats] [--jit-budget N] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU,
-with the console on stdio. The flags mean what they mean in js/cli.ts, but
-there is no default kernel, --mem defaults to 512 (2048 in js/cli.ts),
---initrd NAME is under the current directory, a refused flag exits 255, and
-SIGHUP, SIGINT, SIGQUIT and SIGTERM have exit codes of their own (below).
+with the console on stdio. With no arguments it boots Alpine; Ctrl-] quits.
+The flags mean what they mean in js/cli.ts; the differences are at the end.
 
-There is no bundled kernel: give a bundle (vendor/build/bundle/unkernel.wasm:
-the kernel with its base initramfs and command line) or a plain build with
---initrd. --initrd replaces the initramfs: a file, none, or a NAME, which is
-vendor/build/initramfs/NAME.cpio under the current directory (base,
-base-test); the bundle's command line is then not used ("console=hvc0
+The kernel (the first argument, or --kernel) is a bundle (the kernel with its
+base initramfs, command line and data disk template) or a plain build with
+--initrd. Without it, it is vendor/build/bundle/unkernel.wasm when the current
+directory has it or is a source checkout, else the kernel of the GitHub
+release, downloaded once. --initrd replaces the initramfs: a file, none, or a
+NAME, which is vendor/build/initramfs/NAME.cpio under the current directory
+(base, base-test); the bundle's command line is then not used ("console=hvc0
 rdinit=/init" unless --append is given). --append replaces the command line,
 --user NAME appends kw.user=NAME to it. --mem is the guest memory (default 512).
 
 --distro picks the distro image, attached read-only as /dev/wda before any
---disk and --data: alpine (the default) or another NAME, which is
-vendor/build/distro/NAME.erofs (or NAME.ext4) of the source checkout in the
-current directory; an erofs or ext4 image FILE labelled kwroot; or none, the
-base shell (busybox and the kw tools). With --initrd, --append or --disk there
-is no default distro. --no-net, --no-vsock and --cpus 1 are accepted, since
-they state what this host does anyway.
+--disk and --data: alpine (the default) or debian, none (the base shell:
+busybox and the kw tools), an erofs or ext4 image FILE labelled kwroot, or an
+http(s) URL served with Range support. A NAME is vendor/build/distro/NAME.erofs
+(or NAME.ext4) under the current directory; outside a source checkout, when
+that is missing, it is downloaded once from the GitHub release (checked
+against its distros.json) and kept in ~/.cache/unkernel
+($XDG_CACHE_HOME/unkernel; UNKERNEL_CACHE_DIR overrides it,
+UNKERNEL_RELEASE_URL the release). With --initrd, --append or --disk there is
+no default distro.
 
---snapshot keeps the writes of every writable --disk and --data in memory;
-the files are never written.
+--disk attaches a disk (after the distro: /dev/wda, wdb, ...; repeatable): an
+image file, read and written in place, or an http(s) URL served with Range
+support (writes kept in memory); :ro attaches it read-only. With a disk and no
+--distro or --initrd it boots "root=/dev/wda rw" without an initramfs.
+--data FILE attaches the persistent data disk (the base mounts it at /data)
+after the others. A missing FILE is created (sparse) from --data-template,
+else the kernel's bundled template, else vendor/build/disk/kwdata.kwsparse.gz.
+--snapshot keeps the guest's writes to image files in memory (discarded at
+exit).
 
 kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
 --jit-budget N lets the host compile N JIT modules; later code runs on the
 interpreter (the default keeps JIT code under about 1 GiB). --stats prints
-the counters at exit.
+the counters at exit, with disks also the block counters.
 
 Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
 the text is typed into the console (\n = Enter, ^C = Ctrl-C, {N} = pause N
-seconds), --input-delay seconds after the kernel has started; otherwise a
-piped stdin is the console input. The console gets the window size of stdout
-when it is a terminal and follows its resizes; --size COLSxROWS sets a fixed
-size instead. --timeout stops the machine that many seconds after the kernel
-has started (loaded, compiled and instantiated).
+seconds, {sync} = ask the guest to sync: it writes back all file systems and
+flushes its disks, and the time to the block flush is logged), --input-delay
+seconds after the kernel has started; otherwise a piped stdin is the console
+input. The console gets the window size of stdout when it is a terminal and
+follows its resizes; --size COLSxROWS sets a fixed size instead. --timeout
+stops the machine that many seconds after the kernel has started (loaded,
+compiled and instantiated). --no-net, --no-vsock and --cpus 1 are accepted,
+since they state what this host does anyway.
 
 Exit codes: 0 power off (or Ctrl-]), 1 halt or boot failure, 2 restart,
 124 --timeout, 129/130/131/143 SIGHUP/SIGINT/SIGQUIT/SIGTERM, 253 kernel
 panic, 254 wasm trap, 255 host error or a refused flag.
 
-The other flags of js/cli.ts (disks, distro URLs, display, sound, mounts, more CPUs, ...) are not in this host yet.
+Where this host differs from js/cli.ts:
+- --mem defaults to 512 (2048 in js/cli.ts).
+- A flag it lacks, a bad value, a flag given twice, more than 16 disks,
+  --input-delay without --input, --data "" and --distro "" exit 255.
+- SIGHUP, SIGINT, SIGQUIT and SIGTERM exit 129, 130, 131 and 143.
+- The source checkout is the current directory, also for --initrd NAME.
+- Outside a checkout the default kernel and the images come from the
+  release: UNKERNEL_RELEASE_URL, else the one this host was built for, else
+  the newest, looked up once and kept in the cache's "latest".
+- The cache is used first: no request while its files are there. Without
+  UNKERNEL_CACHE_DIR, XDG_CACHE_HOME or HOME there is no cache; a cache folder
+  that others can write is refused.
+- HTTP connects and reads time out after 30 s.
+- An unreadable FILE.kwsnap refuses the disk; --data F:ro with an existing F
+  attaches F read-only.
+- Disk requests are checked more strictly; FLUSH on macOS has no fallback
+  where F_FULLFSYNC fails.
+
+The other flags of js/cli.ts (network, display, sound, mounts, snapshots,
+more CPUs, ...) are not in this host yet.
 "#;
 
 /// What `main` runs: the boot options and what the CLI does around the boot.
@@ -81,6 +115,8 @@ pub(crate) enum Parsed {
 pub(crate) enum Step {
     Send(Vec<u8>),
     Wait(f64),
+    /// `{sync}`: ask the guest to sync, and log the time to the block flush.
+    Sync,
 }
 
 /// Flags of js/cli.ts that this host does not have yet.
@@ -103,7 +139,7 @@ const NOT_YET: &[&str] = &[
     "worker",
 ];
 
-/// The `{NAME=...}` tokens of js/cli.ts's `--input` that this host does not have yet (and `{sync}`).
+/// The `{NAME=...}` tokens of js/cli.ts's `--input` that this host does not have yet.
 const NOT_YET_TOKENS: &[&str] = &[
     "fb", "save", "suspend", "key", "rel", "btn", "wheel", "abs", "abtn", "awheel",
 ];
@@ -336,7 +372,8 @@ fn token_at(b: &[u8]) -> Option<(&[u8], usize)> {
     (pause || named).then_some((t, end + 1))
 }
 
-/// `\n` is a newline, `^C` byte 3, `{N}` a pause of N seconds; js/cli.ts's other tokens are refused.
+/// `\n` is a newline, `^C` byte 3, `{N}` a pause of N seconds, `{sync}` a sync; js/cli.ts's
+/// other tokens are refused.
 pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
     // In js/cli.ts's order: \n and ^C first, then the tokens.
     let s = s.replace("\\n", "\n").replace("^C", "\x03");
@@ -352,13 +389,15 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
             steps.push(Step::Send(std::mem::take(&mut text)));
         }
         let t = String::from_utf8_lossy(t);
-        if t.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        if t == "sync" {
+            steps.push(Step::Sync);
+        } else if t.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
             let s = seconds(&t)
                 .ok_or_else(|| format!("--input: the pause {{{t}}} is not a number of seconds"))?;
             steps.push(Step::Wait(s));
         } else {
             return Err(format!(
-                "--input: {{{t}}} is not in this host yet (it has \\n, ^C and {{N}})"
+                "--input: {{{t}}} is not in this host yet (it has \\n, ^C, {{N}} and {{sync}})"
             ));
         }
         i += len;
@@ -675,7 +714,6 @@ mod tests {
             (&["k", "--size", "0x24"], "--size"),
             (&["k", "--size", "80x70000"], "--size"),
             (&["k", "--jit-budget", "-1"], "--jit-budget"),
-            (&["k", "--input", "{sync}"], "sync"),
             (&["k", "-x"], "-x"),
         ] {
             let m = refused(a);
@@ -721,13 +759,23 @@ mod tests {
             parse_input_script("^C{0.5}"),
             Ok(vec![Step::Send(vec![3]), Step::Wait(0.5)])
         );
+        assert_eq!(
+            parse_input_script(r"{4}echo x\n{sync}{3}poweroff -f\n"),
+            Ok(vec![
+                Step::Wait(4.0),
+                Step::Send(b"echo x\n".to_vec()),
+                Step::Sync,
+                Step::Wait(3.0),
+                Step::Send(b"poweroff -f\n".to_vec())
+            ])
+        );
+        assert_eq!(parse_input_script("{sync}"), Ok(vec![Step::Sync]));
         // Not a token: literal text, as in js/cli.ts.
         assert_eq!(
-            parse_input_script("a{b}c"),
-            Ok(vec![Step::Send(b"a{b}c".to_vec())])
+            parse_input_script("a{b}c{sync=1}{Sync}"),
+            Ok(vec![Step::Send(b"a{b}c{sync=1}{Sync}".to_vec())])
         );
         for t in [
-            "{sync}",
             "{fb=x.ppm}",
             "{save=f}",
             "{suspend=f}",

@@ -39,7 +39,6 @@ pub(crate) trait Disk: Send {
     fn size(&self) -> u64;
     fn flags(&self) -> u32;
     /// Its flushes outlive the process ({sync}).
-    #[allow(dead_code)] // read by {sync}, which this host does not have yet
     fn persistent(&self) -> bool {
         false
     }
@@ -75,6 +74,11 @@ impl Completions {
             queue: Mutex::new(VecDeque::new()),
             control,
         })
+    }
+
+    /// The machine's control, which the answers wake.
+    pub(crate) fn control(&self) -> &Control {
+        &self.control
     }
 
     fn lock(&self) -> MutexGuard<'_, VecDeque<(Ticket, Result<(), String>)>> {

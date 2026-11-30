@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Console control between threads: input queue, window size and stop request; and the output sink.
+//! Console control between threads: input queue, window size, stop and sync requests; and the
+//! output sink.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -27,6 +28,14 @@ pub(crate) enum Wake {
     Resize,
     Stop,
     Block,
+    Sync,
+}
+
+/// Why `Control::sync` ended without the flushes.
+#[derive(Debug, PartialEq)]
+pub enum SyncEnd {
+    Timeout,
+    Stopped,
 }
 
 struct State {
@@ -40,14 +49,26 @@ struct State {
     input_wake: bool,
     resize_wake: bool,
     block_wake: bool,
+    sync_wake: bool,
+    /// Each persistent disk, and the raise of bit 4 that its last flush came after (0: none).
+    persistent: Vec<(usize, u64)>,
+    /// The raises of bit 4 so far.
+    raised: u64,
+    /// What the CPU thread does to bit 4 at its next stop point: raise it, or clear it.
+    sync_irq: Option<bool>,
+    /// The syncs that wait.
+    syncs: usize,
 }
 
-/// Shared by the CPU thread and the threads that feed it input, window sizes and stop requests.
+/// Shared by the CPU thread and the threads that feed it input, window sizes, stop and sync
+/// requests.
 pub struct Control {
     state: Mutex<State>,
     idle: Condvar,
     room: Condvar,
     start: Condvar,
+    /// A flush of a persistent disk, or a stop.
+    flush: Condvar,
 }
 
 impl Control {
@@ -62,10 +83,16 @@ impl Control {
                 input_wake: false,
                 resize_wake: false,
                 block_wake: false,
+                sync_wake: false,
+                persistent: Vec::new(),
+                raised: 0,
+                sync_irq: None,
+                syncs: 0,
             }),
             idle: Condvar::new(),
             room: Condvar::new(),
             start: Condvar::new(),
+            flush: Condvar::new(),
         })
     }
 
@@ -113,6 +140,7 @@ impl Control {
         self.idle.notify_all();
         self.room.notify_all();
         self.start.notify_all();
+        self.flush.notify_all();
     }
 
     /// `run` calls it right before the first task: the kernel is loaded, compiled and instantiated.
@@ -181,7 +209,80 @@ impl Control {
         self.lock().stop.clone()
     }
 
-    /// Waits for a stop, a new resize, new input, a block completion or the timeout.
+    /// Raises IRQ_SYNC at the next stop point and waits for a flush of every persistent disk
+    /// issued after the call; the time it took. Without persistent disks it is `Ok` at once.
+    pub fn sync(&self, timeout: Duration) -> Result<Duration, SyncEnd> {
+        let t = Instant::now();
+        let deadline = t.checked_add(timeout);
+        let mut s = self.lock();
+        if s.persistent.is_empty() {
+            return Ok(Duration::ZERO);
+        }
+        if s.stop.is_some() {
+            return Err(SyncEnd::Stopped);
+        }
+        // A flush counts when it comes after the next raise: one running at the call does not.
+        let mark = s.raised + 1;
+        s.sync_irq = Some(true);
+        s.sync_wake = true;
+        s.syncs += 1;
+        self.idle.notify_all();
+        let end = loop {
+            // The flushes first: a power off right after them is no reason to give up.
+            if s.persistent.iter().all(|&(_, after)| after >= mark) {
+                break Ok(t.elapsed());
+            }
+            if s.stop.is_some() {
+                break Err(SyncEnd::Stopped);
+            }
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            s = match left {
+                Some(l) if l.is_zero() => break Err(SyncEnd::Timeout),
+                Some(l) => match self.flush.wait_timeout(s, l) {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                },
+                None => self.flush.wait(s).unwrap_or_else(PoisonError::into_inner),
+            };
+        };
+        s.syncs -= 1;
+        // The last sync to give up clears the bit: a kernel without IRQ_SYNC never does.
+        if matches!(end, Err(SyncEnd::Timeout)) && s.syncs == 0 {
+            s.sync_irq = Some(false);
+            s.sync_wake = true;
+            self.idle.notify_all();
+        }
+        end
+    }
+
+    /// The disks whose flushes outlive the process: those a sync waits for.
+    pub(crate) fn set_persistent(&self, devs: Vec<usize>) {
+        self.lock().persistent = devs.into_iter().map(|d| (d, 0)).collect();
+    }
+
+    /// A FLUSH of disk `dev` succeeded.
+    pub(crate) fn flushed(&self, dev: usize) {
+        let mut s = self.lock();
+        let raised = s.raised;
+        if let Some(d) = s.persistent.iter_mut().find(|d| d.0 == dev) {
+            d.1 = raised;
+            self.flush.notify_all();
+        }
+    }
+
+    /// What the CPU thread does to bit 4 now: Some(true) raise it, Some(false) clear it.
+    pub(crate) fn take_sync_irq(&self) -> Option<bool> {
+        let mut s = self.lock();
+        s.sync_wake = false;
+        let irq = s.sync_irq.take();
+        if irq == Some(true) {
+            s.raised += 1;
+        }
+        irq
+    }
+
+    /// Waits for a stop, a new resize, new input, a block completion, a sync request or the
+    /// timeout.
     /// A stop stays and ends every wait.
     pub(crate) fn wait_idle(&self, timeout: Option<Duration>) -> Wake {
         let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
@@ -198,6 +299,9 @@ impl Control {
             }
             if std::mem::take(&mut s.block_wake) {
                 return Wake::Block;
+            }
+            if std::mem::take(&mut s.sync_wake) {
+                return Wake::Sync;
             }
             s = match deadline {
                 None => self.idle.wait(s).unwrap_or_else(PoisonError::into_inner),
@@ -416,6 +520,100 @@ mod tests {
             ctl.wait_idle(Some(Duration::from_millis(30))),
             Wake::Timeout
         );
+    }
+
+    /// A sync on another thread, and the CPU thread's wake for it.
+    fn syncing(ctl: &Arc<Control>, timeout: Duration) -> mpsc::Receiver<Result<Duration, SyncEnd>> {
+        let (c, (tx, rx)) = (ctl.clone(), mpsc::channel());
+        thread::spawn(move || {
+            let _ = tx.send(c.sync(timeout));
+        });
+        assert_eq!(ctl.wait_idle(Some(Duration::from_secs(5))), Wake::Sync);
+        rx
+    }
+
+    #[test]
+    fn sync_waits_for_a_flush_of_every_persistent_disk() {
+        let ctl = Control::new();
+        ctl.set_persistent(vec![0, 2]);
+        let rx = syncing(&ctl, Duration::from_secs(5));
+        assert_eq!(ctl.take_sync_irq(), Some(true));
+        assert_eq!(ctl.take_sync_irq(), None, "raised once");
+        ctl.flushed(0);
+        // Disk 1 is not persistent: its flush is no answer.
+        ctl.flushed(1);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        ctl.flushed(2);
+        let d = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(d < Duration::from_secs(5), "{d:?}");
+        assert_eq!(ctl.take_sync_irq(), None);
+    }
+
+    #[test]
+    fn a_flush_before_the_call_does_not_count() {
+        let ctl = Control::new();
+        ctl.set_persistent(vec![0]);
+        ctl.flushed(0);
+        let t = Instant::now();
+        assert_eq!(ctl.sync(Duration::from_millis(200)), Err(SyncEnd::Timeout));
+        assert!(t.elapsed() >= Duration::from_millis(200));
+        // A kernel that never takes the bit gets it cleared.
+        assert_eq!(ctl.take_sync_irq(), Some(false));
+        assert_eq!(ctl.take_sync_irq(), None);
+    }
+
+    #[test]
+    fn a_flush_before_the_raise_does_not_count() {
+        // One that was running at the call ends before the CPU thread's next stop point.
+        let ctl = Control::new();
+        ctl.set_persistent(vec![0, 1]);
+        let rx = syncing(&ctl, Duration::from_secs(5));
+        ctl.flushed(0);
+        assert_eq!(ctl.take_sync_irq(), Some(true));
+        ctl.flushed(1);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        ctl.flushed(0);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    }
+
+    #[test]
+    fn sync_without_persistent_disks_is_at_once() {
+        let ctl = Control::new();
+        let t = Instant::now();
+        let d = ctl.sync(Duration::from_secs(5)).unwrap();
+        assert!(d < Duration::from_millis(10), "{d:?}");
+        assert!(t.elapsed() < Duration::from_millis(10));
+        assert_eq!(ctl.take_sync_irq(), None);
+        ctl.set_persistent(vec![]);
+        assert!(ctl.sync(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn a_stop_ends_a_sync() {
+        let ctl = Control::new();
+        ctl.set_persistent(vec![0]);
+        let rx = syncing(&ctl, Duration::from_secs(5));
+        assert_eq!(ctl.take_sync_irq(), Some(true));
+        let t = Instant::now();
+        ctl.stop(exit(0, "halt"));
+        let end = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(end, Err(SyncEnd::Stopped));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // After the stop a sync ends at once, and asks nothing of the CPU thread.
+        assert_eq!(ctl.sync(Duration::from_secs(5)), Err(SyncEnd::Stopped));
+        assert_eq!(ctl.take_sync_irq(), None);
+    }
+
+    #[test]
+    fn a_stop_after_the_flush_keeps_the_answer() {
+        // The machine powers off right after the guest's sync: the waiter wakes to both.
+        let ctl = Control::new();
+        ctl.set_persistent(vec![0]);
+        let rx = syncing(&ctl, Duration::from_secs(5));
+        assert_eq!(ctl.take_sync_irq(), Some(true));
+        ctl.flushed(0);
+        ctl.stop(exit(0, "halt"));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
     }
 
     #[test]
