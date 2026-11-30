@@ -22,6 +22,7 @@ use crate::mem::GuestMem;
 use crate::netloop::{self, Loop, LoopHandle};
 use crate::netpolicy::{Policy, host_addresses};
 use crate::netstack::{DEFAULT_MAC, MAX_FRAME, Output, StackConfig, StackStats};
+use crate::netwisp::WispUrl;
 
 /// The kernel's IRQ bit for the network device: raised once per frame, as Node does.
 pub(crate) const IRQ_NET: u32 = 1 << 2;
@@ -35,11 +36,19 @@ const EFAULT: i64 = 14;
 pub enum NetBackendKind {
     /// The host's own sockets and resolver.
     Direct,
-    /// A Wisp v1 server at this `ws://` or `wss://` URL.
+    /// A Wisp v1 server at this `ws://` or `wss://` URL (`http://` and `https://` stand for them).
     Wisp(String),
     /// No host: see `netloop::NullBackend`.
     #[cfg(test)]
     Null(crate::netloop::Probe),
+}
+
+impl NetBackendKind {
+    /// The Wisp backend at `url` when the backend can use it: `ws://` or `wss://` (or `http://`,
+    /// `https://`) with a host and a port up to 65535.
+    pub fn wisp(url: &str) -> Option<NetBackendKind> {
+        WispUrl::parse(url).map(|_| NetBackendKind::Wisp(url.to_string()))
+    }
 }
 
 /// The guest's network device.

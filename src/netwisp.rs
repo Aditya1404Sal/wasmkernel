@@ -85,6 +85,51 @@ impl Default for WispConfig {
     }
 }
 
+/// A Wisp server's URL: `ws://` or `wss://`, or `http://` and `https://` for them as in Node's
+/// WebSocket, in any case, with a host and a port up to 65535.
+pub(crate) struct WispUrl {
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+    /// The URL with its ws:// or wss:// scheme, for the handshake's request.
+    pub request: String,
+}
+
+impl WispUrl {
+    pub(crate) fn parse(url: &str) -> Option<WispUrl> {
+        let uri: Uri = url.parse().ok()?;
+        let tls = match uri.scheme_str()?.to_ascii_lowercase().as_str() {
+            "ws" | "http" => false,
+            "wss" | "https" => true,
+            _ => return None,
+        };
+        let auth = uri.authority()?.as_str();
+        let host = uri.host().filter(|h| !h.is_empty())?;
+        // The parser leaves a port it cannot read out: it is read here, after the host.
+        let hostport = auth.rsplit_once('@').map_or(auth, |(_, hp)| hp);
+        let port = match hostport.strip_prefix(host)?.strip_prefix(':') {
+            None | Some("") => {
+                if tls {
+                    443
+                } else {
+                    80
+                }
+            }
+            Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok()?,
+            Some(_) => return None,
+        };
+        let path = uri.path_and_query().map_or("/", |p| p.as_str());
+        let scheme = if tls { "wss" } else { "ws" };
+        let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+        Some(WispUrl {
+            tls,
+            host: bare.unwrap_or(host).to_string(),
+            port,
+            request: format!("{scheme}://{auth}{path}"),
+        })
+    }
+}
+
 fn packet(ty: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
     let mut p = Vec::with_capacity(5 + payload.len());
     p.push(ty);
@@ -1231,19 +1276,9 @@ impl Attempt {
     /// The connect, TLS and the WebSocket handshake, blocking, then the first CONTINUE: the
     /// WebSocket and the credit.
     fn open(&mut self) -> Option<(WebSocket<Transport>, u32)> {
-        let uri: Uri = self.url.parse().ok()?;
-        let tls = match uri.scheme_str() {
-            Some("ws") => false,
-            Some("wss") => true,
-            _ => return None,
-        };
-        let host = uri.host()?;
-        let host = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
-        let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-        let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
+        let url = WispUrl::parse(&self.url)?;
+        let (tls, host) = (url.tls, url.host.as_str());
+        let addrs: Vec<SocketAddr> = (host, url.port).to_socket_addrs().ok()?.collect();
         let sock = self.connect(&addrs)?;
         if !self.link.keep(&sock) {
             return None;
@@ -1261,7 +1296,7 @@ impl Attempt {
         let cfg = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
-        let request = self.url.as_str();
+        let request = url.request.as_str();
         let (mut ws, _) =
             tungstenite::client::client_with_config(request, transport, Some(cfg)).ok()?;
         // Messages before it are ignored.
@@ -2280,6 +2315,69 @@ mod tests {
         assert!(got.len() == 1 && unavailable(&got[0]), "{got:?}");
         let off = format!("[net] wisp server {url} unavailable; guest network offline");
         assert_eq!(*lines.lock().unwrap(), [off]);
+    }
+
+    #[test]
+    fn wisp_urls_take_ws_wss_http_and_https_with_a_host_and_a_port() {
+        let parts = |u: &str| {
+            let w = WispUrl::parse(u).unwrap_or_else(|| panic!("{u}"));
+            (w.tls, w.host, w.port, w.request)
+        };
+        let ws = |h: &str, p, r: &str| (false, h.to_string(), p, r.to_string());
+        let wss = |h: &str, p, r: &str| (true, h.to_string(), p, r.to_string());
+        assert_eq!(parts("ws://h/"), ws("h", 80, "ws://h/"));
+        assert_eq!(parts("ws://h"), ws("h", 80, "ws://h/"));
+        assert_eq!(
+            parts("wss://h:8443/w?x"),
+            wss("h", 8443, "wss://h:8443/w?x")
+        );
+        assert_eq!(parts("http://h:81/w"), ws("h", 81, "ws://h:81/w"));
+        assert_eq!(parts("https://h/"), wss("h", 443, "wss://h/"));
+        assert_eq!(parts("HTTPS://h/"), wss("h", 443, "wss://h/"));
+        assert_eq!(parts("WS://h/"), ws("h", 80, "ws://h/"));
+        assert_eq!(parts("ws://h:/"), ws("h", 80, "ws://h:/"));
+        assert_eq!(parts("ws://[::1]:9/"), ws("::1", 9, "ws://[::1]:9/"));
+        assert_eq!(parts("ws://u:p@h:1/"), ws("h", 1, "ws://u:p@h:1/"));
+        assert_eq!(parts("ws://h:65535/"), ws("h", 65535, "ws://h:65535/"));
+        let bad = [
+            "",
+            "h",
+            "ws:h",
+            "ftp://h/",
+            "wsx://h",
+            "ws://",
+            "ws:///",
+            "ws://:80/",
+            "ws://h:99999/",
+            "ws://h:x/",
+            "ws://h:+80/",
+        ];
+        for u in bad {
+            assert!(WispUrl::parse(u).is_none(), "{u}");
+        }
+    }
+
+    #[test]
+    fn an_http_url_is_a_ws_url() {
+        let srv = WispServer::start(Mode::Echo);
+        let url = srv.url.replace("ws://", "http://");
+        let (mut h, lines) = backend(&url, WispConfig::default());
+        let ip = lookup(&mut h, "echo.test");
+        h.be.connect(C1, SocketAddrV4::new(ip, 7));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(C1)]);
+        h.be.write(C1, b"bye");
+        let closed = |e: &Event| matches!(e, Event::Closed(..));
+        let got = h.until(|e| e.iter().any(closed), Duration::from_secs(3));
+        let want = [Event::Data(C1, b"bye".to_vec()), Event::Closed(C1, None)];
+        assert_eq!(
+            got.iter()
+                .filter(|e| **e != Event::Drained(C1))
+                .collect::<Vec<_>>(),
+            want.iter().collect::<Vec<_>>()
+        );
+        let up = format!("[net] wisp connected: {url} (");
+        assert!(lines.lock().unwrap().iter().any(|l| l.starts_with(&up)));
     }
 
     #[test]

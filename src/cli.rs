@@ -55,7 +55,8 @@ exit).
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
 The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
---net-wisp URL sends the guest's TCP and UDP through a Wisp server instead.
+--net-wisp URL sends the guest's TCP and UDP through a Wisp server instead
+(ws:// or wss://; http:// and https:// stand for them, as in Node).
 
 kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
 --jit-budget N lets the host compile N JIT modules; later code runs on the
@@ -94,8 +95,9 @@ Where this host differs from js/cli.ts:
   attaches F read-only.
 - Disk requests are checked more strictly; FLUSH on macOS has no fallback
   where F_FULLFSYNC fails.
-- --net-mtu outside 1 to 65535 and a --net-wisp URL other than ws:// or
-  wss:// exit 255, also with --no-net. --stats adds a "[host] net:" line.
+- --net-mtu outside 1 to 65535, and a --net-wisp URL that is not ws://,
+  wss://, http:// or https:// or has no host or a port over 65535, exit 255,
+  also with --no-net. --stats adds a "[host] net:" line.
 - Frames for the guest wait in a queue of 16 MiB: past it they are dropped
   and TCP waits. At most 256 DNS lookups are in flight; more get SERVFAIL.
 - With --net-wisp, data to the server waits while 1 MiB is unsent, the
@@ -318,8 +320,11 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--net-wisp" => {
                 let v = value("URL")?;
-                if !v.starts_with("ws://") && !v.starts_with("wss://") {
-                    return Err(format!("--net-wisp URL: a ws:// or wss:// URL, not {v:?}"));
+                if NetBackendKind::wisp(v).is_none() {
+                    return Err(format!(
+                        "--net-wisp URL: a ws:// or wss:// URL (or http://, https://) with a host \
+                         and a port up to 65535, not {v:?}"
+                    ));
                 }
                 once(&mut wisp, v.to_string(), a)?;
             }
@@ -751,12 +756,27 @@ mod tests {
         assert!(!w.unwrap().policy.host_loopback);
         let w = net(&["k", "--net-mtu", "1400", "--net-wisp", "wss://h:8443/w"]);
         assert_eq!(w, wisp("wss://h:8443/w", Some(1400)));
-        for v in ["http://h", "h", "", "WS://h/", "wsx://h"] {
+        // As Node's WebSocket: http:// is ws://, https:// is wss://, in any case.
+        for v in ["http://h", "https://h:8443/w", "WS://h/", "ws://h:/"] {
+            assert_eq!(net(&["k", "--net-wisp", v]), wisp(v, None), "{v}");
+        }
+        let bad = [
+            "ftp://h",
+            "h",
+            "",
+            "wsx://h",
+            "ws://",
+            "ws://:80/",
+            "ws://h:99999/",
+            "ws://h:x/",
+        ];
+        for v in bad {
             let m = refused(&["k", "--net-wisp", v]);
-            assert_eq!(
-                m,
-                format!("--net-wisp URL: a ws:// or wss:// URL, not {v:?}")
+            let want = format!(
+                "--net-wisp URL: a ws:// or wss:// URL (or http://, https://) with a host and a \
+                 port up to 65535, not {v:?}"
             );
+            assert_eq!(m, want);
         }
         let twice = refused(&["k", "--net-wisp", "ws://a/", "--net-wisp", "ws://b/"]);
         assert!(
@@ -765,7 +785,7 @@ mod tests {
         );
         assert!(refused(&["k", "--net-wisp"]).contains("--net-wisp"));
         assert_eq!(net(&["k", "--no-net", "--net-wisp", "ws://h/"]), None);
-        assert!(refused(&["k", "--no-net", "--net-wisp", "http://h"]).contains("--net-wisp"));
+        assert!(refused(&["k", "--no-net", "--net-wisp", "ftp://h"]).contains("--net-wisp"));
         for f in [
             "--tailscale",
             "--tailscale-authkey",

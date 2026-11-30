@@ -156,7 +156,7 @@ fn refused_flag_exits_255() {
 #[test]
 fn net_flags_are_checked_by_the_binary() {
     let dir = TempDir::new();
-    for (flag, value) in [("--net-mtu", "0"), ("--net-wisp", "http://x")] {
+    for (flag, value) in [("--net-mtu", "0"), ("--net-wisp", "ftp://x")] {
         let d = wait(
             host(&dir, &["k.wasm", flag, value]).spawn().unwrap(),
             Duration::from_secs(20),
