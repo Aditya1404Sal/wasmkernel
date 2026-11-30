@@ -294,6 +294,8 @@ struct Conn {
     iss: u32,
     snd_una: u32,
     snd_nxt: u32,
+    /// The highest sequence sent: a go-back rewinds `snd_nxt` only, so ACKs of first copies count.
+    snd_max: u32,
     /// Our largest segment: the guest's MSS.
     mss: usize,
     snd_wscale: u8,
@@ -305,7 +307,9 @@ struct Conn {
     state: TcpState,
     /// The backend ended: a FIN after the data.
     remote_eof: bool,
+    /// The FIN is before `snd_nxt`.
     fin_sent: bool,
+    fin_acked: bool,
     guest_fin: bool,
     paused: bool,
     rto: Duration,
@@ -328,6 +332,7 @@ impl Conn {
             iss,
             snd_una: iss,
             snd_nxt: iss,
+            snd_max: iss,
             mss: usize::from(s.mss.unwrap_or(DEFAULT_MSS)).clamp(MIN_MSS, MAX_SEGMENT),
             snd_wscale: s.wscale.unwrap_or(0),
             rcv_wscale: if s.wscale.is_some() { WSCALE } else { 0 },
@@ -336,6 +341,7 @@ impl Conn {
             state: TcpState::Connecting,
             remote_eof: false,
             fin_sent: false,
+            fin_acked: false,
             guest_fin: false,
             paused: false,
             rto: RTO_MIN,
@@ -350,9 +356,16 @@ impl Conn {
         (self.gport, *self.remote.ip(), self.remote.port())
     }
 
-    /// Sent and not acknowledged, the SYN and FIN included.
+    /// From `snd_una` to `snd_nxt`, the SYN and FIN included.
     fn in_flight(&self) -> usize {
         self.snd_nxt.wrapping_sub(self.snd_una) as usize
+    }
+
+    fn advance(&mut self, n: u32) {
+        self.snd_nxt = self.snd_nxt.wrapping_add(n);
+        if seq_lt(self.snd_max, self.snd_nxt) {
+            self.snd_max = self.snd_nxt;
+        }
     }
 
     fn arm(&mut self, now: Instant) {
@@ -1269,17 +1282,21 @@ impl NetStack {
         if s.flags & ACK == 0 || c.state == TcpState::Connecting {
             return;
         }
-        if seq_lt(c.snd_una, s.ack) && seq_le(s.ack, c.snd_nxt) {
+        if seq_lt(c.snd_una, s.ack) && seq_le(s.ack, c.snd_max) {
             let mut n = s.ack.wrapping_sub(c.snd_una) as usize;
             if c.state == TcpState::SynRcvd {
                 c.state = TcpState::Established;
                 n -= 1;
             }
-            if c.fin_sent && s.ack == c.snd_nxt {
-                n = n.saturating_sub(1);
-            }
+            // One past the data is the FIN.
+            c.fin_acked |= n > c.sendq.len();
             c.sendq.drain(..n.min(c.sendq.len()));
             c.snd_una = s.ack;
+            // The guest has first copies a go-back had not sent again yet.
+            if seq_lt(c.snd_nxt, s.ack) {
+                c.snd_nxt = s.ack;
+                c.fin_sent = c.fin_acked;
+            }
             c.retries = 0;
             c.rto = RTO_MIN;
             c.timer = None;
@@ -1311,7 +1328,7 @@ impl NetStack {
         if need_ack && c.snd_nxt == before {
             self.tcp_control(c, ACK, out, be);
         }
-        if c.guest_fin && c.fin_sent && c.snd_una == c.snd_nxt {
+        if c.guest_fin && c.fin_acked {
             self.end_conn(c, be, true);
         }
     }
@@ -1444,13 +1461,13 @@ impl NetStack {
             }
             let h = c.head(ACK | PSH, c.snd_nxt, be.buffered(c.id));
             self.conn_push(c, h, &[], (off, n), out);
-            c.snd_nxt = c.snd_nxt.wrapping_add(n as u32);
+            c.advance(n as u32);
             sent = true;
         }
         if c.remote_eof && !c.fin_sent && !held && c.in_flight() == c.sendq.len() {
             if out.fits(TCP_HEADERS) {
                 self.tcp_control(c, FIN | ACK, out, be);
-                c.snd_nxt = c.snd_nxt.wrapping_add(1);
+                c.advance(1);
                 c.fin_sent = true;
                 sent = true;
             } else {
@@ -1480,7 +1497,8 @@ impl NetStack {
         };
         let h = c.head(SYN | ACK, c.iss, be.buffered(c.id));
         self.conn_push(c, h, &opts[..n], (0, 0), out);
-        c.snd_nxt = c.iss.wrapping_add(1);
+        c.snd_nxt = c.iss;
+        c.advance(1);
         c.arm(now);
     }
 
@@ -3068,5 +3086,107 @@ mod tests {
                 (Some(40006), at(iss2, 1)),
             ]
         );
+    }
+
+    #[test]
+    fn an_ack_above_a_go_back_cut_short_is_taken() {
+        let mut h = open();
+        h.out.cap = 4 * 1514;
+        let iss = established(&mut h, &[2, 4, 5, 0xb4, 1, 3, 3, 7], 65535);
+        let una = iss.wrapping_add(1);
+        h.event(Event::Data(C1, vec![5; 4 * 1460]));
+        assert_eq!(h.out.frames.len(), 4);
+        // The guest takes two frames; the timer finds room for two resends only.
+        h.out.frames.drain(..2);
+        h.advance(Duration::from_secs(1));
+        let seqs: Vec<u32> = h.out.frames.iter().map(|f| parse(f).seq.unwrap()).collect();
+        let at = |n: u32| una.wrapping_add(n * 1460);
+        assert_eq!(seqs, [at(2), at(3), at(0), at(1)]);
+        // The guest has every first copy and acknowledges all of them.
+        h.take();
+        h.send(&seg(2, at(4), ACK, &[]));
+        assert_eq!(h.stack.queued_bytes(), 0);
+        assert!(h.take().is_empty(), "nothing is sent again");
+        assert_eq!(h.stack.next_deadline(), None);
+        for _ in 0..60 {
+            h.advance(Duration::from_secs(1));
+        }
+        assert!(h.take().is_empty());
+        assert!(h.lines().is_empty());
+        assert_eq!(h.stack.tcp_count(), 1);
+    }
+
+    #[test]
+    fn sending_wraps_past_2_to_the_32() {
+        // This seed's first ISS is 2^32 - 3058: the third segment crosses the wrap.
+        let cfg = StackConfig {
+            mac: DEFAULT_MAC,
+            mtu: None,
+            policy: Policy::open(),
+            seed: 1_009_365,
+        };
+        let mut h = Harness::with_config(FakeBackend::default(), cfg);
+        h.out.cap = 4 * 1514;
+        let iss = established(&mut h, &[2, 4, 5, 0xb4, 1, 3, 3, 7], 65535);
+        assert_eq!(iss, u32::MAX - 3057);
+        let una = iss.wrapping_add(1);
+        let at = |n: u32| una.wrapping_add(n * 1460);
+        let data: Vec<u8> = (0..40 * 1024).map(|i| (i % 253) as u8).collect();
+        h.event(Event::Data(C1, data.clone()));
+        // A go-back cut short across the wrap, then an ACK past the rewound snd_nxt.
+        h.out.frames.drain(..2);
+        h.advance(Duration::from_secs(1));
+        let seqs: Vec<u32> = h.out.frames.iter().map(|f| parse(f).seq.unwrap()).collect();
+        assert_eq!(seqs, [at(2), at(3), at(0), at(1)]);
+        assert!(at(3) < at(2), "the fourth segment starts past the wrap");
+        h.take();
+        let mut got = data[..4 * 1460].to_vec();
+        let mut rcv = at(4);
+        for _ in 0..1000 {
+            h.send(&seg(2, rcv, ACK, &[]));
+            h.room();
+            let r = h.take();
+            if r.is_empty() {
+                break;
+            }
+            for f in r {
+                assert_eq!(f.flags.unwrap() & RST, 0);
+                assert_eq!(f.seq, Some(rcv), "in order, nothing sent twice");
+                got.extend_from_slice(&f.payload);
+                rcv = rcv.wrapping_add(f.payload.len() as u32);
+            }
+        }
+        assert!(got == data);
+        assert_eq!(rcv, una.wrapping_add(data.len() as u32));
+        assert_eq!((h.stack.queued_bytes(), h.stack.next_deadline()), (0, None));
+        assert!(h.lines().is_empty());
+    }
+
+    #[test]
+    fn a_fin_acknowledged_past_a_go_back_is_not_sent_again() {
+        let mut h = open();
+        h.out.cap = 3 * 1514;
+        let iss = established(&mut h, &[2, 4, 5, 0xb4, 1, 3, 3, 7], 65535);
+        let at = |n: u32| iss.wrapping_add(1 + n * 1460);
+        h.event(Event::Data(C1, vec![5; 2 * 1460]));
+        h.event(Event::End(C1));
+        assert_eq!(h.out.frames.len(), 3, "two segments and the FIN");
+        h.out.frames.drain(..1);
+        h.advance(Duration::from_secs(1));
+        let seqs: Vec<u32> = h.out.frames.iter().map(|f| parse(f).seq.unwrap()).collect();
+        assert_eq!(
+            seqs,
+            [at(1), at(2), at(0)],
+            "the go-back stopped before the FIN"
+        );
+        h.take();
+        // The guest acknowledges the data and the FIN: nothing goes again.
+        h.send(&seg(2, at(2).wrapping_add(1), ACK, &[]));
+        assert!(h.take().is_empty());
+        h.send(&seg(2, at(2).wrapping_add(1), FIN | ACK, &[]));
+        let r = h.take();
+        assert_eq!((r.len(), r[0].flags, r[0].ack), (1, Some(ACK), Some(3)));
+        assert_eq!(h.stack.tcp_count(), 0);
+        assert_eq!(h.be.destroyed, [C1]);
     }
 }
