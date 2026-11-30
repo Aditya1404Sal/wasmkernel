@@ -8,7 +8,10 @@
 //! wake or a copy of guest memory.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::console::Control;
@@ -166,7 +169,7 @@ impl NetShared {
             (frame, room)
         };
         if room {
-            self.room.store(true, Relaxed);
+            self.room.store(true, Release);
             (self.wake_loop)();
         }
         Some(frame)
@@ -174,7 +177,7 @@ impl NetShared {
 
     /// A room wake came since the last call.
     pub(crate) fn take_room(&self) -> bool {
-        self.room.swap(false, Relaxed)
+        self.room.swap(false, Acquire)
     }
 
     pub(crate) fn output(&self) -> RxOut<'_> {
@@ -225,7 +228,19 @@ impl Output for RxOut<'_> {
     }
 
     fn want_room(&mut self) {
-        lock(&self.0.rx).starved = true;
+        // The queue may have drained since `fits`; then the room is there now.
+        let room = {
+            let mut q = lock(&self.0.rx);
+            let room = q.bytes <= q.cap / 4 * 3;
+            if !room {
+                q.starved = true;
+            }
+            room
+        };
+        if room {
+            self.0.room.store(true, Release);
+            (self.0.wake_loop)();
+        }
     }
 }
 
@@ -380,5 +395,34 @@ mod tests {
         assert!(n.output().push(vec![0; 900]));
         assert_eq!(n.recv(&mut m, 0x1000, 2000), 900);
         assert_eq!(wakes.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_stack_that_asks_after_the_queue_drained_gets_its_room_at_once() {
+        let (n, _, wakes) = shared(1000);
+        let mut bytes = vec![0u8; MEM];
+        let mut m = GuestMem::new(&mut bytes);
+        assert!(n.output().push(vec![0; 900]));
+        assert!(!n.output().fits(200));
+        assert_eq!(n.recv(&mut m, 0x1000, 2000), 900);
+        assert_eq!(wakes.load(Relaxed), 0);
+        n.output().want_room();
+        assert!(n.take_room());
+        assert_eq!(wakes.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn the_room_wake_comes_at_three_quarters_of_the_cap() {
+        for (first, left, woke) in [(249, 751, 0), (250, 750, 1)] {
+            let (n, _, wakes) = shared(1000);
+            let mut bytes = vec![0u8; MEM];
+            let mut m = GuestMem::new(&mut bytes);
+            assert!(n.output().push(vec![0; first]));
+            assert!(n.output().push(vec![0; left]));
+            n.output().want_room();
+            assert_eq!(n.recv(&mut m, 0x1000, 2000), first as i64);
+            assert_eq!(wakes.load(Relaxed), woke, "left {left}");
+            assert_eq!(n.take_room(), woke == 1);
+        }
     }
 }
