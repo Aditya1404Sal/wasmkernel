@@ -23,7 +23,7 @@ use crate::netloop::{self, Loop, LoopHandle};
 use crate::netpolicy::{Policy, host_addresses};
 use crate::netstack::{DEFAULT_MAC, MAX_FRAME, Output, StackConfig, StackStats};
 
-/// The kernel's IRQ bit for the network device.
+/// The kernel's IRQ bit for the network device: raised once per frame, as Node does.
 pub(crate) const IRQ_NET: u32 = 1 << 2;
 /// Frames the guest can have queued for the network thread.
 pub(crate) const SEND_QUEUE: usize = 512;
@@ -126,9 +126,9 @@ impl NetDevice {
         self.shared().map_or(0, |s| s.recv(m, buf, max))
     }
 
-    /// A frame waits for the guest.
-    pub(crate) fn ready(&self) -> bool {
-        self.shared().is_some_and(NetShared::rx_ready)
+    /// A frame came since the last call: the guest's bit 2.
+    pub(crate) fn take_irq(&self) -> bool {
+        self.shared().is_some_and(NetShared::take_irq)
     }
 
     /// None without a network; zeros before `init`.
@@ -190,6 +190,8 @@ pub(crate) struct NetShared {
     tx: Mutex<VecDeque<Vec<u8>>>,
     rx: Mutex<Rx>,
     room: AtomicBool,
+    /// A frame came since `take_irq`.
+    irq: AtomicBool,
     frames_out: AtomicU64,
     frames_in: AtomicU64,
     dropped: AtomicU64,
@@ -218,6 +220,7 @@ impl NetShared {
                 starved: false,
             }),
             room: AtomicBool::new(false),
+            irq: AtomicBool::new(false),
             frames_out: AtomicU64::new(0),
             frames_in: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -274,10 +277,6 @@ impl NetShared {
         lock(&self.rx).frames.front().map_or(0, |f| f.len() as i64)
     }
 
-    pub(crate) fn rx_ready(&self) -> bool {
-        !lock(&self.rx).frames.is_empty()
-    }
-
     /// Takes the first frame into `buf`; its length. `buf` 0 drops it; a fault drops it and
     /// returns 0.
     pub(crate) fn recv(&self, m: &mut GuestMem, buf: u64, max: i64) -> i64 {
@@ -321,6 +320,12 @@ impl NetShared {
         Some(frame)
     }
 
+    /// A frame came since the last call. Frames already raised do not raise bit 2 again, so a
+    /// guest that leaves them queued (eth0 down) is not woken for them.
+    pub(crate) fn take_irq(&self) -> bool {
+        self.irq.swap(false, Acquire)
+    }
+
     /// A room wake came since the last call.
     pub(crate) fn take_room(&self) -> bool {
         self.room.swap(false, Acquire)
@@ -362,6 +367,7 @@ impl Output for RxOut<'_> {
             q.frames.push_back(frame);
             q.frames.len() == 1
         };
+        self.0.irq.store(true, Release);
         if was_empty {
             self.0.control.wake_net();
         }
@@ -427,7 +433,7 @@ mod tests {
         let dev = NetDevice::new(Some(net), Control::new(), log);
         assert_eq!(dev.send(&m, 0x1000, 60), 60);
         assert_eq!((dev.rx_len(), dev.recv(&mut m, 0x1000, 60)), (0, 0));
-        assert!(!dev.ready());
+        assert!(!dev.take_irq());
         assert_eq!(dev.stats(), Some(NetStats::default()));
     }
 
@@ -485,6 +491,19 @@ mod tests {
     }
 
     #[test]
+    fn each_accepted_frame_raises_the_irq_once() {
+        let (n, _, _) = shared(1000);
+        assert!(!n.take_irq());
+        two_frames(&n);
+        assert!(n.take_irq());
+        assert!(!n.take_irq(), "queued frames raise it only once");
+        assert!(!n.output().push(vec![0; 1000]), "over the cap");
+        assert!(!n.take_irq(), "a dropped frame raises nothing");
+        assert!(n.output().push(vec![0; 10]));
+        assert!(n.take_irq());
+    }
+
+    #[test]
     fn recv_copies_at_most_max_and_returns_the_length() {
         let (n, _, _) = shared(1000);
         two_frames(&n);
@@ -526,7 +545,6 @@ mod tests {
         assert_eq!(n.recv(&mut m, MEM as u64 - 4, 100), 0);
         assert_eq!(n.stats().dropped, 1);
         assert_eq!(n.rx_len(), 0);
-        assert!(!n.rx_ready());
     }
 
     #[test]

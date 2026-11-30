@@ -124,7 +124,7 @@ fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostSta
 }
 
 /// Raises the console interrupt when input waits or the window was resized, the block
-/// interrupt when a pending request can be reaped, the network interrupt while a frame waits,
+/// interrupt when a pending request can be reaped, the network interrupt once per new frame,
 /// and raises or clears the sync bit as a sync asks; only from an import.
 fn device_irqs(c: &mut Caller<'_, HostState>) {
     let (mut m, h) = guest(c);
@@ -136,7 +136,7 @@ fn device_irqs(c: &mut Caller<'_, HostState>) {
     if h.block.ready() {
         bits |= IRQ_BLOCK;
     }
-    if h.net.ready() {
+    if h.net.take_irq() {
         bits |= IRQ_NET;
     }
     match ctl.take_sync_irq() {
@@ -333,11 +333,6 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             let r = {
                 let (mut m, h) = guest(&mut c);
                 let ctl = &h.shared.control;
-                // The network's wake comes only for a frame into an empty queue; frames the
-                // guest left there must end the wait too.
-                if h.net.ready() {
-                    ctl.wake_net();
-                }
                 let (subs, events) = (subs as u32, events as u32);
                 wasi::poll_oneoff(
                     &mut m,

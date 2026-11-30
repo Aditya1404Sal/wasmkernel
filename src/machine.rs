@@ -1686,6 +1686,7 @@ mod tests {
     const NET_INIT: &str = r#"
         (if (i64.ne (call $net_init (i64.const 0x1000)) (i64.const 0))
           (then (call $exit (i32.const 9))))"#;
+    const CLOCK: &str = r#"(import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))"#;
     /// Sends the 42-byte frame at 0x2000.
     const SEND_ARP: &str = "(drop (call $net_send (i64.const 0x2000) (i64.const 42)))";
 
@@ -1701,15 +1702,15 @@ mod tests {
         )
     }
 
-    /// A tiny kernel with the network and poll imports, and the guest's ARP request for the
-    /// gateway at 0x2000.
+    /// A tiny kernel with the network, poll and clock imports, and the guest's ARP request for
+    /// the gateway at 0x2000.
     fn net_kernel(start: &str) -> Vec<u8> {
         let arp: String = nettest::arp_request(GATEWAY)
             .iter()
             .map(|b| format!("\\{b:02x}"))
             .collect();
         wat(&tiny(
-            &format!(r#"{NET} {POLL} (data (i32.const 0x2000) "{arp}")"#),
+            &format!(r#"{NET} {POLL} {CLOCK} (data (i32.const 0x2000) "{arp}")"#),
             start,
         ))
     }
@@ -1789,21 +1790,31 @@ mod tests {
         assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
+    /// The idle waits that the `--stats` line of `log` counts.
+    fn idles(log: &str) -> u64 {
+        let at = log
+            .find(", idles ")
+            .unwrap_or_else(|| panic!("no stats line: {log}"));
+        let n = log[at + ", idles ".len()..]
+            .split(',')
+            .next()
+            .unwrap_or_default();
+        n.parse().unwrap_or_else(|_| panic!("no idle count: {log}"))
+    }
+
     #[test]
-    fn frames_left_in_the_queue_end_the_idle_wait_at_once() {
-        // The wake comes only when the queue was empty: the second reply goes behind the first,
-        // which the guest has not taken, so no wake is left for the idle call.
+    fn frames_left_in_the_queue_do_not_end_the_idle_wait() {
+        // The reply left in the queue neither ends a 300 ms idle nor raises bit 2 again; a reply
+        // into the emptied queue then ends a 30 s idle at once.
         let start = format!(
             r#"{NET_INIT} {SEND_ARP} {IDLE_30S} {idle}
                (i32.store (i32.const 1024) (i32.const 0))
-               {SEND_ARP}
+               (i64.store (i32.const 24) (i64.const 300000000))
                (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
-               (if (i32.eqz (i32.and (i32.load (i32.const 1024)) (i32.const 4)))
-                 (then (call $exit (i32.const 10))))
+               (if (i32.load (i32.const 1024)) (then (call $exit (i32.const 10))))
                (if (i64.ne (call $net_recv (i64.const 0x3000) (i64.const 42)) (i64.const 42))
                  (then (call $exit (i32.const 11))))
-               (i32.store (i32.const 1024) (i32.const 0))
-               {idle}
+               {IDLE_30S} {SEND_ARP} {idle}
                (if (i64.ne (call $net_recv (i64.const 0x3000) (i64.const 42)) (i64.const 42))
                  (then (call $exit (i32.const 12))))
                (call $exit (i32.const 0))"#,
@@ -1812,11 +1823,52 @@ mod tests {
         let probe = Probe::default();
         let t = Instant::now();
         let r = run_wasm(&net_kernel(&start), |o| {
-            o.net = Some(null_net(&probe, DEFAULT_MAC))
+            o.net = Some(null_net(&probe, DEFAULT_MAC));
+            o.stats = true;
         });
         let took = t.elapsed();
         assert_eq!(r.exit.code, 0, "{r:?}");
-        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(5),
+            "{took:?}"
+        );
+        assert!(idles(&r.log) <= 5, "{r:?}");
+    }
+
+    #[test]
+    fn a_kernel_that_leaves_its_frames_does_not_spin() {
+        // eth0 down: the kernel takes bit 2 once, keeps the frame and idles 100 ms at a time for
+        // 1 s; bit 2 must not come back.
+        let start = format!(
+            r#"(local $raised i32)
+               {NET_INIT} {SEND_ARP} {IDLE_30S} {idle}
+               (i32.store (i32.const 1024) (i32.const 0))
+               (i64.store (i32.const 24) (i64.const 100000000))
+               (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 300)))
+               (block $done
+                 (loop $wait
+                   (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 308)))
+                   (br_if $done
+                     (i64.ge_u (i64.sub (i64.load (i32.const 308)) (i64.load (i32.const 300)))
+                               (i64.const 1000000000)))
+                   (if (i32.load (i32.const 1024))
+                     (then (local.set $raised (i32.add (local.get $raised) (i32.const 1)))
+                           (i32.store (i32.const 1024) (i32.const 0))))
+                   (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+                   (br $wait)))
+               (if (i64.ne (call $net_rx_len) (i64.const 42)) (then (call $exit (i32.const 10))))
+               (if (local.get $raised) (then (call $exit (i32.const 11))))
+               (call $exit (i32.const 0))"#,
+            idle = idle_until(4)
+        );
+        let probe = Probe::default();
+        let r = run_wasm(&net_kernel(&start), |o| {
+            o.net = Some(null_net(&probe, DEFAULT_MAC));
+            o.stats = true;
+        });
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let n = idles(&r.log);
+        assert!(n <= 20, "{n} idle waits in 1 s: {r:?}");
     }
 
     #[test]

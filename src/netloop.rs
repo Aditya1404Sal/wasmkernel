@@ -269,17 +269,17 @@ impl Drop for LoopHandle {
 }
 
 /// Runs `lp` on the thread `net`: turns until stopped, then shuts it.
-pub(crate) fn start(mut lp: Loop) -> io::Result<LoopHandle> {
+pub(crate) fn start(lp: Loop) -> io::Result<LoopHandle> {
     let (stop, waker, log) = (lp.stop.clone(), lp.sink.waker.clone(), lp.log.clone());
     let (done, ended) = mpsc::channel::<()>();
     let thread = thread::Builder::new().name("net".into()).spawn(move || {
-        // Dropped after the loop, so a stop's wait covers the backend's end.
+        // Dropped after `lp`, also in a panic, so a stop's wait covers the backend's end.
         let _done = done;
+        let mut lp = lp;
         while !lp.stop.load(Acquire) {
             lp.turn(None);
         }
         lp.shut();
-        drop(lp);
     })?;
     Ok(LoopHandle {
         stop,
