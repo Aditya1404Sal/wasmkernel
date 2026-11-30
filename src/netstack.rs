@@ -4,10 +4,10 @@
 //! The guest's network stack (Node's js/core/net.ts without its tunnel): it answers the guest's
 //! frames and reaches the host only through `Backend`, so it does no I/O of its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::disk::Log;
 use crate::netpolicy::{Kind, Policy, Refusals};
@@ -25,6 +25,9 @@ pub(crate) const MAX_LOOKUPS: usize = 256;
 pub(crate) const MAX_LABEL: usize = 63;
 /// The longest dotted DNS name in bytes; a query for a longer one is dropped.
 pub(crate) const MAX_NAME: usize = 255;
+
+/// A flow with no datagram either way for this long is closed.
+const UDP_IDLE: Duration = Duration::from_secs(60);
 
 const SUBNET: u32 = 0x0a00_0200;
 const NETMASK: u32 = 0xffff_ff00;
@@ -159,6 +162,16 @@ struct Pending {
     query: Query,
 }
 
+/// A guest port's UDP flow to one remote.
+struct Flow {
+    key: (u16, Ipv4Addr, u16),
+    /// The IP header and first 8 bytes of the guest's last datagram, for ICMP.
+    quote: Vec<u8>,
+    last: Instant,
+    /// Position in `lru`.
+    tick: u64,
+}
+
 pub(crate) struct NetStack {
     mtu: Option<u16>,
     policy: Policy,
@@ -171,6 +184,14 @@ pub(crate) struct NetStack {
     dns_off_logged: bool,
     last_query: u64,
     lookups: BTreeMap<QueryId, Pending>,
+    flows: BTreeMap<FlowId, Flow>,
+    flow_keys: HashMap<(u16, Ipv4Addr, u16), FlowId>,
+    /// Flows by last activity, oldest first.
+    lru: BTreeMap<u64, FlowId>,
+    last_flow: u64,
+    tick: u64,
+    /// The last UDP failure logged, one value for the stack; a datagram clears it.
+    udp_error: Option<String>,
 }
 
 impl NetStack {
@@ -186,6 +207,12 @@ impl NetStack {
             dns_off_logged: false,
             last_query: 0,
             lookups: BTreeMap::new(),
+            flows: BTreeMap::new(),
+            flow_keys: HashMap::new(),
+            lru: BTreeMap::new(),
+            last_flow: 0,
+            tick: 0,
+            udp_error: None,
         }
     }
 
@@ -193,7 +220,7 @@ impl NetStack {
     pub(crate) fn input(
         &mut self,
         f: &[u8],
-        _now: Instant,
+        now: Instant,
         out: &mut dyn Output,
         be: &mut dyn Backend,
     ) {
@@ -203,7 +230,7 @@ impl NetStack {
         }
         match be16(f, 12) {
             ETH_ARP => self.arp(f, out),
-            ETH_IP => self.ipv4(f, out, be),
+            ETH_IP => self.ipv4(f, now, out, be),
             _ => {}
         }
     }
@@ -211,35 +238,51 @@ impl NetStack {
     pub(crate) fn event(
         &mut self,
         ev: Event,
-        _now: Instant,
+        now: Instant,
         out: &mut dyn Output,
         be: &mut dyn Backend,
     ) {
         match ev {
             Event::Lookup(id, res) => self.lookup_done(id, res, out, be),
-            // No connection or flow is open yet, so their events find none.
+            Event::Datagram(id, d) => self.flow_datagram(id, &d, now, out),
+            Event::FlowClosed(id, err) => self.flow_closed(id, err, out),
+            // No connection is open yet, so their events find none.
             Event::Connected(_)
             | Event::Data(..)
             | Event::End(_)
             | Event::Drained(_)
-            | Event::Closed(..)
-            | Event::Datagram(..)
-            | Event::FlowClosed(..) => {}
+            | Event::Closed(..) => {}
         }
     }
 
-    pub(crate) fn on_timer(&mut self, _now: Instant, _out: &mut dyn Output, _be: &mut dyn Backend) {
+    pub(crate) fn on_timer(&mut self, now: Instant, _out: &mut dyn Output, be: &mut dyn Backend) {
+        while let Some((&tick, &id)) = self.lru.first_key_value() {
+            let Some(fl) = self.flows.get(&id) else {
+                self.lru.remove(&tick);
+                continue;
+            };
+            if fl.last + UDP_IDLE > now {
+                break;
+            }
+            self.close_flow(id, be);
+        }
     }
 
     pub(crate) fn on_room(&mut self, _now: Instant, _out: &mut dyn Output, _be: &mut dyn Backend) {}
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        None
+        let (_, id) = self.lru.first_key_value()?;
+        Some(self.flows.get(id)?.last + UDP_IDLE)
     }
 
-    /// Forgets every lookup in flight; their answers find nothing.
-    pub(crate) fn close(&mut self, _be: &mut dyn Backend) {
+    /// Forgets every lookup in flight, their answers find nothing, and closes every flow.
+    pub(crate) fn close(&mut self, be: &mut dyn Backend) {
         self.lookups.clear();
+        for id in std::mem::take(&mut self.flows).into_keys() {
+            be.udp_close(id);
+        }
+        self.flow_keys.clear();
+        self.lru.clear();
     }
 
     pub(crate) fn stats(&self) -> StackStats {
@@ -251,7 +294,7 @@ impl NetStack {
     }
 
     pub(crate) fn udp_count(&self) -> usize {
-        0
+        self.flows.len()
     }
 
     pub(crate) fn lookup_count(&self) -> usize {
@@ -314,7 +357,7 @@ impl NetStack {
         out.push(r);
     }
 
-    fn ipv4(&mut self, f: &[u8], out: &mut dyn Output, be: &mut dyn Backend) {
+    fn ipv4(&mut self, f: &[u8], now: Instant, out: &mut dyn Output, be: &mut dyn Backend) {
         if f.len() < 34 || f[14] >> 4 != 4 {
             return;
         }
@@ -337,7 +380,7 @@ impl NetStack {
         let (src, dst) = (ip_at(f, 26), ip_at(f, 30));
         let ip = &f[14..end];
         match f[23] {
-            PROTO_UDP => self.udp_input(ip, ihl, src, dst, out, be),
+            PROTO_UDP => self.udp_input(ip, ihl, (src, dst), now, out, be),
             PROTO_ICMP => self.icmp_input(ip, ihl, src, dst, out),
             // Not terminated yet: dropped.
             PROTO_TCP => {}
@@ -463,8 +506,8 @@ impl NetStack {
         &mut self,
         ip: &[u8],
         ihl: usize,
-        src: Ipv4Addr,
-        dst: Ipv4Addr,
+        (src, dst): (Ipv4Addr, Ipv4Addr),
+        now: Instant,
         out: &mut dyn Output,
         be: &mut dyn Backend,
     ) {
@@ -479,8 +522,125 @@ impl NetStack {
             self.dhcp(payload, out);
         } else if dport == 53 && (dst == DNS || dst == GATEWAY) {
             self.dns_query(payload, (src, sport), dst, out, be);
+        } else if dst != Ipv4Addr::BROADCAST && dst.octets()[0] >> 4 != 14 {
+            let quote = &ip[..ihl + 8];
+            self.udp_forward(quote, (sport, dst, dport), payload, now, out, be);
         }
-        // Other UDP is not forwarded yet: dropped.
+    }
+
+    /// A datagram from the guest through its flow, opened if new (net.ts:986-1065).
+    fn udp_forward(
+        &mut self,
+        quote: &[u8],
+        key @ (_, dst, dport): (u16, Ipv4Addr, u16),
+        payload: &[u8],
+        now: Instant,
+        out: &mut dyn Output,
+        be: &mut dyn Backend,
+    ) {
+        let host = if be.has_udp() {
+            self.backend_host(dst)
+        } else {
+            None
+        };
+        let Some(host) = host else {
+            self.icmp_unreachable(out, dst, GUEST, 3, quote);
+            return;
+        };
+        if !be.is_name_address(host) && !self.policy.allows(host, dport, Kind::Udp) {
+            if self.refusals.first(Kind::Udp, dst, dport) {
+                self.log(&format!(
+                    "[net] udp {dst}:{dport}: denied by the network policy"
+                ));
+            }
+            self.icmp_unreachable(out, dst, GUEST, 3, quote);
+            return;
+        }
+        let id = match self.flow_keys.get(&key) {
+            Some(&id) => id,
+            None => {
+                let oldest = self.lru.first_key_value().map(|(_, &old)| old);
+                if let Some(old) = oldest.filter(|_| self.flows.len() >= self.policy.max_udp_flows)
+                {
+                    self.close_flow(old, be);
+                }
+                self.last_flow += 1;
+                let id = FlowId(self.last_flow);
+                self.flows.insert(
+                    id,
+                    Flow {
+                        key,
+                        quote: Vec::new(),
+                        last: now,
+                        tick: 0,
+                    },
+                );
+                self.flow_keys.insert(key, id);
+                self.stats.udp_opened += 1;
+                be.udp_open(id, SocketAddrV4::new(host, dport));
+                id
+            }
+        };
+        self.touch_flow(id, now);
+        if let Some(fl) = self.flows.get_mut(&id) {
+            fl.quote = quote.to_vec();
+        }
+        be.udp_send(id, payload);
+    }
+
+    /// Moves the flow to most recently used.
+    fn touch_flow(&mut self, id: FlowId, now: Instant) {
+        let Some(fl) = self.flows.get_mut(&id) else {
+            return;
+        };
+        self.lru.remove(&fl.tick);
+        self.tick += 1;
+        (fl.tick, fl.last) = (self.tick, now);
+        self.lru.insert(self.tick, id);
+    }
+
+    fn close_flow(&mut self, id: FlowId, be: &mut dyn Backend) {
+        if self.drop_flow(id) {
+            be.udp_close(id);
+        }
+    }
+
+    /// Forgets a flow; false when there was none.
+    fn drop_flow(&mut self, id: FlowId) -> bool {
+        let Some(fl) = self.flows.remove(&id) else {
+            return false;
+        };
+        self.flow_keys.remove(&fl.key);
+        self.lru.remove(&fl.tick);
+        true
+    }
+
+    fn flow_datagram(&mut self, id: FlowId, d: &[u8], now: Instant, out: &mut dyn Output) {
+        let Some((gport, ip, port)) = self.flows.get(&id).map(|fl| fl.key) else {
+            return;
+        };
+        self.udp_error = None;
+        self.touch_flow(id, now);
+        let mac = self.guest_mac;
+        self.send_udp(out, (ip, port), (GUEST, gport), d, mac);
+    }
+
+    fn flow_closed(&mut self, id: FlowId, err: Option<NetError>, out: &mut dyn Output) {
+        let Some(fl) = self.flows.get(&id) else {
+            return;
+        };
+        let (_, ip, port) = fl.key;
+        let quote = fl.quote.clone();
+        self.drop_flow(id);
+        let Some(err) = err else {
+            return;
+        };
+        if err.refused {
+            self.icmp_unreachable(out, ip, GUEST, 3, &quote);
+        } else if self.udp_error.as_deref() != Some(err.text.as_str()) {
+            self.log(&format!("[net] udp {ip}:{port}: {}", err.text));
+            self.udp_error = Some(err.text);
+        }
     }
 
     fn dhcp(&mut self, p: &[u8], out: &mut dyn Output) {
@@ -748,6 +908,7 @@ mod tests {
     use crate::netpolicy::Range;
     use crate::nettest::*;
     use std::net::Ipv4Addr;
+    use std::time::Duration;
 
     fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
         Ipv4Addr::new(a, b, c, d)
@@ -1204,5 +1365,209 @@ mod tests {
         assert!(h.take().is_empty());
         let s = h.stack.stats();
         assert_eq!((s.frames, s.malformed), (11, 2));
+    }
+
+    fn udp_open_backend() -> Harness<FakeBackend> {
+        let be = FakeBackend {
+            udp: true,
+            ..FakeBackend::default()
+        };
+        Harness::new(be, Policy::open())
+    }
+
+    fn addrs(h: &Harness<FakeBackend>) -> Vec<String> {
+        h.be.flows.iter().map(|(_, a)| a.to_string()).collect()
+    }
+
+    fn sent_to(h: &Harness<FakeBackend>, i: u64) -> Vec<Vec<u8>> {
+        h.be.sent.get(&FlowId(i)).cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn udp_without_a_backend_udp_is_port_unreachable() {
+        let mut h = open();
+        h.send(&udp(1234, ip(1, 1, 1, 1), 123, &[0; 48]));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].icmp_type, Some(3));
+        assert_eq!(r[0].f[35], 3);
+        assert_eq!((r[0].src, r[0].dst), (Some(ip(1, 1, 1, 1)), Some(GUEST)));
+        assert!(h.be.flows.is_empty());
+    }
+
+    #[test]
+    fn udp_flows_per_guest_port_and_remote() {
+        let mut h = udp_open_backend();
+        let remote = ip(1, 1, 1, 1);
+        h.send(&udp(5000, remote, 123, b"a"));
+        h.send(&udp(5000, remote, 123, b"b"));
+        h.send(&udp(5001, remote, 123, b"c"));
+        h.send(&udp(5000, GATEWAY, 9999, b"d"));
+        assert_eq!(addrs(&h), ["1.1.1.1:123", "1.1.1.1:123", "127.0.0.1:9999"]);
+        assert_eq!(sent_to(&h, 1), [b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(sent_to(&h, 2), [b"c".to_vec()]);
+        assert_eq!(sent_to(&h, 3), [b"d".to_vec()]);
+        assert_eq!(h.stack.stats().udp_opened, 3);
+        assert!(h.take().is_empty());
+
+        h.event(Event::Datagram(FlowId(1), b"pong".to_vec()));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].proto, Some(17));
+        assert_eq!((r[0].src, r[0].sport), (Some(remote), Some(123)));
+        assert_eq!((r[0].dst, r[0].dport), (Some(GUEST), Some(5000)));
+        assert_eq!(r[0].payload, b"pong");
+
+        // The subnet and the DNS address on another port are not the backend's.
+        h.send(&udp(5000, ip(10, 0, 2, 9), 7, b"x"));
+        h.send(&udp(5000, DNS, 7, b"x"));
+        let r = h.take();
+        assert_eq!(r.len(), 2);
+        assert!(r.iter().all(|p| p.icmp_type == Some(3)));
+        h.send(&udp(5000, Ipv4Addr::BROADCAST, 7, b"x"));
+        h.send(&udp(5000, ip(224, 0, 0, 251), 5353, b"x"));
+        assert!(h.take().is_empty());
+        assert_eq!(h.stack.udp_count(), 3);
+
+        h.event(Event::FlowClosed(
+            FlowId(2),
+            Some(NetError {
+                refused: true,
+                text: "refused".into(),
+            }),
+        ));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].icmp_type, r[0].f[35]), (Some(3), 3));
+        assert_eq!((r[0].src, r[0].dst), (Some(remote), Some(GUEST)));
+        assert_eq!(be16(&r[0].f, 42 + 20), 5001, "quotes the guest's datagram");
+        assert_eq!(h.stack.udp_count(), 2);
+        assert!(h.be.flows_closed.is_empty(), "the backend closed it itself");
+
+        h.send(&udp(5001, remote, 123, b"e"));
+        assert_eq!(h.be.flows.len(), 4);
+        assert_eq!(h.stack.udp_count(), 3);
+        h.stack.close(&mut h.be);
+        assert_eq!(h.be.flows_closed, [FlowId(1), FlowId(3), FlowId(4)]);
+        assert_eq!(h.stack.udp_count(), 0);
+        assert!(h.take().is_empty());
+    }
+
+    #[test]
+    fn idle_flows_expire_and_the_least_recently_used_goes() {
+        let mut h = udp_open_backend();
+        let dns = ip(8, 8, 8, 8);
+        h.send(&udp(6000, dns, 53, b"x"));
+        h.advance(Duration::from_secs(30));
+        h.send(&udp(6001, dns, 53, b"x"));
+        assert_eq!(
+            h.stack.next_deadline(),
+            Some(h.now - Duration::from_secs(30) + Duration::from_secs(60))
+        );
+        h.advance(Duration::from_secs(29));
+        assert!(h.be.flows_closed.is_empty());
+        h.advance(Duration::from_secs(1));
+        assert_eq!(h.be.flows_closed, [FlowId(1)], "60 s idle");
+        assert_eq!(h.stack.udp_count(), 1);
+
+        for p in 6002..=6256 {
+            h.send(&udp(p, dns, 53, b"x"));
+        }
+        assert_eq!(h.stack.udp_count(), 256);
+        h.send(&udp(6001, dns, 53, b"x"));
+        h.event(Event::Datagram(FlowId(3), b"x".to_vec()));
+        h.send(&udp(7000, dns, 53, b"x"));
+        assert_eq!(h.stack.udp_count(), 256);
+        assert_eq!(h.be.flows_closed, [FlowId(1), FlowId(4)], "6003 went");
+        assert!(h.stack.next_deadline().is_some());
+        h.stack.close(&mut h.be);
+        assert_eq!(h.stack.next_deadline(), None);
+    }
+
+    #[test]
+    fn udp_failures_are_logged_once() {
+        let mut h = udp_open_backend();
+        let down = || {
+            Some(NetError {
+                refused: false,
+                text: "down".into(),
+            })
+        };
+        for p in 5000..5010 {
+            h.send(&udp(p, ip(1, 1, 1, 1), 53, b"x"));
+            h.event(Event::FlowClosed(FlowId(u64::from(p) - 4999), down()));
+        }
+        assert_eq!(h.lines(), ["[net] udp 1.1.1.1:53: down"]);
+        assert_eq!(h.stack.udp_count(), 0);
+        assert!(h.take().is_empty());
+        h.send(&udp(5100, ip(1, 1, 1, 1), 53, b"x"));
+        h.event(Event::Datagram(FlowId(11), b"y".to_vec()));
+        h.event(Event::FlowClosed(FlowId(11), down()));
+        assert_eq!(h.lines().len(), 2);
+        // A clean close and an unknown flow say nothing.
+        h.event(Event::FlowClosed(FlowId(99), down()));
+        h.send(&udp(5101, ip(1, 1, 1, 1), 53, b"x"));
+        h.event(Event::FlowClosed(FlowId(12), None));
+        assert_eq!(h.lines().len(), 2);
+    }
+
+    #[test]
+    fn udp_follows_the_policy() {
+        let be = || FakeBackend {
+            udp: true,
+            ..FakeBackend::default()
+        };
+        let mut p = Policy::open();
+        p.deny = vec![Range::parse("8.8.8.0/24").unwrap()];
+        let mut h = Harness::new(be(), p);
+        h.send(&udp(5000, ip(8, 8, 8, 8), 53, b"x"));
+        h.send(&udp(5001, ip(8, 8, 8, 8), 53, b"x"));
+        let r = h.take();
+        assert_eq!(r.len(), 2);
+        assert!(r.iter().all(|x| x.icmp_type == Some(3) && x.f[35] == 3));
+        assert!(h.be.flows.is_empty());
+        assert_eq!(
+            h.lines(),
+            ["[net] udp 8.8.8.8:53: denied by the network policy"]
+        );
+
+        let mut p = Policy::open();
+        p.deny = vec![Range::parse("127.0.0.0/8").unwrap()];
+        let mut h = Harness::new(be(), p.clone());
+        h.send(&udp(5000, GATEWAY, 9999, b"x"));
+        assert_eq!(h.take().len(), 1);
+        assert!(h.be.flows.is_empty());
+        assert_eq!(
+            h.lines(),
+            ["[net] udp 10.0.2.2:9999: denied by the network policy"]
+        );
+        p.host_loopback = false;
+        let mut h = Harness::new(be(), p);
+        h.send(&udp(5000, GATEWAY, 9999, b"x"));
+        assert_eq!(h.take().len(), 1);
+        assert!(h.be.flows.is_empty());
+
+        let mut h = Harness::new(be(), Policy::closed());
+        for port in 1000..1065 {
+            h.send(&udp(port, ip(8, 8, 8, 8), 53, b"x"));
+        }
+        assert_eq!(h.stack.udp_count(), 64);
+        assert_eq!(h.be.flows_closed, [FlowId(1)]);
+        h.be.names = vec![ip(198, 18, 0, 1)];
+        h.send(&udp(2000, ip(198, 18, 0, 1), 53, b"x"));
+        assert!(h.take().is_empty());
+        assert_eq!(h.be.flows.last().unwrap().1.to_string(), "198.18.0.1:53");
+    }
+
+    #[test]
+    fn short_and_oversized_udp_is_handled() {
+        let mut h = udp_open_backend();
+        h.send(&ipv4(17, GUEST, ip(1, 1, 1, 1), &[0; 7]));
+        assert!(h.be.flows.is_empty() && h.take().is_empty());
+        // The UDP length field cuts the payload.
+        let mut f = udp(5000, ip(1, 1, 1, 1), 53, b"abcdef");
+        f[14 + 20 + 4 + 1] = 8 + 2;
+        h.send(&f);
+        assert_eq!(sent_to(&h, 1), [b"ab".to_vec()]);
     }
 }

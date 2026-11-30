@@ -437,7 +437,6 @@ impl<B: TestBackend> Harness<B> {
     }
 
     /// The clock moves on by `d`, the stack's timers run, then the queued events.
-    #[allow(dead_code)] // used by the UDP and TCP timer tests
     pub(crate) fn advance(&mut self, d: Duration) {
         self.now += d;
         self.stack.on_timer(self.now, &mut self.out, &mut self.be);
