@@ -41,9 +41,9 @@ pub(crate) enum Reply {
     Total(u64),
     /// No answer: the connection stays open until the server is dropped.
     Stall,
-    /// The answer waits for `release`.
+    /// The answer waits for `release` or the next `pulse`.
     Hold,
-    /// The body after its first bytes, this many, waits for `release`.
+    /// The body after its first bytes, this many, waits for `release` or the next `pulse`.
     HoldAfter(u64),
     /// The body after its first bytes, this many, never comes: the connection stays open
     /// until the server is dropped.
@@ -65,6 +65,8 @@ pub(crate) struct Entry {
 struct State {
     log: Vec<Entry>,
     released: bool,
+    /// The pulses so far: each lets the answers held before it go.
+    pulses: u64,
     stop: bool,
 }
 
@@ -116,6 +118,7 @@ impl Server {
             state: Mutex::new(State {
                 log: Vec::new(),
                 released: false,
+                pulses: 0,
                 stop: false,
             }),
             changed: Condvar::new(),
@@ -179,6 +182,12 @@ impl Server {
         self.0.lock().released = true;
         self.0.changed.notify_all();
     }
+
+    /// Lets the answers held now go; later ones are held again.
+    pub(crate) fn pulse(&self) {
+        self.0.lock().pulses += 1;
+        self.0.changed.notify_all();
+    }
 }
 
 impl Drop for Server {
@@ -213,9 +222,10 @@ fn asked(value: &str, size: u64) -> Option<(u64, u64)> {
 
 /// The image bytes `[a, b)`, zeros past the end.
 fn bytes(image: &[u8], a: u64, b: u64) -> Vec<u8> {
-    (a..b)
-        .map(|i| image.get(i as usize).copied().unwrap_or(0))
-        .collect()
+    let end = (b as usize).min(image.len());
+    let mut v = image.get(a as usize..end).unwrap_or_default().to_vec();
+    v.resize((b - a) as usize, 0);
+    v
 }
 
 fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) -> Answer {
@@ -331,7 +341,7 @@ fn serve(mut conn: TcpStream, s: &Shared) {
             _ => {}
         }
     }
-    let a = {
+    let (a, pulse) = {
         let mut st = s.lock();
         let index = st.log.len();
         let replies: Vec<Reply> = s
@@ -348,8 +358,9 @@ fn serve(mut conn: TcpStream, s: &Shared) {
             encoding,
             status: if a.stall { 0 } else { a.status },
         });
-        a
+        (a, st.pulses)
     };
+    let go = |st: &State| st.released || st.pulses > pulse;
     s.changed.notify_all();
     if a.stall {
         s.wait(|_| false);
@@ -370,7 +381,7 @@ fn serve(mut conn: TcpStream, s: &Shared) {
     let first = a
         .hold
         .map_or(a.body.len(), |n| (n as usize).min(a.body.len()));
-    if a.hold == Some(0) && !s.wait(|st| st.released) {
+    if a.hold == Some(0) && !s.wait(go) {
         return;
     }
     // A client that left makes these fail.
@@ -383,7 +394,7 @@ fn serve(mut conn: TcpStream, s: &Shared) {
             s.wait(|_| false);
             return;
         }
-        if !s.wait(|st| st.released) {
+        if !s.wait(go) {
             return;
         }
     }

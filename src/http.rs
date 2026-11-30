@@ -1644,6 +1644,159 @@ mod tests {
         assert!(!done.1.any(), "a closed disk answers nobody");
     }
 
+    /// xorshift64*: the stress test's seeded numbers.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) % n
+        }
+    }
+
+    /// A read that answered `Later`: disk, offset, length.
+    type Asked = (usize, u64, usize);
+
+    /// Reads at random places, some on an overlay with writes between them, against servers
+    /// whose answers are, by request, right, a 500, cut mid-body, or held (whole or after a
+    /// chunk and a half) until the next pulse.
+    fn stress(seed: u64) {
+        const N: u64 = 64;
+        const READS: usize = 300;
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let image = distro_img((N * C) as usize, 4 * C, 24 * C);
+        let faults = |rng: &mut Rng| -> Vec<(usize, Reply)> {
+            let pick = |i, r: &mut Rng| match r.below(8) {
+                0 => Some((i, Reply::Status(500))),
+                1 => Some((i, Reply::Short)),
+                2 => Some((i, Reply::Hold)),
+                3 => Some((i, Reply::HoldAfter(C + C / 2))),
+                _ => None,
+            };
+            (1..4000).filter_map(|i| pick(i, rng)).collect()
+        };
+        let servers = [faults(&mut rng), faults(&mut rng)].map(|f| Server::new(image.clone(), &f));
+        let (a, b) = (open(&servers[0], true), open(&servers[1], false));
+        let inners = [a.inner.clone(), b.inner.clone()];
+        let mut disks: [Box<dyn Disk>; 2] = [Box::new(a), Box::new(Overlay::new(Box::new(b)))];
+        // What each disk holds: the image, and on the overlay the writes over it.
+        let mut want = [image.clone(), image.clone()];
+        let pulse = || servers.iter().for_each(Server::pulse);
+        let done = Done::new();
+        let mut waiting: HashMap<Ticket, Asked> = HashMap::new();
+        let (mut ticket, mut reads, mut last_end, mut later, mut failed) = (0, 0, 0, 0, 0);
+        let mut quiet = Instant::now();
+        let start = |r: &mut Rng, last_end: u64| match r.below(4) {
+            0 => r.below(N) * C,
+            1 if last_end < N * C => last_end,
+            _ => r.below(N * C / SECTOR) * SECTOR,
+        };
+        while reads < READS || !waiting.is_empty() {
+            // Each answer is for a read that waits, and its retry is made as reap makes it.
+            while let Some((t, answer)) = done.1.take() {
+                quiet = Instant::now();
+                let r = waiting.remove(&t);
+                let (disk, off, n) =
+                    r.unwrap_or_else(|| panic!("seed {seed}: {t:?} answered twice"));
+                if answer.is_err() {
+                    failed += 1;
+                    continue;
+                }
+                let mut buf = vec![0xee; n];
+                match disks[disk].read(off, &mut buf, t, &done.1).unwrap() {
+                    ReadDone::Now => {
+                        let ok = buf == want[disk][off as usize..][..n];
+                        assert!(
+                            ok,
+                            "seed {seed}: the retry of {t:?} at {off} on disk {disk}"
+                        );
+                    }
+                    ReadDone::Later => {
+                        later += 1;
+                        assert!(waiting.insert(t, (disk, off, n)).is_none());
+                    }
+                }
+            }
+            if reads == READS {
+                // Only answers are left: let the held ones go.
+                pulse();
+                done.0.wait_idle(Some(Duration::from_millis(10)));
+                let idle = quiet.elapsed();
+                assert!(
+                    idle < Duration::from_secs(30),
+                    "seed {seed}: no answer in 30 s"
+                );
+                continue;
+            }
+            if rng.below(16) == 0 {
+                pulse();
+            }
+            let disk = rng.below(2) as usize;
+            let off = start(&mut rng, last_end);
+            let n = ((1 + rng.below(3 * C / SECTOR)) * SECTOR).min(N * C - off);
+            if disk == 1 && rng.below(4) == 0 {
+                let data: Vec<u8> = (0..n).map(|_| rng.below(256) as u8).collect();
+                disks[1].write(off, &data).unwrap();
+                want[1][off as usize..][..n as usize].copy_from_slice(&data);
+                continue;
+            }
+            reads += 1;
+            last_end = off + n;
+            let t = Ticket(ticket);
+            ticket += 1;
+            let mut buf = vec![0xee; n as usize];
+            match disks[disk].read(off, &mut buf, t, &done.1).unwrap() {
+                ReadDone::Now => {
+                    let ok = buf == want[disk][off as usize..][..n as usize];
+                    assert!(ok, "seed {seed}: read {t:?} at {off} on disk {disk}");
+                }
+                ReadDone::Later => {
+                    later += 1;
+                    assert!(waiting.insert(t, (disk, off, n as usize)).is_none());
+                }
+            }
+        }
+        // Read-ahead, the prefetch and the warm set may still be on their way.
+        let start = Instant::now();
+        let busy = |s: &State| !(s.flying.is_empty() && s.jobs.is_empty() && s.waiters.is_empty());
+        while inners.iter().any(|i| busy(&i.lock())) {
+            pulse();
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "seed {seed}: fetches never end"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !done.1.any(),
+            "seed {seed}: an answer for a read that waits for none"
+        );
+        for i in &inners {
+            let s = i.lock();
+            assert!(s.waiters.is_empty() && s.flying.is_empty(), "seed {seed}");
+            for (&c, data) in &s.chunks {
+                let at = (c * C) as usize;
+                assert!(
+                    data[..] == image[at..][..data.len()],
+                    "seed {seed}: chunk {c}"
+                );
+            }
+        }
+        let requests: usize = servers.iter().map(|s| s.log().len()).sum();
+        eprintln!(
+            "[test] seed {seed}: {reads} reads, {later} later, {failed} failed, {requests} requests"
+        );
+    }
+
+    #[test]
+    fn random_reads_against_a_faulty_server_get_one_right_answer_each() {
+        for seed in 1..=8 {
+            stress(seed);
+        }
+    }
+
     #[test]
     fn a_proxy_in_the_environment_is_not_used() {
         // The variables are set in a child process: the tests of this one share theirs.
