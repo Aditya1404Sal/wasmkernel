@@ -702,7 +702,8 @@ mod tests {
     use crate::netpolicy::Policy;
     use crate::netstack::{DEFAULT_MAC, DNS, Event, GATEWAY, NetError, RCVBUF, StackConfig};
     use crate::nettest::{
-        BackendHarness, Guest, LoopHarness, MSS_WS, UdpEcho, dns_query, tcp_win, udp,
+        BackendHarness, Guest, LoopHarness, MSS_WS, UdpEcho, dns_query, refused_tcp_port,
+        refused_udp_port, tcp_win, udp,
     };
 
     const SYN: u8 = 2;
@@ -723,17 +724,6 @@ mod tests {
         LoopHarness::with_backend(policy(), move |registry, sink, _| {
             Ok(Box::new(DirectBackend::new(registry, sink, cfg)))
         })
-    }
-
-    /// A port that was bound on 127.0.0.1 and closed again.
-    fn closed_tcp_port() -> u16 {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    }
-
-    fn closed_udp_port() -> u16 {
-        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.local_addr().unwrap().port()
     }
 
     /// Accepts one connection on 127.0.0.1 and hands it to `serve` on a thread of its own.
@@ -768,7 +758,7 @@ mod tests {
         }
 
         // The host reports the refusal once a datagram has drawn the ICMP error.
-        let dead = closed_udp_port();
+        let (dead, _held) = refused_udp_port();
         let mut seen = Vec::new();
         for _ in 0..20 {
             h.send(udp(5354, GATEWAY, dead, &[1]));
@@ -796,7 +786,7 @@ mod tests {
 
     #[test]
     fn a_refused_port_is_a_reset() {
-        let port = closed_tcp_port();
+        let (port, _held) = refused_tcp_port();
         let mut h = direct();
         h.send(tcp_win(40000, GATEWAY, port, 100, 0, SYN, &[], &[], 65535));
         let got = h.until(|f| !f.is_empty(), Duration::from_secs(3));
@@ -1146,16 +1136,14 @@ mod tests {
             shared.queue_tx(query(id));
         }
         wait_entered(8);
-        let t = Instant::now();
         handle.stop();
-        // `stop` waits up to 2 s for the thread's end: back sooner, the thread has ended.
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // No "did not stop within 2 s" line: the thread ended.
         assert!(lines.lock().unwrap().is_empty(), "{lines:?}");
     }
 
     #[test]
     fn a_thousand_refused_connects_leave_nothing_behind() {
-        let port = closed_tcp_port();
+        let (port, _held) = refused_tcp_port();
         let mut h = direct();
         let mut resets = 0;
         for batch in 0..20u16 {

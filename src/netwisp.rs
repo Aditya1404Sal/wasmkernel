@@ -1399,12 +1399,14 @@ impl Attempt {
         taken: &mut usize,
         blocked: &mut bool,
     ) -> Option<()> {
-        #[cfg(test)]
-        if self.link.hold.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.held() {
             return Some(());
         }
         loop {
             while !*blocked {
+                if self.held() {
+                    return Some(());
+                }
                 let p = match self.out.try_recv() {
                     Ok(p) => p,
                     Err(TryRecvError::Empty) => break,
@@ -1439,6 +1441,14 @@ impl Attempt {
                 },
             }
         }
+    }
+
+    /// Tests: `hold_writes` is on.
+    fn held(&self) -> bool {
+        #[cfg(test)]
+        return self.link.hold.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        false
     }
 
     /// Reads messages while reading is allowed, until the socket is empty. None: the WebSocket
@@ -1705,7 +1715,7 @@ mod tests {
         let (mut h, _) = backend(&srv.url, WispConfig::default());
         let threads = h.be.threads();
         h.be.connect(C1, SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 80));
-        thread::sleep(Duration::from_millis(100));
+        assert!(wait_for(Duration::from_secs(2), || srv.connections() == 1));
         assert_eq!(threads.load(SeqCst), 1);
         let t = Instant::now();
         h.be.close_all();
@@ -1737,7 +1747,6 @@ mod tests {
         assert!(got.len() == 1 && unavailable(&got[0]), "{got:?}");
         thread::sleep(Duration::from_millis(100));
         assert_eq!(srv.connections(), 1, "no new attempt within the retry time");
-        assert!(failed.elapsed() < Duration::from_secs(1));
         // After it: a new attempt.
         thread::sleep(Duration::from_secs(1).saturating_sub(failed.elapsed()));
         h.be.connect(C3, to);
@@ -1867,6 +1876,37 @@ mod tests {
             other => panic!("{other:?}"),
         };
         evs.into_iter().map(one).collect()
+    }
+
+    #[test]
+    fn data_stops_at_zero_credit_and_goes_on_after_continue() {
+        let (srv, mut h) = manual(2);
+        let up = pattern(5 * MAX_PACKET);
+        h.be.write(C1, &up);
+        let quiet = |h: &mut BackendHarness<WispBackend>| {
+            let more = turn(h, Duration::from_millis(300));
+            assert!(more.iter().all(|e| *e == Event::Drained(C1)), "{more:?}");
+        };
+        // Credit 2: two DATA, then nothing until a CONTINUE.
+        assert!(wait_for(Duration::from_secs(3), || srv.data().len() == 2));
+        quiet(&mut h);
+        assert_eq!(srv.data().len(), 2);
+        assert_eq!(h.be.buffered(C1), 3 * MAX_PACKET);
+        assert!(srv.send(CONTINUE, 1, &2u32.to_le_bytes()));
+        quiet(&mut h);
+        assert_eq!(srv.data().len(), 4);
+        assert!(srv.send(CONTINUE, 1, &9u32.to_le_bytes()));
+        quiet(&mut h);
+        let data = srv.data();
+        assert_eq!(data.len(), 5);
+        let sent: Vec<u8> = data
+            .into_iter()
+            .flat_map(|(sid, b)| {
+                assert_eq!(sid, 1);
+                b
+            })
+            .collect();
+        assert!(sent == up, "all of it, in order");
     }
 
     #[test]
@@ -2220,6 +2260,11 @@ mod tests {
         let before = h.be.unsent() / (5 + MAX_PACKET);
         assert_eq!(before, 16);
         h.be.hold_writes(false);
+        // Room comes, and C1 writes more before a turn: it waits its turn behind C2.
+        assert!(wait_for(Duration::from_secs(10), || h.be.unsent() < UNSENT_MAX));
+        let more = pattern(100);
+        h.be.write(C1, &more);
+        let up = [up, more].concat();
         let end = Instant::now() + Duration::from_secs(30);
         while srv.data_bytes() < up.len() + 5 {
             assert!(Instant::now() < end, "{} bytes", srv.data_bytes());
@@ -2236,7 +2281,7 @@ mod tests {
             at + 1,
             data.len()
         );
-        assert!(at >= before && at - before < 4, "{at}");
+        assert_eq!(at, before);
         let of = |sid: u32| -> Vec<u8> {
             let mine = data.iter().filter(|(s, _)| *s == sid);
             mine.flat_map(|(_, b)| b.iter().copied()).collect()

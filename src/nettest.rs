@@ -693,6 +693,23 @@ impl LoopHarness {
     }
 }
 
+/// A TCP port on 127.0.0.1 that refuses connects: a connection's own port, with no listener. It
+/// stays taken while the two ends live, so that another test's bind cannot get it back.
+pub(crate) fn refused_tcp_port() -> (u16, [std::net::TcpStream; 2]) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, _) = l.accept().unwrap();
+    (c.local_addr().unwrap().port(), [c, s])
+}
+
+/// A UDP port on 127.0.0.1 that answers port unreachable: its socket is connected elsewhere, so it
+/// takes no other sender's datagram. It stays taken while the socket lives.
+pub(crate) fn refused_udp_port() -> (u16, UdpSocket) {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.connect("127.0.0.1:9").unwrap();
+    (s.local_addr().unwrap().port(), s)
+}
+
 /// A UDP echo server on 127.0.0.1 until dropped: every datagram goes back to its sender.
 pub(crate) struct UdpEcho {
     pub port: u16,

@@ -3093,11 +3093,7 @@ mod tests {
 
     #[test]
     fn a_refused_port_fails_at_once() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let (port, _held) = nettest::refused_tcp_port();
         let line = format!(
             "/usr/lib/kw/net wait; time wget -q -O - http://10.0.2.2:{port}/; echo rc=$?\n"
         );
