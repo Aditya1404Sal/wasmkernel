@@ -93,7 +93,7 @@ pub(crate) fn udp(sport: u16, dst: Ipv4Addr, dport: u16, payload: &[u8]) -> Vec<
 }
 
 /// From the guest, window 65535, checksum 0.
-#[allow(dead_code, clippy::too_many_arguments)] // read by the TCP tests; Node's argument order
+#[allow(clippy::too_many_arguments)] // Node's argument order
 pub(crate) fn tcp(
     sport: u16,
     dst: Ipv4Addr,
@@ -107,7 +107,7 @@ pub(crate) fn tcp(
     tcp_win(sport, dst, dport, seq, ack, flags, payload, opts, 65535)
 }
 
-#[allow(dead_code, clippy::too_many_arguments)] // read by the TCP tests; Node's argument order
+#[allow(clippy::too_many_arguments)] // Node's argument order
 pub(crate) fn tcp_win(
     sport: u16,
     dst: Ipv4Addr,
@@ -188,7 +188,6 @@ pub(crate) fn dns_query(name: &str, qtype: u16, id: u16) -> Vec<u8> {
 
 /// A frame from the stack, its fields read out.
 #[derive(Debug)]
-#[allow(dead_code)] // the TCP fields are read by the TCP tests
 pub(crate) struct Parsed {
     pub ty: u16,
     pub f: Vec<u8>,
@@ -389,6 +388,57 @@ impl TestBackend for FakeBackend {
     }
 }
 
+/// An echo server for every connection: what is written comes back, an end ends and closes it.
+#[derive(Default)]
+pub(crate) struct EchoBackend {
+    pub events: Vec<Event>,
+}
+
+impl Backend for EchoBackend {
+    fn connect(&mut self, id: ConnId, _to: SocketAddrV4) {
+        self.events.push(Event::Connected(id));
+    }
+
+    fn write(&mut self, id: ConnId, data: &[u8]) {
+        self.events.push(Event::Data(id, data.to_vec()));
+    }
+
+    fn end(&mut self, id: ConnId) {
+        self.events.push(Event::End(id));
+        self.events.push(Event::Closed(id, None));
+    }
+
+    fn destroy(&mut self, _id: ConnId) {}
+
+    fn pause(&mut self, _id: ConnId) {}
+
+    fn resume(&mut self, _id: ConnId) {}
+
+    fn buffered(&self, _id: ConnId) -> usize {
+        0
+    }
+
+    fn has_udp(&self) -> bool {
+        false
+    }
+
+    fn udp_open(&mut self, _id: FlowId, _to: SocketAddrV4) {}
+
+    fn udp_send(&mut self, _id: FlowId, _data: &[u8]) {}
+
+    fn udp_close(&mut self, _id: FlowId) {}
+
+    fn lookup(&mut self, _id: QueryId, _name: &str) {}
+
+    fn close_all(&mut self) {}
+}
+
+impl TestBackend for EchoBackend {
+    fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+}
+
 /// A stack, its output, a backend and a clock of the test's own; `log` holds the stack's lines.
 pub(crate) struct Harness<B: TestBackend> {
     pub stack: NetStack,
@@ -440,6 +490,12 @@ impl<B: TestBackend> Harness<B> {
     pub(crate) fn advance(&mut self, d: Duration) {
         self.now += d;
         self.stack.on_timer(self.now, &mut self.out, &mut self.be);
+        self.pump();
+    }
+
+    /// The guest took frames: held TCP goes on, then the queued events.
+    pub(crate) fn room(&mut self) {
+        self.stack.on_room(self.now, &mut self.out, &mut self.be);
         self.pump();
     }
 
