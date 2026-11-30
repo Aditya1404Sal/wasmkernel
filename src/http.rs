@@ -835,6 +835,19 @@ mod tests {
         }
     }
 
+    /// The lines logged, once there is one: a fetch thread logs after it lets go of the lock.
+    fn logged(lines: &Mutex<Vec<String>>) -> Vec<String> {
+        let start = Instant::now();
+        loop {
+            let got = lines.lock().unwrap().clone();
+            if !got.is_empty() {
+                return got;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "nothing logged");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// `img(n)` with a distro header that asks for the prefetch `[0, prefetch)` and the warm
     /// set up to `background`.
     fn distro_img(n: usize, prefetch: u64, background: u64) -> Vec<u8> {
@@ -1488,7 +1501,7 @@ mod tests {
             settled(&d);
             let url = s.url();
             let line = format!("[host] {url}: prefetch failed (HTTP 500); reading lazily");
-            assert_eq!(*lines.lock().unwrap(), [line]);
+            assert_eq!(logged(&lines), [line]);
             assert_eq!(s.ranges().last(), Some(&(4 * C, 5 * C)));
             assert_eq!(s.log().len(), 3);
         }
@@ -1525,7 +1538,7 @@ mod tests {
                 "[host] {}: prefetch failed ({why}); reading lazily",
                 s.url()
             );
-            assert_eq!(*lines.lock().unwrap(), [line], "{replies:?}");
+            assert_eq!(logged(&lines), [line], "{replies:?}");
             // Only the probe's chunk is here.
             assert_eq!(d.inner.lock().chunks.len(), 1, "{replies:?}");
         }
@@ -1545,7 +1558,7 @@ mod tests {
         settled(&d);
         let url = s.url();
         let line = format!("[host] {url}: background fetch failed (HTTP 500); reading lazily");
-        assert_eq!(*lines.lock().unwrap(), [line]);
+        assert_eq!(logged(&lines), [line]);
         // No second piece: the rest of the warm set is read lazily.
         assert_eq!(fetch(&mut d, 8 * C, 4096, &done), slice(&s, 8 * C, 4096));
         assert_eq!(fetch(&mut d, 24 * C, 4096, &done), slice(&s, 24 * C, 4096));
@@ -1564,11 +1577,7 @@ mod tests {
         assert_eq!(read(&mut d, 8 * C, 4096, 1, &done).0, ReadDone::Later);
         s.seen(3);
         s.release();
-        let start = Instant::now();
-        while lines.lock().unwrap().is_empty() {
-            assert!(start.elapsed() < Duration::from_secs(5), "no failure line");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert_eq!(logged(&lines).len(), 1);
         assert_eq!(s.ranges()[3..], [(4 * C, 20 * C)]);
         // The read still waits for chunk 8, which its own request brings.
         let st = d.inner.lock();
