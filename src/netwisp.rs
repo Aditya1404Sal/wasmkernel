@@ -29,9 +29,9 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
 use crate::disk::Log;
-use crate::netdirect::{KEEP_CAPACITY, UDP_QUEUE, UDP_QUEUE_BYTES, connect_done};
+use crate::netdirect::{UDP_QUEUE, UDP_QUEUE_BYTES, connect_done};
 use crate::netloop::{EventSink, LoopBackend, lock};
-use crate::netstack::{Backend, ConnId, Event, FlowId, NetError, QueryId};
+use crate::netstack::{Backend, ConnId, Event, FlowId, KEEP_CAPACITY, NetError, QueryId};
 
 /// Packets: `[type u8][stream u32 LE][payload]`; CONNECT's is `[TCP | UDP][port u16 LE][host]`.
 const CONNECT: u8 = 0x01;
@@ -347,7 +347,8 @@ struct Udp {
 }
 
 enum In {
-    Data(Vec<u8>),
+    /// A DATA's bytes and how many of them went to the stack.
+    Data(Vec<u8>, usize),
     Close(Option<NetError>),
 }
 
@@ -737,10 +738,11 @@ impl WispBackend {
             return self.passed(n);
         };
         match (p[0], st.phase, &mut st.kind) {
-            (DATA, Phase::Open, Kind::Tcp(t)) => {
+            // An empty DATA carries nothing for the stack.
+            (DATA, Phase::Open, Kind::Tcp(t)) if p.len() > 5 => {
                 p.drain(..5);
                 t.held += n;
-                t.inq.push_back(In::Data(p));
+                t.inq.push_back(In::Data(p, 0));
                 if !t.paused {
                     self.ready.insert(sid);
                 }
@@ -787,7 +789,7 @@ impl WispBackend {
         }
     }
 
-    /// One DATA of each ready stream, and a CLOSE right behind it.
+    /// One piece of up to 64 KiB of each ready stream, and a CLOSE right behind a message's last.
     fn deliver(&mut self) {
         let mut passed = 0;
         for sid in std::mem::take(&mut self.ready) {
@@ -803,15 +805,23 @@ impl WispBackend {
             let (mut sent, mut closed) = (false, None);
             while let Some(m) = t.inq.pop_front() {
                 match m {
-                    In::Data(d) if !sent => {
+                    In::Data(d, at) if !sent => {
+                        sent = true;
+                        let end = at + MAX_PACKET;
+                        if end < d.len() {
+                            // The rest stays first, counted until its last piece goes.
+                            self.sink.push(Event::Data(t.id, d[at..end].to_vec()));
+                            t.inq.push_front(In::Data(d, end));
+                            break;
+                        }
                         let k = (d.len() + 5 + MESSAGE_COST).min(t.held);
                         t.held -= k;
                         passed += k;
-                        self.sink.push(Event::Data(t.id, d));
-                        sent = true;
+                        let last = if at == 0 { d } else { d[at..].to_vec() };
+                        self.sink.push(Event::Data(t.id, last));
                     }
-                    In::Data(d) => {
-                        t.inq.push_front(In::Data(d));
+                    In::Data(d, at) => {
+                        t.inq.push_front(In::Data(d, at));
                         break;
                     }
                     In::Close(err) => {
@@ -819,6 +829,9 @@ impl WispBackend {
                         break;
                     }
                 }
+            }
+            if t.inq.is_empty() && t.inq.capacity() * size_of::<In>() > KEEP_CAPACITY {
+                t.inq = VecDeque::new();
             }
             let more = !t.inq.is_empty();
             if let Some(err) = closed {
@@ -1788,6 +1801,101 @@ mod tests {
             }
         }
         assert_eq!(closed, Some(None));
+    }
+
+    /// A `Manual` server with `credit` and C1 connected through it, as its stream 1.
+    fn manual(credit: u32) -> (WispServer, BackendHarness<WispBackend>) {
+        let srv = WispServer::start(Mode::Manual(credit));
+        let (mut h, _) = backend(&srv.url, WispConfig::default());
+        h.be.connect(C1, SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 80));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(C1)]);
+        (srv, h)
+    }
+
+    /// The bytes of `evs`, which must all be `Data` of `id`.
+    fn data_of(id: ConnId, evs: Vec<Event>) -> Vec<Vec<u8>> {
+        let one = |e| match e {
+            Event::Data(i, d) if i == id => d,
+            other => panic!("{other:?}"),
+        };
+        evs.into_iter().map(one).collect()
+    }
+
+    #[test]
+    fn a_large_message_reaches_the_stack_in_64_kib_pieces() {
+        let (srv, mut h) = manual(2);
+        // The largest message the WebSocket takes.
+        let data = pattern(MAX_MESSAGE - 5);
+        assert!(srv.send(DATA, 1, &data));
+        let is_data = |e: &Event| matches!(e, Event::Data(C1, _));
+        let first = h.until(|e| e.iter().any(is_data), Duration::from_secs(5));
+        h.be.pause(C1);
+        let mut pieces = data_of(C1, first);
+        // Paused after the first piece: at most one more until the resume.
+        let late = data_of(C1, turn(&mut h, Duration::from_millis(200)));
+        assert!(late.len() <= 1, "{} pieces while paused", late.len());
+        pieces.extend(late);
+        h.be.resume(C1);
+        let total = |p: &[Vec<u8>]| p.iter().map(Vec::len).sum::<usize>();
+        let end = Instant::now() + Duration::from_secs(10);
+        while total(&pieces) < data.len() {
+            let left = end.saturating_duration_since(Instant::now());
+            pieces.extend(data_of(C1, h.until(|e| !e.is_empty(), left)));
+        }
+        let largest = pieces.iter().map(Vec::len).max().unwrap();
+        assert!(largest <= MAX_PACKET, "a piece of {largest} bytes");
+        assert!(pieces.concat() == data, "all of it, in order");
+        assert_eq!(h.be.held(), 0);
+    }
+
+    #[test]
+    fn empty_data_from_the_server_is_dropped() {
+        let (srv, mut h) = manual(2);
+        for payload in [&b""[..], b"", b"x", b"", b"y"] {
+            assert!(srv.send(DATA, 1, payload));
+        }
+        assert!(srv.send(CLOSE, 1, &[CLOSE_OK]));
+        let closed = |e: &Event| matches!(e, Event::Closed(..));
+        let got = h.until(|e| e.iter().any(closed), Duration::from_secs(3));
+        let want = [
+            Event::Data(C1, b"x".to_vec()),
+            Event::Data(C1, b"y".to_vec()),
+            Event::Closed(C1, None),
+        ];
+        assert_eq!(got, want);
+        assert_eq!(h.be.held(), 0);
+    }
+
+    #[test]
+    fn a_drained_inbox_gives_its_memory_back() {
+        let (srv, mut h) = manual(2);
+        h.be.pause(C1);
+        // Tiny messages, far under the 4 MiB count.
+        const N: usize = 20_000;
+        for i in 0..N {
+            assert!(srv.send(DATA, 1, &[i as u8]));
+        }
+        turn_until(&mut h, |be| be.inbox() == N);
+        h.be.resume(C1);
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while got.len() < N {
+            let left = end.saturating_duration_since(Instant::now());
+            got.extend(data_of(C1, h.until(|e| !e.is_empty(), left)).concat());
+        }
+        assert!(
+            got.iter().enumerate().all(|(i, &b)| b == i as u8),
+            "in order"
+        );
+        let Some(Stream {
+            kind: Kind::Tcp(t), ..
+        }) = h.be.streams.get(&1)
+        else {
+            panic!("stream 1 is gone");
+        };
+        let kept = t.inq.capacity() * std::mem::size_of::<In>();
+        assert!(kept <= KEEP_CAPACITY, "{kept} bytes kept");
     }
 
     #[test]

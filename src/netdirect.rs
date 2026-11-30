@@ -24,15 +24,15 @@ use mio::net::{TcpStream, UdpSocket};
 use mio::{Interest, Registry, Token};
 
 use crate::netloop::{EventSink, LoopBackend};
-use crate::netstack::{Backend, ConnId, Event, FlowId, LookupError, NetError, QueryId};
+use crate::netstack::{
+    Backend, ConnId, Event, FlowId, KEEP_CAPACITY, LookupError, NetError, QueryId,
+};
 
 /// The most one read takes; a read that fills it may leave more for the next turn.
 const READ_MAX: usize = 64 * 1024;
 /// Datagrams a flow keeps while its socket cannot send, and their bytes (Plan call).
 pub(crate) const UDP_QUEUE: usize = 64;
 pub(crate) const UDP_QUEUE_BYTES: usize = 256 * 1024;
-/// A write buffer that grew past this gives its memory back when it empties.
-pub(crate) const KEEP_CAPACITY: usize = 64 * 1024;
 
 pub(crate) type Resolve = fn(&str) -> Result<Vec<Ipv4Addr>, LookupError>;
 

@@ -420,6 +420,9 @@ impl NetStack {
             // One past the data is the FIN.
             c.fin_acked |= n > c.sendq.len();
             c.sendq.drain(..n.min(c.sendq.len()));
+            if c.sendq.is_empty() && c.sendq.capacity() > KEEP_CAPACITY {
+                c.sendq = VecDeque::new();
+            }
             c.snd_una = s.ack;
             // The guest has first copies a go-back had not sent again yet.
             if seq_lt(c.snd_nxt, s.ack) {
@@ -1671,6 +1674,21 @@ mod tests {
         );
         assert_eq!(h.be.destroyed, [C1]);
         assert_eq!(h.stack.tcp_count(), 0);
+    }
+
+    #[test]
+    fn a_drained_send_queue_gives_its_memory_back() {
+        let mut h = open();
+        // MSS 65495 and window scale 7: the whole burst goes out at once.
+        established(&mut h, &[2, 4, 0xff, 0xd7, 1, 3, 3, 7], 65535);
+        h.event(Event::Data(C1, vec![1; 256 * 1024]));
+        let r = h.take();
+        let last = r.last().unwrap();
+        let hi = last.seq.unwrap().wrapping_add(last.payload.len() as u32);
+        h.send(&seg(2, hi, ACK, &[]));
+        assert_eq!(h.stack.queued_bytes(), 0);
+        let kept = h.stack.conns[&C1].sendq.capacity();
+        assert!(kept <= KEEP_CAPACITY, "{kept} bytes kept");
     }
 
     #[test]

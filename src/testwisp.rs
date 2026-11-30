@@ -2,7 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! A Wisp v1 server on 127.0.0.1 for the tests: Node's `withWisp` (test/net-helpers.ts), also
-//! over TLS, one that never ends its handshake, and a proxy to the host's TCP.
+//! over TLS, one that never ends its handshake, a proxy to the host's TCP, and one the test
+//! drives.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Write};
@@ -84,6 +85,9 @@ pub(crate) enum Mode {
     TlsDeaf,
     /// Credit 2^20; reads one message per 2 ms and keeps each DATA's stream and bytes.
     Slow,
+    /// Credit `n`; keeps each DATA's stream and bytes, counts CLOSEs, and sends what the test
+    /// hands to `send`.
+    Manual(u32),
 }
 
 #[derive(Default)]
@@ -91,8 +95,10 @@ struct Seen {
     hosts: Mutex<Vec<String>>,
     packets: AtomicUsize,
     closes: AtomicUsize,
-    /// `Slow`'s DATA packets in order: (stream, bytes).
+    /// `Slow`'s and `Manual`'s DATA packets in order: (stream, bytes).
     data: Mutex<Vec<(u32, Vec<u8>)>>,
+    /// `Manual`'s writer of the last WebSocket.
+    writer: Mutex<Option<Writer>>,
     connections: AtomicUsize,
     /// The open WebSockets' sockets, by connection number.
     socks: Mutex<HashMap<usize, TcpStream>>,
@@ -154,17 +160,23 @@ impl WispServer {
         self.seen.packets.load(SeqCst)
     }
 
-    /// CLOSE packets from clients (`Echo` and `TlsEcho`).
+    /// CLOSE packets from clients (`Echo`, `TlsEcho` and `Manual`).
     pub(crate) fn closes(&self) -> usize {
         self.seen.closes.load(SeqCst)
     }
 
-    /// `Slow`'s DATA packets in order: (stream, bytes).
+    /// `Slow`'s and `Manual`'s DATA packets in order: (stream, bytes).
     pub(crate) fn data(&self) -> Vec<(u32, Vec<u8>)> {
         lock(&self.seen.data).clone()
     }
 
-    /// The bytes of `Slow`'s DATA packets.
+    /// `Manual`: sends a packet on the last WebSocket; false when there is none.
+    pub(crate) fn send(&self, ty: u8, stream: u32, payload: &[u8]) -> bool {
+        let w = lock(&self.seen.writer).clone();
+        w.is_some_and(|w| send(&w, packet(ty, stream, payload)))
+    }
+
+    /// The bytes of `Slow`'s and `Manual`'s DATA packets.
     pub(crate) fn data_bytes(&self) -> usize {
         lock(&self.seen.data).iter().map(|(_, b)| b.len()).sum()
     }
@@ -235,6 +247,25 @@ fn serve(mode: Mode, sock: TcpStream, seen: &Seen) {
         Mode::Proxy => proxy(&mut ws, &w, seen),
         Mode::Deaf | Mode::TlsDeaf => deaf(&mut ws, seen),
         Mode::Slow => slow(&mut ws, seen),
+        Mode::Manual(credit) => manual(&mut ws, &w, credit, seen),
+    }
+}
+
+fn manual(ws: &mut WebSocket<TcpStream>, w: &Writer, credit: u32, seen: &Seen) {
+    *lock(&seen.writer) = Some(w.clone());
+    send(w, packet(CONTINUE, 0, &credit.to_le_bytes()));
+    while let Ok(m) = ws.read() {
+        let Message::Binary(m) = m else { continue };
+        match split(&m) {
+            Some((CONNECT, _, p)) => {
+                connect_of(p, seen);
+            }
+            Some((DATA, id, p)) => lock(&seen.data).push((id, p.to_vec())),
+            Some((CLOSE, ..)) => {
+                seen.closes.fetch_add(1, SeqCst);
+            }
+            _ => {}
+        }
     }
 }
 

@@ -38,6 +38,8 @@ const UDP_IDLE: Duration = Duration::from_secs(60);
 pub(crate) const RCVBUF: usize = 256 * 1024;
 /// Host-to-guest bytes queued before the backend is paused.
 pub(crate) const SNDBUF_HIGH: usize = 512 * 1024;
+/// A queue that grew past this many bytes gives its memory back when it empties.
+pub(crate) const KEEP_CAPACITY: usize = 64 * 1024;
 
 const SUBNET: u32 = 0x0a00_0200;
 const NETMASK: u32 = 0xffff_ff00;
