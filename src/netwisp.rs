@@ -48,6 +48,9 @@ const MAX_PACKET: usize = 64 * 1024;
 const UNSENT_MAX: usize = 1 << 20;
 /// Bytes read and not yet passed on past which the WebSocket thread stops reading (Plan call).
 const WAITING_MAX: usize = 4 << 20;
+/// Room above the most data (one DATA past `UNSENT_MAX`) that only CONNECTs use, so that new
+/// streams open during an upload while a spray of them stays bounded.
+const CONNECT_ROOM: usize = 64 * 1024;
 /// The largest message the WebSocket takes (Plan call).
 const MAX_MESSAGE: usize = 4 << 20;
 /// What a received message counts in `waiting` beyond its bytes, so that tiny ones add up too.
@@ -291,6 +294,11 @@ impl Ws {
     fn full(&self) -> bool {
         self.link.unsent.load(Acquire) >= UNSENT_MAX
     }
+
+    /// A CONNECT of `n` bytes fits in the room above the most data.
+    fn room_for_connect(&self, n: usize) -> bool {
+        self.link.unsent.load(Acquire) + n <= UNSENT_MAX + 5 + MAX_PACKET + CONNECT_ROOM
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -439,7 +447,7 @@ impl WispBackend {
         sid
     }
 
-    /// A new stream opens on a WebSocket that is up (or ends while 1 MiB waits to be sent), waits
+    /// A new stream opens on a WebSocket that is up (or ends when its CONNECT finds no room), waits
     /// for one that connects, starts one, or within `retry` of a failure is closed at once.
     fn start(&mut self, sid: u32) {
         match &self.ws {
@@ -544,19 +552,17 @@ impl WispBackend {
     fn open(&mut self, sid: u32) {
         let Some(ws) = &self.ws else { return };
         let Some(credit) = ws.credit else { return };
-        let waiting = |st: &Stream| st.phase == Phase::Waiting;
-        if ws.full() {
-            // Its CONNECT would wait without a bound, so it ends as within the retry time.
-            if self.streams.get(&sid).is_some_and(waiting) {
-                self.finish(sid, error(NOT_TAKING));
-            }
-            return;
-        }
-        let Some(st) = self.streams.get_mut(&sid).filter(|st| waiting(st)) else {
+        let waiting = |st: &&mut Stream| st.phase == Phase::Waiting;
+        let Some(st) = self.streams.get_mut(&sid).filter(waiting) else {
             return;
         };
+        let connect = packet(CONNECT, sid, &st.target);
+        if !ws.room_for_connect(connect.len()) {
+            // Without room its CONNECT would wait unbounded: it ends as within the retry time.
+            return self.finish(sid, error(NOT_TAKING));
+        }
         st.phase = Phase::Open;
-        ws.send(packet(CONNECT, sid, &st.target));
+        ws.send(connect);
         match &mut st.kind {
             Kind::Tcp(t) => {
                 t.credit = credit;
@@ -1812,24 +1818,35 @@ mod tests {
     }
 
     #[test]
-    fn a_full_send_side_ends_new_streams_at_once() {
+    fn a_full_send_side_keeps_room_for_new_streams() {
         let srv = WispServer::start(Mode::Deaf);
         let (mut h, _) = backend(&srv.url, WispConfig::default());
         let ip = Ipv4Addr::new(1, 2, 3, 4);
         h.be.connect(C1, SocketAddrV4::new(ip, 80));
         let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
         assert_eq!(got, [Event::Connected(C1)]);
+        // An upload the server does not take: its data stops at the bound.
         h.be.write(C1, &vec![7; 32 << 20]);
-        let quiet = Instant::now();
-        h.until(
-            |_| quiet.elapsed() >= Duration::from_millis(300),
-            Duration::from_millis(400),
+        turn(&mut h, Duration::from_millis(300));
+        let (full, queued) = (h.be.unsent(), h.be.buffered(C1));
+        assert!(
+            (UNSENT_MAX..UNSENT_MAX + 5 + MAX_PACKET).contains(&full),
+            "{full}"
         );
-        let full = h.be.unsent();
-        assert!(full >= UNSENT_MAX, "{full}");
+
+        // New streams still open: their CONNECTs (15 bytes each) use the room above the data.
+        let to = SocketAddrV4::new(ip, 443);
+        h.be.connect(C2, to);
+        h.be.write(C2, b"GET");
+        h.be.udp_open(FlowId(1), to);
+        let got = turn(&mut h, Duration::from_millis(100));
+        assert_eq!(got, [Event::Connected(C2)]);
+        assert_eq!(h.be.unsent(), full + 2 * 15, "two CONNECTs, no data");
+        assert_eq!((h.be.buffered(C1), h.be.buffered(C2)), (queued, 3));
+
         // A guest that opens and drops streams at its frame rate, TCP and UDP to new ports.
         const ROUNDS: u64 = 10_000;
-        let mut got = Vec::new();
+        let mut rounds = Vec::new();
         for i in 0..ROUNDS {
             let (c, f) = (ConnId(100 + i), FlowId(100 + i));
             let to = SocketAddrV4::new(ip, 1000 + i as u16);
@@ -1839,22 +1856,39 @@ mod tests {
             h.be.udp_open(f, to);
             h.be.udp_send(f, b"y");
             h.be.udp_close(f);
-            got.extend(h.until(|_| true, Duration::from_secs(1)));
+            rounds.push(h.until(|_| true, Duration::from_secs(1)));
         }
         let after = h.be.unsent();
-        assert!(after <= full, "unsent {full}, then {after}");
+        // The most data, the room, and the CLOSE of the last stream that opened.
+        assert!(
+            after <= UNSENT_MAX + 5 + MAX_PACKET + CONNECT_ROOM + 6,
+            "{after}"
+        );
         let err = Some(NetError {
             refused: false,
             text: "wisp: the server is not taking data".into(),
         });
-        assert_eq!(got.len(), 2 * ROUNDS as usize);
-        for (i, pair) in (100..).zip(got.chunks(2)) {
-            let want = [
-                Event::Closed(ConnId(i), err.clone()),
-                Event::FlowClosed(FlowId(i), err.clone()),
-            ];
-            assert_eq!(pair, want);
+        // Each stream opened (TCP: Connected; UDP: no event) or was refused with `err`.
+        let mut opened = Vec::new();
+        for (i, evs) in (100..).zip(&rounds) {
+            let (c, f) = (ConnId(i), FlowId(i));
+            let tcp = match evs.first() {
+                Some(Event::Connected(x)) if *x == c => true,
+                Some(Event::Closed(x, e)) if *x == c && *e == err => false,
+                _ => panic!("{evs:?}"),
+            };
+            let udp = !evs.contains(&Event::FlowClosed(f, err.clone()));
+            assert_eq!(evs.len(), 1 + usize::from(!udp), "{evs:?}");
+            opened.extend([tcp, udp]);
         }
+        // Once the room is used, every later stream is refused.
+        let first = opened.iter().take_while(|&&ok| ok).count();
+        assert!(first > 0 && first < opened.len(), "{first}");
+        assert!(opened[first..].iter().all(|&ok| !ok));
+        eprintln!(
+            "[test] {} streams opened in the room; unsent {full}, then {after}",
+            first
+        );
     }
 
     #[test]
