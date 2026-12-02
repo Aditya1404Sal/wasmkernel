@@ -13,6 +13,8 @@ mod http;
 mod images;
 mod jit;
 mod kwsparse;
+#[allow(dead_code)] // used by the channel thread and the embedding API
+mod limits;
 mod load;
 mod machine;
 mod mem;
@@ -35,6 +37,10 @@ mod testhttp;
 #[cfg(test)]
 mod testwisp;
 mod tmpfile;
+#[allow(dead_code)] // used by the channel thread and the embedding API
+mod vsockhost;
+#[cfg(test)]
+mod vsocktest;
 mod wasi;
 
 pub use block::MAX_DISKS;

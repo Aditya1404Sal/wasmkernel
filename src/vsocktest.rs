@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! A guest end of vsock for tests: the host driven by packets on a clock of the test's own, and a
+//! guest socket that keeps the counters Linux's virtio transport keeps.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::disk::Log;
+use crate::limits::ChannelLimits;
+use crate::vsockhost::{
+    ConnId, Event, GUEST_CID, Got, HEADER, HOST_CID, Header, OP_REQUEST, OP_RESPONSE, OP_RST,
+    OP_RW, OP_SHUTDOWN, TYPE_STREAM, VsockCode, VsockHost, decode_header, encode_packet,
+};
+
+/// A packet the host sent, decoded.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Pkt {
+    pub h: Header,
+    pub data: Vec<u8>,
+}
+
+impl Pkt {
+    /// Panics unless `b` is a header and exactly the payload its `len` names.
+    pub(crate) fn parse(b: &[u8]) -> Pkt {
+        let h = decode_header(b).expect("a packet of a header or more");
+        assert_eq!(
+            h.len as usize,
+            b.len() - HEADER,
+            "len is the payload's size"
+        );
+        Pkt {
+            h,
+            data: b[HEADER..].to_vec(),
+        }
+    }
+}
+
+/// The ops of `pkts`, in order.
+pub(crate) fn ops(pkts: &[Pkt]) -> Vec<u16> {
+    pkts.iter().map(|p| p.h.op).collect()
+}
+
+/// The payload sizes of `pkts`, in order.
+pub(crate) fn sizes(pkts: &[Pkt]) -> Vec<usize> {
+    pkts.iter().map(|p| p.data.len()).collect()
+}
+
+/// A host, a clock of the test's own and the host's log lines.
+pub(crate) struct Wire {
+    pub host: VsockHost,
+    pub now: Instant,
+    pub lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Wire {
+    /// A budget of 1 GiB, so only the tests of the budget meet it.
+    pub(crate) fn new(limits: ChannelLimits) -> Wire {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let l = lines.clone();
+        let log: Log = Arc::new(move |line: &str| l.lock().unwrap().push(line.to_string()));
+        let now = Instant::now();
+        let mut host = VsockHost::new(&limits, log);
+        host.set_budget(1 << 30, now);
+        Wire { host, now, lines }
+    }
+
+    /// `pkt` into the host, then what the host sent.
+    pub(crate) fn raw(&mut self, pkt: &[u8]) -> Vec<Pkt> {
+        self.host.input(pkt, self.now);
+        self.sent()
+    }
+
+    pub(crate) fn sent(&mut self) -> Vec<Pkt> {
+        self.host
+            .take_packets()
+            .iter()
+            .map(|p| Pkt::parse(p))
+            .collect()
+    }
+
+    pub(crate) fn events(&mut self) -> Vec<Event> {
+        self.host.take_events()
+    }
+
+    /// The clock moves on by `d` and the host's timers run: what the host sent.
+    pub(crate) fn advance(&mut self, d: Duration) -> Vec<Pkt> {
+        self.now += d;
+        self.host.on_timer(self.now);
+        self.sent()
+    }
+
+    pub(crate) fn log(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    /// `g` connects to host port `g.peer` (listened on here unless it is) and the host accepts.
+    pub(crate) fn accepted(&mut self, g: &mut GuestSock) -> ConnId {
+        if let Err(e) = self.host.listen(g.peer) {
+            assert_eq!(e.code, VsockCode::Eaddrinuse);
+        }
+        let sent = self.raw(&g.request());
+        assert_eq!(ops(&sent), [OP_RESPONSE]);
+        g.take(&sent[0]);
+        assert!(g.established);
+        assert_eq!(self.events(), [Event::Incoming(g.peer)]);
+        self.host
+            .accept(g.peer)
+            .expect("a connection waits for accept")
+    }
+}
+
+/// The byte count of a read that must find bytes.
+pub(crate) fn read_len(w: &mut Wire, id: ConnId, max: usize) -> usize {
+    match w.host.read(id, max, w.now) {
+        Got::Bytes(b) => b.len(),
+        other => panic!("read({id:?}, {max}) gave {other:?}"),
+    }
+}
+
+/// One socket of the guest, with the counters Linux's virtio transport keeps.
+pub(crate) struct GuestSock {
+    pub local: u32,
+    pub peer: u32,
+    pub buf_alloc: u32,
+    pub fwd_cnt: u32,
+    pub tx_cnt: u32,
+    pub peer_buf_alloc: u32,
+    pub peer_fwd_cnt: u32,
+    pub rx: Vec<u8>,
+    pub established: bool,
+    #[allow(dead_code)] // used by Task 3
+    pub was_reset: bool,
+    #[allow(dead_code)] // used by Task 3
+    pub peer_shut: u32,
+}
+
+impl GuestSock {
+    /// Guest port `local` to host port `peer`, with Linux's default buffer of 256 KiB.
+    pub(crate) fn new(local: u32, peer: u32) -> GuestSock {
+        GuestSock {
+            local,
+            peer,
+            buf_alloc: 262_144,
+            fwd_cnt: 0,
+            tx_cnt: 0,
+            peer_buf_alloc: 0,
+            peer_fwd_cnt: 0,
+            rx: Vec::new(),
+            established: false,
+            was_reset: false,
+            peer_shut: 0,
+        }
+    }
+
+    /// From 3:`local` to 2:`peer`, with this socket's `buf_alloc` and `fwd_cnt`.
+    pub(crate) fn pkt(&self, op: u16, flags: u32, data: &[u8]) -> Vec<u8> {
+        let h = Header {
+            src_cid: GUEST_CID,
+            dst_cid: HOST_CID,
+            src_port: self.local,
+            dst_port: self.peer,
+            len: 0,
+            kind: TYPE_STREAM,
+            op,
+            flags,
+            buf_alloc: self.buf_alloc,
+            fwd_cnt: self.fwd_cnt,
+        };
+        encode_packet(&h, data)
+    }
+
+    pub(crate) fn request(&self) -> Vec<u8> {
+        self.pkt(OP_REQUEST, 0, &[])
+    }
+
+    /// One RW of `bytes`.
+    pub(crate) fn data(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.tx_cnt = self.tx_cnt.wrapping_add(bytes.len() as u32);
+        self.pkt(OP_RW, 0, bytes)
+    }
+
+    /// What the host's last packet lets this socket send.
+    pub(crate) fn credit(&self) -> u32 {
+        self.peer_buf_alloc
+            .saturating_sub(self.tx_cnt.wrapping_sub(self.peer_fwd_cnt))
+    }
+
+    /// A packet from the host for this socket: its counters, its bytes, its effect on the state.
+    pub(crate) fn take(&mut self, p: &Pkt) {
+        assert_eq!(
+            (p.h.dst_port, p.h.src_port),
+            (self.local, self.peer),
+            "a packet for this socket"
+        );
+        self.peer_buf_alloc = p.h.buf_alloc;
+        self.peer_fwd_cnt = p.h.fwd_cnt;
+        match p.h.op {
+            OP_RESPONSE => self.established = true,
+            OP_RW => self.rx.extend_from_slice(&p.data),
+            OP_RST => {
+                self.established = false;
+                self.was_reset = true;
+            }
+            OP_SHUTDOWN => self.peer_shut |= p.h.flags,
+            _ => {}
+        }
+    }
+
+    /// The guest's reader takes up to `n` bytes, which grows `fwd_cnt`.
+    pub(crate) fn app_read(&mut self, n: usize) -> Vec<u8> {
+        let n = n.min(self.rx.len());
+        self.fwd_cnt = self.fwd_cnt.wrapping_add(n as u32);
+        self.rx.drain(..n).collect()
+    }
+}
