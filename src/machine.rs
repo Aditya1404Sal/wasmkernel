@@ -15,7 +15,7 @@ use crate::cpu::Cpu;
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
 use crate::images::Finder;
-use crate::jit::{DEFAULT_JIT_BUDGET, JitHost, JitStats};
+use crate::jit::{self, DEFAULT_JIT_BUDGET, JitHost, JitStats, JitTuning};
 use crate::net::{Net, NetDevice, NetStats};
 use crate::release::Lookup;
 use crate::wasi::WasiState;
@@ -81,6 +81,8 @@ pub struct Options {
     pub jit: bool,
     /// How many JIT modules the host compiles before it refuses more. None: the default.
     pub jit_budget: Option<u32>,
+    /// The `KW_JIT_*` variables; `Options::default()` reads them from the process.
+    pub jit_tuning: JitTuning,
     /// Prints the counters line on the log at exit.
     pub stats: bool,
     /// Where the compiled kernel is kept. None: compile the kernel on every start.
@@ -128,6 +130,7 @@ impl Default for Options {
             mem_mib: 512,
             jit: true,
             jit_budget: None,
+            jit_tuning: JitTuning::from_env(|k| std::env::var(k).ok()),
             stats: false,
             cache_dir: engine::default_cache_dir(),
             distro: Distro::None,
@@ -411,7 +414,10 @@ fn boot(
         cmdline.push_str(user);
     }
     let wasi = WasiState::new(&cmdline, initrd, shared.t0);
-    let jit = JitHost::new(opts.jit, opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET));
+    // Before the kernel starts: the probe is a Store of its own, never run inside an import.
+    let fma = opts.jit && jit::fma_fused(&engine);
+    let budget = opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET);
+    let jit = JitHost::new(opts.jit, budget, opts.jit_tuning, fma);
     // The network thread logs from its own thread.
     let net_log: Log = {
         let shared = shared.clone();
@@ -715,6 +721,7 @@ mod tests {
             mem_mib: 64,
             jit: true,
             jit_budget: None,
+            jit_tuning: JitTuning::default(),
             stats: false,
             cache_dir: Some(cache.to_path_buf()),
             distro: Distro::None,
@@ -2407,10 +2414,11 @@ mod tests {
             (0, "[host] jit: not in this kernel".into())
         );
         assert_eq!(line(&asks, false), (0, "[host] jit: off".into()));
+        let engine = wasmtime::Engine::new(&engine::config()).unwrap();
         assert_eq!(
             line(&asks, true),
             (
-                51,
+                JitTuning::default().caps(jit::fma_fused(&engine)),
                 "[host] jit: 0 compiled, 0 live (max 0), 0 freed, 0 failed, 0 ms compiling 0 KiB (longest 0.00 ms); 0 refused"
                     .into()
             )
@@ -2622,7 +2630,10 @@ mod tests {
         let step =
             |n: u32, ok: String| format!("(if (i32.eqz {ok}) (then (call $exit (i32.const {n}))))");
         let steps = [
-            step(11, "(i32.eq (call $caps) (i32.const 51))".into()),
+            step(
+                11,
+                "(i32.eq (i32.and (call $caps) (i32.const 51)) (i32.const 51))".into(),
+            ),
             step(12, format!("(i32.eqz {})", compile(1))),
             step(13, format!("(i64.eq {} (i64.const 42))", call(1))),
             step(14, format!("(i32.eq {} (i32.const -1))", compile(2))),

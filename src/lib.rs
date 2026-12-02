@@ -38,6 +38,7 @@ mod wasi;
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};
 pub use images::is_name;
+pub use jit::JitTuning;
 pub use machine::{DataArg, DiskArg, Distro, Initrd, Options, disk_of, run};
 pub use net::{Net, NetBackendKind};
 pub use netpolicy::{Kind, Policy, Range};

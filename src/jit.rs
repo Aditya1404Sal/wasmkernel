@@ -13,12 +13,13 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::pin::pin;
+use std::sync::OnceLock;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use wasmtime::{
-    Caller, Extern, ExternType, Func, FuncType, Instance, Linker, Memory, Module, Ref, Store,
-    StoreLimits, StoreLimitsBuilder, Table, ValType,
+    Caller, Engine, Extern, ExternType, Func, FuncType, Instance, Linker, Memory, Module, Ref,
+    Store, StoreLimits, StoreLimitsBuilder, Table, ValType,
 };
 
 use crate::mem::GuestMem;
@@ -26,8 +27,22 @@ use crate::mem::GuestMem;
 const U: &str = "unkernel";
 /// kwemu's emit buffer is 32 KiB; a module much larger is not from kwemu (`js/core/jit.ts`).
 pub(crate) const MAX_JIT_MODULE: u64 = 1 << 20;
-/// Available, 32-bit memory, the kernel's table as `env.table`, SIMD.
-pub(crate) const JIT_CAPS: i32 = 1 | 2 | 16 | 32;
+/// Available, 32-bit memory, the kernel's table as `env.table`, SIMD: offered whenever the JIT is.
+pub(crate) const BASE_CAPS: i32 = 1 | 2 | 16 | 32;
+/// The engine's relaxed multiply-adds are fused (`fma_fused`).
+const CAP_FMA: i32 = 64;
+/// Tail calls between kwemu's functions and modules.
+const CAP_TAIL: i32 = 128;
+/// Module format v2.
+const CAP_V2: i32 = 256;
+/// Compiled code enters the next compiled module itself; needs `CAP_TAIL`.
+const CAP_CHAIN: i32 = 512;
+/// Compiles before the cost is judged: the first ones carry the engine's warm-up.
+const COST_MIN_COMPILES: u64 = 64;
+/// From this cost on compiles count as slow, and kwemu doubles its compile threshold (Node's value).
+const COST_SLOW_US_PER_KIB: f64 = 68.0;
+/// Slow compiles count as normal again only below this, so the answer does not flip on noise.
+const COST_NORMAL_US_PER_KIB: f64 = 54.0;
 /// The budget when `Options::jit_budget` is not set. A module costs about 95 KiB of host
 /// memory (measured 2026-11-25), so this keeps the JIT's memory under 1 GiB.
 pub(crate) const DEFAULT_JIT_BUDGET: u32 = 1 << 13;
@@ -57,10 +72,148 @@ pub(crate) struct JitStats {
     pub bytes: u64,
 }
 
+/// What the `KW_JIT_*` variables choose, as in `js/core/jit.ts`; read once, into `Options`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JitTuning {
+    tail: bool,
+    v2: bool,
+    chain: bool,
+    cost_pin: Option<i32>,
+}
+
+impl Default for JitTuning {
+    /// No variable set.
+    fn default() -> Self {
+        Self::from_env(|_| None)
+    }
+}
+
+impl JitTuning {
+    /// `env` reads a variable. A value other than the ones each variable takes counts as unset.
+    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Self {
+        let is = |name: &str, value: &str| env(name).as_deref() == Some(value);
+        // wasmtime always has tail calls, so only KW_JIT_TAIL=0 turns them off.
+        let tail = !is("KW_JIT_TAIL", "0");
+        Self {
+            tail,
+            v2: is("KW_JIT_V2", "1"),
+            chain: tail && !is("KW_JIT_CHAIN", "0"),
+            cost_pin: match env("KW_JIT_COST").as_deref() {
+                Some("1") => Some(1),
+                Some("2") => Some(2),
+                _ => None,
+            },
+        }
+    }
+
+    /// `kw_host_jit_caps` with the JIT on; `fma` is the probe's answer.
+    pub(crate) fn caps(&self, fma: bool) -> i32 {
+        let bit = |on: bool, cap: i32| if on { cap } else { 0 };
+        BASE_CAPS
+            | bit(fma, CAP_FMA)
+            | bit(self.tail, CAP_TAIL)
+            | bit(self.v2, CAP_V2)
+            | bit(self.chain, CAP_CHAIN)
+    }
+
+    /// `KW_JIT_COST=1|2`: the compile result whatever compiles cost.
+    pub(crate) fn cost_pin(&self) -> Option<i32> {
+        self.cost_pin
+    }
+}
+
+/// Node's `FMA_PROBE` before its function bodies: a (f64x2.relaxed_madd), b (f64x2.relaxed_nmadd),
+/// c and d (the same on f32x4), each of three parameters.
+const FMA_PROBE_HEAD: [u8; 54] = [
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 15, 2, 0x60, 3, 0x7c, 0x7c, 0x7c, 1, 0x7c, 0x60, 3, 0x7d, 0x7d,
+    0x7d, 1, 0x7d, 3, 5, 4, 0, 0, 1, 1, 7, 17, 4, 1, 97, 0, 0, 1, 98, 0, 1, 1, 99, 0, 2, 1, 100, 0,
+    3, 10, 85, 4,
+];
+
+/// Node's `fmaBody`: lane 0 of relaxed op `op` over the three parameters splatted (`t`: 0x7c
+/// f64, 0x7d f32).
+fn fma_body(t: u8, op: u8) -> [u8; 21] {
+    let (splat, lane) = if t == 0x7c {
+        (0x14, 0x21)
+    } else {
+        (0x13, 0x1f)
+    };
+    [
+        20, 0, 0x20, 0, 0xfd, splat, 0x20, 1, 0xfd, splat, 0x20, 2, 0xfd, splat, 0xfd, op, 2, 0xfd,
+        lane, 0, 0x0b,
+    ]
+}
+
+/// Whether the engine's relaxed multiply-adds are fused, as Node's `jitFma`: x * x - y with
+/// operands whose fused result (2^-54, 2^-24) differs from the unfused one (0). An error is false.
+fn probe_fma(engine: &Engine) -> bool {
+    let wasm = [
+        &FMA_PROBE_HEAD[..],
+        &fma_body(0x7c, 0x87),
+        &fma_body(0x7c, 0x88),
+        &fma_body(0x7d, 0x85),
+        &fma_body(0x7d, 0x86),
+    ]
+    .concat();
+    let fused = || -> wasmtime::Result<bool> {
+        let module = Module::new(engine, &wasm)?;
+        let mut store = Store::new(engine, ());
+        let i = Instance::new(&mut store, &module, &[])?;
+        let a = i.get_typed_func::<(f64, f64, f64), f64>(&mut store, "a")?;
+        let b = i.get_typed_func::<(f64, f64, f64), f64>(&mut store, "b")?;
+        let c = i.get_typed_func::<(f32, f32, f32), f32>(&mut store, "c")?;
+        let d = i.get_typed_func::<(f32, f32, f32), f32>(&mut store, "d")?;
+        let (x, y) = (1.0 + 2f64.powi(-27), 1.0 + 2f64.powi(-26));
+        let (fx, fy) = (1.0 + 2f32.powi(-12), 1.0 + 2f32.powi(-11));
+        Ok(a.call(&mut store, (x, x, -y))? == 2f64.powi(-54)
+            && b.call(&mut store, (x, x, y))? == -2f64.powi(-54)
+            && c.call(&mut store, (fx, fx, -fy))? == 2f32.powi(-24)
+            && d.call(&mut store, (fx, fx, fy))? == -2f32.powi(-24))
+    };
+    fused().unwrap_or(false)
+}
+
+/// `probe_fma` once per process: every Engine of the host has the same settings. It runs
+/// outside any import, so no second Store runs inside a host call.
+pub(crate) fn fma_fused(engine: &Engine) -> bool {
+    static FUSED: OnceLock<bool> = OnceLock::new();
+    *FUSED.get_or_init(|| probe_fma(engine))
+}
+
+/// `kw_host_jit_compile`'s answer to a compile that worked, and the new `slow`: the pin, else 0
+/// (no opinion) for the first compiles, then 2 while compiles are slow, else 1.
+fn cost_result(
+    pin: Option<i32>,
+    compiled: u64,
+    compile_ns: u64,
+    bytes: u64,
+    slow: bool,
+) -> (i32, bool) {
+    if let Some(pin) = pin {
+        return (pin, slow);
+    }
+    if compiled < COST_MIN_COMPILES || bytes == 0 {
+        return (0, slow);
+    }
+    let us = (compile_ns as f64 / 1000.0) / (bytes as f64 / 1024.0);
+    let limit = if slow {
+        COST_NORMAL_US_PER_KIB
+    } else {
+        COST_SLOW_US_PER_KIB
+    };
+    let slow = us >= limit;
+    (if slow { 2 } else { 1 }, slow)
+}
+
 /// The JIT state of one CPU, kept in the data of its Store.
 pub(crate) struct JitHost {
     enabled: bool,
     budget: u32,
+    tuning: JitTuning,
+    /// The FMA probe passed (`fma_fused`).
+    fma: bool,
+    /// The compiles were judged slow (`cost_result`).
+    slow: bool,
     /// Modules given to the Store. It keeps each one until it ends, also after a free.
     kept: u32,
     attached: Option<(Memory, Table)>,
@@ -73,11 +226,14 @@ pub(crate) struct JitHost {
 }
 
 impl JitHost {
-    pub(crate) fn new(enabled: bool, budget: u32) -> Self {
+    pub(crate) fn new(enabled: bool, budget: u32, tuning: JitTuning, fma: bool) -> Self {
         let instances = (budget as usize).saturating_add(OTHER_INSTANCES);
         Self {
             enabled,
             budget,
+            tuning,
+            fma,
+            slow: false,
             kept: 0,
             attached: None,
             saved: HashMap::new(),
@@ -105,7 +261,7 @@ impl JitHost {
     fn caps(&mut self) -> i32 {
         self.stats.asked = true;
         if self.enabled && self.attached.is_some() {
-            JIT_CAPS
+            self.tuning.caps(self.fma)
         } else {
             0
         }
@@ -162,7 +318,8 @@ pub(crate) fn add_jit_imports<T: HasJit + 'static>(linker: &mut Linker<T>) -> wa
     Ok(())
 }
 
-/// `kw_host_jit_compile`: 0 when the module is installed, else -1 and the slot is as it was.
+/// `kw_host_jit_compile`: the cost answer (0, 1 or 2) when the module is installed, else -1
+/// and the slot is as it was.
 fn compile_import<T: HasJit + 'static>(
     c: &mut Caller<'_, T>,
     ptr: u64,
@@ -188,7 +345,13 @@ fn compile_import<T: HasJit + 'static>(
     j.stats.max_compile_ns = j.stats.max_compile_ns.max(ns);
     j.count_live();
     match done {
-        Ok(()) => 0,
+        Ok(()) => {
+            let s = &j.stats;
+            let pin = j.tuning.cost_pin();
+            let (answer, slow) = cost_result(pin, s.compiled, s.compile_ns, s.bytes, j.slow);
+            j.slow = slow;
+            answer
+        }
         Err(why) => {
             j.failed(format!("compile into slot {slot} failed: {why}"));
             -1
@@ -359,7 +522,7 @@ mod tests {
         table: Table,
     }
 
-    fn k_with(enabled: bool, budget: u32) -> K {
+    fn k_with(enabled: bool, budget: u32, tuning: JitTuning) -> K {
         let engine = Engine::new(&crate::engine::config()).unwrap();
         let module = Module::new(&engine, KERNEL).unwrap();
         let mut linker = Linker::new(&engine);
@@ -377,7 +540,8 @@ mod tests {
                 })
             })
             .unwrap();
-        let mut store = Store::new(&engine, Data(JitHost::new(enabled, budget)));
+        let fma = fma_fused(&engine);
+        let mut store = Store::new(&engine, Data(JitHost::new(enabled, budget, tuning, fma)));
         limit_instances(&mut store);
         let inst = now(linker.instantiate_async(&mut store, &module)).unwrap();
         let memory = inst.get_memory(&mut store, "memory").unwrap();
@@ -394,11 +558,33 @@ mod tests {
     }
 
     fn k(enabled: bool) -> K {
-        k_with(enabled, 1000)
+        k_with(enabled, 1000, JitTuning::default())
     }
 
     fn k_budget(budget: u32) -> K {
-        k_with(true, budget)
+        k_with(true, budget, JitTuning::default())
+    }
+
+    /// The JIT on, with the `KW_JIT_*` variables `vars` and no others.
+    fn k_env(vars: &[(&str, &str)]) -> K {
+        k_with(true, 1000, tuning(vars))
+    }
+
+    fn tuning(vars: &[(&str, &str)]) -> JitTuning {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        JitTuning::from_env(|k| vars.get(k).cloned())
+    }
+
+    /// Bit 6 as the probe answers it on this machine.
+    fn fma_bit() -> i32 {
+        if fma_fused(&Engine::new(&crate::engine::config()).unwrap()) {
+            64
+        } else {
+            0
+        }
     }
 
     impl K {
@@ -473,9 +659,124 @@ mod tests {
     }
 
     #[test]
-    fn caps_are_51_when_on_and_0_when_off() {
-        assert_eq!(k(true).caps(), 51);
+    fn caps_follow_the_probe_and_the_environment() {
+        let f = fma_bit();
+        assert_eq!(k(true).caps(), 51 | f | 128 | 512);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(k(true).caps(), 755);
+        for (vars, caps) in [
+            (&[("KW_JIT_TAIL", "1")][..], 51 | f | 128 | 512),
+            (&[("KW_JIT_TAIL", "0")], 51 | f),
+            (&[("KW_JIT_CHAIN", "0")], 51 | f | 128),
+            (&[("KW_JIT_V2", "1")], 51 | f | 128 | 256 | 512),
+            // Chaining needs tail calls.
+            (&[("KW_JIT_TAIL", "0"), ("KW_JIT_CHAIN", "1")], 51 | f),
+        ] {
+            assert_eq!(k_env(vars).caps(), caps, "{vars:?}");
+        }
         assert_eq!(k(false).caps(), 0);
+        assert_eq!(JitHost::new(true, 8, JitTuning::default(), true).caps(), 0);
+    }
+
+    #[test]
+    fn odd_jit_variables_count_as_unset() {
+        for vars in [
+            [("KW_JIT_COST", "3")],
+            [("KW_JIT_COST", "")],
+            [("KW_JIT_V2", "true")],
+            [("KW_JIT_TAIL", "no")],
+            [("KW_JIT_CHAIN", "")],
+        ] {
+            assert_eq!(tuning(&vars), JitTuning::default(), "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn the_fma_probe_is_fused_where_cranelift_fuses() {
+        let fused = probe_fma(&Engine::new(&crate::engine::config()).unwrap());
+        #[cfg(target_arch = "aarch64")]
+        assert!(fused);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            fused,
+            is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma")
+        );
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let _ = fused;
+        // An engine that refuses the probe's module answers false.
+        let mut no_relaxed = crate::engine::config();
+        no_relaxed.wasm_relaxed_simd(false);
+        assert!(!probe_fma(&Engine::new(&no_relaxed).unwrap()));
+    }
+
+    /// f tail-calls slot 4 with kwemu's type, as a chained module enters the next one.
+    const CHAIN: &str = r#"(module (type $t (func (param i64 i64 i64 i64) (result i64)))
+      (import "env" "memory" (memory 0)) (import "env" "table" (table 0 funcref))
+      (func (export "f") (type $t)
+        (return_call_indirect (type $t)
+          (local.get 0) (local.get 1) (local.get 2) (local.get 3) (i32.const 4))))"#;
+
+    /// A v2-shaped module: type 0 for every function, a mutable global, `return_call` both
+    /// ways, only f exported.
+    const V2: &str = r#"(module (type $t (func (param i64 i64 i64 i64) (result i64)))
+      (import "env" "memory" (memory 0)) (import "env" "table" (table 0 funcref))
+      (global $hops (mut i32) (i32.const 0))
+      (func $f (export "f") (type $t)
+        (global.set $hops (i32.add (global.get $hops) (i32.const 1)))
+        (return_call $c (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
+      (func $c (type $t)
+        (if (result i64) (i64.lt_u (local.get 0) (i64.const 30))
+          (then (return_call $f
+            (i64.add (local.get 0) (i64.const 10)) (local.get 1) (local.get 2) (local.get 3)))
+          (else (i64.add (i64.mul (local.get 0) (i64.const 1000))
+            (i64.extend_i32_u (global.get $hops)))))))"#;
+
+    #[test]
+    fn a_chained_module_jumps_through_the_kernels_table() {
+        let mut t = k(true);
+        assert_eq!(t.compile(&wat(CHAIN), 3), 0);
+        assert_eq!(t.compile(&good(1), 4), 0);
+        assert_eq!(t.call(3, 10), 11);
+        // The kernel's stub, reached by a tail call into another instance.
+        t.free(4);
+        assert_eq!(t.call(3, 10), -1);
+        // The table is read at each call: the jump reaches the new module.
+        assert_eq!(t.compile(&good(5), 4), 0);
+        assert_eq!(t.call(3, 10), 15);
+    }
+
+    #[test]
+    fn a_v2_shaped_module_installs_and_runs() {
+        let mut t = k(true);
+        assert_eq!(t.compile(&wat(V2), 3), 0);
+        // Three hops through f and c.
+        assert_eq!(t.call(3, 10), 30003);
+    }
+
+    #[test]
+    fn the_cost_rule_follows_node() {
+        let k100 = 100 * 1024; // (pin, compiled, compile_ns, bytes, slow) -> (answer, slow)
+        assert_eq!(cost_result(None, 63, 1 << 40, k100, false), (0, false));
+        assert_eq!(cost_result(None, 64, 6_800_000, k100, false), (2, true)); // 68 us/KiB
+        assert_eq!(cost_result(None, 64, 6_790_000, k100, false), (1, false)); // 67.9
+        assert_eq!(cost_result(None, 64, 5_400_000, k100, true), (2, true)); // 54: still slow
+        assert_eq!(cost_result(None, 64, 5_390_000, k100, true), (1, false)); // 53.9: back to 1
+        assert_eq!(cost_result(None, 64, 1 << 40, 0, true), (0, true));
+        assert_eq!(cost_result(Some(1), 500, 1 << 40, k100, true), (1, true));
+        assert_eq!(cost_result(Some(2), 1, 0, 0, false), (2, false));
+    }
+
+    #[test]
+    fn compile_results_follow_the_cost_rule() {
+        let mut t = k(true);
+        for i in 0..63 {
+            assert_eq!(t.compile(&good(i), 1 + (i as i32) % 6), 0, "compile {i}");
+        }
+        // A Cranelift compile costs far over 68 us/KiB.
+        assert_eq!(t.compile(&good(63), 1 + 63 % 6), 2);
+        assert_eq!(t.stats().compiled, 64);
+        let mut t = k_env(&[("KW_JIT_COST", "1")]);
+        assert_eq!(t.compile(&good(1), 3), 1);
     }
 
     #[test]
@@ -588,7 +889,11 @@ mod tests {
         // The slot keeps its content: the function in it answers as `caps` does.
         let held = t.table.get(&mut t.store, 5).unwrap();
         let held = held.unwrap_func().unwrap().typed::<(), i32>(&t.store);
-        assert_eq!(now(held.unwrap().call_async(&mut t.store, ())).unwrap(), 51);
+        let caps = JitTuning::default().caps(fma_fused(t.store.engine()));
+        assert_eq!(
+            now(held.unwrap().call_async(&mut t.store, ())).unwrap(),
+            caps
+        );
         // The refusal used no budget, and a free of that slot changes nothing.
         t.free(5);
         assert_eq!(t.compile(&good(1), 3), 0);
@@ -778,6 +1083,6 @@ mod tests {
         assert!(t.compile(&good(1), 3) < 0);
         assert_eq!(t.call(3, 10), -1);
         assert_eq!((t.stats().failed, t.stats().compiled), (1, 0));
-        assert_eq!(JitHost::new(true, 8).caps(), 0);
+        assert_eq!(JitHost::new(true, 8, JitTuning::default(), true).caps(), 0);
     }
 }
