@@ -38,10 +38,10 @@ http(s) URL served with Range support. A NAME is vendor/build/distro/NAME.erofs
 that is missing, it is downloaded on first use from the GitHub release
 (checked against its distros.json), kept in ~/.cache/unkernel
 ($XDG_CACHE_HOME/unkernel; a folder under the temporary directory when that
-cannot be made; UNKERNEL_CACHE_DIR overrides it) and used from there without
-the network (UNKERNEL_RELEASE_URL replaces the release; its indexes are read
-on each run; XDG_CACHE_HOME and HOME count only when they are absolute). With
---initrd, --append or --disk there is no default distro.
+cannot be made or written; UNKERNEL_CACHE_DIR overrides it) and used from
+there without the network (UNKERNEL_RELEASE_URL replaces the release; its
+indexes are read on each run; XDG_CACHE_HOME and HOME count only when they
+are absolute). With --initrd, --append or --disk there is no default distro.
 
 --disk attaches a disk (after the distro: /dev/wda, wdb, ...; repeatable): an
 image file, read and written in place, or an http(s) URL served with Range
@@ -91,7 +91,9 @@ Where this host differs from js/cli.ts:
 - The cache's folders and files must be ours or root's (the temporary
   folder ours) and not writable by the group or others: such a folder ends
   the run, also a home cache that js/cli.ts would swap for the temporary
-  folder, and such a file is downloaded again. A cache of root's is read.
+  folder, and such a file is downloaded again. A home cache that cannot be
+  written (one of root's) is still read first; a file it lacks goes to the
+  temporary folder, which later runs read next.
 - HTTP connects and reads time out after 30 s.
 - An unreadable FILE.kwsnap refuses the disk; --data F:ro with an existing F
   attaches F read-only.

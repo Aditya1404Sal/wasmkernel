@@ -4,8 +4,10 @@
 //! The release: which one a run uses, and its distro images and kernel, downloaded once into
 //! Node's cache and checked against the release's indexes.
 
+use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -114,14 +116,37 @@ fn is_tag(t: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// A release: its tag, the URL of its folder (ending in `/`) and its cache folder.
+/// A release: its tag, the URL of its folder (ending in `/`) and its cache folders.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Release {
     pub tag: String,
     pub base: String,
+    /// Its folder in the cache that is read first; missing when that cache cannot be written.
     pub dir: PathBuf,
+    /// `l.temp` after a home cache: its folder there is read after `dir`, and written when this
+    /// run cannot write `dir`.
+    pub spare: Option<PathBuf>,
     /// The `<cache>/latest` that the tag was read from.
     pub latest: Option<PathBuf>,
+}
+
+impl Release {
+    /// The folders that may hold its files, in the order they are read.
+    fn dirs(&self) -> Vec<PathBuf> {
+        let spare = self.spare.as_deref().filter(|t| temp_is_ours(t, false));
+        let spare = spare.map(|t| t.join(&self.tag));
+        let spare = spare.filter(|d| engine::dir_is_safe(d));
+        std::iter::once(self.dir.clone()).chain(spare).collect()
+    }
+
+    /// The folder this run keeps its downloads in: `dir` when it can write there, else the
+    /// spare's.
+    fn keeps_in(&self) -> PathBuf {
+        match &self.spare {
+            Some(t) if !writable(&self.dir) => t.join(&self.tag),
+            _ => self.dir.clone(),
+        }
+    }
 }
 
 /// Makes `dir` (0700) when it is missing; one that others could change is refused.
@@ -136,34 +161,75 @@ fn safe_dir(dir: &Path) -> Result<(), String> {
     ))
 }
 
-/// The folder of the downloads: `l.cache`; else, when there is none or it is missing and
-/// cannot be made, `l.temp`, which must be ours (js/node/distro-fetch.ts:105-122).
-fn download_root(l: &Lookup) -> Result<PathBuf, String> {
-    let home = match &l.cache {
-        None => None,
-        Some(c) => match safe_dir(c) {
-            Ok(()) => return Ok(c.clone()),
-            // Only a home cache that is missing and cannot be made falls back.
-            Err(e) if l.temp.is_none() || std::fs::symlink_metadata(c).is_ok() => return Err(e),
-            Err(_) => Some(c),
-        },
+/// The temporary folder `dir` (made first when `make`) is a real directory of ours that the
+/// group and others cannot write: shared with other users, so root's is not taken either.
+fn temp_is_ours(dir: &Path, make: bool) -> bool {
+    if make {
+        engine::make_cache_dir(dir);
+    }
+    let ours = std::fs::symlink_metadata(dir).is_ok_and(|m| m.uid() == engine::euid());
+    ours && engine::dir_is_safe(dir)
+}
+
+/// This run can make files in `dir`, by its effective ids as `access(2)` checks them; not on a
+/// read-only file system (js/node/distro-fetch.ts:124-135).
+fn writable(dir: &Path) -> bool {
+    let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
     };
+    let mode = libc::W_OK | libc::X_OK;
+    // SAFETY: `path` is a NUL-terminated string that lives through the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
+}
+
+/// No folder can take a download: names `l.cache` and `l.temp`.
+fn no_folder(l: &Lookup) -> String {
+    let tried: Vec<String> = [&l.cache, &l.temp]
+        .into_iter()
+        .flatten()
+        .map(|p| p.display().to_string())
+        .collect();
+    format!(
+        "no folder for the downloads (tried {}): missing and cannot be made, cannot be written, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
+        tried.join(" and ")
+    )
+}
+
+/// The cache that is read first, and the temporary folder after it (js/node/distro-fetch.ts:
+/// 105-135): `l.cache`, made when missing, with `l.temp`; else, when there is none or it is
+/// missing and cannot be made, `l.temp` alone, made ours. A cache that is there but refused
+/// ends the run.
+fn roots(l: &Lookup) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if let Some(c) = &l.cache {
+        match safe_dir(c) {
+            Ok(()) => return Ok((c.clone(), l.temp.clone())),
+            Err(e) if l.temp.is_none() || std::fs::symlink_metadata(c).is_ok() => return Err(e),
+            Err(_) => {}
+        }
+    }
     let Some(temp) = &l.temp else {
         return Err(
             "no folder for the downloads: set UNKERNEL_CACHE_DIR, XDG_CACHE_HOME or HOME".into(),
         );
     };
-    engine::make_cache_dir(temp);
-    // Shared with other users: root's is not taken either.
-    let ours = std::fs::symlink_metadata(temp).is_ok_and(|m| m.uid() == engine::euid());
-    if ours && engine::dir_is_safe(temp) {
-        return Ok(temp.clone());
+    if temp_is_ours(temp, true) {
+        return Ok((temp.clone(), None));
     }
-    let tried = home.map_or(String::new(), |h| format!("{} and ", h.display()));
-    Err(format!(
-        "no folder for the downloads (tried {tried}{}): missing and cannot be made, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
-        temp.display()
-    ))
+    Err(no_folder(l))
+}
+
+/// The folder of the release that this run writes (`Release::keeps_in`), made; the spare's
+/// only once the spare is known to be ours. None that can be written: the error names both.
+fn writer(l: &Lookup, r: &Release) -> Result<PathBuf, String> {
+    let d = r.keeps_in();
+    let ours = match &r.spare {
+        Some(t) if d != r.dir => temp_is_ours(t, true) && safe_dir(&d).is_ok(),
+        _ => true,
+    };
+    if ours && writable(&d) {
+        return Ok(d);
+    }
+    Err(no_folder(l))
 }
 
 /// Writes `file` whole through a temporary file and a rename. A failure is one log line: the
@@ -254,23 +320,39 @@ fn fetch_latest(l: &Lookup, cache: &Path) -> Result<(String, Vec<u8>), String> {
     Ok((tag, body))
 }
 
+/// The tag in `<cache>/latest`, else in the spare's when that is ours: the tag and its file.
+fn kept_latest(cache: &Path, spare: Option<&Path>) -> Result<Option<(String, PathBuf)>, String> {
+    let spare = spare.filter(|t| temp_is_ours(t, false));
+    for root in std::iter::once(cache).chain(spare) {
+        if let Some(t) = read_latest(root)? {
+            return Ok(Some((t, root.join("latest"))));
+        }
+    }
+    Ok(None)
+}
+
 /// The release of this run (design 5.5): `release_url`, else the build's tag, else the tag in
-/// `<cache>/latest`, else the newest release's, which is kept there. Logs the tag.
+/// `<cache>/latest` (or the spare's), else the newest release's, which is kept where the run
+/// writes. Logs the tag.
 pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String> {
-    let cache = &download_root(l)?;
+    let (cache, spare) = roots(l)?;
     let (mut page, mut latest) = (None, None);
     let (tag, base) = match (&l.release_url, &l.build_tag) {
         (Some(u), _) => (url_tag(u), one_slash(u)),
         (None, built) => {
             let tag = match built {
                 Some(t) => t.clone(),
-                None => match read_latest(cache)? {
-                    Some(t) => {
-                        latest = Some(cache.join("latest"));
+                None => match kept_latest(&cache, spare.as_deref())? {
+                    Some((t, file)) => {
+                        latest = Some(file);
                         t
                     }
                     None => {
-                        let (t, body) = fetch_latest(l, cache)?;
+                        let keeps = match &spare {
+                            Some(t) if !writable(&cache) => t,
+                            _ => &cache,
+                        };
+                        let (t, body) = fetch_latest(l, keeps)?;
                         page = Some(body);
                         t
                     }
@@ -284,18 +366,28 @@ pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String>
         }
     };
     let dir = cache.join(&tag);
-    safe_dir(&dir)?;
-    if let Some(body) = page {
-        keep(&dir.join(PAGE), &body, log);
-        keep(&cache.join("latest"), format!("{tag}\n").as_bytes(), log);
+    // One that cannot be made in a cache this run cannot write is not there to read.
+    if let Err(e) = safe_dir(&dir)
+        && std::fs::symlink_metadata(&dir).is_ok()
+    {
+        return Err(e);
     }
-    log(&format!("[host] release {tag} ({base})"));
-    Ok(Release {
+    let r = Release {
         tag,
         base,
         dir,
+        spare,
         latest,
-    })
+    };
+    if let Some(body) = page {
+        let w = writer(l, &r)?;
+        keep(&w.join(PAGE), &body, log);
+        if let Some(root) = w.parent() {
+            keep(&root.join("latest"), format!("{}\n", r.tag).as_bytes(), log);
+        }
+    }
+    log(&format!("[host] release {} ({})", r.tag, r.base));
+    Ok(r)
 }
 
 const DISTROS: &str = "distros.json";
@@ -461,14 +553,30 @@ fn offline_help(index: &str, r: &Release) -> String {
     format!(
         "unkernel downloads {what} on first use from {} and keeps {it} in {}; connect to the network and try again, or {instead}",
         r.base,
-        r.dir.display()
+        r.keeps_in().display()
     )
 }
 
-/// The file `name` of the index `index` in the release: for a versioned release, from the cache
-/// when the cached index lists it and the file there checks; else the index from the release
-/// (the cached one when that fails, as Node) and the file, checked, downloaded when it is not
-/// there.
+/// The index `index` kept in `dir`, when it is a file of ours or root's.
+fn kept_index(dir: &Path, index: &str) -> Option<Vec<u8>> {
+    let kept = dir.join(index);
+    engine::file_is_safe(&kept)
+        .then(|| std::fs::read(&kept).ok())
+        .flatten()
+}
+
+/// Keeps the index `text` in `dir`. An unchanged one is not written again: a cache of root's
+/// then logs nothing.
+fn keep_index(dir: &Path, index: &str, text: &[u8], log: &dyn Fn(&str)) {
+    if kept_index(dir, index).as_deref() != Some(text) {
+        keep(&dir.join(index), text, log);
+    }
+}
+
+/// The file `name` of the index `index` in the release, from the first of its folders that
+/// has it checked: for a versioned release, by the folder's cached index; else by the index
+/// from the release (the first cached one when that fails, as Node). Else it is downloaded
+/// where the run writes. The index is kept beside the file.
 fn release_file(
     l: &Lookup,
     r: &Release,
@@ -476,22 +584,22 @@ fn release_file(
     name: &str,
     log: &dyn Fn(&str),
 ) -> Result<PathBuf, String> {
-    let kept = r.dir.join(index);
-    let kept_text = engine::file_is_safe(&kept)
-        .then(|| std::fs::read(&kept).ok())
-        .flatten();
-    let cached = kept_text.as_deref().and_then(|t| entries(index, t));
+    let dirs = r.dirs();
+    let cached = |d: &PathBuf| kept_index(d, index).and_then(|t| entries(index, &t));
     let find = |list: &[(String, Entry)]| list.iter().position(|(n, _)| n == name);
     // A versioned release never changes; a URL release can, so its index is read on every run.
-    if l.release_url.is_none()
-        && let Some(list) = &cached
-        && let Some(i) = find(list)
-    {
-        let file = r.dir.join(&list[i].1.file);
-        if matches!(cache_state(&file, &list[i].1), Cached::Checked) {
-            // A download that was killed leaves a part even when another run has the file.
-            tmpfile::remove_leftovers(&file, PART);
-            return Ok(file);
+    if l.release_url.is_none() {
+        for d in &dirs {
+            if let Some(list) = cached(d)
+                && let Some(i) = find(&list)
+            {
+                let file = d.join(&list[i].1.file);
+                if matches!(cache_state(&file, &list[i].1), Cached::Checked) {
+                    // A download that was killed leaves a part even when another run has the file.
+                    tmpfile::remove_leftovers(&file, PART);
+                    return Ok(file);
+                }
+            }
         }
     }
     let agent = http::agent(&l.http);
@@ -502,15 +610,9 @@ fn release_file(
             .ok_or_else(|| Fetch::Status(format!("{url} is not a {index} index"), None))?;
         Ok((list, text))
     });
-    let list = match (fresh, cached) {
-        (Ok((list, text)), _) => {
-            // An unchanged index is not written again: a cache of root's then logs nothing.
-            if kept_text.as_deref() != Some(&text[..]) {
-                keep(&kept, &text, log);
-            }
-            list
-        }
-        (Err(_), Some(list)) => list,
+    let (list, text) = match (fresh, dirs.iter().find_map(cached)) {
+        (Ok((list, text)), _) => (list, Some(text)),
+        (Err(_), Some(list)) => (list, None),
         (Err(Fetch::Status(m, code)), None) => {
             let what = if index == PAGE {
                 "default kernel"
@@ -542,20 +644,27 @@ fn release_file(
         return Err(format!("no distro \"{name}\" in {url} (it has: {has})"));
     };
     let e = &list[i].1;
-    let file = r.dir.join(&e.file);
-    let failed = match cache_state(&file, e) {
-        Cached::Checked => {
-            tmpfile::remove_leftovers(&file, PART);
-            return Ok(file);
+    for d in &dirs {
+        let file = d.join(&e.file);
+        match cache_state(&file, e) {
+            Cached::Checked => {
+                if let Some(t) = &text {
+                    keep_index(d, index, t, log);
+                }
+                tmpfile::remove_leftovers(&file, PART);
+                return Ok(file);
+            }
+            Cached::Missing => {}
+            // Removed before the download, so that no run takes it from the cache meanwhile;
+            // not when another host has put its checked one there since.
+            Cached::Failed(ino) => remove_if_still(&file, ino),
         }
-        Cached::Missing => None,
-        Cached::Failed(ino) => Some(ino),
-    };
-    // A file that failed the check is removed before the download, so that no run takes it
-    // from the cache meanwhile; not when another host has put its checked one there since.
-    if let Some(ino) = failed {
-        remove_if_still(&file, ino);
     }
+    let w = writer(l, r)?;
+    if let Some(t) = &text {
+        keep_index(&w, index, t, log);
+    }
+    let file = w.join(&e.file);
     let url = format!("{}{}", r.base, e.file);
     let got = download(&agent, &url, &file, e, index, &help)?;
     log(&format!(
@@ -862,7 +971,7 @@ pub(crate) mod tests {
             ..lk(&dir, at(&s))
         };
         let want = format!(
-            "no folder for the downloads (tried {} and {}): missing and cannot be made, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
+            "no folder for the downloads (tried {} and {}): missing and cannot be made, cannot be written, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
             home.display(),
             temp.display()
         );
@@ -873,6 +982,13 @@ pub(crate) mod tests {
         assert!(lines.is_empty(), "{lines:?}");
         assert!(names(&temp).is_empty());
         fs::remove_dir(&temp).unwrap();
+        // A regular file of ours at its name.
+        fs::write(&temp, "theirs").unwrap();
+        let (r, lines) = logged(|log| release(&l, log));
+        assert_eq!(r, Err(want.clone()));
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(fs::read_to_string(&temp).unwrap(), "theirs");
+        fs::remove_file(&temp).unwrap();
         let target = dir.0.join("target");
         fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, &temp).unwrap();
@@ -885,7 +1001,7 @@ pub(crate) mod tests {
         let l = Lookup { cache: None, ..l };
         let (r, _) = logged(|log| release(&l, log));
         let want = format!(
-            "no folder for the downloads (tried {}): missing and cannot be made, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
+            "no folder for the downloads (tried {}): missing and cannot be made, cannot be written, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
             temp.display()
         );
         assert_eq!(r, Err(want));
@@ -935,6 +1051,162 @@ pub(crate) mod tests {
         assert!(!temp.exists());
     }
 
+    /// `l` with the caches of `cache_roots` for a `HOME` and a `tmp` in `dir`, the home cache
+    /// made (0700): the lookup, the home cache and the temporary folder.
+    fn home_and_tmp(dir: &TempDir, l: Lookup) -> (Lookup, PathBuf, PathBuf) {
+        let (home, tmp) = (dir.0.join("home"), dir.0.join("tmp"));
+        fs::create_dir(&tmp).unwrap();
+        let mut b = fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(home.join(".cache/unkernel")).unwrap();
+        let home = home.display().to_string();
+        let (cache, temp) = cache_roots(env_of(&[("HOME", &home)]), &dir.0, &tmp);
+        let (c, t) = (cache.clone().unwrap(), temp.clone().unwrap());
+        assert_eq!(t, temp_in(&tmp));
+        (Lookup { cache, temp, ..l }, c, t)
+    }
+
+    #[test]
+    fn a_safe_home_cache_that_cannot_be_written_sends_the_download_to_the_temp_folder() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let (l, cache, temp) = home_and_tmp(&dir, lk(&dir, at(&s)));
+        let Some(_closed) = NoWrites::new(&cache) else {
+            return;
+        };
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log));
+        let (r, lines) = get();
+        let file = temp.join(url_tag(&s.origin())).join("alpine.erofs");
+        assert_eq!(r, Ok(file.clone()));
+        assert_eq!(fs::read(&file).unwrap(), image());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].starts_with("[host] downloaded "), "{lines:?}");
+        let rec = fs::symlink_metadata(suffixed(&file, ".verified")).unwrap();
+        assert!(rec.is_file() && rec.mode() & 0o777 == 0o600, "{rec:?}");
+        let md = fs::symlink_metadata(&temp).unwrap();
+        assert!(md.is_dir() && md.mode() & 0o777 == 0o700, "{md:?}");
+        assert!(names(&cache).is_empty());
+        // The next run finds it there.
+        let (r, lines) = get();
+        assert_eq!(r, Ok(file));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            paths(&s),
+            ["/distros.json", "/alpine.erofs", "/distros.json"]
+        );
+        // A versioned release: the newest's tag is kept there too, and read from there.
+        let under = |n: &str| format!("download/{TAG}/{n}");
+        let mut files: Vec<_> = release_files()
+            .into_iter()
+            .map(|(n, b)| (under(&n), b))
+            .collect();
+        files.push(release_files().swap_remove(0));
+        let s = Server::files(files, &[]);
+        let l = Lookup {
+            release_url: None,
+            latest: format!("{}/page.json", s.origin()),
+            downloads: format!("{}/download/", s.origin()),
+            ..l
+        };
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log)).0;
+        let file = temp.join(TAG).join("alpine.erofs");
+        assert_eq!(get(), Ok(file.clone()));
+        assert_eq!(
+            fs::read_to_string(temp.join("latest")).unwrap(),
+            format!("{TAG}\n")
+        );
+        assert_eq!(get(), Ok(file));
+        let asked = [
+            "page.json".into(),
+            under("distros.json"),
+            under("alpine.erofs"),
+        ];
+        assert_eq!(paths(&s), asked.map(|p| format!("/{p}")));
+        assert!(names(&cache).is_empty());
+    }
+
+    #[test]
+    fn a_read_only_home_cache_that_holds_the_file_is_used() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let (l, cache, temp) = home_and_tmp(&dir, lk(&dir, at(&s)));
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log));
+        let f = get().0.unwrap();
+        assert_eq!(f, cache.join(url_tag(&s.origin())).join("alpine.erofs"));
+        // Now no file can be made there, as in a cache of root's.
+        let Some(_root) = NoWrites::new(&cache) else {
+            return;
+        };
+        let Some(_tag) = NoWrites::new(f.parent().unwrap()) else {
+            return;
+        };
+        let (r, lines) = get();
+        assert_eq!(r, Ok(f));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(paths(&s)[2..], ["/distros.json"]);
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn when_neither_folder_can_be_written_the_error_names_both() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let (l, cache, temp) = home_and_tmp(&dir, lk(&dir, at(&s)));
+        let Some(_closed) = NoWrites::new(&cache) else {
+            return;
+        };
+        let want = format!(
+            "no folder for the downloads (tried {} and {}): missing and cannot be made, cannot be written, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
+            cache.display(),
+            temp.display()
+        );
+        // Group-writable, or a symlink to a folder of ours, each holding the release; a regular
+        // file. Nothing is read from them or written to them.
+        let (tag, target) = (url_tag(&s.origin()), dir.0.join("target"));
+        let holding = |d: &Path| {
+            let mut b = fs::DirBuilder::new();
+            b.recursive(true).mode(0o700).create(d.join(&tag)).unwrap();
+            for (n, bytes) in &release_files()[1..3] {
+                fs::write(d.join(&tag).join(n), bytes).unwrap();
+            }
+            d.to_path_buf()
+        };
+        let cases: [(&str, &dyn Fn() -> Option<PathBuf>); 3] = [
+            ("group-writable", &|| {
+                let d = holding(&temp);
+                fs::set_permissions(&temp, fs::Permissions::from_mode(0o770)).unwrap();
+                Some(d)
+            }),
+            ("a symlink", &|| {
+                let d = holding(&target);
+                std::os::unix::fs::symlink(&target, &temp).unwrap();
+                Some(d)
+            }),
+            ("a regular file", &|| {
+                fs::write(&temp, "theirs").unwrap();
+                None
+            }),
+        ];
+        for (what, make) in cases {
+            let asked = s.log().len();
+            let held = make();
+            let (r, lines) = with_release(&l, |r, log| release_distro(&l, r, "alpine", log));
+            assert_eq!(r, Err(want.clone()), "{what}");
+            assert_eq!(lines.len(), 1, "{what}: {lines:?}");
+            assert_eq!(paths(&s)[asked..], ["/distros.json"], "{what}");
+            match held {
+                Some(d) => {
+                    let left = names(&d.join(&tag));
+                    assert_eq!(left, ["alpine.erofs", "distros.json"], "{what}");
+                    fs::remove_dir_all(&d).unwrap();
+                    let _ = fs::remove_file(&temp);
+                }
+                None => {
+                    assert_eq!(fs::read_to_string(&temp).unwrap(), "theirs");
+                    fs::remove_file(&temp).unwrap();
+                }
+            }
+            assert!(names(&cache).is_empty(), "{what}");
+        }
+    }
+
     #[test]
     fn a_release_url_downloads_and_checks() {
         let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
@@ -947,6 +1219,7 @@ pub(crate) mod tests {
                     tag: tag.clone(),
                     base: format!("{}/", s.origin()),
                     dir: dir.cache().join(&tag),
+                    spare: None,
                     latest: None,
                 }
             );
@@ -1211,6 +1484,7 @@ pub(crate) mod tests {
             tag: TAG.into(),
             base: base.clone(),
             dir: dir.cache().join(TAG),
+            spare: None,
             latest: None,
         };
         assert_eq!(r, Ok(want));
