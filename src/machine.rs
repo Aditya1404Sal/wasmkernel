@@ -1236,11 +1236,12 @@ mod tests {
             );
         }
         assert_eq!(s.log().len(), 4, "{:?}", s.log());
-        // The next run takes both from the cache.
+        // The next run reads the URL release's indexes again and takes both files from the cache.
         let (exit, log) = boot();
         assert_eq!(exit.code, 0, "{exit:?}: {log}");
         assert_eq!(log.lines().count(), 1, "{log}");
-        assert_eq!(s.log().len(), 4, "a request with the files in the cache");
+        let asked = release::tests::paths(&s);
+        assert_eq!(asked[4..], ["/page.json", "/distros.json"], "{asked:?}");
     }
 
     #[test]

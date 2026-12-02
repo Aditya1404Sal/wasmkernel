@@ -2,10 +2,11 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! A file made under a temporary name before it gets its own: a name per attempt
-//! (`FILE<tag><pid>-<nonce>`), locked with `flock` while it is written, so that a leftover is
-//! removed only when no process holds it. Node's names (`FILE<tag><pid>`) have no lock: such a
-//! leftover is removed only when its pid is gone from this host's pid namespace, so a Node run
-//! in another one on the same cache (another container) can still lose its file.
+//! (`FILE<tag><pid>-<nonce>`, 16 hex digits), locked with `flock` while it is written, so that a
+//! leftover is removed only when no process holds it. Node's names (`FILE<tag><pid>-<8 hex>`,
+//! and `FILE<tag><pid>` of its older versions) have no lock: such a leftover is removed only when
+//! its pid is gone from this host's pid namespace, so a Node run in another one on the same cache
+//! (another container) can still lose its file.
 
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
@@ -126,8 +127,8 @@ fn same(p: &Path, f: &File) -> bool {
     }
 }
 
-/// What follows the tag in a temporary name: a pid, then a nonce (or nothing, as Node and
-/// older hosts name them).
+/// What follows the tag in a temporary name: a pid, then a hex nonce (or nothing, as older
+/// hosts name them).
 fn is_temp_suffix(rest: &str) -> bool {
     let (pid, nonce) = rest.split_once('-').unwrap_or((rest, "0"));
     let digits = |s: &str, hex: bool| {
@@ -141,6 +142,12 @@ fn is_temp_suffix(rest: &str) -> bool {
             })
     };
     digits(pid, false) && digits(nonce, true)
+}
+
+/// A temporary name of this host's: the nonce after the pid is 16 hex digits (Node's has 8).
+fn is_ours(rest: &str) -> bool {
+    rest.split_once('-')
+        .is_some_and(|(_, n)| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// No process has `pid` in this host's pid namespace (`kill(pid, 0)` fails with ESRCH). Never
@@ -157,7 +164,7 @@ fn pid_is_gone(pid: &str) -> bool {
 }
 
 /// Removes `target`'s temporary files with this tag that are ours and that nobody holds; a
-/// name without a nonce (Node's) only when its pid is gone from this host's pid namespace too.
+/// name of Node's only when its pid is gone from this host's pid namespace too.
 pub(crate) fn remove_leftovers(target: &Path, tag: &str) {
     let (Some(dir), Some(name)) = (target.parent(), target.file_name().and_then(|n| n.to_str()))
     else {
@@ -178,8 +185,9 @@ pub(crate) fn remove_leftovers(target: &Path, tag: &str) {
         let Some(rest) = ours.filter(|r| is_temp_suffix(r)) else {
             continue;
         };
-        // A name with no nonce is Node's, which takes no lock: kept while its pid is there.
-        if !rest.contains('-') && !pid_is_gone(rest) {
+        // Node takes no lock: its names are kept while their pid is there.
+        let pid = rest.split_once('-').map_or(rest, |(p, _)| p);
+        if !is_ours(rest) && !pid_is_gone(pid) {
             continue;
         }
         let path = entry.path();
@@ -262,25 +270,29 @@ mod tests {
         let dir = TempDir::new();
         let f = dir.0.join("d.img");
         let at = |n: &str| dir.0.join(n);
-        // The last is Node's name (no nonce) of a pid that is gone.
+        // Ours (a 16-hex nonce) whatever its pid; Node's names (no nonce, an 8-hex one) of a pid
+        // that is gone.
+        let (dead, pid) = (dead_pid(), std::process::id());
         let gone = [
             "d.img.tmp-1-0123456789abcdef".to_string(),
-            "d.img.tmp-77-ab".into(),
-            format!("d.img.tmp-{}", dead_pid()),
+            format!("d.img.tmp-{dead}"),
+            format!("d.img.tmp-{dead}-0123abcd"),
         ];
-        // Node's names of live pids (1, which `kill` may not signal, and ours); held by a host
-        // that writes it; another tag; not a temporary name; a symlink.
+        // Node's names of live pids (1, which `kill` may not signal, and ours), also with a nonce;
+        // held by a host that writes it; another tag; not a temporary name; a symlink.
         let kept = [
             "d.img.tmp-1".to_string(),
-            format!("d.img.tmp-{}", std::process::id()),
+            format!("d.img.tmp-{pid}"),
             "d.img.tmp-2-0123456789abcdef".into(),
             "d.img.part-1".into(),
             "d.img.tmp-x".into(),
             "d.img.tmp-1-xyz".into(),
+            "d.img.tmp-1-0123abcd".into(),
+            format!("d.img.tmp-{pid}-0123abcd"),
             "d.img.tmp-3-0123456789abcdef".into(),
         ];
-        let (held, link) = (at(&kept[2]), at(&kept[6]));
-        for n in gone.iter().chain(&kept[..6]) {
+        let (held, link) = (at(&kept[2]), at(&kept[8]));
+        for n in gone.iter().chain(&kept[..8]) {
             fs::write(at(n), "old").unwrap();
         }
         std::os::unix::fs::symlink(at("d.img.tmp-1"), &link).unwrap();

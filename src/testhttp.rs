@@ -75,7 +75,7 @@ struct State {
 struct Shared {
     image: Vec<u8>,
     /// `/NAME` -> its bytes, answered whole (200).
-    files: Vec<(String, Vec<u8>)>,
+    files: Mutex<Vec<(String, Vec<u8>)>>,
     replies: Vec<(usize, Reply)>,
     addr: SocketAddr,
     state: Mutex<State>,
@@ -114,7 +114,7 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let shared = Arc::new(Shared {
             image,
-            files,
+            files: Mutex::new(files),
             replies: replies.to_vec(),
             addr: listener.local_addr().unwrap(),
             state: Mutex::new(State {
@@ -177,6 +177,15 @@ impl Server {
             .wait_timeout_while(s, wait, |s| s.log.len() < n);
         let (s, _) = r.unwrap_or_else(PoisonError::into_inner);
         assert!(s.log.len() >= n, "{} of {n} requests in 5 s", s.log.len());
+    }
+
+    /// Serves `bytes` at `/NAME` from now on, in place of what was there.
+    pub(crate) fn set_file(&self, name: &str, bytes: Vec<u8>) {
+        let mut files = self.0.files.lock().unwrap_or_else(PoisonError::into_inner);
+        match files.iter_mut().find(|(n, _)| n == name) {
+            Some((_, b)) => *b = bytes,
+            None => files.push((name.into(), bytes)),
+        }
     }
 
     /// Lets every held answer go, now and later.
@@ -246,16 +255,18 @@ fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) 
         stall_body: false,
     };
     let range = range.filter(|_| !replies.contains(&Reply::NoRange));
-    let file = s
-        .files
+    let files = s.files.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = files
         .iter()
         .find(|(n, _)| path.strip_prefix('/') == Some(n));
     if let Some((_, body)) = file {
         a.status = 200;
         a.body = body.clone();
     }
+    let file = file.is_some();
+    drop(files);
     match (path, range) {
-        _ if file.is_some() => {}
+        _ if file => {}
         ("/r/img", _) => {
             a.status = 302;
             a.location = Some(format!("http://{}/img", s.addr));

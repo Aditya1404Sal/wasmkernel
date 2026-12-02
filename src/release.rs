@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::engine;
 use crate::http::{self, HttpConfig};
 use crate::images::is_name;
-use crate::tmpfile::{self, Temp};
+use crate::tmpfile::{self, Temp, suffixed};
 
 /// Upstream's releases.
 pub(crate) const RELEASES: &str = "https://github.com/pithings/unkernel/releases";
@@ -360,10 +360,42 @@ fn whole(file: &Path, size: u64) -> bool {
     engine::file_is_safe(file) && std::fs::metadata(file).is_ok_and(|m| m.len() == size)
 }
 
+/// Node's record of a check beside a cached file, `FILE.verified`
+/// (js/node/distro-fetch.ts:172-200).
+const VERIFIED: &str = ".verified";
+
+/// A file's mtime in ns as a decimal, as Node's `mtimeNs`.
+fn mtime_ns(md: &std::fs::Metadata) -> String {
+    (i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec())).to_string()
+}
+
+/// The record of an earlier check says that `file`, with the stats `md`, has the entry's SHA-256:
+/// a record of ours that only we can write, with the entry's size and hash and `md`'s mtime.
+fn recorded(file: &Path, md: &std::fs::Metadata, e: &Entry) -> bool {
+    let rec = suffixed(file, VERIFIED);
+    let text = engine::file_is_safe(&rec)
+        .then(|| std::fs::read(&rec).ok())
+        .flatten();
+    let Some(v) = text.and_then(|t| serde_json::from_slice::<Value>(&t).ok()) else {
+        return false;
+    };
+    v.get("size").and_then(Value::as_u64) == Some(e.size)
+        && v.get("mtimeNs").and_then(Value::as_str) == Some(mtime_ns(md).as_str())
+        && v.get("sha256").and_then(Value::as_str) == Some(e.sha256.as_str())
+}
+
+/// Records, in Node's format, that `file` with the stats `md` has the SHA-256 `sha256`. A failure
+/// is not logged: the next run hashes again, and a cache of root's would log on every run.
+fn record(file: &Path, md: &std::fs::Metadata, sha256: &str) {
+    let (size, ns) = (md.len(), mtime_ns(md));
+    let text = format!(r#"{{"size":{size},"mtimeNs":"{ns}","sha256":"{sha256}"}}"#);
+    let _ = engine::store(&suffixed(file, VERIFIED), text.as_bytes());
+}
+
 /// What the cache holds under a file's name.
 enum Cached {
     Missing,
-    /// `whole`, and its SHA-256 is the entry's.
+    /// `whole`, and its SHA-256 is the entry's: by its record, else by a hash.
     Checked,
     /// Something else, with its inode.
     Failed(u64),
@@ -377,6 +409,9 @@ fn cache_state(file: &Path, e: &Entry) -> Cached {
     if !whole(file, e.size) {
         return failed;
     }
+    if recorded(file, &md, e) {
+        return Cached::Checked;
+    }
     // The bytes hashed are those of the file that was looked at.
     let open = OpenOptions::new()
         .read(true)
@@ -389,6 +424,8 @@ fn cache_state(file: &Path, e: &Entry) -> Cached {
         .metadata()
         .is_ok_and(|m| (m.dev(), m.ino()) == (md.dev(), md.ino()));
     if same && sha256_of(f).is_some_and(|h| h == e.sha256) {
+        // The stats from before the hash: a file changed meanwhile fails the record next time.
+        record(file, &md, &e.sha256);
         Cached::Checked
     } else {
         failed
@@ -422,9 +459,10 @@ fn offline_help(index: &str, r: &Release) -> String {
     )
 }
 
-/// The file `name` of the index `index` in the release: from the cache when the cached index
-/// lists it and it is there whole; else the index from the release (the cached one when that
-/// fails, as Node) and the file, checked, downloaded when it is not there.
+/// The file `name` of the index `index` in the release: for a versioned release, from the cache
+/// when the cached index lists it and the file there checks; else the index from the release
+/// (the cached one when that fails, as Node) and the file, checked, downloaded when it is not
+/// there.
 fn release_file(
     l: &Lookup,
     r: &Release,
@@ -438,11 +476,13 @@ fn release_file(
         .flatten()
         .and_then(|t| entries(index, &t));
     let find = |list: &[(String, Entry)]| list.iter().position(|(n, _)| n == name);
-    if let Some(list) = &cached
+    // A versioned release never changes; a URL release can, so its index is read on every run.
+    if l.release_url.is_none()
+        && let Some(list) = &cached
         && let Some(i) = find(list)
     {
         let file = r.dir.join(&list[i].1.file);
-        if whole(&file, list[i].1.size) {
+        if matches!(cache_state(&file, &list[i].1), Cached::Checked) {
             // A download that was killed leaves a part even when another run has the file.
             tmpfile::remove_leftovers(&file, PART);
             return Ok(file);
@@ -517,8 +557,8 @@ fn release_file(
 }
 
 /// Streams `url` to a part file of its own (`FILE.part-<pid>-<nonce>`, see `tmpfile`), hashing
-/// it, and renames it to `file` when its size and SHA-256 are the entry's
-/// (js/node/distro-fetch.ts:180-215). Returns the bytes.
+/// it, renames it to `file` when its size and SHA-256 are the entry's and records the check
+/// (js/node/distro-fetch.ts:293-330). Returns the bytes.
 fn download(
     agent: &ureq::Agent,
     url: &str,
@@ -564,12 +604,17 @@ fn download(
         return Err(format!("{url}: got {got} bytes with SHA-256 {sum}, {says}"));
     }
     part.file().sync_all().map_err(&cannot)?;
+    // The part's stats, which the rename keeps: another run may replace the renamed file first.
+    let md = part.file().metadata().ok();
     part.rename(file)
         .map_err(|err| format!("cannot keep {}: {err}", file.display()))?;
+    if let Some(md) = md {
+        record(file, &md, &sum);
+    }
     Ok(got)
 }
 
-/// The distro `name` of the release, as Node's `fetchDistro` (cache first: see `release_file`).
+/// The distro `name` of the release, as Node's `fetchDistro` (see `release_file`).
 pub(crate) fn release_distro(
     l: &Lookup,
     r: &Release,
@@ -598,7 +643,8 @@ pub(crate) mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::fs;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn sha(b: &[u8]) -> String {
         hex(&Sha256::digest(b))
@@ -905,10 +951,10 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(paths(&s), ["/distros.json", "/alpine.erofs"]);
-        // The index is kept beside the image, as Node keeps it.
+        // The index and the record of the check are kept beside the image, as Node keeps them.
         assert_eq!(
             names(&dir.cache().join(&tag)),
-            ["alpine.erofs", "distros.json"]
+            ["alpine.erofs", "alpine.erofs.verified", "distros.json"]
         );
         let index = fs::read(dir.cache().join(&tag).join("distros.json")).unwrap();
         assert_eq!(index, release_files()[1].1);
@@ -930,11 +976,208 @@ pub(crate) mod tests {
         assert_eq!(s.log().len(), 4, "{:?}", s.log());
         let (again, lines) = get();
         assert_eq!(again, Ok(first.clone()));
-        assert_eq!(s.log().len(), 4, "a request with the files in the cache");
+        // A URL release's indexes are read again; the files come from the cache.
+        assert_eq!(paths(&s)[4..], ["/distros.json", "/page.json"]);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].starts_with("[host] release url-"), "{lines:?}");
         drop(s);
         assert_eq!(get().0, Ok(first));
+    }
+
+    #[test]
+    fn a_versioned_release_uses_its_cached_index_without_the_network() {
+        let under = |n: &str| format!("download/{TAG}/{n}");
+        let files = release_files().into_iter().map(|(n, b)| (under(&n), b));
+        let s = Server::files(files.collect(), &[]);
+        let dir = TempDir::new();
+        let l = Lookup {
+            build_tag: Some(TAG.into()),
+            downloads: format!("{}/download/", s.origin()),
+            ..lk(&dir, None)
+        };
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log)).0;
+        let f = get().unwrap();
+        let asked = ["distros.json", "alpine.erofs"].map(|n| format!("/{}", under(n)));
+        assert_eq!(paths(&s), asked);
+        assert_eq!(get(), Ok(f.clone()));
+        assert_eq!(s.log().len(), 2, "{:?}", s.log());
+        drop(s);
+        assert_eq!(get(), Ok(f.clone()));
+        assert_eq!(fs::read(&f).unwrap(), image());
+    }
+
+    #[test]
+    fn a_url_release_reads_its_index_on_every_run() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let l = lk(&dir, at(&s));
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log)).0;
+        let f = get().unwrap();
+        assert_eq!(get(), Ok(f.clone()));
+        assert_eq!(paths(&s)[2..], ["/distros.json"]);
+        // The image is rebuilt in place at the release, with the same size.
+        let image2: Vec<u8> = image().iter().map(|b| !b).collect();
+        let mut files = release_folder(TAG, &kernel(), &image2);
+        for name in ["distros.json", "alpine.erofs"] {
+            s.set_file(name, served(&mut files, name).clone());
+        }
+        assert_eq!(get(), Ok(f.clone()));
+        assert_eq!(paths(&s)[3..], ["/distros.json", "/alpine.erofs"]);
+        assert_eq!(fs::read(&f).unwrap(), image2);
+        // Offline, the index kept by the last run names the new image.
+        drop(s);
+        assert_eq!(get(), Ok(f.clone()));
+        assert_eq!(fs::read(&f).unwrap(), image2);
+    }
+
+    /// The mtime of `f` in ns, as Node's `mtimeNs`.
+    fn ns_of(f: &Path) -> String {
+        let t = fs::metadata(f).unwrap().modified().unwrap();
+        t.duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string()
+    }
+
+    /// Node's `<file>.verified` for `f` with the bytes `b`, as its `JSON.stringify` writes it.
+    fn node_record(f: &Path, b: &[u8]) -> String {
+        let (n, ns, h) = (b.len(), ns_of(f), sha(b));
+        format!(r#"{{"size":{n},"mtimeNs":"{ns}","sha256":"{h}"}}"#)
+    }
+
+    /// Flips byte 1000 of `f` in place, then sets its mtime to `mtime`.
+    fn flip_in_place(f: &Path, mtime: SystemTime) {
+        let h = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(f)
+            .unwrap();
+        let mut b = [0];
+        h.read_exact_at(&mut b, 1000).unwrap();
+        h.write_all_at(&[b[0] ^ 1], 1000).unwrap();
+        h.set_modified(mtime).unwrap();
+    }
+
+    /// Makes `p` a folder with a file in it: a rename over it fails.
+    fn block(p: &Path) {
+        let mut b = fs::DirBuilder::new();
+        b.recursive(true).mode(0o700).create(p).unwrap();
+        fs::write(p.join("x"), "").unwrap();
+    }
+
+    #[test]
+    fn a_download_writes_nodes_verified_record() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let l = lk(&dir, at(&s));
+        let (r, _) = with_release(&l, |r, log| {
+            let distro = release_distro(&l, r, "alpine", log)?;
+            Ok([(distro, image()), (release_kernel(&l, r, log)?, kernel())])
+        });
+        for (f, b) in r.unwrap() {
+            let rec = suffixed(&f, ".verified");
+            let md = fs::symlink_metadata(&rec).unwrap();
+            assert!(md.is_file() && md.mode() & 0o777 == 0o600, "{rec:?}");
+            assert_eq!(fs::read_to_string(&rec).unwrap(), node_record(&f, &b));
+        }
+    }
+
+    #[test]
+    fn a_record_that_matches_saves_the_hash() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let l = lk(&dir, at(&s));
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log)).0;
+        let f = get().unwrap();
+        // Node's record, as it writes it under umask 022.
+        let rec = suffixed(&f, ".verified");
+        fs::remove_file(&rec).unwrap();
+        fs::write(&rec, node_record(&f, &image())).unwrap();
+        fs::set_permissions(&rec, fs::Permissions::from_mode(0o644)).unwrap();
+        // A change that keeps the size and the mtime is not seen: no hash is made.
+        flip_in_place(&f, fs::metadata(&f).unwrap().modified().unwrap());
+        assert_eq!(get(), Ok(f.clone()));
+        assert_eq!(paths(&s)[2..], ["/distros.json"]);
+        let mut flipped = image();
+        flipped[1000] ^= 1;
+        assert!(fs::read(&f).unwrap() == flipped, "the image was hashed");
+    }
+
+    #[test]
+    fn an_in_place_change_is_hashed_and_downloaded_again() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let l = lk(&dir, at(&s));
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log)).0;
+        let f = get().unwrap();
+        let later = fs::metadata(&f).unwrap().modified().unwrap() + Duration::from_secs(2);
+        flip_in_place(&f, later);
+        let changed = ns_of(&f);
+        assert_eq!(get(), Ok(f.clone()));
+        assert_eq!(paths(&s)[2..], ["/distros.json", "/alpine.erofs"]);
+        assert!(
+            fs::read(&f).unwrap() == image(),
+            "the change is still there"
+        );
+        let rec = fs::read_to_string(suffixed(&f, ".verified")).unwrap();
+        assert_eq!(rec, node_record(&f, &image()));
+        assert!(!rec.contains(&changed), "{rec}");
+    }
+
+    #[test]
+    fn a_record_that_is_broken_foreign_or_not_ours_costs_one_hash() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let l = lk(&dir, at(&s));
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log)).0;
+        let f = get().unwrap();
+        let rec = suffixed(&f, ".verified");
+        let good = fs::read_to_string(&rec).unwrap();
+        let foreign = good.replace(&sha(&image()), &"0".repeat(64));
+        let elsewhere = dir.0.join("elsewhere");
+        let cases: [(&str, &dyn Fn()); 4] = [
+            ("garbage", &|| fs::write(&rec, "{\"size\":").unwrap()),
+            ("another hash", &|| fs::write(&rec, &foreign).unwrap()),
+            ("a symlink to a good one", &|| {
+                fs::write(&elsewhere, &good).unwrap();
+                fs::remove_file(&rec).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &rec).unwrap();
+            }),
+            ("a good one writable by others", &|| {
+                fs::write(&rec, &good).unwrap();
+                fs::set_permissions(&rec, fs::Permissions::from_mode(0o666)).unwrap();
+            }),
+        ];
+        for (what, make) in cases {
+            let asked = s.log().len();
+            make();
+            assert_eq!(get(), Ok(f.clone()), "{what}");
+            assert_eq!(paths(&s)[asked..], ["/distros.json"], "{what}");
+            // Hashed, and recorded afresh.
+            let md = fs::symlink_metadata(&rec).unwrap();
+            assert!(md.is_file() && md.mode() & 0o777 == 0o600, "{what}");
+            assert_eq!(fs::read_to_string(&rec).unwrap(), good, "{what}");
+        }
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), good);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_written_does_not_fail_the_run() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let l = lk(&dir, at(&s));
+        let tag = dir.cache().join(url_tag(&s.origin()));
+        let rec = tag.join("alpine.erofs.verified");
+        block(&rec);
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log));
+        let (r, lines) = get();
+        assert_eq!(r, Ok(tag.join("alpine.erofs")));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("[host] release "), "{lines:?}");
+        assert!(lines[1].starts_with("[host] downloaded "), "{lines:?}");
+        // The next run hashes the image again.
+        let (r, lines) = get();
+        assert_eq!(r, Ok(tag.join("alpine.erofs")));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            paths(&s),
+            ["/distros.json", "/alpine.erofs", "/distros.json"]
+        );
+        assert_eq!(fs::read(tag.join("alpine.erofs")).unwrap(), image());
+        let left = ["alpine.erofs", "alpine.erofs.verified", "distros.json"];
+        assert_eq!(names(&tag), left);
+        assert_eq!(names(&rec), ["x"]);
     }
 
     #[test]
@@ -1101,7 +1344,8 @@ pub(crate) mod tests {
             "{e}"
         );
         assert_eq!(fs::read(tag.join("alpine.erofs")).unwrap(), image());
-        assert_eq!(names(&tag), ["alpine.erofs", "distros.json"]);
+        let left = ["alpine.erofs", "alpine.erofs.verified", "distros.json"];
+        assert_eq!(names(&tag), left);
     }
 
     #[test]
@@ -1134,13 +1378,13 @@ pub(crate) mod tests {
             release_distro(&l, r, "alpine", log)?;
             assert!(stale.iter().all(|p| !p.exists()), "{:?}", names(&r.dir));
             assert!(others.iter().all(|p| p.exists()), "{:?}", names(&r.dir));
-            // A run that takes the file from the cache removes them too, with no request.
+            // A run that takes the file from the cache removes them too, after the index alone.
             let asked = s.log().len();
             for p in &stale {
                 fs::write(p, "old").unwrap();
             }
             release_distro(&l, r, "alpine", log)?;
-            assert_eq!(s.log().len(), asked);
+            assert_eq!(paths(&s)[asked..], ["/distros.json"]);
             assert!(stale.iter().all(|p| !p.exists()), "{:?}", names(&r.dir));
             assert!(others.iter().all(|p| p.exists()), "{:?}", names(&r.dir));
             drop(lock);
@@ -1152,11 +1396,6 @@ pub(crate) mod tests {
     #[test]
     fn an_index_that_cannot_be_written_does_not_fail_the_run() {
         // The index's name is a folder with a file in it: the rename fails.
-        let block = |p: &Path| {
-            let mut b = fs::DirBuilder::new();
-            b.recursive(true).mode(0o700).create(p).unwrap();
-            fs::write(p.join("x"), "").unwrap();
-        };
         let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
         let l = lk(&dir, at(&s));
         let tag = dir.cache().join(url_tag(&s.origin()));
@@ -1277,8 +1516,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_cached_file_that_fails_the_check_is_removed_before_the_download() {
-        // Request 0 is distros.json, 1 the image. No index is cached, so the run reads one and
-        // hashes the file; the bad one has the listed size, all that the cache-first path checks.
+        // Request 0 is distros.json, 1 the image. The bad file has the listed size and no record
+        // of a check, so the run hashes it.
         const FIRST: u64 = 64 << 10;
         let bad = |r: &Release| {
             let f = r.dir.join("alpine.erofs");
