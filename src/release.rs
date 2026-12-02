@@ -65,7 +65,8 @@ impl Lookup {
 
 /// Node's cache folders (js/node/distro-fetch.ts:105-122): `UNKERNEL_CACHE_DIR` (a relative one
 /// against `cwd`, as `path.resolve`) alone; else `$XDG_CACHE_HOME/unkernel` (absolute only) or
-/// `$HOME/.cache/unkernel`, and `<tmp>/unkernel-cache-<euid>`. An empty variable is not set.
+/// `$HOME/.cache/unkernel`, and `<tmp>/unkernel-cache-<euid>` (`/tmp` when `tmp` is not
+/// absolute, as an empty `TMPDIR` gives). An empty variable is not set.
 pub(crate) fn cache_roots(
     env: impl Fn(&str) -> Option<String>,
     cwd: &Path,
@@ -79,6 +80,11 @@ pub(crate) fn cache_roots(
     let home = match var("XDG_CACHE_HOME").filter(abs) {
         Some(x) => Some(x.join("unkernel")),
         None => var("HOME").filter(abs).map(|h| h.join(".cache/unkernel")),
+    };
+    let tmp = if tmp.is_absolute() {
+        tmp
+    } else {
+        Path::new("/tmp")
     };
     let temp = tmp.join(format!("unkernel-cache-{}", engine::euid()));
     (home, Some(temp))
@@ -471,10 +477,10 @@ fn release_file(
     log: &dyn Fn(&str),
 ) -> Result<PathBuf, String> {
     let kept = r.dir.join(index);
-    let cached = engine::file_is_safe(&kept)
+    let kept_text = engine::file_is_safe(&kept)
         .then(|| std::fs::read(&kept).ok())
-        .flatten()
-        .and_then(|t| entries(index, &t));
+        .flatten();
+    let cached = kept_text.as_deref().and_then(|t| entries(index, t));
     let find = |list: &[(String, Entry)]| list.iter().position(|(n, _)| n == name);
     // A versioned release never changes; a URL release can, so its index is read on every run.
     if l.release_url.is_none()
@@ -498,7 +504,10 @@ fn release_file(
     });
     let list = match (fresh, cached) {
         (Ok((list, text)), _) => {
-            keep(&kept, &text, log);
+            // An unchanged index is not written again: a cache of root's then logs nothing.
+            if kept_text.as_deref() != Some(&text[..]) {
+                keep(&kept, &text, log);
+            }
             list
         }
         (Err(_), Some(list)) => list,
@@ -796,6 +805,15 @@ pub(crate) mod tests {
         );
         assert_eq!(root(&[("HOME", "")]), (None, temp.clone()));
         assert_eq!(root(&[]), (None, temp));
+    }
+
+    #[test]
+    fn a_temp_dir_that_is_not_absolute_is_tmp() {
+        // An empty or relative TMPDIR, as `std::env::temp_dir()` hands it on.
+        for tmp in ["", "rel"] {
+            let (_, temp) = cache_roots(env_of(&[]), Path::new("/c"), Path::new(tmp));
+            assert_eq!(temp, Some(temp_in(Path::new("/tmp"))), "{tmp:?}");
+        }
     }
 
     #[test]
@@ -1391,6 +1409,35 @@ pub(crate) mod tests {
             Ok(())
         });
         assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn an_unchanged_index_is_not_written_again() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let l = lk(&dir, at(&s));
+        let get = || with_release(&l, |r, log| release_distro(&l, r, "alpine", log));
+        let f = get().0.unwrap();
+        // The release folder cannot be written any more, as in a cache of root's.
+        let tag = f.parent().unwrap().to_path_buf();
+        let Some(_closed) = NoWrites::new(&tag) else {
+            return;
+        };
+        let (r, lines) = get();
+        assert_eq!(r, Ok(f.clone()));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // A changed index is written, and that it cannot be is one line.
+        let mut index: Value = serde_json::from_slice(&release_files()[1].1).unwrap();
+        index["abi"] = 5.into();
+        s.set_file("distros.json", index.to_string().into_bytes());
+        let (r, lines) = get();
+        assert_eq!(r, Ok(f));
+        let failed = format!(
+            "[host] cannot write {}: ",
+            tag.join("distros.json").display()
+        );
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].starts_with(&failed), "{lines:?}");
+        assert_eq!(paths(&s)[2..], ["/distros.json", "/distros.json"]);
     }
 
     #[test]
