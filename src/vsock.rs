@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! The kwvsock device's two packet queues between the CPU thread and the channel thread, and the
+//! answers of its five imports. A lock is held for one queue operation, never across a wake.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::console::Control;
+use crate::limits::ChannelLimits;
+use crate::mem::GuestMem;
+use crate::vsockhost::{HEADER, HostStats, MAX_PAYLOAD};
+
+/// The kernel's IRQ bit for kwvsock.
+pub(crate) const IRQ_VSOCK: u32 = 1 << 6;
+/// Linux's errno values, which the kernel's driver reads.
+const EAGAIN: i32 = 11;
+const EFAULT: i32 = 14;
+const EINVAL: i32 = 22;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct VsockStats {
+    pub packets_out: u64,
+    pub packets_in: u64,
+    pub refused: u64,
+    pub dropped: u64,
+    pub connections: u64,
+}
+
+struct FromGuest {
+    packets: VecDeque<Vec<u8>>,
+    bytes: usize,
+    cap: usize,
+    /// A send was answered -EAGAIN: bit 6 follows the room.
+    refused: bool,
+    closed: bool,
+}
+
+struct ToGuest {
+    packets: VecDeque<Vec<u8>>,
+    bytes: usize,
+    cap: usize,
+    /// The loop waits for room.
+    starved: bool,
+    closed: bool,
+}
+
+pub(crate) struct VsockShared {
+    from_guest: Mutex<FromGuest>,
+    to_guest: Mutex<ToGuest>,
+    /// Bit 6 is owed: a packet came, or room after a refusal, since `take_irq`.
+    irq: AtomicBool,
+    room: AtomicBool,
+    init: Mutex<Option<(u32, u32)>>,
+    packets_out: AtomicU64,
+    packets_in: AtomicU64,
+    refused: AtomicU64,
+    dropped: AtomicU64,
+    connections: AtomicU64,
+    control: Arc<Control>,
+    wake_loop: Box<dyn Fn() + Send + Sync>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl VsockShared {
+    pub(crate) fn new(
+        control: Arc<Control>,
+        limits: &ChannelLimits,
+        wake_loop: Box<dyn Fn() + Send + Sync>,
+    ) -> Arc<VsockShared> {
+        Arc::new(VsockShared {
+            from_guest: Mutex::new(FromGuest {
+                packets: VecDeque::new(),
+                bytes: 0,
+                cap: limits.from_guest_queue,
+                refused: false,
+                closed: false,
+            }),
+            to_guest: Mutex::new(ToGuest {
+                packets: VecDeque::new(),
+                bytes: 0,
+                cap: limits.to_guest_queue,
+                starved: false,
+                closed: false,
+            }),
+            irq: AtomicBool::new(false),
+            room: AtomicBool::new(false),
+            init: Mutex::new(None),
+            packets_out: AtomicU64::new(0),
+            packets_in: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            connections: AtomicU64::new(0),
+            control,
+            wake_loop,
+        })
+    }
+
+    fn drop_one(&self) {
+        self.dropped.fetch_add(1, Relaxed);
+    }
+
+    /// Owes bit 6; the first raise since `take_irq` wakes the CPU thread.
+    fn raise(&self) {
+        if !self.irq.swap(true, AcqRel) {
+            self.control.wake_vsock();
+        }
+    }
+
+    /// The kernel's driver started: the loop takes the values with `take_init`.
+    pub(crate) fn init(&self, guest_cid: i32, rx_max: i32) -> i32 {
+        *lock(&self.init) = Some((guest_cid as u32, rx_max as u32));
+        (self.wake_loop)();
+        0
+    }
+
+    /// Copies the header and `len` payload bytes into the from-guest queue: 0, or -EAGAIN when
+    /// it has no room; a bad length or pointer is dropped and answered -EINVAL or -EFAULT.
+    pub(crate) fn send(&self, m: &GuestMem, hdr: u64, data: u64, len: i32) -> i32 {
+        let Some(n) = usize::try_from(len).ok().filter(|&n| n <= MAX_PAYLOAD) else {
+            self.drop_one();
+            return -EINVAL;
+        };
+        let Ok(head) = m.get(hdr, HEADER as u64) else {
+            self.drop_one();
+            return -EFAULT;
+        };
+        let body = if n == 0 {
+            &[][..]
+        } else {
+            match m.get(data, n as u64) {
+                Ok(b) => b,
+                Err(_) => {
+                    self.drop_one();
+                    return -EFAULT;
+                }
+            }
+        };
+        let mut pkt = Vec::with_capacity(HEADER + n);
+        pkt.extend_from_slice(head);
+        pkt.extend_from_slice(body);
+        if self.queue_from_guest(pkt) {
+            0
+        } else {
+            -EAGAIN
+        }
+    }
+
+    /// Queues a guest packet while the queue is under its cap; false: refused (or closed).
+    pub(crate) fn queue_from_guest(&self, pkt: Vec<u8>) -> bool {
+        let was_empty = {
+            let mut q = lock(&self.from_guest);
+            if q.closed {
+                return false;
+            }
+            if q.bytes >= q.cap {
+                q.refused = true;
+                drop(q);
+                self.refused.fetch_add(1, Relaxed);
+                return false;
+            }
+            q.bytes += pkt.len();
+            q.packets.push_back(pkt);
+            q.packets.len() == 1
+        };
+        self.packets_out.fetch_add(1, Relaxed);
+        if was_empty {
+            (self.wake_loop)();
+        }
+        true
+    }
+
+    /// Up to `max_packets` guest packets; after a refusal, the take that leaves half the cap
+    /// raises bit 6, so the kernel sends its held packets again.
+    pub(crate) fn take_from_guest(&self, max_packets: usize) -> Vec<Vec<u8>> {
+        let (pkts, raise) = {
+            let mut q = lock(&self.from_guest);
+            let n = max_packets.min(q.packets.len());
+            let pkts: Vec<Vec<u8>> = q.packets.drain(..n).collect();
+            q.bytes -= pkts.iter().map(Vec::len).sum::<usize>();
+            let raise = q.refused && q.bytes <= q.cap / 2;
+            if raise {
+                q.refused = false;
+            }
+            (pkts, raise)
+        };
+        if raise {
+            self.raise();
+        }
+        pkts
+    }
+
+    pub(crate) fn rx_len(&self) -> i32 {
+        lock(&self.to_guest)
+            .packets
+            .front()
+            .map_or(0, |p| p.len() as i32)
+    }
+
+    /// Takes the first packet into `buf`: its size. `buf` 0 drops it; a fault drops it and
+    /// returns 0.
+    pub(crate) fn recv(&self, m: &mut GuestMem, buf: u64, max: i32) -> i32 {
+        let Some(pkt) = self.take_to_guest() else {
+            return 0;
+        };
+        let size = pkt.len();
+        if buf == 0 {
+            self.drop_one();
+            return size as i32;
+        }
+        let n = usize::try_from(max).unwrap_or(0).min(size);
+        match m.get_mut(buf, n as u64) {
+            Ok(dst) => {
+                dst.copy_from_slice(&pkt[..n]);
+                self.packets_in.fetch_add(1, Relaxed);
+                size as i32
+            }
+            Err(_) => {
+                self.drop_one();
+                0
+            }
+        }
+    }
+
+    /// The keep set is empty until snapshots exist.
+    pub(crate) fn keep(&self, _guest_port: i32, _host_port: i32) -> i32 {
+        0
+    }
+
+    pub(crate) fn irq_pending(&self) -> bool {
+        self.irq.load(Acquire)
+    }
+
+    /// Bit 6 is owed. Packets already raised do not raise it again.
+    pub(crate) fn take_irq(&self) -> bool {
+        self.irq.swap(false, Acquire)
+    }
+
+    /// `(guest_cid, rx_max)` of the last `init` not taken yet.
+    pub(crate) fn take_init(&self) -> Option<(u32, u32)> {
+        lock(&self.init).take()
+    }
+
+    /// The to-guest cap less the queued bytes; 0 at or over the cap.
+    pub(crate) fn to_guest_room(&self) -> usize {
+        let q = lock(&self.to_guest);
+        q.cap.saturating_sub(q.bytes)
+    }
+
+    /// Always queues (the caller looked at `to_guest_room`); the first since `take_irq` raises
+    /// bit 6. After `close` the packet is dropped.
+    pub(crate) fn push_to_guest(&self, pkt: Vec<u8>) {
+        {
+            let mut q = lock(&self.to_guest);
+            if q.closed {
+                return;
+            }
+            q.bytes += pkt.len();
+            q.packets.push_back(pkt);
+        }
+        self.raise();
+    }
+
+    /// Removes the first packet for the guest; one that leaves three quarters of the cap wakes a
+    /// loop that waits for room.
+    pub(crate) fn take_to_guest(&self) -> Option<Vec<u8>> {
+        let (pkt, room) = {
+            let mut q = lock(&self.to_guest);
+            let pkt = q.packets.pop_front()?;
+            q.bytes -= pkt.len();
+            let room = q.starved && q.bytes <= q.cap / 4 * 3;
+            if room {
+                q.starved = false;
+            }
+            (pkt, room)
+        };
+        if room {
+            self.room.store(true, Release);
+            (self.wake_loop)();
+        }
+        Some(pkt)
+    }
+
+    /// The loop waits for room: a wake when the guest has taken the queue to three quarters,
+    /// or at once when it is there now.
+    pub(crate) fn want_room(&self) {
+        let room = {
+            let mut q = lock(&self.to_guest);
+            let room = q.bytes <= q.cap / 4 * 3;
+            if !room {
+                q.starved = true;
+            }
+            room
+        };
+        if room {
+            self.room.store(true, Release);
+            (self.wake_loop)();
+        }
+    }
+
+    /// A room wake came since the last call.
+    pub(crate) fn take_room(&self) -> bool {
+        self.room.swap(false, Acquire)
+    }
+
+    pub(crate) fn publish(&self, s: &HostStats) {
+        self.connections.store(s.accepted + s.connected, Relaxed);
+    }
+
+    pub(crate) fn stats(&self) -> VsockStats {
+        VsockStats {
+            packets_out: self.packets_out.load(Relaxed),
+            packets_in: self.packets_in.load(Relaxed),
+            refused: self.refused.load(Relaxed),
+            dropped: self.dropped.load(Relaxed),
+            connections: self.connections.load(Relaxed),
+        }
+    }
+
+    /// The machine ended: both queues are emptied and later packets dropped.
+    pub(crate) fn close(&self) {
+        {
+            let mut q = lock(&self.from_guest);
+            q.closed = true;
+            q.refused = false;
+            q.packets.clear();
+            q.bytes = 0;
+        }
+        let mut q = lock(&self.to_guest);
+        q.closed = true;
+        q.starved = false;
+        q.packets.clear();
+        q.bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_guest_bytes(&self) -> usize {
+        lock(&self.to_guest).bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::Wake;
+    use crate::limits::MIN_QUEUE;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    const MEM: usize = 128 * 1024;
+    const SHORT: Option<Duration> = Some(Duration::from_millis(10));
+
+    /// The queues with a to-guest cap (clamped, as both caps are), a 128 KiB guest memory, and
+    /// a count of `wake_loop` calls.
+    struct Rig {
+        v: Arc<VsockShared>,
+        ctl: Arc<Control>,
+        loop_wakes: Arc<AtomicUsize>,
+        mem: Vec<u8>,
+    }
+
+    impl Rig {
+        fn new(to_guest: usize) -> Rig {
+            let ctl = Control::new();
+            let loop_wakes = Arc::new(AtomicUsize::new(0));
+            let w = loop_wakes.clone();
+            let limits = ChannelLimits {
+                to_guest_queue: to_guest,
+                from_guest_queue: 0,
+                ..ChannelLimits::closed()
+            }
+            .clamped();
+            let wake = Box::new(move || {
+                w.fetch_add(1, Relaxed);
+            });
+            Rig {
+                v: VsockShared::new(ctl.clone(), &limits, wake),
+                ctl,
+                loop_wakes,
+                mem: vec![0; MEM],
+            }
+        }
+
+        fn wakes(&self) -> usize {
+            self.loop_wakes.load(Relaxed)
+        }
+
+        fn send(&mut self, hdr: u64, data: u64, len: i32) -> i32 {
+            self.v.send(&GuestMem::new(&mut self.mem), hdr, data, len)
+        }
+
+        fn recv(&mut self, buf: u64, max: i32) -> i32 {
+            self.v.recv(&mut GuestMem::new(&mut self.mem), buf, max)
+        }
+
+        /// `n` sends of the largest payload: each is taken.
+        fn send_full(&mut self, n: usize) {
+            for _ in 0..n {
+                assert_eq!(self.send(0x1000, 0x2000, MAX_PAYLOAD as i32), 0);
+            }
+        }
+
+        fn two_packets(&self) {
+            self.v.push_to_guest((1..=100).collect());
+            self.v.push_to_guest(vec![7; 60]);
+        }
+    }
+
+    #[test]
+    fn send_copies_the_header_and_the_payload() {
+        let mut r = Rig::new(0);
+        let hdr: Vec<u8> = (0..HEADER as u8).collect();
+        r.mem[0x1000..0x1000 + HEADER].copy_from_slice(&hdr);
+        r.mem[0x2000..0x2000 + 100].fill(0xab);
+        assert_eq!(r.send(0x1000, 0x2000, 100), 0);
+        let got = r.v.take_from_guest(8);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].len(), HEADER + 100);
+        assert_eq!(&got[0][..HEADER], &hdr[..]);
+        assert!(got[0][HEADER..].iter().all(|&b| b == 0xab));
+        // `data` is not read when `len` is 0.
+        assert_eq!(r.send(0x1000, 0, 0), 0);
+        assert_eq!(r.send(0x1000, u64::MAX, 0), 0);
+        assert_eq!(r.v.take_from_guest(8), vec![hdr.clone(), hdr]);
+        assert_eq!(r.wakes(), 2, "two landed in an empty queue");
+        assert_eq!(r.v.stats().packets_out, 3);
+    }
+
+    #[test]
+    fn send_refuses_bad_lengths_and_pointers() {
+        let mut r = Rig::new(0);
+        let end = MEM as u64 - 10;
+        assert_eq!(r.send(0x1000, 0x2000, MAX_PAYLOAD as i32 + 1), -22);
+        assert_eq!(r.send(0x1000, 0x2000, -1), -22);
+        assert_eq!(r.send(end, 0, 0), -14);
+        assert_eq!(r.send(0x1000, end, 100), -14);
+        let s = r.v.stats();
+        assert_eq!((s.dropped, s.packets_out), (4, 0));
+        assert!(r.v.take_from_guest(8).is_empty());
+        assert_eq!(r.wakes(), 0);
+    }
+
+    #[test]
+    fn a_full_queue_answers_eagain_and_bit_6_follows_the_room() {
+        assert_eq!(
+            MIN_QUEUE,
+            4 * (HEADER + MAX_PAYLOAD),
+            "four packets fill the cap"
+        );
+        let mut r = Rig::new(0);
+        r.send_full(4);
+        assert_eq!(r.send(0x1000, 0x2000, MAX_PAYLOAD as i32), -11);
+        assert_eq!(r.v.stats().refused, 1);
+        assert!(!r.v.take_irq());
+        assert_eq!(r.v.take_from_guest(1).len(), 1);
+        assert!(!r.v.take_irq(), "three quarters left");
+        assert_eq!(r.ctl.wait_idle(SHORT), Wake::Timeout);
+        assert_eq!(r.v.take_from_guest(1).len(), 1);
+        assert!(r.v.take_irq(), "half left");
+        assert!(!r.v.take_irq());
+        assert_eq!(r.ctl.wait_idle(SHORT), Wake::Vsock);
+
+        // Without a refusal the same takes raise nothing.
+        let mut r = Rig::new(0);
+        r.send_full(4);
+        assert_eq!(r.v.take_from_guest(2).len(), 2);
+        assert!(!r.v.take_irq());
+        assert_eq!(r.ctl.wait_idle(SHORT), Wake::Timeout);
+    }
+
+    #[test]
+    fn recv_copies_at_most_max_and_returns_the_size() {
+        let mut r = Rig::new(0);
+        r.two_packets();
+        assert_eq!(r.v.rx_len(), 100);
+        assert_eq!(r.recv(0x1000, 10), 100);
+        assert_eq!(&r.mem[0x1000..0x100a], &(1..=10).collect::<Vec<u8>>()[..]);
+        assert_eq!(r.mem[0x100a], 0);
+        assert_eq!(r.v.rx_len(), 60);
+        assert_eq!(r.recv(0x2000, 200), 60);
+        assert_eq!(&r.mem[0x2000..0x2000 + 60], &[7; 60][..]);
+        assert_eq!(r.v.rx_len(), 0);
+        assert_eq!(r.recv(0x2000, 200), 0);
+        // A `max` under 0 counts as 0.
+        r.v.push_to_guest(vec![5; 20]);
+        assert_eq!(r.recv(0x3000, -1), 20);
+        assert_eq!(r.mem[0x3000], 0);
+        assert_eq!(r.v.stats().packets_in, 3);
+    }
+
+    #[test]
+    fn recv_with_buffer_0_drops_the_packet() {
+        let mut r = Rig::new(0);
+        r.two_packets();
+        assert_eq!(r.recv(0, 100), 100);
+        assert!(r.mem.iter().all(|&b| b == 0));
+        let s = r.v.stats();
+        assert_eq!((s.dropped, s.packets_in), (1, 0));
+        assert_eq!(r.v.rx_len(), 60);
+    }
+
+    #[test]
+    fn recv_into_memory_that_faults_drops_the_packet() {
+        let mut r = Rig::new(0);
+        r.v.push_to_guest(vec![9; 60]);
+        assert_eq!(r.recv(MEM as u64 - 4, 100), 0);
+        assert_eq!(r.v.stats().dropped, 1);
+        assert_eq!(r.v.rx_len(), 0);
+    }
+
+    #[test]
+    fn bit_6_is_raised_once_per_batch() {
+        let r = Rig::new(0);
+        let t = Instant::now();
+        let waiter = {
+            let c = r.ctl.clone();
+            std::thread::spawn(move || c.wait_idle(Some(Duration::from_secs(5))))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        r.v.push_to_guest(vec![1; 60]);
+        assert_eq!(waiter.join().unwrap(), Wake::Vsock);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        r.v.push_to_guest(vec![2; 60]);
+        r.v.push_to_guest(vec![3; 60]);
+        assert_eq!(r.ctl.wait_idle(SHORT), Wake::Timeout);
+        assert!(r.v.irq_pending());
+        assert!(r.v.take_irq());
+        assert!(!r.v.take_irq());
+        assert!(!r.v.irq_pending());
+        r.v.push_to_guest(vec![4; 60]);
+        assert_eq!(r.ctl.wait_idle(SHORT), Wake::Vsock);
+        assert!(r.v.take_irq());
+    }
+
+    #[test]
+    fn the_to_guest_queue_reports_room_under_its_cap() {
+        let r = Rig::new(1_000_000);
+        assert_eq!(r.v.to_guest_room(), 1_000_000);
+        r.v.push_to_guest(vec![0; 600_000]);
+        assert_eq!(r.v.to_guest_room(), 400_000);
+        r.v.push_to_guest(vec![0; 600_000]);
+        assert_eq!(r.v.to_guest_room(), 0);
+        assert_eq!(r.v.to_guest_bytes(), 1_200_000, "taken, one packet over");
+    }
+
+    #[test]
+    fn taking_packets_wakes_a_loop_that_waits_for_room() {
+        for want in [true, false] {
+            let mut r = Rig::new(1_000_000);
+            for _ in 0..10 {
+                r.v.push_to_guest(vec![0; 100_000]);
+            }
+            if want {
+                r.v.want_room();
+            }
+            assert_eq!((r.recv(0x1000, 10), r.recv(0x1000, 10)), (100_000, 100_000));
+            assert_eq!(r.wakes(), 0, "800_000 left");
+            assert_eq!(r.recv(0x1000, 10), 100_000);
+            assert_eq!(r.wakes(), usize::from(want), "700_000 left");
+            assert_eq!(r.v.take_room(), want);
+            assert!(!r.v.take_room());
+        }
+    }
+
+    #[test]
+    fn want_room_with_room_already_there_wakes_at_once() {
+        let r = Rig::new(1_000_000);
+        r.v.push_to_guest(vec![0; 750_000]);
+        r.v.want_room();
+        assert_eq!(r.wakes(), 1, "three quarters is room");
+        assert!(r.v.take_room());
+        r.v.push_to_guest(vec![0; 1]);
+        r.v.want_room();
+        assert_eq!(r.wakes(), 1);
+        assert!(!r.v.take_room());
+    }
+
+    #[test]
+    fn init_is_handed_to_the_loop_once() {
+        let r = Rig::new(0);
+        assert_eq!(r.v.init(3, 32_768), 0);
+        assert_eq!(r.v.take_init(), Some((3, 32_768)));
+        assert_eq!(r.v.take_init(), None);
+        assert_eq!(r.wakes(), 1);
+        // A later call replaces what the loop has not taken.
+        assert_eq!(r.v.init(3, 1), 0);
+        assert_eq!(r.v.init(3, 16_384), 0);
+        assert_eq!(r.v.take_init(), Some((3, 16_384)));
+        assert_eq!(r.wakes(), 3);
+    }
+
+    #[test]
+    fn keep_answers_0() {
+        let r = Rig::new(0);
+        assert_eq!(r.v.keep(1022, 49_152), 0);
+        assert_eq!(r.v.keep(0, 0), 0);
+    }
+
+    #[test]
+    fn publish_counts_the_connections_the_host_made() {
+        let r = Rig::new(0);
+        r.v.publish(&HostStats {
+            accepted: 2,
+            connected: 3,
+            refused: 9,
+            ..HostStats::default()
+        });
+        assert_eq!(r.v.stats().connections, 5);
+    }
+
+    #[test]
+    fn close_empties_the_queues_and_drops_later_packets() {
+        let mut r = Rig::new(0);
+        r.two_packets();
+        assert_eq!(r.send(0x1000, 0, 0), 0);
+        r.v.close();
+        assert_eq!(r.v.rx_len(), 0);
+        assert_eq!(r.v.to_guest_bytes(), 0);
+        assert!(r.v.take_from_guest(8).is_empty());
+        r.v.push_to_guest(vec![1; 60]);
+        assert_eq!(r.v.rx_len(), 0);
+        assert!(!r.v.queue_from_guest(vec![0; HEADER]));
+        assert!(r.v.take_from_guest(8).is_empty());
+    }
+}

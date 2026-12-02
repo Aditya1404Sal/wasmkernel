@@ -37,6 +37,8 @@ mod testhttp;
 #[cfg(test)]
 mod testwisp;
 mod tmpfile;
+#[allow(dead_code)] // used by the kwvsock imports and the channel thread
+mod vsock;
 #[allow(dead_code)] // used by the channel thread and the embedding API
 mod vsockhost;
 #[cfg(test)]

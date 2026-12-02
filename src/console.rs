@@ -30,6 +30,7 @@ pub(crate) enum Wake {
     Block,
     Sync,
     Net,
+    Vsock,
 }
 
 /// Why `Control::sync` ended without the flushes.
@@ -51,6 +52,7 @@ struct State {
     resize_wake: bool,
     block_wake: bool,
     net_wake: bool,
+    vsock_wake: bool,
     sync_wake: bool,
     /// Each persistent disk, and the raise of bit 4 that its last flush came after (0: none).
     persistent: Vec<(usize, u64)>,
@@ -87,6 +89,7 @@ impl Control {
                 resize_wake: false,
                 block_wake: false,
                 net_wake: false,
+                vsock_wake: false,
                 sync_wake: false,
                 persistent: Vec::new(),
                 raised: 0,
@@ -214,6 +217,12 @@ impl Control {
         self.idle.notify_all();
     }
 
+    /// A vsock packet is waiting for the guest, or the kernel may send again.
+    pub(crate) fn wake_vsock(&self) {
+        self.lock().vsock_wake = true;
+        self.idle.notify_all();
+    }
+
     /// The first stop that was asked for.
     pub fn stop_requested(&self) -> Option<Exit> {
         self.lock().stop.clone()
@@ -292,9 +301,8 @@ impl Control {
         irq
     }
 
-    /// Waits for a stop, a new resize, new input, a block completion, a network frame, a sync request or the
-    /// timeout.
-    /// A stop stays and ends every wait.
+    /// Waits for a stop, a new resize, new input, a block completion, a network frame, a vsock
+    /// wake, a sync request or the timeout. A stop stays and ends every wait.
     pub(crate) fn wait_idle(&self, timeout: Option<Duration>) -> Wake {
         let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let mut s = self.lock();
@@ -313,6 +321,9 @@ impl Control {
             }
             if std::mem::take(&mut s.net_wake) {
                 return Wake::Net;
+            }
+            if std::mem::take(&mut s.vsock_wake) {
+                return Wake::Vsock;
             }
             if std::mem::take(&mut s.sync_wake) {
                 return Wake::Sync;
@@ -512,23 +523,23 @@ mod tests {
         assert_eq!(ctl.wait_idle(None), Wake::Stop);
     }
 
-    #[test]
-    fn a_block_wake_ends_the_idle_wait() {
+    /// `wake` from another thread ends a long idle wait as `expected`.
+    fn a_wake_ends_the_idle_wait(wake: fn(&Control), expected: Wake) {
         let ctl = Control::new();
         let long = Some(Duration::from_secs(30));
         let c = ctl.clone();
         let t = Instant::now();
         let waker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
-            c.wake_block();
+            wake(&c);
         });
-        assert_eq!(ctl.wait_idle(long), Wake::Block);
+        assert_eq!(ctl.wait_idle(long), expected);
         assert!(t.elapsed() < Duration::from_secs(2));
         waker.join().unwrap();
         // A wake before the wait ends it at once, and is reported once.
-        ctl.wake_block();
+        wake(&ctl);
         let t = Instant::now();
-        assert_eq!(ctl.wait_idle(long), Wake::Block);
+        assert_eq!(ctl.wait_idle(long), expected);
         assert!(t.elapsed() < Duration::from_secs(2));
         assert_eq!(
             ctl.wait_idle(Some(Duration::from_millis(30))),
@@ -537,26 +548,18 @@ mod tests {
     }
 
     #[test]
+    fn a_block_wake_ends_the_idle_wait() {
+        a_wake_ends_the_idle_wait(Control::wake_block, Wake::Block);
+    }
+
+    #[test]
     fn a_net_wake_ends_the_idle_wait() {
-        let ctl = Control::new();
-        let long = Some(Duration::from_secs(30));
-        let c = ctl.clone();
-        let t = Instant::now();
-        let waker = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            c.wake_net();
-        });
-        assert_eq!(ctl.wait_idle(long), Wake::Net);
-        assert!(t.elapsed() < Duration::from_secs(2));
-        waker.join().unwrap();
-        ctl.wake_net();
-        let t = Instant::now();
-        assert_eq!(ctl.wait_idle(long), Wake::Net);
-        assert!(t.elapsed() < Duration::from_secs(2));
-        assert_eq!(
-            ctl.wait_idle(Some(Duration::from_millis(30))),
-            Wake::Timeout
-        );
+        a_wake_ends_the_idle_wait(Control::wake_net, Wake::Net);
+    }
+
+    #[test]
+    fn a_vsock_wake_ends_the_idle_wait() {
+        a_wake_ends_the_idle_wait(Control::wake_vsock, Wake::Vsock);
     }
 
     /// A sync on another thread, and the CPU thread's wake for it.
