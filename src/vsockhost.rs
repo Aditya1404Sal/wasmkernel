@@ -710,7 +710,7 @@ impl VsockHost {
                 break;
             };
             if self.budget == 0 {
-                return;
+                break;
             }
             if c.owed & bit(op) != 0 {
                 c.owed &= !bit(op);
@@ -1224,6 +1224,25 @@ mod tests {
         assert_eq!((sent[1].h.src_port, sent[1].h.dst_port), (49_152, 1022));
         assert_eq!(w.events(), [Event::Writable(id)]);
         assert_eq!(w.host.budget(), (1 << 20) - 2 * HEADER);
+    }
+
+    #[test]
+    fn a_closed_connection_stops_counting_once_its_rst_is_out() {
+        let mut w = wire();
+        let id = w.host.connect(9, CONNECT_TIMEOUT, w.now).unwrap();
+        assert_eq!(ops(&w.sent()), [OP_REQUEST]);
+        w.host.set_budget(0, w.now);
+        assert!(
+            w.advance(CONNECT_TIMEOUT).is_empty(),
+            "the RST waits as a flag"
+        );
+        assert_eq!(w.host.state(id), ConnState::Closed);
+        assert_eq!(w.host.conn_count(), 1);
+        w.host.set_budget(HEADER, w.now);
+        assert_eq!(w.sent(), [reply(49_152, 9, OP_RST, 262_144)]);
+        assert_eq!(w.host.budget(), 0);
+        assert_eq!(w.host.conn_count(), 0);
+        assert_eq!(w.host.stats().open, 0);
     }
 
     #[test]
