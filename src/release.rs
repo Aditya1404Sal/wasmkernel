@@ -33,8 +33,8 @@ pub(crate) struct Lookup {
     pub build_tag: Option<String>,
     /// The download cache, Node's; None: there is no home.
     pub cache: Option<PathBuf>,
-    /// `<tmp>/unkernel-cache-<euid>`, for when `cache` is None or cannot be made; None when
-    /// `UNKERNEL_CACHE_DIR` names the cache.
+    /// `<tmp>/unkernel-cache-<euid>`: the cache when `cache` is None or cannot be made, else
+    /// read after it and written when this run cannot write it; None with `UNKERNEL_CACHE_DIR`.
     pub temp: Option<PathBuf>,
     /// The newest release's `page.json`.
     pub latest: String,
@@ -299,13 +299,25 @@ fn read_latest(cache: &Path) -> Result<Option<String>, String> {
 }
 
 /// The newest release's tag and `page.json` (js/node/distro-fetch.ts has no such step).
-fn fetch_latest(l: &Lookup, cache: &Path) -> Result<(String, Vec<u8>), String> {
+fn fetch_latest(
+    l: &Lookup,
+    cache: &Path,
+    spare: Option<&Path>,
+) -> Result<(String, Vec<u8>), String> {
     let url = &l.latest;
+    // The tag is not known yet, so the rule of `Release::keeps_in` is named, not applied.
+    let mut kept = cache.join("latest").display().to_string();
+    if let Some(t) = spare {
+        kept += &format!(
+            ", or in {} when it cannot write the release's folder in {}",
+            t.join("latest").display(),
+            cache.display()
+        );
+    }
     let body = get_small(&http::agent(&l.http), url).map_err(|e| match e {
         Fetch::Status(m, _) => m,
         Fetch::Net(m) => format!(
-            "cannot read {url}: {m}; unkernel looks up its newest release there once and keeps the tag in {}; connect to the network and try again, or set UNKERNEL_RELEASE_URL",
-            cache.join("latest").display()
+            "cannot read {url}: {m}; unkernel looks up its newest release there once and keeps the tag in {kept}; connect to the network and try again, or set UNKERNEL_RELEASE_URL"
         ),
     })?;
     let tag = serde_json::from_slice::<Value>(&body)
@@ -333,7 +345,7 @@ fn kept_latest(cache: &Path, spare: Option<&Path>) -> Result<Option<(String, Pat
 
 /// The release of this run (design 5.5): `release_url`, else the build's tag, else the tag in
 /// `<cache>/latest` (or the spare's), else the newest release's, which is kept where the run
-/// writes. Logs the tag.
+/// writes when it can. Logs the tag.
 pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String> {
     let (cache, spare) = roots(l)?;
     let (mut page, mut latest) = (None, None);
@@ -348,11 +360,7 @@ pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String>
                         t
                     }
                     None => {
-                        let keeps = match &spare {
-                            Some(t) if !writable(&cache) => t,
-                            _ => &cache,
-                        };
-                        let (t, body) = fetch_latest(l, keeps)?;
+                        let (t, body) = fetch_latest(l, &cache, spare.as_deref())?;
                         page = Some(body);
                         t
                     }
@@ -380,10 +388,15 @@ pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String>
         latest,
     };
     if let Some(body) = page {
-        let w = writer(l, &r)?;
-        keep(&w.join(PAGE), &body, log);
-        if let Some(root) = w.parent() {
-            keep(&root.join("latest"), format!("{}\n", r.tag).as_bytes(), log);
+        // Best effort: without them a later run looks the tag up again.
+        match writer(l, &r) {
+            Ok(w) => {
+                keep(&w.join(PAGE), &body, log);
+                if let Some(root) = w.parent() {
+                    keep(&root.join("latest"), format!("{}\n", r.tag).as_bytes(), log);
+                }
+            }
+            Err(e) => log(&format!("[host] cannot write {PAGE} and latest: {e}")),
         }
     }
     log(&format!("[host] release {} ({})", r.tag, r.base));
@@ -1142,6 +1155,105 @@ pub(crate) mod tests {
         assert_eq!(r, Ok(f));
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(paths(&s)[2..], ["/distros.json"]);
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn a_read_only_cache_that_holds_the_newest_release_is_used_without_keeping_latest() {
+        let under = |n: &str| format!("download/{TAG}/{n}");
+        let mut files: Vec<_> = release_files()
+            .into_iter()
+            .map(|(n, b)| (under(&n), b))
+            .collect();
+        files.push(release_files().swap_remove(0));
+        let s = Server::files(files, &[]);
+        // No temporary folder (as with UNKERNEL_CACHE_DIR), or one the group can write.
+        for spare in [false, true] {
+            let dir = TempDir::new();
+            let l = Lookup {
+                latest: format!("{}/page.json", s.origin()),
+                downloads: format!("{}/download/", s.origin()),
+                ..lk(&dir, None)
+            };
+            let (l, cache, tried) = if spare {
+                let (l, cache, temp) = home_and_tmp(&dir, l);
+                fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
+                fs::set_permissions(&temp, fs::Permissions::from_mode(0o770)).unwrap();
+                let tried = format!("{} and {}", cache.display(), temp.display());
+                (l, cache, tried)
+            } else {
+                (l, dir.cache(), dir.cache().display().to_string())
+            };
+            // TAG's files, as a build pinned to TAG leaves them: no `latest`.
+            let tag = cache.join(TAG);
+            fs::DirBuilder::new().mode(0o700).create(&tag).unwrap();
+            for (n, b) in release_files() {
+                fs::write(tag.join(n), b).unwrap();
+            }
+            let Some(_root) = NoWrites::new(&cache) else {
+                return;
+            };
+            let Some(_tag) = NoWrites::new(&tag) else {
+                return;
+            };
+            let asked = s.log().len();
+            let (r, lines) = with_release(&l, |r, log| {
+                Ok((
+                    release_distro(&l, r, "alpine", log)?,
+                    release_kernel(&l, r, log)?,
+                ))
+            });
+            let want = (tag.join("alpine.erofs"), tag.join("unkernel-up.wasm"));
+            assert_eq!(r, Ok(want), "spare {spare}");
+            let not_kept = format!(
+                "[host] cannot write page.json and latest: no folder for the downloads (tried {tried}): missing and cannot be made, cannot be written, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR"
+            );
+            let base = format!("{}/download/{TAG}/", s.origin());
+            assert_eq!(lines, [not_kept, format!("[host] release {TAG} ({base})")]);
+            // Only the tag was asked for.
+            assert_eq!(paths(&s)[asked..], ["/page.json"], "spare {spare}");
+            assert_eq!(names(&cache), [TAG]);
+            let all = [
+                "alpine.erofs",
+                "distros.json",
+                "page.json",
+                "unkernel-up.wasm",
+            ];
+            assert_eq!(names(&tag), all);
+            assert_eq!(fs::read(tag.join("alpine.erofs")).unwrap(), image());
+            if let Some(t) = &l.temp {
+                assert!(names(t).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn the_offline_message_names_the_latest_that_would_be_kept() {
+        let dir = TempDir::new();
+        let err = |l: &Lookup| logged(|log| release(l, log)).0.unwrap_err();
+        let tail = |kept: String| {
+            format!(
+                "; unkernel looks up its newest release there once and keeps the tag in {kept}; connect to the network and try again, or set UNKERNEL_RELEASE_URL"
+            )
+        };
+        let e = err(&lk(&dir, None));
+        assert!(
+            e.starts_with("cannot read http://127.0.0.1:1/page.json: "),
+            "{e}"
+        );
+        let kept = dir.cache().join("latest").display().to_string();
+        assert!(e.ends_with(&tail(kept)), "{e}");
+        // With a temporary folder after the home cache, the release's folder decides, as for
+        // the release's files.
+        let (l, cache, temp) = home_and_tmp(&dir, lk(&dir, None));
+        let kept = format!(
+            "{}, or in {} when it cannot write the release's folder in {}",
+            cache.join("latest").display(),
+            temp.join("latest").display(),
+            cache.display()
+        );
+        let e = err(&l);
+        assert!(e.ends_with(&tail(kept)), "{e}");
         assert!(!temp.exists());
     }
 
