@@ -140,9 +140,15 @@ impl Shared {
 
     /// The reading side's end; the first one stays. `leaving` also drops the bytes and its hook.
     fn end_reader(&self, to: Reader, leaving: bool) {
-        let (room, data) = {
+        let (room, data, ended) = {
             let mut s = self.lock();
+            let mut ended = None;
             let room = if let Reader::Open = s.reader {
+                // A failure also ends the reader, after the bytes already in the pipe.
+                if let (Reader::Failed(kind, msg), None) = (&to, &s.end) {
+                    s.end = Some(PipeEnd::Failed(*kind, msg.clone()));
+                    ended = s.on_data.clone();
+                }
                 s.reader = to;
                 s.starved = false;
                 self.changed.notify_all();
@@ -156,10 +162,13 @@ impl Shared {
             } else {
                 None
             };
-            (room, data)
+            (room, data, ended)
         };
         drop(data);
         if let Some(f) = room {
+            f();
+        }
+        if let Some(f) = ended {
             f();
         }
     }
@@ -376,7 +385,7 @@ impl PipeRx {
         self.0.lock().taken
     }
 
-    /// The writer's next and waiting writes fail with `kind` and `msg`.
+    /// Writes fail with `kind` and `msg`, and the reader gets them after the bytes in the pipe.
     pub(crate) fn fail(&self, kind: io::ErrorKind, msg: &str) {
         let to = Reader::Failed(kind, msg.to_string());
         self.0.end_reader(to, false);
@@ -663,6 +672,29 @@ mod tests {
         thread::sleep(MS50);
         rx.fail(ConnectionAborted, "the kernel exited");
         assert_eq!(got.recv_timeout(SEC), Ok(Err(exited)));
+    }
+
+    #[test]
+    fn a_failed_reader_gets_the_bytes_then_the_failure() {
+        let failed = || PipeEnd::Failed(ConnectionAborted, "x".into());
+        let finishes: [fn(PipeTx); 2] = [|tx| tx.end(PipeEnd::Eof), drop];
+        for finish in finishes {
+            let (tx, rx) = pipe(8);
+            let (hook, data) = counter();
+            rx.on_data(hook);
+            assert_eq!(tx.try_write(b"ab"), Ok(2));
+            rx.fail(ConnectionAborted, "x");
+            assert_eq!(calls(&data), 2);
+            assert_eq!(read_once(&rx).unwrap(), b"ab");
+            for _ in 0..2 {
+                let e = read_once(&rx).unwrap_err();
+                assert_eq!(kind_and_text(e), (ConnectionAborted, "x".to_string()));
+            }
+            assert_eq!(rx.try_read(4), Read::End(failed()));
+            finish(tx);
+            assert_eq!(calls(&data), 2);
+            assert_eq!(rx.try_read(4), Read::End(failed()));
+        }
     }
 
     #[test]
