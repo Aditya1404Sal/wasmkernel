@@ -25,6 +25,8 @@ mod netstack;
 mod nettest;
 mod netwisp;
 mod release;
+#[allow(dead_code)] // used by the channel thread and the embedding API
+mod stream;
 mod tasks;
 #[cfg(test)]
 mod testdir;
