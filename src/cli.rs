@@ -35,12 +35,13 @@ rdinit=/init" unless --append is given). --append replaces the command line,
 busybox and the kw tools), an erofs or ext4 image FILE labelled kwroot, or an
 http(s) URL served with Range support. A NAME is vendor/build/distro/NAME.erofs
 (or NAME.ext4) under the current directory; outside a source checkout, when
-that is missing, it is downloaded once from the GitHub release (checked
-against its distros.json) and kept in ~/.cache/unkernel
-($XDG_CACHE_HOME/unkernel; UNKERNEL_CACHE_DIR overrides it,
-UNKERNEL_RELEASE_URL the release; XDG_CACHE_HOME and HOME count only when
-they are absolute). With --initrd, --append or --disk there is no default
-distro.
+that is missing, it is downloaded on first use from the GitHub release
+(checked against its distros.json), kept in ~/.cache/unkernel
+($XDG_CACHE_HOME/unkernel; a folder under the temporary directory when that
+cannot be made; UNKERNEL_CACHE_DIR overrides it) and used from there without
+the network (UNKERNEL_RELEASE_URL replaces the release; its indexes are read
+on each run; XDG_CACHE_HOME and HOME count only when they are absolute). With
+--initrd, --append or --disk there is no default distro.
 
 --disk attaches a disk (after the distro: /dev/wda, wdb, ...; repeatable): an
 image file, read and written in place, or an http(s) URL served with Range
@@ -87,9 +88,10 @@ Where this host differs from js/cli.ts:
 - Outside a checkout the default kernel and the images come from the
   release: UNKERNEL_RELEASE_URL, else the one this host was built for, else
   the newest, looked up once and kept in the cache's "latest".
-- The cache is used first: no request while its files are there. Without
-  UNKERNEL_CACHE_DIR, an absolute XDG_CACHE_HOME or an absolute HOME there is
-  no cache; a cache folder that the group or others can write is refused.
+- The cache's folders and files must be ours or root's (the temporary
+  folder ours) and not writable by the group or others: such a folder ends
+  the run, also a home cache that js/cli.ts would swap for the temporary
+  folder, and such a file is downloaded again. A cache of root's is read.
 - HTTP connects and reads time out after 30 s.
 - An unreadable FILE.kwsnap refuses the disk; --data F:ro with an existing F
   attaches F read-only.
