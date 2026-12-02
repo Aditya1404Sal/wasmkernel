@@ -1417,12 +1417,24 @@ pub(crate) mod tests {
         let rec = suffixed(&f, ".verified");
         let good = fs::read_to_string(&rec).unwrap();
         let foreign = good.replace(&sha(&image()), &"0".repeat(64));
+        // A good record in other bytes than a rewrite's: a write through the link would show.
+        let v: Value = serde_json::from_str(&good).unwrap();
+        let (h, n, ns) = (&v["sha256"], &v["size"], &v["mtimeNs"]);
+        let theirs = format!(r#"{{"sha256":{h},"size":{n},"mtimeNs":{ns}}}"#);
+        assert_ne!(theirs, good);
+        let e = Entry {
+            file: "alpine.erofs".into(),
+            size: image().len() as u64,
+            sha256: sha(&image()),
+        };
+        fs::write(&rec, &theirs).unwrap();
+        assert!(recorded(&f, &fs::metadata(&f).unwrap(), &e), "{theirs}");
         let elsewhere = dir.0.join("elsewhere");
         let cases: [(&str, &dyn Fn()); 4] = [
             ("garbage", &|| fs::write(&rec, "{\"size\":").unwrap()),
             ("another hash", &|| fs::write(&rec, &foreign).unwrap()),
             ("a symlink to a good one", &|| {
-                fs::write(&elsewhere, &good).unwrap();
+                fs::write(&elsewhere, &theirs).unwrap();
                 fs::remove_file(&rec).unwrap();
                 std::os::unix::fs::symlink(&elsewhere, &rec).unwrap();
             }),
@@ -1441,7 +1453,8 @@ pub(crate) mod tests {
             assert!(md.is_file() && md.mode() & 0o777 == 0o600, "{what}");
             assert_eq!(fs::read_to_string(&rec).unwrap(), good, "{what}");
         }
-        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), good);
+        // The link was replaced, not written through.
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), theirs);
     }
 
     #[test]

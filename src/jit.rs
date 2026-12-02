@@ -684,7 +684,9 @@ mod tests {
             [("KW_JIT_COST", "3")],
             [("KW_JIT_COST", "")],
             [("KW_JIT_V2", "true")],
+            [("KW_JIT_V2", "")],
             [("KW_JIT_TAIL", "no")],
+            [("KW_JIT_TAIL", "")],
             [("KW_JIT_CHAIN", "")],
         ] {
             assert_eq!(tuning(&vars), JitTuning::default(), "{vars:?}");
