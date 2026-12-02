@@ -40,11 +40,12 @@ pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(8);
 const LAST_PORT: u32 = 0xffff_fffe;
 
 /// The order in which a connection's owed control packets go out.
-const OWED_ORDER: [u16; 5] = [
+const OWED_ORDER: [u16; 6] = [
     OP_RST,
     OP_REQUEST,
     OP_RESPONSE,
     OP_CREDIT_UPDATE,
+    OP_SHUTDOWN,
     OP_CREDIT_REQUEST,
 ];
 
@@ -139,9 +140,9 @@ pub(crate) enum Event {
     Incoming(u32),
     Established(ConnId),
     ConnectFailed(ConnId, VsockError),
-    /// Bytes landed in an empty buffer.
+    /// Bytes landed in an empty buffer, or the guest's end of file did.
     Readable(ConnId),
-    /// A write that stopped for credit or budget can go on.
+    /// A write that stopped for credit or budget can go on, or will find its error.
     Writable(ConnId),
     Closed(ConnId),
 }
@@ -180,9 +181,10 @@ pub(crate) struct HostStats {
 enum Timer {
     Connect,
     Credit,
+    Close,
 }
 
-/// One connection; a closed one keeps its record (and the bytes the guest sent before an RST).
+/// One connection; a closed one keeps its record (and the bytes the guest sent before its end).
 struct Conn {
     local: u32,
     remote: u32,
@@ -199,15 +201,35 @@ struct Conn {
     stalled: bool,
     /// Control packets owed for lack of budget, a bit per op.
     owed: u8,
+    /// The SHUTDOWN flags sent or owed so far.
+    shut_sent: u32,
+    peer_shut_send: bool,
+    peer_shut_rcv: bool,
+    /// The reader saw its end or stopped reading: later guest bytes count as read and go.
+    read_done: bool,
+    /// The reader's end, when it was an error.
+    read_err: Option<VsockError>,
+    /// The user let go; the record stays only while it owes a packet.
+    released: bool,
     /// A connect's timeout, for its message.
     timeout: Duration,
     connect_at: Option<Instant>,
     retry_at: Option<Instant>,
+    close_at: Option<Instant>,
     reset: Option<VsockError>,
 }
 
+/// The flag of an owed control packet; 0 for an op that is never owed.
 fn bit(op: u16) -> u8 {
-    1 << op
+    match op {
+        OP_RST => 1,
+        OP_REQUEST => 1 << 1,
+        OP_RESPONSE => 1 << 2,
+        OP_CREDIT_UPDATE => 1 << 3,
+        OP_SHUTDOWN => 1 << 4,
+        OP_CREDIT_REQUEST => 1 << 5,
+        _ => 0,
+    }
 }
 
 impl Conn {
@@ -225,9 +247,16 @@ impl Conn {
             tx_cnt: 0,
             stalled: false,
             owed: 0,
+            shut_sent: 0,
+            peer_shut_send: false,
+            peer_shut_rcv: false,
+            read_done: false,
+            read_err: None,
+            released: false,
             timeout: CONNECT_TIMEOUT,
             connect_at: None,
             retry_at: None,
+            close_at: None,
             reset: None,
         }
     }
@@ -257,7 +286,7 @@ impl Conn {
             len: 0,
             kind: TYPE_STREAM,
             op,
-            flags: 0,
+            flags: if op == OP_SHUTDOWN { self.shut_sent } else { 0 },
             buf_alloc,
             fwd_cnt: self.fwd_cnt,
         }
@@ -267,6 +296,7 @@ impl Conn {
         match t {
             Timer::Connect => &mut self.connect_at,
             Timer::Credit => &mut self.retry_at,
+            Timer::Close => &mut self.close_at,
         }
     }
 }
@@ -289,8 +319,8 @@ fn after(port: u32) -> u32 {
     }
 }
 
-/// What an id the host does not know answers.
-fn unknown() -> VsockError {
+/// A reset by the host; an id the host does not know answers the same.
+fn host_reset() -> VsockError {
     VsockError::new(VsockCode::Econnreset, "the connection was reset")
 }
 
@@ -302,7 +332,7 @@ pub(crate) struct VsockHost {
     max_payload: usize,
     conns: BTreeMap<ConnId, Conn>,
     /// Connections not closed, by (host port, guest port).
-    by_ports: HashMap<(u32, u32), ConnId>,
+    by_ports: BTreeMap<(u32, u32), ConnId>,
     /// Listening ports and the connections that wait for `accept` there, oldest first.
     listeners: HashMap<u32, VecDeque<ConnId>>,
     next_port: u32,
@@ -316,6 +346,8 @@ pub(crate) struct VsockHost {
     starved: BTreeSet<ConnId>,
     timers: BTreeSet<(Instant, ConnId, Timer)>,
     stats: HostStats,
+    /// Why the kernel's end is gone (`shutdown`).
+    down: Option<String>,
 }
 
 impl VsockHost {
@@ -327,7 +359,7 @@ impl VsockHost {
             guest_cid: GUEST_CID,
             max_payload: EARLY_PAYLOAD,
             conns: BTreeMap::new(),
-            by_ports: HashMap::new(),
+            by_ports: BTreeMap::new(),
             listeners: HashMap::new(),
             next_port: FIRST_HOST_PORT,
             last_id: 0,
@@ -338,6 +370,7 @@ impl VsockHost {
             starved: BTreeSet::new(),
             timers: BTreeSet::new(),
             stats: HostStats::default(),
+            down: None,
         }
     }
 
@@ -379,6 +412,9 @@ impl VsockHost {
 
     /// One packet from the guest; the caller gives one only while `budget() > 0`.
     pub(crate) fn input(&mut self, pkt: &[u8], now: Instant) {
+        if self.down.is_some() {
+            return;
+        }
         let Some(h) = decode_header(pkt) else {
             self.stats.violations += 1;
             return;
@@ -394,14 +430,26 @@ impl VsockHost {
             return;
         }
         if let Some(&id) = self.by_ports.get(&(h.dst_port, h.src_port)) {
-            self.receive(id, &h, payload, now);
+            if h.op == OP_REQUEST {
+                self.reset_conn(id);
+            } else {
+                self.receive(id, &h, payload, now);
+            }
             return;
         }
         if h.op != OP_REQUEST {
             self.refuse(&h);
             return;
         }
-        if !self.listeners.contains_key(&h.dst_port) {
+        let full = match self.listeners.get(&h.dst_port) {
+            None => true,
+            Some(waiting) => {
+                waiting.len() >= self.limits.backlog
+                    || self.port_conns(h.dst_port) >= self.limits.conns_per_listener
+                    || self.conn_count() >= self.limits.conns
+            }
+        };
+        if full {
             self.stats.refused += 1;
             self.refuse(&h);
             return;
@@ -412,7 +460,7 @@ impl VsockHost {
             c.peer_fwd_cnt = h.fwd_cnt;
         }
         self.stats.accepted += 1;
-        self.send(id, OP_RESPONSE, now);
+        self.send(id, OP_RESPONSE);
         if let Some(waiting) = self.listeners.get_mut(&h.dst_port) {
             waiting.push_back(id);
         }
@@ -439,8 +487,13 @@ impl VsockHost {
                 *c.timer(t) = None;
             }
             match t {
-                Timer::Connect => self.connect_timed_out(id, now),
+                Timer::Connect => self.connect_timed_out(id),
                 Timer::Credit => self.credit_retry(id, now),
+                Timer::Close => {
+                    if self.conns.get(&id).map(|c| c.state) == Some(ConnState::Closing) {
+                        self.reset_conn(id);
+                    }
+                }
             }
         }
     }
@@ -451,6 +504,7 @@ impl VsockHost {
 
     pub(crate) fn listen(&mut self, port: u32) -> Result<(), VsockError> {
         check_port(port)?;
+        self.check_up()?;
         if self.listeners.contains_key(&port) {
             return Err(VsockError::new(
                 VsockCode::Eaddrinuse,
@@ -461,8 +515,11 @@ impl VsockHost {
         Ok(())
     }
 
+    /// Stops listening on `port`; the connections that wait for `accept` there are reset.
     pub(crate) fn unlisten(&mut self, port: u32) {
-        self.listeners.remove(&port);
+        for id in self.listeners.remove(&port).unwrap_or_default() {
+            self.reset_conn(id);
+        }
     }
 
     /// The oldest connection that waits on `port`.
@@ -478,6 +535,16 @@ impl VsockHost {
         now: Instant,
     ) -> Result<ConnId, VsockError> {
         check_port(port)?;
+        self.check_up()?;
+        if self.conn_count() >= self.limits.conns {
+            return Err(VsockError::new(
+                VsockCode::Enobufs,
+                format!(
+                    "vsock connect to port {port}: the limit of {} connections is reached",
+                    self.limits.conns
+                ),
+            ));
+        }
         let mut local = self.next_port;
         while self.listeners.contains_key(&local) || self.by_ports.contains_key(&(local, port)) {
             local = after(local);
@@ -491,35 +558,44 @@ impl VsockHost {
         if let Some(at) = now.checked_add(timeout) {
             self.arm(id, Timer::Connect, at);
         }
-        self.send(id, OP_REQUEST, now);
+        self.send(id, OP_REQUEST);
         Ok(id)
     }
 
     /// (host port, guest port).
     pub(crate) fn ports(&self, id: ConnId) -> Option<(u32, u32)> {
-        self.conns.get(&id).map(|c| (c.local, c.remote))
+        self.held(id).map(|c| (c.local, c.remote))
     }
 
     /// Closed for an id the host does not know.
     pub(crate) fn state(&self, id: ConnId) -> ConnState {
-        self.conns.get(&id).map_or(ConnState::Closed, |c| c.state)
+        self.held(id).map_or(ConnState::Closed, |c| c.state)
     }
 
     pub(crate) fn readable(&self, id: ConnId) -> usize {
-        self.conns.get(&id).map_or(0, |c| c.rx.len())
+        self.held(id).map_or(0, |c| c.rx.len())
     }
 
     /// At most `max` unread bytes; only what is taken here gives the guest credit again.
     pub(crate) fn read(&mut self, id: ConnId, max: usize, now: Instant) -> Got {
-        let Some(c) = self.conns.get_mut(&id) else {
-            return Got::Reset(unknown());
+        let Some(c) = self.held_mut(id) else {
+            return Got::Reset(host_reset());
         };
         if c.rx.is_empty() {
-            return match (c.state, &c.reset) {
-                (ConnState::Closed, Some(e)) => Got::Reset(e.clone()),
-                (ConnState::Closed, None) => Got::Eof,
-                _ => Got::Wait,
-            };
+            if !c.read_done {
+                if !c.peer_shut_send && c.state != ConnState::Closed {
+                    return Got::Wait;
+                }
+                // After the data: EOF, unless a reset came before the guest's SEND shutdown.
+                c.read_done = true;
+                if !c.peer_shut_send {
+                    c.read_err = c.reset.clone();
+                }
+                let end = c.read_err.clone();
+                self.maybe_finish(id, now);
+                return end.map_or(Got::Eof, Got::Reset);
+            }
+            return c.read_err.clone().map_or(Got::Eof, Got::Reset);
         }
         let n = max.min(c.rx.len());
         let (a, b) = c.rx.as_slices();
@@ -528,7 +604,7 @@ impl VsockHost {
         bytes.extend_from_slice(&a[..k]);
         bytes.extend_from_slice(&b[..n - k]);
         c.rx.drain(..n);
-        self.consume(id, n, now);
+        self.consume(id, n);
         Got::Bytes(bytes)
     }
 
@@ -539,17 +615,26 @@ impl VsockHost {
         data: &[u8],
         now: Instant,
     ) -> Result<usize, VsockError> {
-        let Some(c) = self.conns.get(&id) else {
-            return Err(unknown());
+        let Some(c) = self.held(id) else {
+            return Err(host_reset());
         };
-        match c.state {
-            ConnState::Closed => {
-                return Err(c.reset.clone().unwrap_or_else(|| {
-                    VsockError::new(VsockCode::Epipe, "the connection is closed")
-                }));
-            }
-            ConnState::Connecting => return Ok(0),
-            ConnState::Established | ConnState::Closing => {}
+        if let Some(e) = &c.reset {
+            return Err(e.clone());
+        }
+        if c.peer_shut_rcv {
+            return Err(VsockError::new(
+                VsockCode::Epipe,
+                "the guest shut down its receiving side",
+            ));
+        }
+        if c.state == ConnState::Closed || c.shut_sent & SHUT_SEND != 0 {
+            return Err(VsockError::new(
+                VsockCode::Epipe,
+                "the connection is closed",
+            ));
+        }
+        if c.state == ConnState::Connecting {
+            return Ok(0);
         }
         let mut taken = 0;
         while taken < data.len() {
@@ -560,7 +645,7 @@ impl VsockHost {
             if credit <= 0 {
                 if !c.stalled {
                     c.stalled = true;
-                    self.send(id, OP_CREDIT_REQUEST, now);
+                    self.ask_credit(id, now);
                 }
                 break;
             }
@@ -580,6 +665,96 @@ impl VsockHost {
         Ok(taken)
     }
 
+    /// The writer is done: SHUTDOWN(SEND) with the flags sent before; while connecting, a reset.
+    pub(crate) fn shutdown_write(&mut self, id: ConnId, now: Instant) {
+        if self.held(id).is_some() {
+            self.stop_writer(id, false);
+            self.shut(id, SHUT_SEND, now);
+        }
+    }
+
+    /// Node's cancel of the reader: what is unread and what comes counts as read and goes.
+    pub(crate) fn stop_reading(&mut self, id: ConnId, now: Instant) {
+        let Some(c) = self.held_mut(id) else {
+            return;
+        };
+        if c.read_done {
+            return;
+        }
+        self.drop_unread(id);
+        self.shut(id, SHUT_RCV, now);
+    }
+
+    /// Both ways, in order: unread bytes go, SHUTDOWN(RCV|SEND), then the wait for the guest's RST.
+    pub(crate) fn close(&mut self, id: ConnId, now: Instant) {
+        let Some(c) = self.held(id) else {
+            return;
+        };
+        if c.state == ConnState::Closed {
+            return;
+        }
+        if !c.read_done {
+            self.drop_unread(id);
+        }
+        self.stop_writer(id, false);
+        self.shut(id, SHUT_RCV | SHUT_SEND, now);
+    }
+
+    /// RST now; unread bytes go and the reader gets the reset at once.
+    pub(crate) fn reset(&mut self, id: ConnId, _now: Instant) {
+        if self.held(id).is_some() {
+            self.reset_conn(id);
+        }
+    }
+
+    /// The user is done with `id`; one not closed yet is reset first, and the record goes once
+    /// it owes nothing.
+    pub(crate) fn release(&mut self, id: ConnId) {
+        let Some(c) = self.held(id) else {
+            return;
+        };
+        let local = c.local;
+        if c.state != ConnState::Closed {
+            self.reset_conn(id);
+        }
+        if let Some(waiting) = self.listeners.get_mut(&local) {
+            waiting.retain(|&w| w != id);
+        }
+        if let Some(c) = self.conns.get_mut(&id) {
+            c.released = true;
+            c.rx = VecDeque::new();
+        }
+        self.forget_if_done(id);
+    }
+
+    /// The kernel exited: every connection ends with ECONNABORTED and `reason`, nothing more goes
+    /// out, and input is ignored.
+    pub(crate) fn shutdown(&mut self, reason: &str) {
+        if self.down.is_some() {
+            return;
+        }
+        self.down = Some(reason.to_string());
+        let aborted = VsockError::new(VsockCode::Econnaborted, reason);
+        let mut open: Vec<ConnId> = self.by_ports.values().copied().collect();
+        open.sort();
+        for id in open {
+            if self.state(id) == ConnState::Connecting {
+                self.events.push(Event::ConnectFailed(id, aborted.clone()));
+            }
+            self.end(id, Some(aborted.clone()), true);
+        }
+        self.listeners.clear();
+        for id in std::mem::take(&mut self.owed) {
+            if let Some(c) = self.conns.get_mut(&id) {
+                c.owed = 0;
+            }
+            self.forget_if_done(id);
+        }
+        self.starved.clear();
+        self.timers.clear();
+        self.out.clear();
+    }
+
     pub(crate) fn stats(&self) -> HostStats {
         HostStats {
             open: self.conn_count() as u64,
@@ -592,9 +767,34 @@ impl VsockHost {
         let owing = self
             .owed
             .iter()
-            .filter(|&&id| self.state(id) == ConnState::Closed)
+            .filter(|id| {
+                self.conns
+                    .get(id)
+                    .is_some_and(|c| c.state == ConnState::Closed)
+            })
             .count();
         self.by_ports.len() + owing
+    }
+
+    /// The record of `id` while its user holds it.
+    fn held(&self, id: ConnId) -> Option<&Conn> {
+        self.conns.get(&id).filter(|c| !c.released)
+    }
+
+    fn held_mut(&mut self, id: ConnId) -> Option<&mut Conn> {
+        self.conns.get_mut(&id).filter(|c| !c.released)
+    }
+
+    fn check_up(&self) -> Result<(), VsockError> {
+        match &self.down {
+            Some(reason) => Err(VsockError::new(VsockCode::Econnaborted, reason.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Open connections of host port `port`.
+    fn port_conns(&self, port: u32) -> usize {
+        self.by_ports.range((port, 0)..=(port, u32::MAX)).count()
     }
 
     fn add_conn(&mut self, local: u32, remote: u32, state: ConnState) -> ConnId {
@@ -621,7 +821,12 @@ impl VsockHost {
                 self.stats.connected += 1;
                 self.events.push(Event::Established(id));
             }
+            OP_RESPONSE => return self.violation(id, "an unexpected RESPONSE"),
             OP_RW => self.data(id, payload),
+            // Ignored before RESPONSE: in Node both of its flags end the connection and leave the
+            // connect without an answer.
+            OP_SHUTDOWN if connecting => {}
+            OP_SHUTDOWN => self.peer_shutdown(id, h.flags, now),
             OP_RST => {
                 if connecting {
                     let e = VsockError::new(
@@ -630,13 +835,20 @@ impl VsockHost {
                     );
                     self.stats.refused += 1;
                     self.events.push(Event::ConnectFailed(id, e));
+                    self.end(id, Some(guest_reset()), true);
+                } else {
+                    // After both SEND shutdowns, or while closing, the guest's RST ends in order.
+                    let orderly = (c.peer_shut_send && c.shut_sent & SHUT_SEND != 0)
+                        || c.state == ConnState::Closing;
+                    self.end(id, (!orderly).then(guest_reset), true);
                 }
-                self.end(id, true, true);
                 return;
             }
-            OP_CREDIT_REQUEST => self.send(id, OP_CREDIT_UPDATE, now),
-            // A CREDIT_UPDATE carries only the counters taken above.
-            _ => {}
+            OP_CREDIT_REQUEST => {
+                self.send(id, OP_CREDIT_UPDATE);
+            }
+            OP_CREDIT_UPDATE => {}
+            op => return self.violation(id, &format!("op {op}")),
         }
         // Only a credit that grew ends a stall, so an unchanged answer starts no ping-pong.
         if self
@@ -649,14 +861,23 @@ impl VsockHost {
     }
 
     fn data(&mut self, id: ConnId, bytes: &[u8]) {
+        let buffer = self.limits.vsock_buffer as usize;
         let Some(c) = self.conns.get_mut(&id) else {
             return;
         };
         if bytes.is_empty() || !matches!(c.state, ConnState::Established | ConnState::Closing) {
             return;
         }
+        if c.rx.len() + bytes.len() > buffer {
+            let what = format!("{} bytes beyond the credit given", bytes.len());
+            return self.violation(id, &what);
+        }
         c.rx_cnt = c.rx_cnt.wrapping_add(bytes.len() as u32);
         self.stats.bytes_in += bytes.len() as u64;
+        if c.read_done {
+            self.consume(id, bytes.len());
+            return;
+        }
         let was_empty = c.rx.is_empty();
         c.rx.extend(bytes);
         if was_empty {
@@ -664,8 +885,44 @@ impl VsockHost {
         }
     }
 
+    /// The guest's SHUTDOWN (vsock.ts:557-570): end of file, failed writes, or both and an RST.
+    fn peer_shutdown(&mut self, id: ConnId, flags: u32, now: Instant) {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
+        let eof = flags & SHUT_SEND != 0 && !c.peer_shut_send;
+        c.peer_shut_send |= flags & SHUT_SEND != 0;
+        let rcv = flags & SHUT_RCV != 0 && !c.peer_shut_rcv;
+        c.peer_shut_rcv |= rcv;
+        if c.peer_shut_send && c.peer_shut_rcv {
+            // As Linux does when both of the peer's sides are shut.
+            self.send(id, OP_RST);
+            self.end(id, None, false);
+            return;
+        }
+        if eof && c.rx.is_empty() && !c.read_done {
+            self.events.push(Event::Readable(id));
+        }
+        if rcv {
+            self.stop_writer(id, true);
+        }
+        self.maybe_finish(id, now);
+    }
+
+    /// Node's #violation: counted, logged in its form, and reset.
+    fn violation(&mut self, id: ConnId, what: &str) {
+        self.stats.violations += 1;
+        if let Some(c) = self.conns.get(&id) {
+            (self.log)(&format!(
+                "[vsock] port {}<-{}: {what}; resetting",
+                c.local, c.remote
+            ));
+        }
+        self.reset_conn(id);
+    }
+
     /// The reader took `n` bytes: the guest is told once its view of our room runs low.
-    fn consume(&mut self, id: ConnId, n: usize, now: Instant) {
+    fn consume(&mut self, id: ConnId, n: usize) {
         let ours = self.limits.vsock_buffer;
         let Some(c) = self.conns.get_mut(&id) else {
             return;
@@ -681,24 +938,93 @@ impl VsockHost {
         };
         let peer_free = buf - i64::from(c.rx_cnt.wrapping_sub(c.sent_fwd));
         if 2 * peer_free < buf && c.fwd_cnt != c.sent_fwd {
-            self.send(id, OP_CREDIT_UPDATE, now);
+            self.send(id, OP_CREDIT_UPDATE);
         }
     }
 
-    /// A control packet of `id`: out now while the budget lasts, else owed as a flag.
-    fn send(&mut self, id: ConnId, op: u16, now: Instant) {
+    /// The reader stops: unread bytes count as read and go, and so do later ones.
+    fn drop_unread(&mut self, id: ConnId) {
         let Some(c) = self.conns.get_mut(&id) else {
             return;
+        };
+        c.read_done = true;
+        let n = c.rx.len();
+        c.rx = VecDeque::new();
+        self.consume(id, n);
+    }
+
+    /// Nothing more is written: a stall ends, and with `wake` a writer that waited hears of it.
+    fn stop_writer(&mut self, id: ConnId, wake: bool) {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
+        let waited = c.stalled || self.starved.contains(&id);
+        c.stalled = false;
+        c.owed &= !bit(OP_CREDIT_REQUEST);
+        if c.owed == 0 {
+            self.owed.remove(&id);
+        }
+        self.starved.remove(&id);
+        self.disarm(id, Timer::Credit);
+        if wake && waited {
+            self.events.push(Event::Writable(id));
+        }
+    }
+
+    /// Node's #shutdown: the flags `flags` join those sent; while connecting, a reset.
+    fn shut(&mut self, id: ConnId, flags: u32, now: Instant) {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
+        match c.state {
+            ConnState::Closed => return,
+            ConnState::Connecting => return self.reset_conn(id),
+            ConnState::Established | ConnState::Closing => {}
+        }
+        let add = flags & !c.shut_sent;
+        if add == 0 {
+            return;
+        }
+        c.shut_sent |= add;
+        self.send(id, OP_SHUTDOWN);
+        self.maybe_finish(id, now);
+    }
+
+    /// Both directions done: SHUTDOWN(RCV|SEND) if not sent, Closing, and the wait for the RST.
+    fn maybe_finish(&mut self, id: ConnId, now: Instant) {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
+        let sending = c.shut_sent & SHUT_SEND == 0 && !c.peer_shut_rcv;
+        if c.state != ConnState::Established || sending || !c.read_done {
+            return;
+        }
+        c.state = ConnState::Closing;
+        if c.shut_sent != SHUT_RCV | SHUT_SEND {
+            c.shut_sent = SHUT_RCV | SHUT_SEND;
+            self.send(id, OP_SHUTDOWN);
+        }
+        self.arm(id, Timer::Close, now + CLOSE_WAIT);
+    }
+
+    /// A control packet of `id`: out now while the budget lasts, else owed as a flag; true if out.
+    fn send(&mut self, id: ConnId, op: u16) -> bool {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return false;
         };
         if self.budget == 0 {
             c.owe(op);
             self.owed.insert(id);
-            return;
+            return false;
         }
         let h = c.header(op, self.guest_cid, self.limits.vsock_buffer);
-        let stalled = c.stalled;
         self.push(encode_packet(&h, &[]));
-        if op == OP_CREDIT_REQUEST && stalled {
+        true
+    }
+
+    /// CREDIT_REQUEST; a stalled writer asks again after CREDIT_RETRY.
+    fn ask_credit(&mut self, id: ConnId, now: Instant) {
+        if self.send(id, OP_CREDIT_REQUEST) && self.conns.get(&id).is_some_and(|c| c.stalled) {
             self.arm(id, Timer::Credit, now + CREDIT_RETRY);
         }
     }
@@ -714,11 +1040,16 @@ impl VsockHost {
             }
             if c.owed & bit(op) != 0 {
                 c.owed &= !bit(op);
-                self.send(id, op, now);
+                if op == OP_CREDIT_REQUEST {
+                    self.ask_credit(id, now);
+                } else {
+                    self.send(id, op);
+                }
             }
         }
         if self.conns.get(&id).is_none_or(|c| c.owed == 0) {
             self.owed.remove(&id);
+            self.forget_if_done(id);
         }
     }
 
@@ -747,7 +1078,7 @@ impl VsockHost {
         self.out.push(pkt);
     }
 
-    fn connect_timed_out(&mut self, id: ConnId, now: Instant) {
+    fn connect_timed_out(&mut self, id: ConnId) {
         let Some(c) = self.conns.get(&id) else {
             return;
         };
@@ -763,12 +1094,12 @@ impl VsockHost {
             ),
         );
         self.events.push(Event::ConnectFailed(id, e));
-        self.rst(id, now);
+        self.rst(id);
     }
 
     fn credit_retry(&mut self, id: ConnId, now: Instant) {
         if self.conns.get(&id).is_some_and(|c| c.stalled) {
-            self.send(id, OP_CREDIT_REQUEST, now);
+            self.ask_credit(id, now);
         }
     }
 
@@ -781,17 +1112,40 @@ impl VsockHost {
         self.events.push(Event::Writable(id));
     }
 
-    /// RST from the host's side; the connection ends at once.
-    fn rst(&mut self, id: ConnId, now: Instant) {
-        if self.state(id) == ConnState::Closed {
-            return;
+    /// Node's reset(): an RST; a connect in flight fails with ECONNABORTED.
+    fn reset_conn(&mut self, id: ConnId) {
+        match self.conns.get(&id).map(|c| c.state) {
+            None | Some(ConnState::Closed) => return,
+            Some(ConnState::Connecting) => {
+                let e = VsockError::new(VsockCode::Econnaborted, "connect aborted");
+                self.events.push(Event::ConnectFailed(id, e));
+            }
+            Some(ConnState::Established | ConnState::Closing) => {}
         }
-        self.send(id, OP_RST, now);
-        self.end(id, true, false);
+        self.rst(id);
     }
 
-    /// The connection is gone, reset or in order (vsock.ts:780-802); its record stays.
-    fn end(&mut self, id: ConnId, reset: bool, by_peer: bool) {
+    /// RST from the host's side; the connection ends at once.
+    fn rst(&mut self, id: ConnId) {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if c.state == ConnState::Closed {
+            return;
+        }
+        if c.state == ConnState::Connecting && c.owed & bit(OP_REQUEST) != 0 {
+            // The REQUEST never went out: the guest knows nothing to reset.
+            c.owed = 0;
+            self.owed.remove(&id);
+        } else {
+            self.send(id, OP_RST);
+        }
+        self.end(id, Some(host_reset()), false);
+    }
+
+    /// The connection is gone, reset or in order (vsock.ts:780-802); its record stays. An end by
+    /// the guest's RST or the kernel's exit leaves nothing owed.
+    fn end(&mut self, id: ConnId, reset: Option<VsockError>, by_peer: bool) {
         let Some(c) = self.conns.get_mut(&id) else {
             return;
         };
@@ -801,27 +1155,41 @@ impl VsockHost {
         let was_established = c.state != ConnState::Connecting;
         c.state = ConnState::Closed;
         c.stalled = false;
-        if reset {
-            let why = if by_peer {
-                "the guest reset the connection"
-            } else {
-                "the connection was reset"
-            };
-            c.reset = Some(VsockError::new(VsockCode::Econnreset, why));
-            // A reset here drops what is unread; the guest's leaves it to be read first.
-            if !by_peer {
-                c.rx = VecDeque::new();
-            }
+        if by_peer {
+            c.owed = 0;
+            self.owed.remove(&id);
         }
+        match &reset {
+            // A reset here drops what is unread; the guest's leaves it to be read first.
+            Some(e) if !by_peer => {
+                c.rx = VecDeque::new();
+                if !c.read_done {
+                    c.read_done = true;
+                    c.read_err = Some(e.clone());
+                }
+            }
+            Some(_) => {}
+            // An orderly end: EOF after the data.
+            None => c.peer_shut_send = true,
+        }
+        if reset.is_some() && was_established {
+            self.stats.resets += 1;
+        }
+        c.reset = reset;
         let key = (c.local, c.remote);
         self.by_ports.remove(&key);
         self.disarm(id, Timer::Connect);
         self.disarm(id, Timer::Credit);
+        self.disarm(id, Timer::Close);
         self.starved.remove(&id);
-        if reset && was_established {
-            self.stats.resets += 1;
-        }
         self.events.push(Event::Closed(id));
+    }
+
+    /// A released record goes once it owes nothing.
+    fn forget_if_done(&mut self, id: ConnId) {
+        if self.conns.get(&id).is_some_and(|c| c.released) && !self.owed.contains(&id) {
+            self.conns.remove(&id);
+        }
     }
 
     fn arm(&mut self, id: ConnId, t: Timer, at: Instant) {
@@ -837,6 +1205,11 @@ impl VsockHost {
             self.timers.remove(&(at, id, t));
         }
     }
+}
+
+/// The error of a reset by the guest.
+fn guest_reset() -> VsockError {
+    VsockError::new(VsockCode::Econnreset, "the guest reset the connection")
 }
 
 #[cfg(test)]
@@ -860,6 +1233,18 @@ mod tests {
         VsockError {
             code,
             message: message.to_string(),
+        }
+    }
+
+    /// A packet of host port 7 for guest port 1000, with the full buffer.
+    fn on_7(op: u16, flags: u32, fwd_cnt: u32) -> Pkt {
+        Pkt {
+            h: Header {
+                flags,
+                fwd_cnt,
+                ..reply(7, 1000, op, 262_144).h
+            },
+            data: Vec::new(),
         }
     }
 
@@ -1254,5 +1639,824 @@ mod tests {
         w.host.listen(7).unwrap();
         let sent = w.raw(&GuestSock::new(1000, 7).request());
         assert_eq!(sent, [reply(7, 1000, OP_RESPONSE, 4_096)]);
+    }
+
+    #[test]
+    fn closing_the_writing_side_sends_shutdown_send() {
+        let (mut w, mut g, id) = accepted_on_7();
+        w.host.shutdown_write(id, w.now);
+        let sent = w.sent();
+        assert_eq!(sent, [on_7(OP_SHUTDOWN, SHUT_SEND, 0)]);
+        g.take(&sent[0]);
+        assert_eq!(g.peer_shut, SHUT_SEND);
+        assert_eq!(
+            w.host.write(id, b"x", w.now),
+            Err(err(VsockCode::Epipe, "the connection is closed"))
+        );
+        assert_eq!(w.host.state(id), ConnState::Established);
+        assert!(w.raw(&g.data(b"in")).is_empty(), "the reader goes on");
+        assert_eq!(w.host.read(id, 10, w.now), Got::Bytes(b"in".to_vec()));
+        w.host.shutdown_write(id, w.now);
+        assert!(w.sent().is_empty(), "SEND is sent once");
+    }
+
+    #[test]
+    fn the_guests_shutdown_send_is_end_of_file_after_the_data() {
+        let (mut w, mut g, id) = accepted_on_7();
+        assert!(w.raw(&g.data(&[7; 100])).is_empty());
+        assert!(w.raw(&g.pkt(OP_SHUTDOWN, SHUT_SEND, &[])).is_empty());
+        assert_eq!(w.events(), [Event::Readable(id)]);
+        assert_eq!(w.host.read(id, 1_000, w.now), Got::Bytes(vec![7; 100]));
+        assert_eq!(w.host.read(id, 1_000, w.now), Got::Eof);
+        assert_eq!(w.host.read(id, 1_000, w.now), Got::Eof);
+        assert_eq!(w.host.state(id), ConnState::Established);
+        assert_eq!(
+            w.host.write(id, b"ok", w.now),
+            Ok(2),
+            "the host may still send"
+        );
+        w.sent();
+        // An end of file over an empty buffer wakes the reader.
+        let mut g2 = GuestSock::new(1001, 7);
+        let id2 = w.accepted(&mut g2);
+        assert!(w.raw(&g2.pkt(OP_SHUTDOWN, SHUT_SEND, &[])).is_empty());
+        assert_eq!(w.events(), [Event::Readable(id2)]);
+        assert_eq!(w.host.read(id2, 10, w.now), Got::Eof);
+    }
+
+    #[test]
+    fn the_guests_shutdown_rcv_fails_writes_with_epipe() {
+        let (mut w, mut g, id) = accepted_on_7();
+        assert!(w.raw(&g.pkt(OP_SHUTDOWN, SHUT_RCV, &[])).is_empty());
+        let epipe = err(VsockCode::Epipe, "the guest shut down its receiving side");
+        assert_eq!(w.host.write(id, b"x", w.now), Err(epipe.clone()));
+        assert_eq!(w.host.state(id), ConnState::Established);
+        assert!(w.raw(&g.data(b"in")).is_empty(), "the guest still sends");
+        assert_eq!(w.host.read(id, 10, w.now), Got::Bytes(b"in".to_vec()));
+        assert!(w.sent().is_empty());
+        assert_eq!(w.events(), [Event::Readable(id)]);
+        // A writer that waits for credit hears of it, and the retries stop.
+        let mut g2 = GuestSock::new(1001, 7);
+        g2.buf_alloc = 10;
+        let id2 = w.accepted(&mut g2);
+        assert_eq!(w.host.write(id2, &[0; 20], w.now), Ok(10));
+        assert_eq!(ops(&w.sent()), [OP_RW, OP_CREDIT_REQUEST]);
+        assert!(w.raw(&g2.pkt(OP_SHUTDOWN, SHUT_RCV, &[])).is_empty());
+        assert_eq!(w.events(), [Event::Writable(id2)]);
+        assert_eq!(w.host.write(id2, &[0; 10], w.now), Err(epipe));
+        assert_eq!(w.host.next_deadline(), None);
+        // With the reader stopped, both directions are done.
+        let mut g3 = GuestSock::new(1002, 7);
+        let id3 = w.accepted(&mut g3);
+        w.host.stop_reading(id3, w.now);
+        assert_eq!(ops(&w.sent()), [OP_SHUTDOWN]);
+        let shut = Pkt {
+            h: Header {
+                flags: SHUT_RCV | SHUT_SEND,
+                ..reply(7, 1002, OP_SHUTDOWN, 262_144).h
+            },
+            data: Vec::new(),
+        };
+        assert_eq!(w.raw(&g3.pkt(OP_SHUTDOWN, SHUT_RCV, &[])), [shut]);
+        assert_eq!(w.host.state(id3), ConnState::Closing);
+        assert_eq!(w.host.next_deadline(), Some(w.now + CLOSE_WAIT));
+    }
+
+    #[test]
+    fn both_guest_shutdowns_get_an_rst_and_an_orderly_end() {
+        let (mut w, mut g, id) = accepted_on_7();
+        let sent = w.raw(&g.pkt(OP_SHUTDOWN, SHUT_RCV | SHUT_SEND, &[]));
+        assert_eq!(sent, [on_7(OP_RST, 0, 0)]);
+        g.take(&sent[0]);
+        assert!(g.was_reset);
+        assert_eq!(w.host.read(id, 10, w.now), Got::Eof);
+        assert_eq!(w.events(), [Event::Closed(id)]);
+        assert_eq!(w.host.state(id), ConnState::Closed);
+        let s = w.host.stats();
+        assert_eq!((s.resets, s.open), (0, 0));
+        // Before RESPONSE they are ignored, so the connect still settles.
+        let c = w.host.connect(1022, CONNECT_TIMEOUT, w.now).unwrap();
+        w.sent();
+        let g = GuestSock::new(1022, 49_152);
+        assert!(
+            w.raw(&g.pkt(OP_SHUTDOWN, SHUT_RCV | SHUT_SEND, &[]))
+                .is_empty()
+        );
+        assert_eq!(w.host.state(c), ConnState::Connecting);
+        assert!(w.raw(&g.pkt(OP_RESPONSE, 0, &[])).is_empty());
+        assert_eq!(w.events(), [Event::Established(c)]);
+        assert_eq!(w.host.write(c, b"x", w.now), Ok(1));
+    }
+
+    /// Guest port 1000 shut its sending side, the host read to Eof and shut its own.
+    fn both_done() -> (Wire, GuestSock, ConnId) {
+        let (mut w, g, id) = accepted_on_7();
+        assert!(w.raw(&g.pkt(OP_SHUTDOWN, SHUT_SEND, &[])).is_empty());
+        assert_eq!(w.host.read(id, 100, w.now), Got::Eof);
+        assert!(w.sent().is_empty(), "the host still sends");
+        w.host.shutdown_write(id, w.now);
+        assert_eq!(
+            w.sent(),
+            [
+                on_7(OP_SHUTDOWN, SHUT_SEND, 0),
+                on_7(OP_SHUTDOWN, SHUT_RCV | SHUT_SEND, 0)
+            ]
+        );
+        assert_eq!(w.host.state(id), ConnState::Closing);
+        assert_eq!(w.host.next_deadline(), Some(w.now + CLOSE_WAIT));
+        assert_eq!(w.events(), [Event::Readable(id)]);
+        (w, g, id)
+    }
+
+    #[test]
+    fn after_both_sides_are_done_the_host_waits_8_s_for_the_rst() {
+        let (mut w, g, id) = both_done();
+        assert!(w.raw(&g.pkt(OP_RST, 0, &[])).is_empty());
+        assert_eq!(w.events(), [Event::Closed(id)]);
+        assert_eq!(w.host.state(id), ConnState::Closed);
+        assert_eq!(w.host.read(id, 10, w.now), Got::Eof);
+        assert_eq!(w.host.stats().resets, 0);
+        assert_eq!(w.host.next_deadline(), None);
+
+        let (mut w, _g, id) = both_done();
+        assert!(w.advance(CLOSE_WAIT - Duration::from_millis(1)).is_empty());
+        assert_eq!(w.advance(Duration::from_millis(1)), [on_7(OP_RST, 0, 0)]);
+        assert_eq!(w.events(), [Event::Closed(id)]);
+        assert_eq!(w.host.stats().resets, 1);
+        assert_eq!(
+            w.host.read(id, 10, w.now),
+            Got::Eof,
+            "the reader saw its end"
+        );
+    }
+
+    #[test]
+    fn close_drops_unread_data_and_shuts_both_sides() {
+        let (mut w, mut g, id) = accepted_on_7();
+        assert!(w.raw(&g.data(&[3; 1_000])).is_empty());
+        w.host.close(id, w.now);
+        assert_eq!(w.sent(), [on_7(OP_SHUTDOWN, SHUT_RCV | SHUT_SEND, 1_000)]);
+        assert_eq!(w.host.state(id), ConnState::Closing);
+        assert_eq!(w.host.next_deadline(), Some(w.now + CLOSE_WAIT));
+        assert_eq!(w.host.readable(id), 0);
+        assert_eq!(w.host.read(id, 10, w.now), Got::Eof);
+        assert_eq!(
+            w.host.write(id, b"x", w.now),
+            Err(err(VsockCode::Epipe, "the connection is closed"))
+        );
+        assert!(w.raw(&g.data(&[4; 500])).is_empty());
+        assert_eq!(w.host.readable(id), 0);
+        assert_eq!(
+            w.raw(&g.pkt(OP_CREDIT_REQUEST, 0, &[])),
+            [on_7(OP_CREDIT_UPDATE, 0, 1_500)],
+            "the late bytes count as read"
+        );
+        assert_eq!(w.host.stats().bytes_in, 1_500);
+        assert_eq!(w.events(), [Event::Readable(id)]);
+        assert!(w.raw(&g.pkt(OP_RST, 0, &[])).is_empty());
+        assert_eq!(w.events(), [Event::Closed(id)]);
+        assert_eq!(
+            w.host.stats().resets,
+            0,
+            "an RST while closing ends in order"
+        );
+    }
+
+    #[test]
+    fn stop_reading_sends_shutdown_rcv_and_keeps_the_writer() {
+        let (mut w, mut g, id) = accepted_on_7();
+        assert!(w.raw(&g.data(&[5; 200])).is_empty());
+        w.host.stop_reading(id, w.now);
+        assert_eq!(w.sent(), [on_7(OP_SHUTDOWN, SHUT_RCV, 200)]);
+        assert_eq!(w.host.write(id, b"out", w.now), Ok(3));
+        let sent = w.sent();
+        assert_eq!(
+            (ops(&sent), sent[0].data.clone()),
+            (vec![OP_RW], b"out".to_vec())
+        );
+        assert_eq!(w.host.state(id), ConnState::Established);
+        assert!(w.raw(&g.data(&[6; 300])).is_empty());
+        assert_eq!(w.host.readable(id), 0);
+        assert_eq!(w.host.read(id, 10, w.now), Got::Eof);
+        assert_eq!(
+            w.raw(&g.pkt(OP_CREDIT_REQUEST, 0, &[])),
+            [on_7(OP_CREDIT_UPDATE, 0, 500)]
+        );
+        assert_eq!(w.events(), [Event::Readable(id)]);
+        // The writer's end then finishes the connection.
+        w.host.shutdown_write(id, w.now);
+        assert_eq!(w.sent(), [on_7(OP_SHUTDOWN, SHUT_RCV | SHUT_SEND, 500)]);
+        assert_eq!(w.host.state(id), ConnState::Closing);
+    }
+
+    #[test]
+    fn a_reset_by_the_guest_delivers_unread_data_first() {
+        let (mut w, mut g, id) = accepted_on_7();
+        assert!(w.raw(&g.data(&[8; 100])).is_empty());
+        assert!(w.raw(&g.pkt(OP_RST, 0, &[])).is_empty());
+        assert_eq!(w.events(), [Event::Readable(id), Event::Closed(id)]);
+        let reset = err(VsockCode::Econnreset, "the guest reset the connection");
+        assert_eq!(w.host.read(id, 1_000, w.now), Got::Bytes(vec![8; 100]));
+        assert_eq!(w.host.read(id, 1_000, w.now), Got::Reset(reset.clone()));
+        assert_eq!(w.host.write(id, b"x", w.now), Err(reset));
+        let s = w.host.stats();
+        assert_eq!((s.resets, s.open), (1, 0));
+        assert!(w.sent().is_empty());
+    }
+
+    #[test]
+    fn a_reset_here_drops_unread_data_and_sends_rst() {
+        let (mut w, mut g, id) = accepted_on_7();
+        assert!(w.raw(&g.data(&[9; 100])).is_empty());
+        w.host.reset(id, w.now);
+        let sent = w.sent();
+        assert_eq!(sent, [on_7(OP_RST, 0, 0)]);
+        g.take(&sent[0]);
+        assert!(g.was_reset);
+        assert_eq!(w.events(), [Event::Readable(id), Event::Closed(id)]);
+        assert_eq!(w.host.readable(id), 0);
+        let reset = err(VsockCode::Econnreset, "the connection was reset");
+        assert_eq!(w.host.read(id, 1_000, w.now), Got::Reset(reset.clone()));
+        assert_eq!(w.host.write(id, b"x", w.now), Err(reset));
+        assert_eq!(w.host.stats().resets, 1);
+        assert_eq!(
+            w.raw(&g.data(b"late")),
+            [reply(7, 1000, OP_RST, 0)],
+            "nobody owns the pair now"
+        );
+    }
+
+    #[test]
+    fn a_reset_while_connecting_is_econnaborted() {
+        let mut w = wire();
+        let id = w.host.connect(1022, CONNECT_TIMEOUT, w.now).unwrap();
+        assert_eq!(ops(&w.sent()), [OP_REQUEST]);
+        w.host.reset(id, w.now);
+        assert_eq!(w.sent(), [reply(49_152, 1022, OP_RST, 262_144)]);
+        assert_eq!(
+            w.events(),
+            [
+                Event::ConnectFailed(id, err(VsockCode::Econnaborted, "connect aborted")),
+                Event::Closed(id)
+            ]
+        );
+        let s = w.host.stats();
+        assert_eq!((s.resets, s.refused, s.open), (0, 0, 0));
+        assert_eq!(w.host.next_deadline(), None);
+    }
+
+    #[test]
+    fn violations_reset_and_log_in_nodes_form() {
+        let mut w = Wire::new(ChannelLimits {
+            vsock_buffer: 4_096,
+            ..ChannelLimits::closed()
+        });
+        let mut g = GuestSock::new(1000, 7);
+        let id = w.accepted(&mut g);
+        assert!(w.raw(&g.data(&[1; 4_096])).is_empty());
+        assert_eq!(w.raw(&g.data(&[2])), [reply(7, 1000, OP_RST, 4_096)]);
+        assert_eq!(
+            w.log(),
+            ["[vsock] port 7<-1000: 1 bytes beyond the credit given; resetting"]
+        );
+        assert_eq!(w.host.stats().violations, 1);
+        assert_eq!(w.events(), [Event::Readable(id), Event::Closed(id)]);
+        assert_eq!(
+            w.host.read(id, 10, w.now),
+            Got::Reset(err(VsockCode::Econnreset, "the connection was reset"))
+        );
+
+        let mut g = GuestSock::new(1001, 7);
+        let id = w.accepted(&mut g);
+        assert_eq!(ops(&w.raw(&g.pkt(9, 0, &[]))), [OP_RST]);
+        assert_eq!(w.events(), [Event::Closed(id)]);
+        let mut g = GuestSock::new(1002, 7);
+        let id = w.accepted(&mut g);
+        assert_eq!(ops(&w.raw(&g.pkt(OP_RESPONSE, 0, &[]))), [OP_RST]);
+        assert_eq!(w.events(), [Event::Closed(id)]);
+        assert_eq!(
+            w.log(),
+            [
+                "[vsock] port 7<-1000: 1 bytes beyond the credit given; resetting",
+                "[vsock] port 7<-1001: op 9; resetting",
+                "[vsock] port 7<-1002: an unexpected RESPONSE; resetting",
+            ]
+        );
+        let s = w.host.stats();
+        assert_eq!((s.violations, s.resets, s.open), (3, 3, 0));
+    }
+
+    #[test]
+    fn a_request_on_an_open_connection_resets_it() {
+        let (mut w, g, id) = accepted_on_7();
+        assert_eq!(w.raw(&g.request()), [on_7(OP_RST, 0, 0)]);
+        assert_eq!(w.events(), [Event::Closed(id)]);
+        assert!(w.log().is_empty());
+        let s = w.host.stats();
+        assert_eq!((s.violations, s.resets, s.open), (0, 1, 0));
+        assert_eq!(
+            ops(&w.raw(&g.request())),
+            [OP_RESPONSE],
+            "the pair is free again"
+        );
+    }
+
+    #[test]
+    fn the_backlog_refuses_the_request_past_it() {
+        let mut w = Wire::new(ChannelLimits {
+            backlog: 2,
+            ..ChannelLimits::closed()
+        });
+        w.host.listen(7).unwrap();
+        for port in [1000, 1001] {
+            assert_eq!(
+                ops(&w.raw(&GuestSock::new(port, 7).request())),
+                [OP_RESPONSE]
+            );
+        }
+        assert_eq!(
+            w.raw(&GuestSock::new(1002, 7).request()),
+            [reply(7, 1002, OP_RST, 0)]
+        );
+        assert_eq!(w.host.stats().refused, 1);
+        let first = w.host.accept(7).unwrap();
+        assert_eq!(w.host.ports(first), Some((7, 1000)));
+        assert_eq!(
+            ops(&w.raw(&GuestSock::new(1003, 7).request())),
+            [OP_RESPONSE]
+        );
+        assert_eq!(ops(&w.raw(&GuestSock::new(1004, 7).request())), [OP_RST]);
+        let s = w.host.stats();
+        assert_eq!((s.refused, s.accepted, s.open), (2, 3, 3));
+        // A waiting one that the guest resets frees its place once released at its Closed.
+        w.events();
+        assert!(
+            w.raw(&GuestSock::new(1001, 7).pkt(OP_RST, 0, &[]))
+                .is_empty()
+        );
+        assert_eq!(w.events(), [Event::Closed(ConnId(2))]);
+        assert_eq!(ops(&w.raw(&GuestSock::new(1004, 7).request())), [OP_RST]);
+        w.host.release(ConnId(2));
+        assert_eq!(
+            ops(&w.raw(&GuestSock::new(1004, 7).request())),
+            [OP_RESPONSE]
+        );
+        assert_eq!(w.host.accept(7), Some(ConnId(3)));
+    }
+
+    #[test]
+    fn connection_caps_refuse_with_rst() {
+        let mut w = Wire::new(ChannelLimits {
+            conns_per_listener: 2,
+            ..ChannelLimits::closed()
+        });
+        let mut g = GuestSock::new(1000, 7);
+        w.accepted(&mut g);
+        w.host.listen(8).unwrap();
+        assert_eq!(
+            ops(&w.raw(&GuestSock::new(1001, 7).request())),
+            [OP_RESPONSE]
+        );
+        assert_eq!(
+            w.raw(&GuestSock::new(1002, 7).request()),
+            [reply(7, 1002, OP_RST, 0)],
+            "two are open on port 7, one accepted and one not"
+        );
+        assert_eq!(w.host.stats().refused, 1);
+        assert_eq!(
+            ops(&w.raw(&GuestSock::new(1002, 8).request())),
+            [OP_RESPONSE]
+        );
+        assert!(w.raw(&g.pkt(OP_RST, 0, &[])).is_empty());
+        assert_eq!(
+            ops(&w.raw(&GuestSock::new(1003, 7).request())),
+            [OP_RESPONSE],
+            "one of the two ended"
+        );
+
+        let mut w = Wire::new(ChannelLimits {
+            conns: 3,
+            ..ChannelLimits::closed()
+        });
+        w.host.listen(7).unwrap();
+        w.host.listen(8).unwrap();
+        for (local, peer) in [(1000, 7), (1001, 7), (1000, 8)] {
+            let sent = w.raw(&GuestSock::new(local, peer).request());
+            assert_eq!(ops(&sent), [OP_RESPONSE]);
+        }
+        assert_eq!(
+            w.raw(&GuestSock::new(1001, 8).request()),
+            [reply(8, 1001, OP_RST, 0)]
+        );
+        let s = w.host.stats();
+        assert_eq!((s.refused, s.open), (1, 3));
+        let e = w.host.connect(1022, CONNECT_TIMEOUT, w.now).unwrap_err();
+        assert_eq!(e.code, VsockCode::Enobufs);
+        assert!(w.sent().is_empty());
+        assert_eq!(w.host.conn_count(), 3);
+    }
+
+    #[test]
+    fn unlisten_resets_what_waits_for_accept() {
+        let mut w = wire();
+        w.host.listen(7).unwrap();
+        for port in [1000, 1001] {
+            assert_eq!(
+                ops(&w.raw(&GuestSock::new(port, 7).request())),
+                [OP_RESPONSE]
+            );
+        }
+        assert_eq!(w.events(), [Event::Incoming(7), Event::Incoming(7)]);
+        w.host.unlisten(7);
+        assert_eq!(
+            w.sent(),
+            [
+                reply(7, 1000, OP_RST, 262_144),
+                reply(7, 1001, OP_RST, 262_144)
+            ]
+        );
+        assert!(matches!(
+            w.events()[..],
+            [Event::Closed(_), Event::Closed(_)]
+        ));
+        assert_eq!(w.host.accept(7), None);
+        assert_eq!(
+            w.raw(&GuestSock::new(1002, 7).request()),
+            [reply(7, 1002, OP_RST, 0)]
+        );
+        let s = w.host.stats();
+        assert_eq!((s.refused, s.resets, s.open), (1, 2, 0));
+        assert_eq!(w.host.listen(7), Ok(()));
+    }
+
+    #[test]
+    fn owed_control_packets_are_one_flag_each() {
+        let (mut w, mut g, id) = accepted_on_7();
+        for _ in 0..4 {
+            assert!(w.raw(&g.data(&[1; 50_000])).is_empty());
+        }
+        w.host.set_budget(0, w.now);
+        assert_eq!(read_len(&mut w, id, 1_000), 1_000);
+        assert_eq!(read_len(&mut w, id, 1_000), 1_000);
+        assert!(w.sent().is_empty(), "both updates wait as one flag");
+        w.host.set_budget(1 << 20, w.now);
+        assert_eq!(w.sent(), [on_7(OP_CREDIT_UPDATE, 0, 2_000)]);
+
+        w.host.set_budget(0, w.now);
+        w.host.shutdown_write(id, w.now);
+        w.host.reset(id, w.now);
+        assert!(w.sent().is_empty());
+        w.host.set_budget(1 << 20, w.now);
+        assert_eq!(w.sent(), [on_7(OP_RST, 0, 2_000)], "only the RST");
+        assert_eq!(w.events(), [Event::Readable(id), Event::Closed(id)]);
+
+        // Two shutdowns owed are one SHUTDOWN with the flags of the moment it goes.
+        let mut g = GuestSock::new(1001, 7);
+        let id = w.accepted(&mut g);
+        w.host.set_budget(0, w.now);
+        w.host.stop_reading(id, w.now);
+        w.host.shutdown_write(id, w.now);
+        assert_eq!(w.host.state(id), ConnState::Closing);
+        w.host.set_budget(1 << 20, w.now);
+        let sent = w.sent();
+        assert_eq!(ops(&sent), [OP_SHUTDOWN]);
+        assert_eq!(
+            (sent[0].h.dst_port, sent[0].h.flags),
+            (1001, SHUT_RCV | SHUT_SEND)
+        );
+
+        // The guest's RST leaves nothing owed: an update for it would be noise.
+        let mut g = GuestSock::new(1002, 7);
+        let id = w.accepted(&mut g);
+        for _ in 0..4 {
+            assert!(w.raw(&g.data(&[1; 50_000])).is_empty());
+        }
+        w.host.set_budget(0, w.now);
+        assert_eq!(read_len(&mut w, id, 1_000), 1_000);
+        assert_eq!(w.host.conn_count(), 2);
+        assert!(w.raw(&g.pkt(OP_RST, 0, &[])).is_empty());
+        assert_eq!(w.host.conn_count(), 1, "only 1001, still closing");
+        w.host.set_budget(1 << 20, w.now);
+        assert!(w.sent().is_empty());
+    }
+
+    #[test]
+    fn a_closed_connection_that_owes_a_packet_still_counts() {
+        let mut w = Wire::new(ChannelLimits {
+            conns: 1,
+            ..ChannelLimits::closed()
+        });
+        let mut g = GuestSock::new(1000, 7);
+        let id = w.accepted(&mut g);
+        w.host.set_budget(0, w.now);
+        w.host.reset(id, w.now);
+        assert_eq!(w.host.state(id), ConnState::Closed);
+        assert_eq!((w.host.conn_count(), w.host.stats().open), (1, 1));
+        let e = w.host.connect(1022, CONNECT_TIMEOUT, w.now).unwrap_err();
+        assert_eq!(e.code, VsockCode::Enobufs);
+        w.host.release(id);
+        assert_eq!(
+            w.host.conn_count(),
+            1,
+            "a released record still owes its RST"
+        );
+        assert_eq!(w.host.ports(id), None, "but its user no longer sees it");
+        w.host.set_budget(1 << 20, w.now);
+        assert_eq!(w.sent(), [on_7(OP_RST, 0, 0)]);
+        assert_eq!(w.host.conn_count(), 0);
+        assert!(w.host.conns.is_empty(), "the record went with its RST");
+        assert!(w.host.connect(1022, CONNECT_TIMEOUT, w.now).is_ok());
+    }
+
+    #[test]
+    fn a_connect_whose_request_never_went_out_owes_nothing() {
+        let mut w = wire();
+        w.host.set_budget(0, w.now);
+        let id = w.host.connect(1022, CONNECT_TIMEOUT, w.now).unwrap();
+        assert!(w.sent().is_empty());
+        assert!(w.advance(CONNECT_TIMEOUT).is_empty());
+        let timed_out = err(
+            VsockCode::Etimedout,
+            "vsock connect to port 1022: no answer from the guest in 10000 ms",
+        );
+        assert_eq!(
+            w.events(),
+            [Event::ConnectFailed(id, timed_out), Event::Closed(id)]
+        );
+        assert_eq!(w.host.conn_count(), 0);
+        w.host.set_budget(1 << 20, w.now);
+        assert!(w.sent().is_empty());
+        w.host.release(id);
+        assert_eq!(w.host.conn_count(), 0);
+        assert!(w.host.conns.is_empty());
+    }
+
+    #[test]
+    fn at_the_kernels_exit_everything_ends_econnaborted() {
+        let (mut w, mut g, est) = accepted_on_7();
+        assert_eq!(
+            ops(&w.raw(&GuestSock::new(1001, 7).request())),
+            [OP_RESPONSE]
+        );
+        let connecting = w.host.connect(1022, CONNECT_TIMEOUT, w.now).unwrap();
+        w.events();
+        w.host.shutdown("the kernel exited");
+        assert!(
+            w.host.take_packets().is_empty(),
+            "the REQUEST was never taken"
+        );
+        let aborted = err(VsockCode::Econnaborted, "the kernel exited");
+        let events = w.events();
+        assert!(events.contains(&Event::ConnectFailed(connecting, aborted.clone())));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Closed(_)))
+                .count(),
+            3
+        );
+        assert_eq!(w.host.read(est, 10, w.now), Got::Reset(aborted.clone()));
+        assert_eq!(
+            w.host.write(est, b"x", w.now).unwrap_err().code,
+            VsockCode::Econnaborted
+        );
+        assert_eq!(w.host.accept(7), None);
+        assert_eq!(w.host.listen(9), Err(aborted.clone()));
+        assert_eq!(w.host.connect(1022, CONNECT_TIMEOUT, w.now), Err(aborted));
+        let before = w.host.stats();
+        assert!(w.raw(&g.data(b"late")).is_empty());
+        assert!(w.raw(&GuestSock::new(1002, 7).request()).is_empty());
+        assert_eq!(w.host.stats(), before, "input is ignored");
+        assert!(w.events().is_empty());
+        assert_eq!((before.open, before.resets), (0, 2));
+        assert_eq!(w.host.next_deadline(), None);
+        w.host.set_budget(1 << 20, w.now);
+        assert!(w.host.take_packets().is_empty());
+    }
+
+    #[test]
+    fn release_forgets_a_closed_connection() {
+        let (mut w, _g, id) = accepted_on_7();
+        w.host.reset(id, w.now);
+        w.sent();
+        w.events();
+        w.host.release(id);
+        assert_eq!(w.host.conn_count(), 0);
+        assert_eq!(w.host.state(id), ConnState::Closed);
+        assert!(matches!(w.host.read(id, 10, w.now), Got::Reset(_)));
+        assert!(w.host.write(id, b"x", w.now).is_err());
+        assert_eq!((w.host.ports(id), w.host.readable(id)), (None, 0));
+        assert!(w.host.conns.is_empty());
+        // One that is not closed yet is reset first: nothing stays open.
+        let mut g = GuestSock::new(1001, 7);
+        let open = w.accepted(&mut g);
+        w.host.release(open);
+        assert_eq!(w.sent(), [reply(7, 1001, OP_RST, 262_144)]);
+        assert_eq!(w.events(), [Event::Closed(open)]);
+        assert_eq!(w.host.conn_count(), 0);
+        assert!(w.host.conns.is_empty());
+    }
+
+    /// The caps' bound on the table, the buffers and the packets of one step, from seed `seed`.
+    fn fuzz(seed: u64, steps: usize) {
+        const PAIRS: [(u32, u32); 8] = [
+            (7, 1000),
+            (7, 1001),
+            (7, 1002),
+            (7, 1003),
+            (8, 1000),
+            (8, 1001),
+            (49_152, 1000),
+            (49_153, 1001),
+        ];
+        let mut w = Wire::new(ChannelLimits::closed());
+        w.host.device_ready(3, (HEADER + MAX_PAYLOAD) as u32);
+        let mut rng = Rng::new(seed);
+        let zeros = vec![0u8; 3 * MAX_PAYLOAD];
+        let mut ids: Vec<ConnId> = Vec::new();
+        let mut most = 0;
+        for step in 0..steps {
+            let mut bound = w.host.budget();
+            // Calm blocks fill the table up to the caps; the others are storms.
+            let calm = step / 2_000 % 2 == 1;
+            // A connection the test knows, sometimes any id up to the last (released ones too).
+            let last = w.host.last_id;
+            let pick = |rng: &mut Rng| match (rng.below(16), ids.len()) {
+                (0, _) | (_, 0) => ConnId(rng.below(last + 2)),
+                (_, n) => ids[rng.below(n as u64) as usize],
+            };
+            let kind = match rng.below(32) {
+                0 | 1 | 25 | 26 if calm => 2,
+                k => k,
+            };
+            match kind {
+                0 | 1 => {
+                    let n = rng.below(120) as usize;
+                    let bytes: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+                    w.host.input(&bytes, w.now);
+                }
+                2..=17 => {
+                    let known = pick(&mut rng);
+                    let wide = if calm { 5 } else { 3 };
+                    let ((host, guest), many) = match rng.below(8) {
+                        0 | 1 => (w.host.ports(known).unwrap_or(PAIRS[0]), false),
+                        // Guest ports of many, so the caps bind.
+                        k if k < wide => {
+                            let guest = 2_000 + rng.below(400) as u32;
+                            ((7 + rng.below(4) as u32, guest), true)
+                        }
+                        _ => (PAIRS[rng.below(8) as usize], false),
+                    };
+                    let op = match rng.below(16) {
+                        _ if many && (calm || rng.below(2) == 0) => OP_REQUEST,
+                        _ if calm && w.host.state(known) == ConnState::Connecting => OP_RESPONSE,
+                        k if calm => [OP_RW, OP_CREDIT_UPDATE, OP_CREDIT_REQUEST][k as usize % 3],
+                        0 => rng.below(12) as u16,
+                        1..=3 => OP_REQUEST,
+                        4 | 5 => OP_RESPONSE,
+                        6 => OP_RST,
+                        7 | 8 => OP_SHUTDOWN,
+                        9..=12 => OP_RW,
+                        13 | 14 => OP_CREDIT_UPDATE,
+                        _ => OP_CREDIT_REQUEST,
+                    };
+                    let len = match (op, rng.below(32)) {
+                        (OP_RW, 0) => rng.below(MAX_PAYLOAD as u64 + 5_000) as usize,
+                        (OP_RW, _) => rng.below(4_000) as usize,
+                        _ => 0,
+                    };
+                    let buf_alloc = match rng.below(4) {
+                        0 => 0,
+                        1 => rng.below(100_000) as u32,
+                        2 => rng.next() as u32,
+                        _ => 262_144,
+                    };
+                    let h = Header {
+                        src_cid: GUEST_CID,
+                        dst_cid: HOST_CID,
+                        src_port: guest,
+                        dst_port: host,
+                        len: 0,
+                        kind: TYPE_STREAM,
+                        op,
+                        flags: rng.below(4) as u32,
+                        buf_alloc,
+                        fwd_cnt: rng.below(600_000) as u32,
+                    };
+                    let mut pkt = encode_packet(&h, &zeros[..len]);
+                    if !calm && rng.below(4) == 0 {
+                        // Valid but for one field.
+                        let fields = [(0, 8), (8, 8), (16, 4), (20, 4), (24, 4), (28, 2)];
+                        let more = [(30, 2), (32, 4), (36, 4), (40, 4)];
+                        let (at, size) = match rng.below(10) as usize {
+                            i @ 0..6 => fields[i],
+                            i => more[i - 6],
+                        };
+                        let r = rng.next().to_le_bytes();
+                        pkt[at..at + size].copy_from_slice(&r[..size]);
+                    }
+                    w.host.input(&pkt, w.now);
+                }
+                18 => {
+                    let _ = w.host.listen(7 + rng.below(4) as u32);
+                }
+                19 => {
+                    let port = 7 + rng.below(4) as u32;
+                    if rng.below(8) == 0 {
+                        w.host.unlisten(port);
+                    } else if let Some(id) = w.host.accept(port) {
+                        ids.push(id);
+                    }
+                }
+                20 => {
+                    let port = 1000 + rng.below(4) as u32;
+                    let timeout = Duration::from_millis(1 + rng.below(20_000));
+                    if let Ok(id) = w.host.connect(port, timeout, w.now) {
+                        ids.push(id);
+                    }
+                }
+                21 | 22 => {
+                    let id = pick(&mut rng);
+                    let max = rng.below(300_000) as usize;
+                    let _ = w.host.read(id, max, w.now);
+                }
+                23 | 24 => {
+                    let id = pick(&mut rng);
+                    let n = rng.below(zeros.len() as u64) as usize;
+                    let _ = w.host.write(id, &zeros[..n], w.now);
+                }
+                25 => {
+                    let id = pick(&mut rng);
+                    match rng.below(4) {
+                        0 => w.host.shutdown_write(id, w.now),
+                        1 => w.host.stop_reading(id, w.now),
+                        2 => w.host.close(id, w.now),
+                        _ => w.host.reset(id, w.now),
+                    }
+                }
+                26 => w.host.release(pick(&mut rng)),
+                27..=29 => {
+                    let b = match rng.below(4) {
+                        0 => 0,
+                        1 => rng.below(200) as usize,
+                        2 => 1 << 20,
+                        _ => rng.below(4 << 20) as usize,
+                    };
+                    w.host.set_budget(b, w.now);
+                    bound = b;
+                }
+                _ => {
+                    let ms = match rng.below(8) {
+                        0 => 10_000 + rng.below(10_000),
+                        _ => rng.below(600),
+                    };
+                    w.now += Duration::from_millis(ms);
+                    w.host.on_timer(w.now);
+                }
+            }
+            let sent: usize = w.host.take_packets().iter().map(Vec::len).sum();
+            assert!(
+                sent <= bound + HEADER + MAX_PAYLOAD,
+                "seed {seed} step {step}: {sent} bytes out with a budget of {bound}"
+            );
+            // As the loop does: a closed connection is released, and a waiting one often accepted.
+            for e in w.host.take_events() {
+                match e {
+                    Event::Closed(id) => w.host.release(id),
+                    Event::Incoming(port) if rng.below(2) == 0 => {
+                        ids.extend(w.host.accept(port));
+                    }
+                    _ => {}
+                }
+            }
+            if step % 64 == 0 {
+                ids.retain(|&id| w.host.state(id) != ConnState::Closed);
+            }
+            let open = w.host.conn_count();
+            assert!(open <= 256, "seed {seed} step {step}: {open} connections");
+            most = most.max(open);
+            // Every record's readable(); a released one holds no bytes.
+            let unread: usize = w.host.conns.values().map(|c| c.rx.len()).sum();
+            assert!(
+                unread <= open * 262_144,
+                "seed {seed} step {step}: {unread} unread bytes in {open} connections"
+            );
+            assert_eq!(
+                w.host.conns.len(),
+                open,
+                "seed {seed} step {step}: a record the cap does not count"
+            );
+        }
+        let s = w.host.stats();
+        println!(
+            "[test] seed {seed}: {} accepted, {} connected, {} refused, {} resets, {} violations, \
+             at most {most} open",
+            s.accepted, s.connected, s.refused, s.resets, s.violations
+        );
+    }
+
+    #[test]
+    fn random_packets_never_panic_and_stay_within_the_caps() {
+        fuzz(Rng::seed(), 200_000);
     }
 }

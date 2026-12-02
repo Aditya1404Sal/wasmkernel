@@ -4,6 +4,8 @@
 //! A guest end of vsock for tests: the host driven by packets on a clock of the test's own, and a
 //! guest socket that keeps the counters Linux's virtio transport keeps.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -130,9 +132,7 @@ pub(crate) struct GuestSock {
     pub peer_fwd_cnt: u32,
     pub rx: Vec<u8>,
     pub established: bool,
-    #[allow(dead_code)] // used by Task 3
     pub was_reset: bool,
-    #[allow(dead_code)] // used by Task 3
     pub peer_shut: u32,
 }
 
@@ -213,5 +213,31 @@ impl GuestSock {
         let n = n.min(self.rx.len());
         self.fwd_cnt = self.fwd_cnt.wrapping_add(n as u32);
         self.rx.drain(..n).collect()
+    }
+}
+
+/// xorshift64*: a test's seeded numbers.
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    pub(crate) fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    /// A seed of its own for each run, to be named in the failure text.
+    pub(crate) fn seed() -> u64 {
+        RandomState::new().build_hasher().finish()
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// Below `n` (0 when `n` is 0).
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
+        self.next().checked_rem(n).unwrap_or(0)
     }
 }
