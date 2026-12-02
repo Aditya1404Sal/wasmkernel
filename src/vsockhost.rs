@@ -2257,6 +2257,9 @@ mod tests {
         assert!(w.host.conns.is_empty());
     }
 
+    /// A seed for the fuzz to replay (from a failure's `[test] seed N` line); None draws one.
+    const FUZZ_SEED: Option<u64> = None;
+
     /// The caps' bound on the table, the buffers and the packets of one step, from seed `seed`.
     fn fuzz(seed: u64, steps: usize) {
         const PAIRS: [(u32, u32); 8] = [
@@ -2275,6 +2278,8 @@ mod tests {
         let zeros = vec![0u8; 3 * MAX_PAYLOAD];
         let mut ids: Vec<ConnId> = Vec::new();
         let mut most = 0;
+        // First, so that a panic in the host still shows the seed (the harness prints stdout).
+        println!("[test] seed {seed}");
         for step in 0..steps {
             let mut bound = w.host.budget();
             // Calm blocks fill the table up to the caps; the others are storms.
@@ -2457,6 +2462,6 @@ mod tests {
 
     #[test]
     fn random_packets_never_panic_and_stay_within_the_caps() {
-        fuzz(Rng::seed(), 200_000);
+        fuzz(FUZZ_SEED.unwrap_or_else(Rng::seed), 200_000);
     }
 }
