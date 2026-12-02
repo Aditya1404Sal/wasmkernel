@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -203,6 +203,31 @@ fn no_kernel_and_an_unreachable_release_exits_1() {
     // The release's folder is in the test's cache.
     let tags: Vec<_> = fs::read_dir(dir.0.join("release")).unwrap().collect();
     assert_eq!(tags.len(), 1, "{d:?}");
+}
+
+#[test]
+fn without_a_home_the_downloads_go_to_the_temp_folder() {
+    // HOME's cache cannot be made: its path goes through a regular file.
+    let dir = TempDir::new();
+    fs::write(dir.0.join("f"), "").unwrap();
+    let child = host(&dir, &["--timeout", "5"])
+        .env_remove("UNKERNEL_CACHE_DIR")
+        .env_remove("XDG_CACHE_HOME")
+        .env("HOME", dir.0.join("f/home"))
+        .env("TMPDIR", &dir.0)
+        .current_dir(&dir.0)
+        .spawn()
+        .unwrap();
+    let d = wait(child, Duration::from_secs(40));
+    assert_eq!(d.status.code(), Some(1), "{d:?}");
+    assert!(d.err.contains(UNREACHABLE), "{d:?}");
+    let uid = fs::metadata(&dir.0).unwrap().uid();
+    let temp = dir.0.join(format!("unkernel-cache-{uid}"));
+    let tags: Vec<String> = fs::read_dir(&temp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(tags.len() == 1 && tags[0].starts_with("url-"), "{tags:?}");
 }
 
 /// The `.cwasm` files of the host's compile cache in `dir`.

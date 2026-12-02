@@ -705,6 +705,7 @@ mod tests {
             release_url: Some("http://127.0.0.1:1/".into()),
             build_tag: None,
             cache: opts.cache_dir.as_ref().map(|d| d.join("release")),
+            temp: None,
             latest: "http://127.0.0.1:1/page.json".into(),
             downloads: "http://127.0.0.1:1/download/".into(),
             http: HttpConfig::default(),

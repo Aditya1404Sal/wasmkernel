@@ -31,6 +31,9 @@ pub(crate) struct Lookup {
     pub build_tag: Option<String>,
     /// The download cache, Node's; None: there is no home.
     pub cache: Option<PathBuf>,
+    /// `<tmp>/unkernel-cache-<euid>`, for when `cache` is None or cannot be made; None when
+    /// `UNKERNEL_CACHE_DIR` names the cache.
+    pub temp: Option<PathBuf>,
     /// The newest release's `page.json`.
     pub latest: String,
     /// Where each tag's folder is: `RELEASES/download/`.
@@ -42,8 +45,10 @@ impl Lookup {
     /// The CLI's lookup: the current directory, the environment, the build's tag.
     pub(crate) fn from_env() -> Lookup {
         let cwd = std::env::current_dir().unwrap_or_default();
+        let (cache, temp) = cache_roots(|k| std::env::var(k).ok(), &cwd, &std::env::temp_dir());
         Lookup {
-            cache: cache_root(|k| std::env::var(k).ok(), &cwd),
+            cache,
+            temp,
             release_url: std::env::var("UNKERNEL_RELEASE_URL")
                 .ok()
                 .filter(|u| !u.is_empty()),
@@ -58,19 +63,25 @@ impl Lookup {
     }
 }
 
-/// Node's cache folder (js/node/distro-fetch.ts:82-88): `UNKERNEL_CACHE_DIR` (a relative one
-/// against `cwd`, as `path.resolve`), else `$XDG_CACHE_HOME/unkernel` (absolute only), else
-/// `$HOME/.cache/unkernel`. An empty variable is not set.
-pub(crate) fn cache_root(env: impl Fn(&str) -> Option<String>, cwd: &Path) -> Option<PathBuf> {
+/// Node's cache folders (js/node/distro-fetch.ts:105-122): `UNKERNEL_CACHE_DIR` (a relative one
+/// against `cwd`, as `path.resolve`) alone; else `$XDG_CACHE_HOME/unkernel` (absolute only) or
+/// `$HOME/.cache/unkernel`, and `<tmp>/unkernel-cache-<euid>`. An empty variable is not set.
+pub(crate) fn cache_roots(
+    env: impl Fn(&str) -> Option<String>,
+    cwd: &Path,
+    tmp: &Path,
+) -> (Option<PathBuf>, Option<PathBuf>) {
     let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(d) = var("UNKERNEL_CACHE_DIR") {
-        return Some(cwd.join(d));
+        return (Some(cwd.join(d)), None);
     }
     let abs = |p: &PathBuf| p.is_absolute();
-    if let Some(x) = var("XDG_CACHE_HOME").filter(abs) {
-        return Some(x.join("unkernel"));
-    }
-    var("HOME").filter(abs).map(|h| h.join(".cache/unkernel"))
+    let home = match var("XDG_CACHE_HOME").filter(abs) {
+        Some(x) => Some(x.join("unkernel")),
+        None => var("HOME").filter(abs).map(|h| h.join(".cache/unkernel")),
+    };
+    let temp = tmp.join(format!("unkernel-cache-{}", engine::euid()));
+    (home, Some(temp))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -116,6 +127,36 @@ fn safe_dir(dir: &Path) -> Result<(), String> {
     Err(format!(
         "the download folder {} is missing, a symlink, not ours, or writable by others",
         dir.display()
+    ))
+}
+
+/// The folder of the downloads: `l.cache`; else, when there is none or it is missing and
+/// cannot be made, `l.temp`, which must be ours (js/node/distro-fetch.ts:105-122).
+fn download_root(l: &Lookup) -> Result<PathBuf, String> {
+    let home = match &l.cache {
+        None => None,
+        Some(c) => match safe_dir(c) {
+            Ok(()) => return Ok(c.clone()),
+            // Only a home cache that is missing and cannot be made falls back.
+            Err(e) if l.temp.is_none() || std::fs::symlink_metadata(c).is_ok() => return Err(e),
+            Err(_) => Some(c),
+        },
+    };
+    let Some(temp) = &l.temp else {
+        return Err(
+            "no folder for the downloads: set UNKERNEL_CACHE_DIR, XDG_CACHE_HOME or HOME".into(),
+        );
+    };
+    engine::make_cache_dir(temp);
+    // Shared with other users: root's is not taken either.
+    let ours = std::fs::symlink_metadata(temp).is_ok_and(|m| m.uid() == engine::euid());
+    if ours && engine::dir_is_safe(temp) {
+        return Ok(temp.clone());
+    }
+    let tried = home.map_or(String::new(), |h| format!("{} and ", h.display()));
+    Err(format!(
+        "no folder for the downloads (tried {tried}{}): missing and cannot be made, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
+        temp.display()
     ))
 }
 
@@ -210,11 +251,7 @@ fn fetch_latest(l: &Lookup, cache: &Path) -> Result<(String, Vec<u8>), String> {
 /// The release of this run (design 5.5): `release_url`, else the build's tag, else the tag in
 /// `<cache>/latest`, else the newest release's, which is kept there. Logs the tag.
 pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String> {
-    let cache = l
-        .cache
-        .as_deref()
-        .ok_or("no folder for the downloads: set UNKERNEL_CACHE_DIR, XDG_CACHE_HOME or HOME")?;
-    safe_dir(cache)?;
+    let cache = &download_root(l)?;
     let (mut page, mut latest) = (None, None);
     let (tag, base) = match (&l.release_url, &l.build_tag) {
         (Some(u), _) => (url_tag(u), one_slash(u)),
@@ -555,7 +592,7 @@ pub(crate) fn release_kernel(
 pub(crate) mod tests {
     use super::*;
     use crate::images::tests::logged;
-    use crate::testdir::{TempDir, dead_pid, locked};
+    use crate::testdir::{NoWrites, TempDir, dead_pid, locked};
     use crate::testhttp::{Reply, Server, img};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -632,6 +669,7 @@ pub(crate) mod tests {
             release_url: url,
             build_tag: None,
             cache: Some(dir.cache()),
+            temp: None,
             latest: "http://127.0.0.1:1/page.json".into(),
             downloads: "http://127.0.0.1:1/download/".into(),
             http: HttpConfig::default(),
@@ -667,41 +705,170 @@ pub(crate) mod tests {
         assert_eq!(url_tag("https://example.com/r/"), "url-975b17b69242");
     }
 
+    /// A reader of the environment `vars`.
+    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let m: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| m.get(k).cloned()
+    }
+
+    /// `<tmp>/unkernel-cache-<euid>`.
+    fn temp_in(tmp: &Path) -> PathBuf {
+        tmp.join(format!("unkernel-cache-{}", engine::euid()))
+    }
+
     #[test]
-    fn cache_root_order() {
-        let root = |vars: &[(&str, &str)]| {
-            let m: HashMap<String, String> = vars
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-            cache_root(move |k| m.get(k).cloned(), Path::new("/c"))
-        };
+    fn cache_roots_order() {
+        let root =
+            |vars: &[(&str, &str)]| cache_roots(env_of(vars), Path::new("/c"), Path::new("/t"));
         let p = |s: &str| Some(PathBuf::from(s));
+        let temp = Some(temp_in(Path::new("/t")));
         let all = [
             ("UNKERNEL_CACHE_DIR", "rel"),
             ("XDG_CACHE_HOME", "/x"),
             ("HOME", "/h"),
         ];
-        assert_eq!(root(&all), p("/c/rel"));
+        assert_eq!(root(&all), (p("/c/rel"), None));
         assert_eq!(
             root(&[("UNKERNEL_CACHE_DIR", "/a"), ("HOME", "/h")]),
-            p("/a")
+            (p("/a"), None)
         );
-        assert_eq!(root(&all[1..]), p("/x/unkernel"));
-        assert_eq!(root(&all[2..]), p("/h/.cache/unkernel"));
+        assert_eq!(root(&all[1..]), (p("/x/unkernel"), temp.clone()));
+        assert_eq!(root(&all[2..]), (p("/h/.cache/unkernel"), temp.clone()));
         // Empty is not set; a relative XDG_CACHE_HOME is ignored.
         let unset = [
             ("UNKERNEL_CACHE_DIR", ""),
             ("XDG_CACHE_HOME", "rel"),
             ("HOME", "/h"),
         ];
-        assert_eq!(root(&unset), p("/h/.cache/unkernel"));
+        assert_eq!(root(&unset), (p("/h/.cache/unkernel"), temp.clone()));
         assert_eq!(
             root(&[("XDG_CACHE_HOME", ""), ("HOME", "/h")]),
-            p("/h/.cache/unkernel")
+            (p("/h/.cache/unkernel"), temp.clone())
         );
-        assert_eq!(root(&[("HOME", "")]), None);
-        assert_eq!(root(&[]), None);
+        assert_eq!(root(&[("HOME", "")]), (None, temp.clone()));
+        assert_eq!(root(&[]), (None, temp));
+    }
+
+    #[test]
+    fn without_a_home_cache_the_temp_folder_is_used() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        let (home, tmp) = (dir.0.join("home"), dir.0.join("tmp"));
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&tmp).unwrap();
+        // No .cache in it, and none can be made.
+        let Some(_closed) = NoWrites::new(&home) else {
+            return;
+        };
+        let home_var = home.display().to_string();
+        let (cache, temp) = cache_roots(env_of(&[("HOME", &home_var)]), &dir.0, &tmp);
+        assert_eq!(temp, Some(temp_in(&tmp)));
+        let l = Lookup {
+            cache,
+            temp,
+            ..lk(&dir, at(&s))
+        };
+        let tag = url_tag(&s.origin());
+        let (r, lines) = with_release(&l, |r, log| {
+            assert_eq!(r.dir, temp_in(&tmp).join(&tag));
+            release_distro(&l, r, "alpine", log)
+        });
+        let file = temp_in(&tmp).join(&tag).join("alpine.erofs");
+        assert_eq!(r, Ok(file.clone()));
+        assert_eq!(fs::read(&file).unwrap(), image());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let md = fs::symlink_metadata(temp_in(&tmp)).unwrap();
+        assert!(md.is_dir() && md.mode() & 0o777 == 0o700, "{md:?}");
+        assert_eq!(md.uid(), engine::euid());
+        assert!(!home.join(".cache").exists());
+    }
+
+    #[test]
+    fn a_temp_cache_that_is_a_symlink_or_group_writable_is_refused() {
+        let (dir, s) = (TempDir::new(), mirror(|_| {}, &[]));
+        // The home cache cannot be made: its path goes through a regular file.
+        fs::write(dir.0.join("f"), "").unwrap();
+        let home = dir.0.join("f/home/.cache/unkernel");
+        let temp = temp_in(&dir.0);
+        let l = Lookup {
+            cache: Some(home.clone()),
+            temp: Some(temp.clone()),
+            ..lk(&dir, at(&s))
+        };
+        let want = format!(
+            "no folder for the downloads (tried {} and {}): missing and cannot be made, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
+            home.display(),
+            temp.display()
+        );
+        fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o770)).unwrap();
+        let (r, lines) = logged(|log| release(&l, log));
+        assert_eq!(r, Err(want.clone()));
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(names(&temp).is_empty());
+        fs::remove_dir(&temp).unwrap();
+        let target = dir.0.join("target");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &temp).unwrap();
+        let (r, lines) = logged(|log| release(&l, log));
+        assert_eq!(r, Err(want));
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(names(&target).is_empty());
+        assert_eq!(s.log(), []);
+        // Without a home only the temporary folder is named.
+        let l = Lookup { cache: None, ..l };
+        let (r, _) = logged(|log| release(&l, log));
+        let want = format!(
+            "no folder for the downloads (tried {}): missing and cannot be made, a symlink, not ours, or writable by others; set UNKERNEL_CACHE_DIR",
+            temp.display()
+        );
+        assert_eq!(r, Err(want));
+    }
+
+    #[test]
+    fn unkernel_cache_dir_is_used_as_given() {
+        let dir = TempDir::new();
+        fs::write(dir.0.join("f"), "").unwrap();
+        let tmp = dir.0.join("tmp");
+        fs::create_dir(&tmp).unwrap();
+        let (cache, temp) = cache_roots(env_of(&[("UNKERNEL_CACHE_DIR", "f/cache")]), &dir.0, &tmp);
+        assert_eq!(temp, None);
+        let l = Lookup {
+            cache,
+            temp,
+            ..lk(&dir, None)
+        };
+        let want = format!(
+            "the download folder {} is missing, a symlink, not ours, or writable by others",
+            dir.0.join("f/cache").display()
+        );
+        assert_eq!(logged(|log| release(&l, log)).0, Err(want));
+        assert!(names(&tmp).is_empty());
+    }
+
+    #[test]
+    fn an_existing_home_cache_that_is_refused_is_not_replaced() {
+        let dir = TempDir::new();
+        let temp = temp_in(&dir.0);
+        let l = Lookup {
+            temp: Some(temp.clone()),
+            ..lk(&dir, None)
+        };
+        let want = format!(
+            "the download folder {} is missing, a symlink, not ours, or writable by others",
+            dir.cache().display()
+        );
+        fs::set_permissions(dir.cache(), fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(logged(|log| release(&l, log)).0, Err(want.clone()));
+        assert!(!temp.exists());
+        // A symlink to a folder of ours, too.
+        let other = TempDir::new();
+        fs::remove_dir(dir.cache()).unwrap();
+        std::os::unix::fs::symlink(&other.0, dir.cache()).unwrap();
+        assert_eq!(logged(|log| release(&l, log)).0, Err(want));
+        assert!(!temp.exists());
     }
 
     #[test]
