@@ -8,7 +8,7 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
 
-use crate::stream::{Completer, PipeEnd, PipeRx, PipeTx, Read, WakeFn};
+use crate::stream::{Completer, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, oneshot};
 use crate::vsockhost::{ConnId, ConnState, Event, Got, VsockCode, VsockError, VsockHost};
 
 pub(crate) const TTY_PORT: u32 = 1022;
@@ -569,6 +569,11 @@ pub(crate) struct Opening {
     pub session_id: Option<String>,
 }
 
+/// An exec's result.
+pub(crate) type ExecResult = Result<Output, SessionError>;
+/// A session's end.
+pub(crate) type EndResult = Result<End, SessionError>;
+
 /// A session's ends: its two results and its streams.
 pub(crate) struct Ends {
     pub opened: Completer<Result<Opening, SessionError>>,
@@ -583,6 +588,28 @@ pub(crate) struct Ends {
 }
 
 impl Ends {
+    /// An exec's ends: `data`, then end of file; both streams collected up to `cap` each. Also
+    /// the waiters of its result and of its end.
+    pub(crate) fn exec(data: Vec<u8>, cap: usize) -> (Ends, Waiter<ExecResult>, Waiter<EndResult>) {
+        let (opened, _) = oneshot();
+        let (ended, ended_w) = oneshot();
+        let (collected, collected_w) = oneshot();
+        let collect = || Sink::Collect {
+            buf: Vec::new(),
+            cap,
+            over: false,
+        };
+        let ends = Ends {
+            opened,
+            ended,
+            input: Input::Bytes { data, sent: 0 },
+            out: collect(),
+            err: collect(),
+            collected: Some(collected),
+        };
+        (ends, collected_w, ended_w)
+    }
+
     /// `hook` runs when the input has bytes or an output pipe has room again.
     pub(crate) fn on_move(&self, hook: &WakeFn) {
         if let Input::Pipe(rx) = &self.input {
@@ -605,6 +632,10 @@ pub(crate) enum Cmd {
     Signal {
         at: u64,
         name: &'static str,
+    },
+    /// SIGNAL KILL after the input up to `at`; without EXIT within KILL_WAIT, the hangup.
+    Kill {
+        at: u64,
     },
     Close,
     #[allow(dead_code)] // used by Task 11
@@ -855,6 +886,7 @@ impl Session {
                 frame: encode_frame(T_SIGNAL, F_CRITICAL, name.as_bytes()),
                 resize: false,
             }),
+            Cmd::Kill { at } => self.send_kill(at, now),
             Cmd::Cancel if opening => self.fail_open(aborted(), host, now),
             Cmd::Close | Cmd::Reset if opening => {
                 let e = SessionError::new(
@@ -1288,12 +1320,20 @@ impl Session {
         self.input = Input::None;
         self.input_over = true;
         self.run_at = None;
+        self.send_kill(self.framed, now);
+    }
+
+    /// SIGNAL KILL once the input is framed up to `at`; an open session without EXIT by
+    /// KILL_WAIT is hung up (`on_timer`).
+    fn send_kill(&mut self, at: u64, now: Instant) {
         self.queue(Control {
-            at: self.framed,
+            at,
             frame: encode_frame(T_SIGNAL, F_CRITICAL, b"KILL"),
             resize: false,
         });
-        self.kill_at = now.checked_add(KILL_WAIT);
+        if self.state == State::Open && self.kill_at.is_none() {
+            self.kill_at = now.checked_add(KILL_WAIT);
+        }
     }
 
     /// The kill had no EXIT within KILL_WAIT (kwtty does not read behind a full stdin): the
@@ -1994,7 +2034,7 @@ mod session_tests {
     use crate::limits::ChannelLimits;
     use crate::stream::{PipeEnd, PipeRx, Read, Waiter};
     use crate::ttytest::{
-        ExecHandles, Handles, OpenSeen, Rig, ends, exec_ends, exec_spec, exit, frame, opened, spec,
+        ExecHandles, Handles, OpenSeen, Rig, ends, exec_spec, exit, frame, opened, spec,
     };
     use crate::vsockhost::{FIRST_HOST_PORT, OP_RST, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND};
     use crate::vsocktest::Rng;
@@ -2785,10 +2825,10 @@ mod session_tests {
         run_timeout: Option<Duration>,
     ) -> (Rig, Session, ExecHandles) {
         let mut rig = Rig::new(ChannelLimits::open());
-        let (e, h) = exec_ends(input, cap);
+        let (e, collected, ended) = Ends::exec(input.to_vec(), cap);
         let mut s = rig.start(exec_spec(cap, run_timeout), e);
         rig.guest_sends(&mut s, &opened(FEAT_PIPES, 5, u32::MAX));
-        (rig, s, h)
+        (rig, s, ExecHandles { collected, ended })
     }
 
     /// The SIGNAL frames the host sent after OPEN.

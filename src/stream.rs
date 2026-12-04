@@ -24,6 +24,8 @@ pub(crate) enum PipeEnd {
 enum Reader {
     Open,
     Gone,
+    /// Later writes are dropped (`PipeRx::discard`, for the tests).
+    #[cfg(test)]
     Discard,
     Failed(io::ErrorKind, String),
 }
@@ -54,7 +56,9 @@ impl State {
         match &self.reader {
             Reader::Gone => Some((io::ErrorKind::BrokenPipe, "the reader went away".into())),
             Reader::Failed(kind, msg) => Some((*kind, msg.clone())),
-            Reader::Open | Reader::Discard => None,
+            Reader::Open => None,
+            #[cfg(test)]
+            Reader::Discard => None,
         }
     }
 }
@@ -79,6 +83,7 @@ impl Shared {
         if let Some(e) = s.broken() {
             return Err(e);
         }
+        #[cfg(test)]
         if let Reader::Discard = s.reader {
             self.written.fetch_add(data.len() as u64, Relaxed);
             return Ok((data.len(), None));
@@ -395,7 +400,7 @@ impl PipeRx {
     }
 
     /// Later writes are taken in full and dropped, as the bytes still in the pipe.
-    #[allow(dead_code)] // the tests' reader; a dropped handle's reader is gone, with the same effect
+    #[cfg(test)]
     pub(crate) fn discard(self) {
         self.0.end_reader(Reader::Discard, true);
     }

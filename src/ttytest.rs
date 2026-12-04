@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! A kwtty end for tests: frames built by hand (never with `tty.rs`'s encoder), a session's
-//! ends, a rig that plays kwtty on guest port 1022 over `Wire`, and a fake kwtty behind a
-//! `Machine` on a real channel thread.
+//! A kwtty end for tests: frames built by hand (not with `tty.rs`'s encoder), a rig playing
+//! kwtty on port 1022 over `Wire`, and a fake kwtty behind a `Machine` on a channel thread.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -153,34 +152,6 @@ pub(crate) fn ends(pipe_cap: usize) -> (Ends, Handles) {
 pub(crate) struct ExecHandles {
     pub collected: Waiter<Result<Output, SessionError>>,
     pub ended: Waiter<Result<End, SessionError>>,
-}
-
-/// An exec's ends: `input` then end of file, and both streams collected up to `cap` each.
-pub(crate) fn exec_ends(input: &[u8], cap: usize) -> (Ends, ExecHandles) {
-    let (opened, _) = oneshot();
-    let (ended, ended_w) = oneshot();
-    let (collected, collected_w) = oneshot();
-    let collect = || Sink::Collect {
-        buf: Vec::new(),
-        cap,
-        over: false,
-    };
-    let ends = Ends {
-        opened,
-        ended,
-        input: Input::Bytes {
-            data: input.to_vec(),
-            sent: 0,
-        },
-        out: collect(),
-        err: collect(),
-        collected: Some(collected),
-    };
-    let handles = ExecHandles {
-        collected: collected_w,
-        ended: ended_w,
-    };
-    (ends, handles)
 }
 
 /// One session against a kwtty that the test plays by hand, over `Wire` and one `GuestSock`.
@@ -427,6 +398,8 @@ pub(crate) enum Prog {
     Sleep,
     /// Takes no byte after OPEN (kwtty behind a full stdin): never reads a SIGNAL.
     Deaf,
+    /// Flood's output, and Deaf: a program that floods and never reads its stdin.
+    DeafFlood,
     /// ERROR with this text in place of OPENED.
     Refuse(String),
     /// No OPENED.
@@ -446,6 +419,7 @@ enum Run {
     /// Reads and drops what it reads: Print, Sleep, and every program that ended.
     Reads,
     Deaf,
+    DeafFlood,
 }
 
 /// One connection of the fake kwtty and its program.
@@ -470,7 +444,7 @@ impl KwConn {
     fn reads(&self) -> bool {
         match self.run {
             None => true,
-            Some(Run::Deaf) => false,
+            Some(Run::Deaf | Run::DeafFlood) => false,
             Some(Run::Cat) => self.queued() < KW_QUEUE,
             Some(_) => true,
         }
@@ -504,6 +478,8 @@ pub(crate) struct FakeKwtty {
     pub signals: Vec<String>,
     /// Sessions the host hung up while their program ran.
     pub hangups: usize,
+    /// The SHUTDOWN and RST packets the host sent to port 1022, with their flags, in order.
+    pub closes: Vec<(u16, u32)>,
     pub requests: usize,
     socks: HashMap<u32, KwConn>,
     pick: Box<dyn FnMut(&OpenSeen) -> Prog + Send>,
@@ -518,6 +494,7 @@ impl FakeKwtty {
             frames: Vec::new(),
             signals: Vec::new(),
             hangups: 0,
+            closes: Vec::new(),
             requests: 0,
             socks: HashMap::new(),
             pick,
@@ -535,6 +512,9 @@ impl FakeKwtty {
     pub(crate) fn packet(&mut self, p: &Pkt) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let port = p.h.src_port;
+        if p.h.dst_port == TTY_PORT && matches!(p.h.op, OP_SHUTDOWN | OP_RST) {
+            self.closes.push((p.h.op, p.h.flags));
+        }
         if p.h.op == OP_REQUEST {
             self.requests += 1;
             if p.h.dst_port != TTY_PORT || self.refuse > 0 {
@@ -612,7 +592,8 @@ impl FakeKwtty {
         if read && c.sock.established {
             out.push(c.sock.pkt(OP_CREDIT_UPDATE, 0, &[]));
         }
-        if c.run == Some(Run::Flood) && c.pending.is_empty() && c.to_host.len() < KW_QUEUE {
+        let floods = matches!(c.run, Some(Run::Flood | Run::DeafFlood));
+        if floods && c.pending.is_empty() && c.to_host.len() < KW_QUEUE {
             c.pending.push_back(frame(T_DATA, 0, &[b'f'; KW_FRAME]));
         }
         while c.to_host.len() < KW_QUEUE
@@ -667,6 +648,7 @@ impl FakeKwtty {
             Prog::Flood => (Run::Flood, opened),
             Prog::Sleep => (Run::Reads, opened),
             Prog::Deaf => (Run::Deaf, opened),
+            Prog::DeafFlood => (Run::DeafFlood, opened),
             Prog::Print {
                 out,
                 err,
@@ -694,7 +676,7 @@ impl FakeKwtty {
 /// How long the rig's guest waits for a wake before it looks again.
 const GUEST_POLL: Duration = Duration::from_millis(2);
 
-/// A `Machine` over a real channel thread and a thread that plays the guest with `FakeKwtty`; no kernel.
+/// A `Machine` on a real channel thread, with a thread that plays the guest with `FakeKwtty`.
 pub(crate) struct ApiRig {
     pub machine: Machine,
     pub kw: Arc<Mutex<FakeKwtty>>,

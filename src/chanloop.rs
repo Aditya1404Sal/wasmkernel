@@ -380,9 +380,8 @@ impl ChanLoop {
         }
     }
 
-    /// The machine ended: every session ends as the kernel's exit says, before the protocol
-    /// end's own events can reach it; every connection ends with ECONNABORTED and `reason`,
-    /// pending requests are `Lost`, later ones refused, and both queues emptied.
+    /// The machine ended: sessions end as the kernel's exit says, before the host's own events;
+    /// connections end ECONNABORTED with `reason`, requests `Lost` or refused, queues emptied.
     pub(crate) fn shut(&mut self, reason: &str) {
         for s in self.sessions.values_mut() {
             s.kernel_exited(&mut self.host);

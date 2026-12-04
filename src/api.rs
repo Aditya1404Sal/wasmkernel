@@ -132,25 +132,7 @@ impl Machine {
             cap,
             run_timeout: cmd.run_timeout,
         }))?;
-        let collect = || Sink::Collect {
-            buf: Vec::new(),
-            cap,
-            over: false,
-        };
-        let (opened, _) = oneshot();
-        let (ended, _) = oneshot();
-        let (collected, result) = oneshot();
-        let ends = Ends {
-            opened,
-            ended,
-            input: Input::Bytes {
-                data: cmd.stdin.clone().unwrap_or_default(),
-                sent: 0,
-            },
-            out: collect(),
-            err: collect(),
-            collected: Some(collected),
-        };
+        let (ends, result, _) = Ends::exec(cmd.stdin.clone().unwrap_or_default(), cap);
         let _hook = open_session(api, spec, ends, cmd.cancel.as_ref())?;
         // Lost: the loop went away with the machine.
         result
@@ -528,6 +510,14 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// SIGNAL KILL after the input written so far; no EXIT within KILL_WAIT hangs the session up.
+    fn kill_or_hang_up(&self) {
+        if self.ended.peek().is_none() {
+            let at = self.count.get();
+            self.api.send(Request::Cmd(self.key, Cmd::Kill { at }));
+        }
+    }
+
     fn close(&self) {
         if self.ended.peek().is_none() {
             self.api.send(Request::Cmd(self.key, Cmd::Close));
@@ -664,7 +654,7 @@ impl Process {
     }
 
     /// Closes stdin and reads both streams to their end, each under the output cap; past it the
-    /// program gets SIGKILL and the result is ENOBUFS.
+    /// program gets SIGKILL (hung up without EXIT within KILL_WAIT) and the result is ENOBUFS.
     pub fn wait_with_output(mut self) -> Result<Output, SessionError> {
         drop(self.stdin.take());
         let bell = Arc::new(Bell::default());
@@ -688,7 +678,7 @@ impl Process {
                         Read::Bytes(_) => {
                             failed = Some(over_cap(name, self.cap));
                             *buf = Vec::new();
-                            self.kill("KILL")?;
+                            self.session.kill_or_hang_up();
                         }
                         Read::Empty => {
                             open = true;
@@ -785,6 +775,7 @@ mod tests {
     };
     use crate::ttytest::{ApiRig, Prog};
     use crate::vsock::Vsock;
+    use crate::vsockhost::{OP_RST, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND};
 
     /// `Machine::start_in` on `opts` with the tests' lookup; `out` and `log` both go to the sink.
     fn start(opts: &Options) -> (Result<Machine, Exit>, Arc<Control>, Sink) {
@@ -1333,6 +1324,34 @@ mod tests {
         let text = "kwtty: stdout went over the output cap (1000 bytes); the program got SIGKILL";
         assert_eq!((e.code, e.message.as_str()), (SessionCode::Enobufs, text));
         assert_eq!(rig.kw.lock().unwrap().signals, ["KILL"]);
+    }
+
+    #[test]
+    fn wait_with_output_over_the_cap_hangs_up_a_program_that_reads_no_input() {
+        let rig = rig_of(|| Prog::DeafFlood);
+        let mut p = spawned(&rig.machine, &Command::new("yes").output_cap(1_000));
+        // stdin past what the guest takes: the KILL waits behind bytes it never reads.
+        let mut stdin = p.stdin.take().expect("stdin");
+        stdin.set_timeout(Some(100 * MS));
+        let block = vec![b'w'; 65_536];
+        let e = loop {
+            if let Err(e) = stdin.write(&block) {
+                break e;
+            }
+        };
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+        p.stdin = Some(stdin);
+        let t = Instant::now();
+        let e = p.wait_with_output().unwrap_err();
+        let took = t.elapsed();
+        assert_eq!(e.code, SessionCode::Enobufs, "{e:?}");
+        assert!(took >= KILL_WAIT && took < KILL_WAIT + SEC, "{took:?}");
+        let closes = [(OP_SHUTDOWN, SHUT_RCV | SHUT_SEND), (OP_RST, 0)];
+        eventually("the close, then the RST", SEC, || {
+            rig.kw.lock().unwrap().closes == closes
+        });
+        let kw = rig.kw.lock().unwrap();
+        assert!(kw.signals.is_empty() && kw.hangups == 1, "{:?}", kw.signals);
     }
 
     #[test]
