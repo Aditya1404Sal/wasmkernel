@@ -39,6 +39,8 @@ mod testhttp;
 #[cfg(test)]
 mod testwisp;
 mod tmpfile;
+#[allow(dead_code)] // used by kwtty sessions (Task 8)
+mod tty;
 mod vsock;
 #[allow(dead_code)] // its connections are used by the embedding API (Task 9)
 mod vsockhost;
