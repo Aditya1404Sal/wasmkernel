@@ -2,23 +2,31 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! A kwtty end for tests: frames built by hand (never with `tty.rs`'s encoder), a session's
-//! ends, and a rig that plays kwtty on guest port 1022 over `Wire`.
+//! ends, a rig that plays kwtty on guest port 1022 over `Wire`, and a fake kwtty behind a
+//! `Machine` on a real channel thread.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::api::Machine;
+use crate::chanloop::{self, ChanHandle, ChanLoop, Request};
+use crate::console::{Control, Exit, Wake};
 use crate::limits::ChannelLimits;
-use crate::stream::{PipeRx, PipeTx, Waiter, WakeFn, oneshot, pipe};
+use crate::stream::{Completer, PipeRx, PipeTx, Waiter, WakeFn, oneshot, pipe};
 use crate::tty::{
-    Cmd, End, Ends, Frame, FrameParser, Input, OpenSpec, Opening, Session, SessionError, Sink,
-    Size, T_OPEN, TTY_PORT,
+    Cmd, End, Ends, Exec, Frame, FrameParser, Input, Mode, O_TERM, OPEN_TIMEOUT, OpenSpec, Opening,
+    Output, Session, SessionError, Sink, Size, T_DATA, T_EOF, T_ERROR, T_OPEN, T_SIGNAL, T_STDERR,
+    TTY_PORT,
 };
+use crate::vsock::VsockShared;
 use crate::vsockhost::{
-    HEADER, MAX_PAYLOAD, OP_CREDIT_REQUEST, OP_CREDIT_UPDATE, OP_REQUEST, OP_RESPONSE, OP_RST,
-    OP_RW, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND,
+    HEADER, HostStats, MAX_PAYLOAD, OP_CREDIT_REQUEST, OP_CREDIT_UPDATE, OP_REQUEST, OP_RESPONSE,
+    OP_RST, OP_RW, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND,
 };
-use crate::vsocktest::{GuestSock, Pkt, Wire};
+use crate::vsocktest::{GuestSock, Pkt, Wire, kept_log};
 
 /// Turns of `step` (and timer firings of `advance`) before a rig calls it a spin.
 const STEP_LIMIT: usize = 10_000;
@@ -64,6 +72,49 @@ pub(crate) struct OpenSeen {
     pub options: Vec<(u8, Vec<u8>)>,
 }
 
+/// An OPEN payload read back: None unless it is version 1 and whole.
+fn open_seen(p: &[u8]) -> Option<OpenSeen> {
+    let u16_at = |i: usize| p.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    if u16_at(0)? != 1 {
+        return None;
+    }
+    let size = Size {
+        rows: u16_at(2)?,
+        cols: u16_at(4)?,
+        xpixel: u16_at(6)?,
+        ypixel: u16_at(8)?,
+    };
+    let mut options = Vec::new();
+    let mut i = 10;
+    while i < p.len() {
+        let n = usize::from(u16_at(i + 1)?);
+        options.push((p[i], p.get(i + 3..i + 3 + n)?.to_vec()));
+        i += 3 + n;
+    }
+    Some(OpenSeen { size, options })
+}
+
+/// A session on `mode` to kwtty, whose OPEN has TERM "xterm", with the default timeout.
+pub(crate) fn spec(mode: Mode) -> OpenSpec {
+    OpenSpec {
+        mode,
+        payload: open_payload(Size::default(), &[(O_TERM, b"xterm")]),
+        port: TTY_PORT,
+        timeout: OPEN_TIMEOUT,
+        size: Size::default(),
+        detach_id: None,
+        exec: None,
+    }
+}
+
+/// An exec's spec on pipes with the output cap `cap`.
+pub(crate) fn exec_spec(cap: usize, run_timeout: Option<Duration>) -> OpenSpec {
+    OpenSpec {
+        exec: Some(Exec { cap, run_timeout }),
+        ..spec(Mode::Pipes)
+    }
+}
+
 /// The caller's side of a session's ends.
 pub(crate) struct Handles {
     pub opened: Waiter<Result<Opening, SessionError>>,
@@ -98,6 +149,40 @@ pub(crate) fn ends(pipe_cap: usize) -> (Ends, Handles) {
     (ends, handles)
 }
 
+/// The caller's side of an exec's ends.
+pub(crate) struct ExecHandles {
+    pub collected: Waiter<Result<Output, SessionError>>,
+    pub ended: Waiter<Result<End, SessionError>>,
+}
+
+/// An exec's ends: `input` then end of file, and both streams collected up to `cap` each.
+pub(crate) fn exec_ends(input: &[u8], cap: usize) -> (Ends, ExecHandles) {
+    let (opened, _) = oneshot();
+    let (ended, ended_w) = oneshot();
+    let (collected, collected_w) = oneshot();
+    let collect = || Sink::Collect {
+        buf: Vec::new(),
+        cap,
+        over: false,
+    };
+    let ends = Ends {
+        opened,
+        ended,
+        input: Input::Bytes {
+            data: input.to_vec(),
+            sent: 0,
+        },
+        out: collect(),
+        err: collect(),
+        collected: Some(collected),
+    };
+    let handles = ExecHandles {
+        collected: collected_w,
+        ended: ended_w,
+    };
+    (ends, handles)
+}
+
 /// One session against a kwtty that the test plays by hand, over `Wire` and one `GuestSock`.
 /// The session is pumped only on its events, commands and pipe hooks, as the loop does.
 pub(crate) struct Rig {
@@ -105,6 +190,8 @@ pub(crate) struct Rig {
     pub sock: Option<GuestSock>,
     /// Frames the host sent on the current connection, as they arrived.
     pub seen: Vec<Frame>,
+    /// The op and flags of each packet the host sent on the current connection.
+    pub ops: Vec<(u16, u32)>,
     /// When each REQUEST came, and its host port.
     pub requests: Vec<(Instant, u32)>,
     refuse: usize,
@@ -123,6 +210,7 @@ impl Rig {
             wire,
             sock: None,
             seen: Vec::new(),
+            ops: Vec::new(),
             requests: Vec::new(),
             refuse: 0,
             hang: false,
@@ -146,14 +234,7 @@ impl Rig {
     pub(crate) fn start(&mut self, spec: OpenSpec, ends: Ends) -> Session {
         let w = self.woken.clone();
         let hook: WakeFn = Arc::new(move || w.store(true, SeqCst));
-        if let Input::Pipe(rx) = &ends.input {
-            rx.on_data(hook.clone());
-        }
-        for sink in [&ends.out, &ends.err] {
-            if let Sink::Pipe(tx) = sink {
-                tx.on_room(hook.clone());
-            }
-        }
+        ends.on_move(&hook);
         let mut s = Session::start(spec, ends, &mut self.wire.host, self.wire.now);
         self.step(&mut s);
         s
@@ -245,25 +326,7 @@ impl Rig {
 
     /// The OPEN the host sent: the first frame of the connection.
     pub(crate) fn open_seen(&self) -> Option<OpenSeen> {
-        let p = &self.seen.first().filter(|f| f.kind == T_OPEN)?.payload;
-        let u16_at = |i: usize| p.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-        if u16_at(0)? != 1 {
-            return None;
-        }
-        let size = Size {
-            rows: u16_at(2)?,
-            cols: u16_at(4)?,
-            xpixel: u16_at(6)?,
-            ypixel: u16_at(8)?,
-        };
-        let mut options = Vec::new();
-        let mut i = 10;
-        while i < p.len() {
-            let n = usize::from(u16_at(i + 1)?);
-            options.push((p[i], p.get(i + 3..i + 3 + n)?.to_vec()));
-            i += 3 + n;
-        }
-        Some(OpenSeen { size, options })
+        open_seen(&self.seen.first().filter(|f| f.kind == T_OPEN)?.payload)
     }
 
     /// The host's packets to kwtty and kwtty's answers, until neither side has more; true if any.
@@ -304,6 +367,7 @@ impl Rig {
             }
             self.sock = Some(g);
             self.seen.clear();
+            self.ops = vec![(p.h.op, p.h.flags)];
             self.parser = FrameParser::default();
             self.to_host.clear();
             return;
@@ -315,6 +379,7 @@ impl Rig {
             return;
         }
         g.take(p);
+        self.ops.push((p.h.op, p.h.flags));
         match p.h.op {
             OP_RW => {
                 self.parser.push(&p.data);
@@ -341,6 +406,422 @@ impl Rig {
             let n = self.to_host.len().min(g.credit() as usize).min(MAX_PAYLOAD);
             answers.push(g.data(&self.to_host[..n]));
             self.to_host.drain(..n);
+        }
+    }
+}
+
+/// What a fake kwtty session runs.
+pub(crate) enum Prog {
+    /// DATA comes back as DATA; EOF: EXIT 0.
+    Cat,
+    /// Both sent in frames of 16_384 in turn, then EXIT.
+    Print {
+        out: Vec<u8>,
+        err: Vec<u8>,
+        how: u8,
+        code: u8,
+    },
+    /// DATA without end, as credit allows, until a SIGNAL or a hangup.
+    Flood,
+    /// Reads frames, sends nothing; SIGNAL NAME: EXIT by that signal.
+    Sleep,
+    /// Takes no byte after OPEN (kwtty behind a full stdin): never reads a SIGNAL.
+    Deaf,
+    /// ERROR with this text in place of OPENED.
+    Refuse(String),
+    /// No OPENED.
+    Mute,
+}
+
+/// kwtty's largest output frame.
+pub(crate) const KW_FRAME: usize = 16_384;
+/// A fake program's output that waits for the host's credit, at most.
+const KW_QUEUE: usize = 65_536;
+
+/// What a fake connection's program does with what it reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    Cat,
+    Flood,
+    /// Reads and drops what it reads: Print, Sleep, and every program that ended.
+    Reads,
+    Deaf,
+}
+
+/// One connection of the fake kwtty and its program.
+struct KwConn {
+    sock: GuestSock,
+    parser: FrameParser,
+    /// None until OPEN.
+    run: Option<Run>,
+    /// Frames the program has yet to write (EXIT last), then the bytes that wait for credit.
+    pending: VecDeque<Vec<u8>>,
+    to_host: Vec<u8>,
+    /// The program ended: its EXIT is queued.
+    exited: bool,
+}
+
+impl KwConn {
+    fn queued(&self) -> usize {
+        self.pending.iter().map(Vec::len).sum::<usize>() + self.to_host.len()
+    }
+
+    /// Reads before OPEN, then unless deaf; cat only while its output has room.
+    fn reads(&self) -> bool {
+        match self.run {
+            None => true,
+            Some(Run::Deaf) => false,
+            Some(Run::Cat) => self.queued() < KW_QUEUE,
+            Some(_) => true,
+        }
+    }
+
+    /// The program ends now with EXIT (`how`, `code`); what it had yet to write is dropped.
+    fn end(&mut self, how: u8, code: u8) {
+        if !self.exited {
+            self.pending.clear();
+            self.pending.push_back(exit(how, code, 0));
+            self.exited = true;
+            self.run = Some(Run::Reads);
+        }
+    }
+}
+
+/// Linux's numbers of the signal names the tests send.
+fn signum(name: &str) -> u8 {
+    let known = [("HUP", 1), ("INT", 2), ("KILL", 9), ("TERM", 15)];
+    known
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(0, |(_, s)| *s)
+}
+
+/// A stand-in for kwtty on guest port 1022, with Linux's credit counting (GuestSock).
+pub(crate) struct FakeKwtty {
+    pub opens: Vec<OpenSeen>,
+    /// Every frame the host sent after an OPEN.
+    pub frames: Vec<Frame>,
+    pub signals: Vec<String>,
+    /// Sessions the host hung up while their program ran.
+    pub hangups: usize,
+    pub requests: usize,
+    socks: HashMap<u32, KwConn>,
+    pick: Box<dyn FnMut(&OpenSeen) -> Prog + Send>,
+    refuse: usize,
+    pid: u32,
+}
+
+impl FakeKwtty {
+    pub(crate) fn new(pick: Box<dyn FnMut(&OpenSeen) -> Prog + Send>) -> FakeKwtty {
+        FakeKwtty {
+            opens: Vec::new(),
+            frames: Vec::new(),
+            signals: Vec::new(),
+            hangups: 0,
+            requests: 0,
+            socks: HashMap::new(),
+            pick,
+            refuse: 0,
+            pid: 100,
+        }
+    }
+
+    /// The next `n` REQUESTs get an RST (kwtty is not up yet).
+    pub(crate) fn refuse_next(&mut self, n: usize) {
+        self.refuse = n;
+    }
+
+    /// One packet from the host; the guest's packets in answer.
+    pub(crate) fn packet(&mut self, p: &Pkt) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let port = p.h.src_port;
+        if p.h.op == OP_REQUEST {
+            self.requests += 1;
+            if p.h.dst_port != TTY_PORT || self.refuse > 0 {
+                self.refuse = self.refuse.saturating_sub(1);
+                out.push(GuestSock::new(p.h.dst_port, port).pkt(OP_RST, 0, &[]));
+                return out;
+            }
+            let mut sock = GuestSock::new(TTY_PORT, port);
+            sock.take(p);
+            out.push(sock.pkt(OP_RESPONSE, 0, &[]));
+            sock.established = true;
+            let c = KwConn {
+                sock,
+                parser: FrameParser::default(),
+                run: None,
+                pending: VecDeque::new(),
+                to_host: Vec::new(),
+                exited: false,
+            };
+            self.socks.insert(port, c);
+            return out;
+        }
+        let Some(c) = self
+            .socks
+            .get_mut(&port)
+            .filter(|_| p.h.dst_port == TTY_PORT)
+        else {
+            return out;
+        };
+        c.sock.take(p);
+        match p.h.op {
+            OP_CREDIT_REQUEST => out.push(c.sock.pkt(OP_CREDIT_UPDATE, 0, &[])),
+            // Linux answers a peer that shut both ways with RST; kwtty ends the session.
+            OP_SHUTDOWN if c.sock.peer_shut == SHUT_RCV | SHUT_SEND => {
+                out.push(c.sock.pkt(OP_RST, 0, &[]));
+                self.hangups += usize::from(c.run.is_some() && !c.exited);
+                self.socks.remove(&port);
+                return out;
+            }
+            OP_RST => {
+                self.socks.remove(&port);
+                return out;
+            }
+            _ => {}
+        }
+        self.serve(port, &mut out);
+        out
+    }
+
+    /// What its programs send unasked, within credit.
+    pub(crate) fn tick(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let ports: Vec<u32> = self.socks.keys().copied().collect();
+        for port in ports {
+            self.serve(port, &mut out);
+        }
+        out
+    }
+
+    /// One connection: its program reads what it takes and writes; what the credit lets go is sent.
+    fn serve(&mut self, port: u32, out: &mut Vec<Vec<u8>>) {
+        let Some(mut c) = self.socks.remove(&port) else {
+            return;
+        };
+        let mut read = false;
+        while c.reads() && !c.sock.rx.is_empty() {
+            let n = c.sock.rx.len();
+            let bytes = c.sock.app_read(n);
+            read = true;
+            c.parser.push(&bytes);
+            while let Some(f) = c.parser.next() {
+                self.frame(&mut c, f);
+            }
+        }
+        if read && c.sock.established {
+            out.push(c.sock.pkt(OP_CREDIT_UPDATE, 0, &[]));
+        }
+        if c.run == Some(Run::Flood) && c.pending.is_empty() && c.to_host.len() < KW_QUEUE {
+            c.pending.push_back(frame(T_DATA, 0, &[b'f'; KW_FRAME]));
+        }
+        while c.to_host.len() < KW_QUEUE
+            && let Some(f) = c.pending.pop_front()
+        {
+            c.to_host.extend(f);
+        }
+        while !c.to_host.is_empty() && c.sock.established && c.sock.credit() > 0 {
+            let n = c
+                .to_host
+                .len()
+                .min(c.sock.credit() as usize)
+                .min(MAX_PAYLOAD);
+            out.push(c.sock.data(&c.to_host[..n]));
+            c.to_host.drain(..n);
+        }
+        self.socks.insert(port, c);
+    }
+
+    fn frame(&mut self, c: &mut KwConn, f: Frame) {
+        let Some(run) = c.run else {
+            if f.kind == T_OPEN
+                && let Some(seen) = open_seen(&f.payload)
+            {
+                self.open(c, seen);
+            }
+            return;
+        };
+        self.frames.push(f.clone());
+        match f.kind {
+            T_SIGNAL => {
+                let name = String::from_utf8_lossy(&f.payload).into_owned();
+                c.end(1, signum(&name));
+                self.signals.push(name);
+            }
+            T_DATA if run == Run::Cat => c.pending.push_back(frame(T_DATA, 0, &f.payload)),
+            T_EOF if run == Run::Cat => c.end(0, 0),
+            _ => {}
+        }
+    }
+
+    /// OPEN: the program the test picks starts, or the open is refused.
+    fn open(&mut self, c: &mut KwConn, seen: OpenSeen) {
+        let prog = (self.pick)(&seen);
+        self.opens.push(seen);
+        self.pid += 1;
+        let opened = opened(7, self.pid, 0);
+        let (run, first) = match prog {
+            Prog::Refuse(text) => (Run::Reads, frame(T_ERROR, 0, text.as_bytes())),
+            Prog::Mute => (Run::Reads, Vec::new()),
+            Prog::Cat => (Run::Cat, opened),
+            Prog::Flood => (Run::Flood, opened),
+            Prog::Sleep => (Run::Reads, opened),
+            Prog::Deaf => (Run::Deaf, opened),
+            Prog::Print {
+                out,
+                err,
+                how,
+                code,
+            } => {
+                let (mut o, mut e) = (out.chunks(KW_FRAME), err.chunks(KW_FRAME));
+                loop {
+                    let (a, b) = (o.next(), e.next());
+                    if a.is_none() && b.is_none() {
+                        break;
+                    }
+                    c.pending.extend(a.map(|a| frame(T_DATA, 0, a)));
+                    c.pending.extend(b.map(|b| frame(T_STDERR, 0, b)));
+                }
+                c.pending.push_back(exit(how, code, 0));
+                (Run::Reads, opened)
+            }
+        };
+        c.run = Some(run);
+        c.pending.push_front(first);
+    }
+}
+
+/// How long the rig's guest waits for a wake before it looks again.
+const GUEST_POLL: Duration = Duration::from_millis(2);
+
+/// A `Machine` over a real channel thread and a thread that plays the guest with `FakeKwtty`; no kernel.
+pub(crate) struct ApiRig {
+    pub machine: Machine,
+    pub kw: Arc<Mutex<FakeKwtty>>,
+    pub shared: Arc<VsockShared>,
+    pub lines: Arc<Mutex<Vec<String>>>,
+    chan: Mutex<Option<ChanHandle>>,
+    exit: Mutex<Option<Completer<Exit>>>,
+    paused_until: Arc<Mutex<Option<Instant>>>,
+    guest: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ApiRig {
+    pub(crate) fn new(
+        limits: ChannelLimits,
+        pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
+    ) -> ApiRig {
+        let (mut rig, control) = ApiRig::build(limits);
+        *lock(&rig.kw) = FakeKwtty::new(Box::new(pick));
+        let done = Arc::new(AtomicBool::new(false));
+        let (shared, kw, paused) = (rig.shared.clone(), rig.kw.clone(), rig.paused_until.clone());
+        let d = done.clone();
+        let t = thread::spawn(move || guest(&shared, &kw, &paused, &control, &d));
+        rig.guest = Some((done, t));
+        rig
+    }
+
+    /// A guest that takes no packet at all.
+    pub(crate) fn deaf_guest(limits: ChannelLimits) -> ApiRig {
+        ApiRig::build(limits).0
+    }
+
+    /// The channel thread and the machine, with the device's driver up; no guest yet.
+    fn build(limits: ChannelLimits) -> (ApiRig, Arc<Control>) {
+        let control = Control::new();
+        let (log, lines) = kept_log();
+        let (lp, shared, api) = ChanLoop::new(&limits, control.clone(), log).unwrap();
+        shared.init(3, (HEADER + MAX_PAYLOAD) as i32);
+        let handle = chanloop::start(lp).unwrap();
+        let (done, exit) = oneshot();
+        let rig = ApiRig {
+            machine: Machine::for_test(control.clone(), Some(api), exit),
+            kw: Arc::new(Mutex::new(FakeKwtty::new(Box::new(|_| Prog::Mute)))),
+            shared,
+            lines,
+            chan: Mutex::new(Some(handle)),
+            exit: Mutex::new(Some(done)),
+            paused_until: Arc::new(Mutex::new(None)),
+            guest: None,
+        };
+        (rig, control)
+    }
+
+    /// The guest takes nothing for `d` (a kernel before init).
+    pub(crate) fn pause_guest(&self, d: Duration) {
+        *lock(&self.paused_until) = Some(Instant::now() + d);
+    }
+
+    /// Ends the channel as the machine's end does, and sets the exit.
+    pub(crate) fn stop(&self) {
+        if let Some(mut h) = lock(&self.chan).take() {
+            h.stop();
+        }
+        if let Some(done) = lock(&self.exit).take() {
+            done.complete(Exit {
+                code: 0,
+                reason: "the kernel exited".into(),
+            });
+        }
+    }
+
+    /// The protocol end's counts, through `Request::Stats`; None once the channel has ended.
+    pub(crate) fn stats(&self) -> Option<HostStats> {
+        let (c, w) = oneshot();
+        let chan = self.machine.chan().expect("the rig's channel");
+        if !chan.send(Request::Stats(c)) {
+            return None;
+        }
+        w.wait(Some(Duration::from_secs(5)))?.ok()
+    }
+}
+
+impl Drop for ApiRig {
+    fn drop(&mut self) {
+        if let Some((done, t)) = self.guest.take() {
+            done.store(true, SeqCst);
+            let _ = t.join();
+        }
+        self.stop();
+    }
+}
+
+/// The rig's guest: takes the host's packets, answers with the fake's, and queues them as the
+/// kernel's `send` does, holding what the from-guest queue refuses.
+fn guest(
+    shared: &VsockShared,
+    kw: &Mutex<FakeKwtty>,
+    paused: &Mutex<Option<Instant>>,
+    control: &Control,
+    done: &AtomicBool,
+) {
+    let mut held: VecDeque<Vec<u8>> = VecDeque::new();
+    while !done.load(SeqCst) {
+        let pause = *lock(paused);
+        if pause.is_some_and(|t| Instant::now() < t) {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        shared.take_irq();
+        {
+            let mut kw = lock(kw);
+            while let Some(p) = shared.take_to_guest() {
+                held.extend(kw.packet(&Pkt::parse(&p)));
+            }
+            held.extend(kw.tick());
+        }
+        while let Some(p) = held.front() {
+            if !shared.queue_from_guest(p.clone()) {
+                break;
+            }
+            held.pop_front();
+        }
+        if control.wait_idle(Some(GUEST_POLL)) == Wake::Stop {
+            thread::sleep(GUEST_POLL);
         }
     }
 }

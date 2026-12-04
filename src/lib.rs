@@ -29,7 +29,6 @@ mod netstack;
 mod nettest;
 mod netwisp;
 mod release;
-#[allow(dead_code)] // used by the channel thread and the embedding API
 mod stream;
 mod tasks;
 #[cfg(test)]
@@ -39,18 +38,16 @@ mod testhttp;
 #[cfg(test)]
 mod testwisp;
 mod tmpfile;
-#[allow(dead_code)] // used by the channel loop and the embedding API (Task 9)
 mod tty;
 #[cfg(test)]
 mod ttytest;
 mod vsock;
-#[allow(dead_code)] // its connections are used by the embedding API (Task 9)
 mod vsockhost;
 #[cfg(test)]
 mod vsocktest;
 mod wasi;
 
-pub use api::Machine;
+pub use api::{CancelToken, Command, Machine, Process, StreamReader, StreamWriter};
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};
 pub use images::is_name;
@@ -59,4 +56,5 @@ pub use limits::ChannelLimits;
 pub use machine::{DataArg, DiskArg, Distro, Initrd, Options, disk_of, run};
 pub use net::{Net, NetBackendKind};
 pub use netpolicy::{Kind, Policy, Range};
+pub use tty::{End, Output, SessionCode, SessionError, Size, Stage, User};
 pub use vsock::{ForwardSpec, Vsock};

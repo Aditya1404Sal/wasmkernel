@@ -8,7 +8,7 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
 
-use crate::stream::{Completer, PipeEnd, PipeRx, PipeTx, Read};
+use crate::stream::{Completer, PipeEnd, PipeRx, PipeTx, Read, WakeFn};
 use crate::vsockhost::{ConnId, ConnState, Event, Got, VsockCode, VsockError, VsockHost};
 
 pub(crate) const TTY_PORT: u32 = 1022;
@@ -43,13 +43,18 @@ pub(crate) const O_PIPES: u8 = 5;
 pub(crate) const O_CONNECT: u8 = 6;
 pub(crate) const O_USER: u8 = 7;
 pub(crate) const O_DETACH: u8 = 8;
+#[allow(dead_code)] // used by Task 12
 pub(crate) const O_ATTACH: u8 = 9;
+#[allow(dead_code)] // used by Task 12
 pub(crate) const O_REPLAY: u8 = 10;
 pub(crate) const O_CRITICAL: u8 = 0x80;
 
 // OPENED's feature bits.
+#[cfg(test)]
 pub(crate) const FEAT_PIPES: u32 = 1;
+#[allow(dead_code)] // used by Task 10
 pub(crate) const FEAT_CONNECT: u32 = 2;
+#[cfg(test)]
 pub(crate) const FEAT_USER: u32 = 4;
 pub(crate) const FEAT_DETACH: u32 = 8;
 
@@ -248,6 +253,7 @@ pub(crate) fn encode_open(o: &OpenOpts) -> Result<Vec<u8>, String> {
 }
 
 /// ATTACH's OPEN payload: the head, ATTACH (critical) and REPLAY.
+#[allow(dead_code)] // used by Task 12
 pub(crate) fn encode_attach(size: Size, id: &str, replay: bool) -> Result<Vec<u8>, String> {
     let mut open = Open::new(size);
     open.opt(O_ATTACH | O_CRITICAL, session_id(id)?);
@@ -270,6 +276,7 @@ pub(crate) fn signal_name(s: &str) -> Option<&'static str> {
 }
 
 /// 128 random bits as 32 hex digits; Err when the system gives no entropy.
+#[allow(dead_code)] // used by Task 12
 pub(crate) fn new_session_id() -> std::io::Result<String> {
     let mut b = [0u8; 16];
     // SAFETY: `b` is valid for writes of its 16 bytes, under getentropy's 256.
@@ -317,6 +324,7 @@ impl FrameParser {
     }
 
     /// Takes the bytes held (after CONNECT's OPENED they belong to the stream).
+    #[allow(dead_code)] // used by Task 10
     pub(crate) fn rest(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.buf)
     }
@@ -492,7 +500,6 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 /// What an exec gives.
-#[allow(dead_code)] // used by Task 9
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
     pub stdout: Vec<u8>,
@@ -501,7 +508,6 @@ pub struct Output {
 }
 
 /// How long a kill that cannot reach the guest waits for EXIT before the hangup.
-#[allow(dead_code)] // used by Task 9
 pub(crate) const KILL_WAIT: Duration = Duration::from_secs(2);
 /// RESIZE and SIGNAL frames that wait for their place.
 pub(crate) const MAX_CONTROL: usize = 64;
@@ -510,7 +516,6 @@ pub(crate) const MAX_CONTROL: usize = 64;
 pub(crate) enum Sink {
     Pipe(PipeTx),
     Discard,
-    #[allow(dead_code)] // used by Task 9
     Collect {
         buf: Vec<u8>,
         cap: usize,
@@ -522,15 +527,12 @@ pub(crate) enum Sink {
 pub(crate) enum Input {
     None,
     Pipe(PipeRx),
-    #[allow(dead_code)] // used by Task 9
-    Bytes {
-        data: Vec<u8>,
-        sent: usize,
-    },
+    Bytes { data: Vec<u8>, sent: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mode {
+    #[allow(dead_code)] // used by Task 12
     Pty,
     Pipes,
     #[allow(dead_code)] // used by Task 10
@@ -542,7 +544,6 @@ pub(crate) enum Mode {
 #[cfg(test)]
 pub(crate) const FUZZ_MODES: &[Mode] = &[Mode::Pty, Mode::Pipes];
 
-#[allow(dead_code)] // used by Task 9
 pub(crate) struct Exec {
     pub cap: usize,
     pub run_timeout: Option<Duration>,
@@ -557,7 +558,6 @@ pub(crate) struct OpenSpec {
     #[allow(dead_code)] // used by Task 12
     pub size: Size,
     pub detach_id: Option<String>,
-    #[allow(dead_code)] // used by Task 9
     pub exec: Option<Exec>,
 }
 
@@ -579,14 +579,35 @@ pub(crate) struct Ends {
     pub out: Sink,
     /// STDERR; Discard off pipes.
     pub err: Sink,
-    #[allow(dead_code)] // used by Task 9
     pub collected: Option<Completer<Result<Output, SessionError>>>,
 }
 
+impl Ends {
+    /// `hook` runs when the input has bytes or an output pipe has room again.
+    pub(crate) fn on_move(&self, hook: &WakeFn) {
+        if let Input::Pipe(rx) = &self.input {
+            rx.on_data(hook.clone());
+        }
+        for sink in [&self.out, &self.err] {
+            if let Sink::Pipe(tx) = sink {
+                tx.on_room(hook.clone());
+            }
+        }
+    }
+}
+
 pub(crate) enum Cmd {
-    Resize { at: u64, size: Size },
-    Signal { at: u64, name: &'static str },
+    #[allow(dead_code)] // used by Task 12
+    Resize {
+        at: u64,
+        size: Size,
+    },
+    Signal {
+        at: u64,
+        name: &'static str,
+    },
     Close,
+    #[allow(dead_code)] // used by Task 11
     Reset,
     Cancel,
 }
@@ -608,6 +629,22 @@ impl Sink {
                 buf.extend_from_slice(&bytes[..keep]);
                 *over |= keep < bytes.len();
                 bytes.len()
+            }
+        }
+    }
+
+    /// A collecting sink that went over its cap.
+    fn over(&self) -> bool {
+        matches!(self, Sink::Collect { over: true, .. })
+    }
+
+    /// What a collecting sink holds; it collects no more.
+    fn take_collected(&mut self) -> Vec<u8> {
+        match std::mem::replace(self, Sink::Discard) {
+            Sink::Collect { buf, .. } => buf,
+            other => {
+                *self = other;
+                Vec::new()
             }
         }
     }
@@ -658,8 +695,23 @@ fn eproto(what: &str) -> SessionError {
     SessionError::new(SessionCode::Eproto, format!("kwtty: {what}"))
 }
 
-fn kernel_gone() -> SessionError {
+pub(crate) fn kernel_gone() -> SessionError {
     SessionError::new(SessionCode::Econnaborted, "kwtty: the kernel exited")
+}
+
+/// A cancel before OPENED.
+pub(crate) fn aborted() -> SessionError {
+    SessionError::new(
+        SessionCode::Aborted,
+        "kwtty: aborted while opening the session",
+    )
+}
+
+/// The output stream `name` went over `cap` bytes.
+pub(crate) fn over_cap(name: &str, cap: usize) -> SessionError {
+    let text =
+        format!("kwtty: {name} went over the output cap ({cap} bytes); the program got SIGKILL");
+    SessionError::new(SessionCode::Enobufs, text)
 }
 
 /// ERROR before OPENED: the guest's text, and the stage of a program that could not start.
@@ -712,8 +764,12 @@ pub(crate) struct Session {
     input: Input,
     out: Sink,
     err: Sink,
-    #[allow(dead_code)] // used by Task 9
     collected: Option<Completer<Result<Output, SessionError>>>,
+    /// exec: the failure that ends it once EXIT comes (the first stays).
+    failure: Option<SessionError>,
+    /// exec: when the run timeout passes, from OPENED; when the kill gives up and hangs up.
+    run_at: Option<Instant>,
+    kill_at: Option<Instant>,
 }
 
 impl Session {
@@ -744,6 +800,9 @@ impl Session {
             out: ends.out,
             err: ends.err,
             collected: ends.collected,
+            failure: None,
+            run_at: None,
+            kill_at: None,
         };
         s.connect(host, now);
         s
@@ -761,6 +820,9 @@ impl Session {
                 self.state = State::Handshake;
             }
             Event::ConnectFailed(id, e) if self.is(*id) && self.state == State::Connecting => {
+                if e.code == VsockCode::Econnaborted {
+                    return self.kernel_exited(host);
+                }
                 self.connect_failed(e, host, now);
             }
             Event::Readable(id) | Event::Writable(id) | Event::Closed(id) if self.is(*id) => {}
@@ -793,13 +855,7 @@ impl Session {
                 frame: encode_frame(T_SIGNAL, F_CRITICAL, name.as_bytes()),
                 resize: false,
             }),
-            Cmd::Cancel if opening => {
-                let e = SessionError::new(
-                    SessionCode::Aborted,
-                    "kwtty: aborted while opening the session",
-                );
-                self.fail_open(e, host, now);
-            }
+            Cmd::Cancel if opening => self.fail_open(aborted(), host, now),
             Cmd::Close | Cmd::Reset if opening => {
                 let e = SessionError::new(
                     SessionCode::Econnreset,
@@ -814,17 +870,35 @@ impl Session {
                     host.reset(id, now);
                 }
             }
+            Cmd::Cancel if self.state == State::Open && self.spec.exec.is_some() => {
+                let e = SessionError::new(
+                    SessionCode::Aborted,
+                    "kwtty: exec was cancelled; the program got SIGKILL",
+                );
+                self.kill(e, now);
+            }
             Cmd::Close | Cmd::Reset | Cmd::Cancel => {}
         }
         self.pump(host, now);
     }
 
     pub(crate) fn on_timer(&mut self, host: &mut VsockHost, now: Instant) {
-        if self.opening() && self.deadline.is_some_and(|d| now >= d) {
+        let due = |t: Option<Instant>| t.is_some_and(|t| now >= t);
+        if self.opening() && due(self.deadline) {
             self.fail_open(self.timed_out(), host, now);
-        } else if self.state == State::Retrying && self.retry_at.is_some_and(|t| now >= t) {
+        } else if self.state == State::Retrying && due(self.retry_at) {
             self.retry_at = None;
             self.connect(host, now);
+        } else if self.state == State::Open && due(self.kill_at) {
+            self.hang_up(host, now);
+        } else if self.state == State::Open && due(self.run_at) {
+            let ms = self.run_timeout_ms();
+            let e = SessionError::new(
+                SessionCode::Etimedout,
+                format!("kwtty: the program ran over its run timeout ({ms} ms); it got SIGKILL"),
+            );
+            self.kill(e, now);
+            self.pump(host, now);
         }
         self.release_if_closed(host);
     }
@@ -833,7 +907,8 @@ impl Session {
         match self.state {
             State::Connecting | State::Handshake => self.deadline,
             State::Retrying => self.deadline.into_iter().chain(self.retry_at).min(),
-            State::Open | State::Ended => None,
+            State::Open => self.run_at.into_iter().chain(self.kill_at).min(),
+            State::Ended => None,
         }
     }
 
@@ -977,6 +1052,9 @@ impl Session {
                 Got::Bytes(b) => self.parser.push(&b),
                 Got::Wait => return,
                 Got::Eof => return self.conn_ended("the guest closed the connection", host, now),
+                Got::Reset(e) if e.code == VsockCode::Econnaborted => {
+                    return self.kernel_exited(host);
+                }
                 Got::Reset(_) => return self.conn_ended("the connection was reset", host, now),
             }
         }
@@ -1017,8 +1095,10 @@ impl Session {
             return self.handshake_frame(f, host, now);
         }
         match f.kind {
-            T_DATA => self.deliver(Stream::Out, f.payload),
-            T_STDERR if self.spec.mode == Mode::Pipes => self.deliver(Stream::Err, f.payload),
+            T_DATA => self.deliver(Stream::Out, f.payload, now),
+            T_STDERR if self.spec.mode == Mode::Pipes => {
+                self.deliver(Stream::Err, f.payload, now);
+            }
             T_EXIT => self.end(exit_end(&f.payload), host, now),
             T_ERROR => {
                 let text = String::from_utf8_lossy(&f.payload);
@@ -1038,7 +1118,7 @@ impl Session {
     fn handshake_frame(&mut self, f: Frame, host: &mut VsockHost, now: Instant) {
         match f.kind {
             T_OPENED => match decode_opened(&f.payload) {
-                Ok(o) => self.on_opened(o),
+                Ok(o) => self.on_opened(o, now),
                 Err(text) => self.fail_open(eproto(&text), host, now),
             },
             T_ERROR => self.fail_open(remote_error(&f.payload), host, now),
@@ -1053,7 +1133,7 @@ impl Session {
         }
     }
 
-    fn on_opened(&mut self, o: Opened) {
+    fn on_opened(&mut self, o: Opened, now: Instant) {
         // A guest without DETACH ignored the option: an ordinary session.
         let session_id = self
             .spec
@@ -1062,6 +1142,13 @@ impl Session {
             .filter(|_| o.features & FEAT_DETACH != 0);
         self.state = State::Open;
         self.deadline = None;
+        if let Some(Exec {
+            run_timeout: Some(t),
+            ..
+        }) = self.spec.exec
+        {
+            self.run_at = now.checked_add(t);
+        }
         if let Some(c) = self.opened.take() {
             c.complete(Ok(Opening {
                 pid: o.pid,
@@ -1072,10 +1159,19 @@ impl Session {
         }
     }
 
-    fn deliver(&mut self, which: Stream, payload: Vec<u8>) {
+    fn deliver(&mut self, which: Stream, payload: Vec<u8>, now: Instant) {
         if !payload.is_empty() {
             self.held = Some((which, payload));
             self.flush_held();
+        }
+        let (sink, name) = match which {
+            Stream::Out => (&self.out, "stdout"),
+            Stream::Err => (&self.err, "stderr"),
+        };
+        if sink.over()
+            && let Some(Exec { cap, .. }) = self.spec.exec
+        {
+            self.kill(over_cap(name, cap), now);
         }
     }
 
@@ -1088,6 +1184,9 @@ impl Session {
             if self.tx_at < self.tx.len() {
                 match host.write(id, &self.tx[self.tx_at..], now) {
                     Ok(n) => self.tx_at += n,
+                    Err(e) if e.code == VsockCode::Econnaborted => {
+                        return self.kernel_exited(host);
+                    }
                     Err(_) => return self.stop_sending(),
                 }
                 if self.tx_at < self.tx.len() {
@@ -1176,6 +1275,62 @@ impl Session {
         }
     }
 
+    /// exec failed with `e` (the first failure stays): what was collected and the input not sent
+    /// yet are dropped, SIGNAL KILL goes next, and EXIT, or the hangup at KILL_WAIT, ends it.
+    fn kill(&mut self, e: SessionError, now: Instant) {
+        if self.failure.is_some() || self.state != State::Open {
+            return;
+        }
+        self.failure = Some(e);
+        self.out = Sink::Discard;
+        self.err = Sink::Discard;
+        self.held = None;
+        self.input = Input::None;
+        self.input_over = true;
+        self.run_at = None;
+        self.queue(Control {
+            at: self.framed,
+            frame: encode_frame(T_SIGNAL, F_CRITICAL, b"KILL"),
+            resize: false,
+        });
+        self.kill_at = now.checked_add(KILL_WAIT);
+    }
+
+    /// The kill had no EXIT within KILL_WAIT (kwtty does not read behind a full stdin): the
+    /// session is hung up, so kwtty sends SIGHUP, then its connection is reset.
+    fn hang_up(&mut self, host: &mut VsockHost, now: Instant) {
+        self.end(Ok(End::Closed), host, now);
+        if let Some(id) = self.conn {
+            host.reset(id, now);
+        }
+    }
+
+    fn run_timeout_ms(&self) -> u128 {
+        self.spec
+            .exec
+            .as_ref()
+            .and_then(|e| e.run_timeout)
+            .map_or(0, |t| t.as_millis())
+    }
+
+    /// An exec's result for the end `end`: its output, or the failure, or ECONNRESET when the
+    /// session ended without EXIT.
+    fn exec_result(&mut self, end: &Result<End, SessionError>) -> Result<Output, SessionError> {
+        let (stdout, stderr) = (self.out.take_collected(), self.err.take_collected());
+        match end {
+            Ok(End::Closed | End::Lost) => Err(SessionError::new(
+                SessionCode::Econnreset,
+                "kwtty: the session was lost before the program exited (did the kernel exit?)",
+            )),
+            Ok(status) => Ok(Output {
+                stdout,
+                stderr,
+                status: status.clone(),
+            }),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
     /// The open failed: both results get `e` and a connection that exists is reset.
     fn fail_open(&mut self, e: SessionError, host: &mut VsockHost, now: Instant) {
         self.finish(Err(e));
@@ -1199,6 +1354,11 @@ impl Session {
             return;
         }
         self.state = State::Ended;
+        let end = match self.failure.take() {
+            Some(e) => Err(e),
+            None => end,
+        };
+        let collected = self.collected.take().map(|c| (c, self.exec_result(&end)));
         let how = match &end {
             Ok(_) => PipeEnd::Eof,
             Err(e) => PipeEnd::Failed(io::ErrorKind::Other, e.message.clone()),
@@ -1214,9 +1374,14 @@ impl Session {
         self.parser = FrameParser::default();
         self.deadline = None;
         self.retry_at = None;
+        self.run_at = None;
+        self.kill_at = None;
         // Only an error ends a session before OPENED.
         if let (Some(c), Err(e)) = (self.opened.take(), &end) {
             c.complete(Err(e.clone()));
+        }
+        if let Some((c, r)) = collected {
+            c.complete(r);
         }
         if let Some(c) = self.ended.take() {
             c.complete(end);
@@ -1828,7 +1993,9 @@ mod session_tests {
     use super::*;
     use crate::limits::ChannelLimits;
     use crate::stream::{PipeEnd, PipeRx, Read, Waiter};
-    use crate::ttytest::{Handles, OpenSeen, Rig, ends, exit, frame, open_payload, opened};
+    use crate::ttytest::{
+        ExecHandles, Handles, OpenSeen, Rig, ends, exec_ends, exec_spec, exit, frame, opened, spec,
+    };
     use crate::vsockhost::{FIRST_HOST_PORT, OP_RST, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND};
     use crate::vsocktest::Rng;
     use std::fmt::Debug;
@@ -1839,18 +2006,6 @@ mod session_tests {
     const MS: Duration = Duration::from_millis(1);
     /// kwtty's largest output frame.
     const KWTTY_FRAME: usize = 16_384;
-
-    fn spec(mode: Mode) -> OpenSpec {
-        OpenSpec {
-            mode,
-            payload: open_payload(Size::default(), &[(O_TERM, b"xterm")]),
-            port: TTY_PORT,
-            timeout: OPEN_TIMEOUT,
-            size: Size::default(),
-            detach_id: None,
-            exec: None,
-        }
-    }
 
     /// A rig and a session started on it against kwtty, with the caller's handles.
     fn started(spec: OpenSpec, limits: ChannelLimits) -> (Rig, Session, Handles) {
@@ -2621,6 +2776,212 @@ mod session_tests {
         assert!(matches!(result(&h.opened), Some(Ok(_))));
         let want = vec![(T_DATA, 0, b"in".to_vec()), (T_EOF, 0, vec![])];
         assert_eq!(after_open(&rig), want);
+    }
+
+    /// An exec of `input` with the output cap `cap` that kwtty opened.
+    fn exec_open(
+        input: &[u8],
+        cap: usize,
+        run_timeout: Option<Duration>,
+    ) -> (Rig, Session, ExecHandles) {
+        let mut rig = Rig::new(ChannelLimits::open());
+        let (e, h) = exec_ends(input, cap);
+        let mut s = rig.start(exec_spec(cap, run_timeout), e);
+        rig.guest_sends(&mut s, &opened(FEAT_PIPES, 5, u32::MAX));
+        (rig, s, h)
+    }
+
+    /// The SIGNAL frames the host sent after OPEN.
+    fn signals(rig: &Rig) -> Vec<Sent> {
+        let all = after_open(rig).into_iter();
+        all.filter(|(kind, ..)| *kind == T_SIGNAL).collect()
+    }
+
+    fn kill_frame() -> Sent {
+        (T_SIGNAL, F_CRITICAL, b"KILL".to_vec())
+    }
+
+    #[test]
+    fn exec_collects_both_streams_and_sends_the_input_then_eof() {
+        let (mut rig, mut s, h) = exec_open(b"in", 1_000, None);
+        let want = vec![(T_DATA, 0, b"in".to_vec()), (T_EOF, 0, vec![])];
+        assert_eq!(after_open(&rig), want);
+        let bytes = [data(b"out"), frame(T_STDERR, 0, b"err"), exit(0, 4, 0)].concat();
+        rig.guest_sends(&mut s, &bytes);
+        let want = Output {
+            stdout: b"out".to_vec(),
+            stderr: b"err".to_vec(),
+            status: End::Exited(4),
+        };
+        assert_eq!(result(&h.collected), Some(Ok(want)));
+        assert_eq!(result(&h.ended), Some(Ok(End::Exited(4))));
+        assert!(s.is_over());
+
+        // No input: EOF at once; a signal's exit is an Ok status too.
+        let (mut rig, mut s, h) = exec_open(b"", 1_000, None);
+        assert_eq!(after_open(&rig), [(T_EOF, 0, vec![])]);
+        rig.guest_sends(&mut s, &[data(&[0, 0xff]), exit(1, 9, 1)].concat());
+        let want = Output {
+            stdout: vec![0, 0xff],
+            stderr: vec![],
+            status: End::Signaled {
+                signal: 9,
+                core_dumped: true,
+            },
+        };
+        assert_eq!(result(&h.collected), Some(Ok(want)));
+    }
+
+    #[test]
+    fn exec_over_the_cap_kills_and_fails_enobufs_after_the_exit() {
+        for (kind, name) in [(T_DATA, "stdout"), (T_STDERR, "stderr")] {
+            let (mut rig, mut s, h) = exec_open(b"", 1_000, None);
+            rig.guest_sends(&mut s, &output(kind, 5_000));
+            assert_eq!(signals(&rig), [kill_frame()], "{name}");
+            assert_eq!(h.collected.peek(), None);
+            assert_eq!(h.ended.peek(), None);
+            rig.guest_sends(&mut s, &[data(b"more"), exit(1, 9, 0)].concat());
+            let text = format!(
+                "kwtty: {name} went over the output cap (1000 bytes); the program got SIGKILL"
+            );
+            let want = err(SessionCode::Enobufs, &text);
+            assert_eq!(error(&h.collected), want);
+            assert_eq!(error(&h.ended), want);
+            assert_eq!(signals(&rig).len(), 1);
+            assert!(s.is_over());
+        }
+
+        // Exactly the cap is not over it.
+        let (mut rig, mut s, h) = exec_open(b"", 1_000, None);
+        rig.guest_sends(&mut s, &[output(T_DATA, 1_000), exit(0, 0, 0)].concat());
+        let got = result(&h.collected).expect("a result").expect("Ok");
+        assert_eq!(got.stdout.len(), 1_000);
+        assert!(signals(&rig).is_empty());
+    }
+
+    #[test]
+    fn a_cancel_and_the_run_timeout_kill_too() {
+        let (mut rig, mut s, h) = exec_open(b"", 1_000, Some(200 * MS));
+        rig.guest_sends(&mut s, &data(b"dropped"));
+        rig.command(&mut s, Cmd::Cancel);
+        assert_eq!(signals(&rig), [kill_frame()]);
+        assert_eq!(h.collected.peek(), None);
+        // The first failure stays: neither the run timeout nor a second cancel adds a kill.
+        rig.advance(&mut s, 300 * MS);
+        rig.command(&mut s, Cmd::Cancel);
+        assert_eq!(signals(&rig), [kill_frame()]);
+        rig.guest_sends(&mut s, &exit(1, 9, 0));
+        let text = "kwtty: exec was cancelled; the program got SIGKILL";
+        assert_eq!(error(&h.collected), err(SessionCode::Aborted, text));
+
+        let (mut rig, mut s, h) = exec_open(b"", 1_000, Some(200 * MS));
+        rig.advance(&mut s, 199 * MS);
+        assert!(signals(&rig).is_empty());
+        rig.advance(&mut s, MS);
+        assert_eq!(signals(&rig), [kill_frame()]);
+        assert_eq!(h.collected.peek(), None);
+        rig.guest_sends(&mut s, &exit(1, 9, 0));
+        let text = "kwtty: the program ran over its run timeout (200 ms); it got SIGKILL";
+        assert_eq!(error(&h.collected), err(SessionCode::Etimedout, text));
+    }
+
+    #[test]
+    fn a_kill_that_cannot_reach_the_guest_ends_in_a_hangup() {
+        let input = vec![b'i'; 1 << 20];
+        let over = |rig: &mut Rig, s: &mut Session| rig.guest_sends(s, &output(T_DATA, 5_000));
+        let cancel = |rig: &mut Rig, s: &mut Session| rig.command(s, Cmd::Cancel);
+        let run_out = |rig: &mut Rig, s: &mut Session| rig.advance(s, 500 * MS);
+        type Kill = fn(&mut Rig, &mut Session);
+        let cases: [(&str, Kill, SessionCode); 3] = [
+            ("the output cap", over, SessionCode::Enobufs),
+            ("a cancel", cancel, SessionCode::Aborted),
+            ("the run timeout", run_out, SessionCode::Etimedout),
+        ];
+        for (what, kill, code) in cases {
+            let (mut rig, mut s, h) = exec_open(&input, 1_000, Some(500 * MS));
+            // kwtty takes nothing after OPEN: the input fills its credit and waits.
+            assert_eq!(
+                kwtty(&rig).rx.len(),
+                kwtty(&rig).buf_alloc as usize,
+                "{what}"
+            );
+            kill(&mut rig, &mut s);
+            rig.advance(&mut s, KILL_WAIT - MS);
+            assert_eq!(h.collected.peek(), None, "{what}");
+            assert_eq!(h.ended.peek(), None, "{what}");
+            assert!(!rig.ops.iter().any(|(op, _)| *op == OP_SHUTDOWN), "{what}");
+            rig.advance(&mut s, MS);
+            assert_eq!(error(&h.collected).code, code, "{what}");
+            assert_eq!(error(&h.ended).code, code, "{what}");
+            // SHUTDOWN(3), then the reset; the host refuses whatever the guest sent across them.
+            let shut = rig
+                .ops
+                .iter()
+                .position(|o| *o == (OP_SHUTDOWN, SHUT_RCV | SHUT_SEND));
+            let after = &rig.ops[shut.expect("a hangup") + 1..];
+            assert!(after.first() == Some(&(OP_RST, 0)), "{what}: {:?}", rig.ops);
+            assert!(
+                after.iter().all(|(op, _)| *op == OP_RST),
+                "{what}: {:?}",
+                rig.ops
+            );
+            assert!(
+                signals(&rig).is_empty(),
+                "{what}: the guest never got the kill"
+            );
+            assert!(s.is_over(), "{what}");
+            assert_eq!(rig.wire.host.conn_count(), 0, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_lost_exec_is_econnreset() {
+        let text = "kwtty: the session was lost before the program exited (did the kernel exit?)";
+        for (op, flags) in [(OP_RST, 0), (OP_SHUTDOWN, SHUT_SEND)] {
+            let (mut rig, mut s, h) = exec_open(b"", 1_000, None);
+            rig.guest_sends(&mut s, &data(b"partial"));
+            rig.guest_op(&mut s, op, flags);
+            assert_eq!(error(&h.collected), err(SessionCode::Econnreset, text));
+            assert!(s.is_over());
+        }
+    }
+
+    #[test]
+    fn a_kernel_exit_the_host_tells_first_still_aborts_the_session() {
+        let exited = err(SessionCode::Econnaborted, "kwtty: the kernel exited");
+        let (mut rig, mut s, h) = started(spec(Mode::Pty), ChannelLimits::open());
+        rig.wire.host.shutdown("the kernel exited");
+        rig.step(&mut s);
+        assert_eq!(error(&h.opened), exited, "the handshake");
+        assert!(s.is_over());
+
+        for mode in [Mode::Pty, Mode::Pipes] {
+            let (mut rig, mut s, h) = open(mode);
+            rig.guest_sends(&mut s, &data(b"z"));
+            rig.wire.host.shutdown("the kernel exited");
+            rig.step(&mut s);
+            assert_eq!(result(&h.ended), Some(Ok(End::Lost)), "{mode:?}");
+            assert!(
+                matches!(
+                    h.input.try_write(b"x"),
+                    Err(PipeEnd::Failed(ErrorKind::ConnectionAborted, _))
+                ),
+                "{mode:?}"
+            );
+            assert!(s.is_over());
+        }
+
+        // A full output pipe: the reset is met by the next write, not by a read.
+        let (mut rig, mut s, h) = credit_spent();
+        rig.guest_sends(&mut s, &output(T_DATA, PIPE + 20_000));
+        assert_eq!(h.out.len(), PIPE);
+        rig.wire.host.shutdown("the kernel exited");
+        rig.step(&mut s);
+        assert_eq!(result(&h.ended), Some(Ok(End::Lost)));
+        assert!(matches!(
+            h.input.try_write(b"x"),
+            Err(PipeEnd::Failed(ErrorKind::ConnectionAborted, _))
+        ));
     }
 
     #[test]

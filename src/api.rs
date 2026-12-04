@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The embedding API: the handle of a machine that runs on a thread of its own.
+//! The embedding API: the handle of a machine that runs on a thread of its own, and the
+//! programs it runs in the guest through kwtty.
 
-use std::io::Write;
-use std::sync::Arc;
+use std::fmt;
+use std::io::{self, Write};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use crate::chanloop::ChanApi;
+use crate::chanloop::{ChanApi, Request, SessionKey};
 use crate::console::{Control, Exit};
 use crate::machine::{Options, run_machine};
 use crate::release::Lookup;
-use crate::stream::{Lost, Waiter, oneshot};
+use crate::stream::{Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WrittenCount, oneshot, pipe};
+use crate::tty::{
+    Cmd, End, Ends, Exec, Input, Mode, OPEN_TIMEOUT, OpenOpts, OpenSpec, Output, SessionCode,
+    SessionError, Sink, Size, TTY_PORT, User, aborted, encode_open, kernel_gone, over_cap,
+    signal_name,
+};
 
 /// The stack of the thread `cpu`: what the CLI's main thread gives `run`.
 const CPU_STACK: usize = 8 << 20;
@@ -25,7 +32,6 @@ pub struct Machine(Arc<Inner>);
 /// What the clones share. No part of the machine holds it, so the last clone's drop comes.
 struct Inner {
     control: Arc<Control>,
-    #[allow(dead_code)] // used by exec and spawn (Task 9)
     chan: Option<ChanApi>,
     exit: Waiter<Exit>,
 }
@@ -109,6 +115,108 @@ impl Machine {
         self.wait()
     }
 
+    /// Runs `cmd` on pipes to its end: its stdin bytes, then end of file, with both streams
+    /// collected under the output cap.
+    pub fn exec(&self, cmd: &Command) -> Result<Output, SessionError> {
+        let api = self.channel("exec")?;
+        if cmd.program.is_none() {
+            return Err(range("kwtty: exec needs a program (file)"));
+        }
+        if cmd.discard_stdout || cmd.discard_stderr {
+            return Err(range(
+                "kwtty: exec collects both streams: discard_stdout and discard_stderr are for spawn",
+            ));
+        }
+        let cap = cmd.cap(api);
+        let spec = cmd.spec(Some(Exec {
+            cap,
+            run_timeout: cmd.run_timeout,
+        }))?;
+        let collect = || Sink::Collect {
+            buf: Vec::new(),
+            cap,
+            over: false,
+        };
+        let (opened, _) = oneshot();
+        let (ended, _) = oneshot();
+        let (collected, result) = oneshot();
+        let ends = Ends {
+            opened,
+            ended,
+            input: Input::Bytes {
+                data: cmd.stdin.clone().unwrap_or_default(),
+                sent: 0,
+            },
+            out: collect(),
+            err: collect(),
+            collected: Some(collected),
+        };
+        let _hook = open_session(api, spec, ends, cmd.cancel.as_ref())?;
+        // Lost: the loop went away with the machine.
+        result
+            .wait(None)
+            .and_then(Result::ok)
+            .unwrap_or_else(|| Err(kernel_gone()))
+    }
+
+    /// Starts `cmd` on pipes once kwtty has opened it; its streams are the `Process`'s.
+    pub fn spawn(&self, cmd: &Command) -> Result<Process, SessionError> {
+        let api = self.channel("spawn")?;
+        if cmd.stdin.is_some() {
+            return Err(range(
+                "kwtty: spawn takes no stdin bytes: write them to Process.stdin",
+            ));
+        }
+        if cmd.run_timeout.is_some() {
+            return Err(range("kwtty: spawn takes no run timeout: kill the process"));
+        }
+        let spec = cmd.spec(None)?;
+        let pipe_size = api.limits().pipe;
+        let (opened, opening) = oneshot();
+        let (ended, end) = oneshot();
+        let (input, input_rx) = pipe(pipe_size);
+        let (out, stdout) = output_stream(pipe_size, cmd.discard_stdout);
+        let (err, stderr) = output_stream(pipe_size, cmd.discard_stderr);
+        let count = input.written_count();
+        let ends = Ends {
+            opened,
+            ended,
+            input: Input::Pipe(input_rx),
+            out,
+            err,
+            collected: None,
+        };
+        let (key, _hook) = open_session(api, spec, ends, cmd.cancel.as_ref())?;
+        let pid = match opening.wait(None) {
+            Some(Ok(Ok(o))) => o.pid,
+            Some(Ok(Err(e))) => return Err(e),
+            _ => return Err(kernel_gone()),
+        };
+        Ok(Process {
+            stdin: Some(StreamWriter::new(input)),
+            stdout,
+            stderr,
+            pid,
+            cap: cmd.cap(api),
+            session: SessionHandle {
+                key,
+                api: api.clone(),
+                ended: end,
+                count,
+            },
+        })
+    }
+
+    /// The channel for the call `what`; ENODEV without the device.
+    fn channel(&self, what: &str) -> Result<&ChanApi, SessionError> {
+        self.0.chan.as_ref().ok_or_else(|| {
+            let text = format!(
+                "{what} needs the vsock device, which this machine has not (Options.vsock is None)"
+            );
+            SessionError::new(SessionCode::Enodev, text)
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn chan(&self) -> Option<&ChanApi> {
         self.0.chan.as_ref()
@@ -128,6 +236,522 @@ impl Machine {
     }
 }
 
+/// OPEN's size on pipes, as Node sends it.
+const PIPES_SIZE: Size = Size {
+    cols: 0,
+    rows: 0,
+    xpixel: 0,
+    ypixel: 0,
+};
+/// The most `wait_with_output` takes from a stream at once.
+const READ_CHUNK: usize = 65_536;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn range(message: impl Into<String>) -> SessionError {
+    SessionError::new(SessionCode::Range, message)
+}
+
+/// Cancels the calls that were given it, from any thread; clones share it.
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<Mutex<Token>>);
+
+/// The flag and the hooks of the calls that hold the token now.
+#[derive(Default)]
+struct Token {
+    cancelled: bool,
+    next: u64,
+    hooks: Vec<(u64, Box<dyn FnOnce() + Send>)>,
+}
+
+impl CancelToken {
+    /// A token that is not cancelled.
+    pub fn new() -> CancelToken {
+        CancelToken::default()
+    }
+
+    /// Cancels every call that holds the token, now and later.
+    pub fn cancel(&self) {
+        let hooks = {
+            let mut t = lock(&self.0);
+            if t.cancelled {
+                return;
+            }
+            t.cancelled = true;
+            std::mem::take(&mut t.hooks)
+        };
+        for (_, f) in hooks {
+            f();
+        }
+    }
+
+    /// The token was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        lock(&self.0).cancelled
+    }
+
+    /// Runs `f` once at the cancel, at once when it came; the hook's drop removes it.
+    fn on_cancel(&self, f: Box<dyn FnOnce() + Send>) -> CancelHook {
+        let mut t = lock(&self.0);
+        if t.cancelled {
+            drop(t);
+            f();
+            return CancelHook(None);
+        }
+        t.next += 1;
+        let id = t.next;
+        t.hooks.push((id, f));
+        CancelHook(Some((self.clone(), id)))
+    }
+}
+
+impl fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+/// A call's hook on a token, removed when the call returns.
+struct CancelHook(Option<(CancelToken, u64)>);
+
+impl Drop for CancelHook {
+    fn drop(&mut self) {
+        if let Some((token, id)) = &self.0 {
+            let gone: Vec<_> = {
+                let mut t = lock(&token.0);
+                let (gone, kept) = std::mem::take(&mut t.hooks)
+                    .into_iter()
+                    .partition(|(h, _)| h == id);
+                t.hooks = kept;
+                gone
+            };
+            drop(gone);
+        }
+    }
+}
+
+/// A program to run in the guest, and how: Node's spawn and exec options.
+#[derive(Clone, Debug)]
+pub struct Command {
+    program: Option<String>,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+    user: Option<User>,
+    stdin: Option<Vec<u8>>,
+    open_timeout: Duration,
+    run_timeout: Option<Duration>,
+    output_cap: Option<usize>,
+    cancel: Option<CancelToken>,
+    discard_stdout: bool,
+    discard_stderr: bool,
+}
+
+impl Command {
+    /// `program`, looked up in the guest's PATH unless it has a "/".
+    pub fn new(program: impl Into<String>) -> Command {
+        Command {
+            program: Some(program.into()),
+            ..Command::shell()
+        }
+    }
+
+    /// No program: the user's login shell (spawn only).
+    pub fn shell() -> Command {
+        Command {
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            user: None,
+            stdin: None,
+            open_timeout: OPEN_TIMEOUT,
+            run_timeout: None,
+            output_cap: None,
+            cancel: None,
+            discard_stdout: false,
+            discard_stderr: false,
+        }
+    }
+
+    /// One more argument.
+    pub fn arg(mut self, a: impl Into<String>) -> Command {
+        self.args.push(a.into());
+        self
+    }
+
+    /// More arguments.
+    pub fn args<I: IntoIterator<Item = S>, S: Into<String>>(mut self, a: I) -> Command {
+        self.args.extend(a.into_iter().map(Into::into));
+        self
+    }
+
+    /// The working directory in the guest.
+    pub fn cwd(mut self, dir: impl Into<String>) -> Command {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    /// One more environment variable.
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Command {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// The guest user to run as; default: the guest's default user.
+    pub fn user(mut self, u: User) -> Command {
+        self.user = Some(u);
+        self
+    }
+
+    /// exec: the program's input, then end of file.
+    pub fn stdin(mut self, bytes: impl Into<Vec<u8>>) -> Command {
+        self.stdin = Some(bytes.into());
+        self
+    }
+
+    /// Reaching kwtty and the handshake; default 30 s (Node's `timeout`).
+    pub fn open_timeout(mut self, d: Duration) -> Command {
+        self.open_timeout = d;
+        self
+    }
+
+    /// exec: the program gets SIGKILL when it runs longer; default: no limit.
+    pub fn run_timeout(mut self, d: Duration) -> Command {
+        self.run_timeout = Some(d);
+        self
+    }
+
+    /// exec and `wait_with_output`: the most bytes of each stream; default: the limits' `exec_output`.
+    pub fn output_cap(mut self, bytes: usize) -> Command {
+        self.output_cap = Some(bytes);
+        self
+    }
+
+    /// Ends the call with ABORTED when `t` is cancelled (exec: the program gets SIGKILL).
+    pub fn cancel(mut self, t: &CancelToken) -> Command {
+        self.cancel = Some(t.clone());
+        self
+    }
+
+    /// spawn: no reader for stdout; its bytes are dropped.
+    pub fn discard_stdout(mut self) -> Command {
+        self.discard_stdout = true;
+        self
+    }
+
+    /// spawn: no reader for stderr; its bytes are dropped.
+    pub fn discard_stderr(mut self) -> Command {
+        self.discard_stderr = true;
+        self
+    }
+
+    /// The session's spec on pipes; a value kwtty would refuse is `Range`.
+    fn spec(&self, exec: Option<Exec>) -> Result<OpenSpec, SessionError> {
+        let payload = encode_open(&OpenOpts {
+            size: PIPES_SIZE,
+            term: None,
+            env: &self.env,
+            file: self.program.as_deref(),
+            args: &self.args,
+            cwd: self.cwd.as_deref(),
+            pipes: true,
+            connect: None,
+            user: self.user.as_ref(),
+            detach: None,
+        })
+        .map_err(range)?;
+        Ok(OpenSpec {
+            mode: Mode::Pipes,
+            payload,
+            port: TTY_PORT,
+            timeout: self.open_timeout,
+            size: PIPES_SIZE,
+            detach_id: None,
+            exec,
+        })
+    }
+
+    fn cap(&self, api: &ChanApi) -> usize {
+        self.output_cap.unwrap_or(api.limits().exec_output)
+    }
+}
+
+/// Sends the open of a session; `cancel` stays hooked to it until the hook drops.
+fn open_session(
+    api: &ChanApi,
+    spec: OpenSpec,
+    ends: Ends,
+    cancel: Option<&CancelToken>,
+) -> Result<(SessionKey, Option<CancelHook>), SessionError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(aborted());
+    }
+    let key = api.next_key();
+    let ends = Box::new(ends);
+    if api.is_down() || !api.send(Request::Open { key, spec, ends }) {
+        return Err(kernel_gone());
+    }
+    // After the open: a cancel that comes now reaches the session, never an unknown key.
+    let hook = cancel.map(|t| {
+        let api = api.clone();
+        t.on_cancel(Box::new(move || {
+            api.send(Request::Cmd(key, Cmd::Cancel));
+        }))
+    });
+    Ok((key, hook))
+}
+
+/// What every session handle holds: the session's key, its end and its input's written count.
+struct SessionHandle {
+    key: SessionKey,
+    api: ChanApi,
+    ended: Waiter<Result<End, SessionError>>,
+    count: WrittenCount,
+}
+
+impl SessionHandle {
+    /// SIGNAL after the input written so far; Ok, and nothing sent, once the session has ended.
+    fn signal(&self, signal: &str) -> Result<(), SessionError> {
+        let Some(name) = signal_name(signal) else {
+            return Err(range(format!("kwtty: unknown signal {signal:?}")));
+        };
+        if self.ended.peek().is_none() {
+            let at = self.count.get();
+            self.api
+                .send(Request::Cmd(self.key, Cmd::Signal { at, name }));
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        if self.ended.peek().is_none() {
+            self.api.send(Request::Cmd(self.key, Cmd::Close));
+        }
+    }
+
+    fn try_wait(&self) -> Option<Result<End, SessionError>> {
+        self.ended.peek().map(end_of)
+    }
+
+    fn wait(&self) -> Result<End, SessionError> {
+        end_of(self.ended.wait(None).unwrap_or(Err(Lost)))
+    }
+}
+
+impl Drop for SessionHandle {
+    /// The last handle of a session that runs hangs it up.
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A session's end; one the loop dropped is lost.
+fn end_of(r: Result<Result<End, SessionError>, Lost>) -> Result<End, SessionError> {
+    r.unwrap_or(Ok(End::Lost))
+}
+
+/// A stream of the program's output (std's `Read`); dropped, the rest is discarded.
+pub struct StreamReader {
+    rx: PipeRx,
+    timeout: Option<Duration>,
+}
+
+impl StreamReader {
+    fn new(rx: PipeRx) -> StreamReader {
+        StreamReader { rx, timeout: None }
+    }
+
+    /// A read that waits longer than `d` fails with `TimedOut`; None waits without end.
+    pub fn set_timeout(&mut self, d: Option<Duration>) {
+        self.timeout = d;
+    }
+}
+
+impl io::Read for StreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.rx.read(buf, self.timeout)
+    }
+}
+
+/// The program's input (std's `Write`; `flush` does nothing); dropped, the program reads EOF.
+pub struct StreamWriter {
+    tx: Option<PipeTx>,
+    timeout: Option<Duration>,
+}
+
+impl StreamWriter {
+    fn new(tx: PipeTx) -> StreamWriter {
+        StreamWriter {
+            tx: Some(tx),
+            timeout: None,
+        }
+    }
+
+    /// A write that waits longer than `d` for room fails with `TimedOut`; None waits without end.
+    pub fn set_timeout(&mut self, d: Option<Duration>) {
+        self.timeout = d;
+    }
+
+    /// Ends the input: the program reads end of file.
+    pub fn close(self) {}
+}
+
+impl io::Write for StreamWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &self.tx {
+            Some(tx) => tx.write(buf, self.timeout),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for StreamWriter {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            tx.end(PipeEnd::Eof);
+        }
+    }
+}
+
+/// A sink for an output stream and the caller's reader; a discarded stream has no reader.
+fn output_stream(pipe_size: usize, discard: bool) -> (Sink, Option<StreamReader>) {
+    if discard {
+        return (Sink::Discard, None);
+    }
+    let (tx, rx) = pipe(pipe_size);
+    (Sink::Pipe(tx), Some(StreamReader::new(rx)))
+}
+
+/// A program spawned on pipes (std's `Child`); dropped while it runs, its session is hung up.
+pub struct Process {
+    pub stdin: Option<StreamWriter>,
+    pub stdout: Option<StreamReader>,
+    pub stderr: Option<StreamReader>,
+    pid: u32,
+    cap: usize,
+    session: SessionHandle,
+}
+
+impl Process {
+    /// The program's pid in the guest.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Sends `signal` ("TERM" or "SIGTERM") after the input written so far; Ok once it ended.
+    pub fn kill(&self, signal: &str) -> Result<(), SessionError> {
+        self.session.signal(signal)
+    }
+
+    /// Closes stdin, then waits for the end (std's `Child::wait`).
+    pub fn wait(&mut self) -> Result<End, SessionError> {
+        drop(self.stdin.take());
+        self.session.wait()
+    }
+
+    /// The end, once it came.
+    pub fn try_wait(&self) -> Option<Result<End, SessionError>> {
+        self.session.try_wait()
+    }
+
+    /// Closes stdin and reads both streams to their end, each under the output cap; past it the
+    /// program gets SIGKILL and the result is ENOBUFS.
+    pub fn wait_with_output(mut self) -> Result<Output, SessionError> {
+        drop(self.stdin.take());
+        let bell = Arc::new(Bell::default());
+        let mut streams = [
+            (self.stdout.take(), Vec::new(), "stdout"),
+            (self.stderr.take(), Vec::new(), "stderr"),
+        ];
+        // Armed before the first read: a hook fires only when an empty pipe gets bytes.
+        for r in streams.iter().filter_map(|(r, ..)| r.as_ref()) {
+            let b = bell.clone();
+            r.rx.on_data(Arc::new(move || b.ring()));
+        }
+        let mut failed = None;
+        loop {
+            let mut open = false;
+            for (reader, buf, name) in &mut streams {
+                while let Some(r) = reader {
+                    match r.rx.try_read(READ_CHUNK) {
+                        Read::Bytes(b) if failed.is_some() => drop(b),
+                        Read::Bytes(b) if buf.len() + b.len() <= self.cap => buf.extend(b),
+                        Read::Bytes(_) => {
+                            failed = Some(over_cap(name, self.cap));
+                            *buf = Vec::new();
+                            self.kill("KILL")?;
+                        }
+                        Read::Empty => {
+                            open = true;
+                            break;
+                        }
+                        Read::End(_) => *reader = None,
+                    }
+                }
+            }
+            if !open {
+                break;
+            }
+            bell.wait();
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let [(_, stdout, _), (_, stderr, _)] = streams;
+        let status = self.session.wait()?;
+        Ok(Output {
+            stdout,
+            stderr,
+            status,
+        })
+    }
+
+    /// Hangs the session up: it ends `End::Closed`.
+    pub fn close(&self) {
+        self.session.close();
+    }
+}
+
+impl fmt::Debug for Process {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Process")
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A flag and a condition variable that pipe hooks ring, so no ring between a check and a
+/// wait is lost.
+#[derive(Default)]
+struct Bell {
+    rung: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Bell {
+    fn ring(&self) {
+        *lock(&self.rung) = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut rung = lock(&self.rung);
+        while !*rung {
+            rung = self.cv.wait(rung).unwrap_or_else(PoisonError::into_inner);
+        }
+        *rung = false;
+    }
+}
+
 /// Waits for the machine's exit.
 fn exit_of(w: &Waiter<Exit>) -> Exit {
     // Without a limit the wait ends with a result.
@@ -144,14 +768,22 @@ fn ended(r: Result<Exit, Lost>) -> Exit {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::io::{self, ErrorKind, Read as _};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::mpsc;
     use std::time::Instant;
 
     use super::*;
+    use crate::chanloop::Request;
+    use crate::limits::{ChannelLimits, MIN_QUEUE};
     use crate::machine::tests::{
         Sink, idle_kernel, kernel_options, lookup, options, run, tiny, wat, yielding_kernel,
     };
     use crate::testdir::TempDir;
+    use crate::tty::{
+        KILL_WAIT, O_ARG, O_CRITICAL, O_CWD, O_ENV, O_PIPES, O_USER, Size, Stage, T_DATA, T_EOF,
+    };
+    use crate::ttytest::{ApiRig, Prog};
     use crate::vsock::Vsock;
 
     /// `Machine::start_in` on `opts` with the tests' lookup; `out` and `log` both go to the sink.
@@ -252,6 +884,13 @@ mod tests {
     fn machine_is_send_sync_and_clone() {
         fn check<T: Send + Sync + Clone>() {}
         check::<Machine>();
+        check::<Command>();
+        check::<CancelToken>();
+        // A process and its streams can move to other threads.
+        fn send<T: Send>() {}
+        send::<Process>();
+        send::<StreamReader>();
+        send::<StreamWriter>();
     }
 
     #[test]
@@ -288,5 +927,602 @@ mod tests {
         assert_eq!(control.stop_requested(), Some(dropped));
         // Not even "[host] vsock: the channel thread did not stop within 2 s; left running".
         assert_eq!(sink.text(), "");
+    }
+
+    const SEC: Duration = Duration::from_secs(1);
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A rig with the closed limits whose every session runs what `prog` gives.
+    fn rig_of(prog: impl Fn() -> Prog + Send + 'static) -> ApiRig {
+        ApiRig::new(ChannelLimits::closed(), move |_| prog())
+    }
+
+    fn print(out: &[u8], err: &[u8], how: u8, code: u8) -> Prog {
+        Prog::Print {
+            out: out.to_vec(),
+            err: err.to_vec(),
+            how,
+            code,
+        }
+    }
+
+    /// `n` bytes of a pattern that does not repeat within a frame.
+    fn pattern(n: usize, seed: usize) -> Vec<u8> {
+        (0..n).map(|i| ((i + seed) % 251) as u8).collect()
+    }
+
+    fn read_all(r: &mut StreamReader) -> Vec<u8> {
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).expect("the stream ends with EOF");
+        got
+    }
+
+    fn spawned(m: &Machine, cmd: &Command) -> Process {
+        m.spawn(cmd).expect("the program starts")
+    }
+
+    fn code<T: std::fmt::Debug>(r: Result<T, SessionError>) -> SessionCode {
+        r.expect_err("an error").code
+    }
+
+    /// Waits up to `limit` for `done`; panics with `what` past it.
+    fn eventually(what: &str, limit: Duration, done: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !done() {
+            assert!(t.elapsed() < limit, "{what}: not within {limit:?}");
+            thread::sleep(MS);
+        }
+    }
+
+    #[test]
+    fn exec_gives_stdout_stderr_and_the_status() {
+        let rig = rig_of(|| print(b"out\n", b"err\n", 0, 4));
+        let script = "echo out; echo err >&2; exit 4";
+        let cmd = Command::new("sh")
+            .args(["-c", script])
+            .cwd("/")
+            .env("A", "1");
+        let want = Output {
+            stdout: b"out\n".to_vec(),
+            stderr: b"err\n".to_vec(),
+            status: End::Exited(4),
+        };
+        assert_eq!(rig.machine.exec(&cmd), Ok(want));
+        let kw = rig.kw.lock().unwrap();
+        let open = &kw.opens[0];
+        let zero = Size {
+            cols: 0,
+            rows: 0,
+            xpixel: 0,
+            ypixel: 0,
+        };
+        assert_eq!(open.size, zero);
+        let tlv = |tag: u8, v: &str| (tag, v.as_bytes().to_vec());
+        let options = vec![
+            tlv(O_ENV, "A=1"),
+            tlv(O_ARG | O_CRITICAL, "sh"),
+            tlv(O_ARG | O_CRITICAL, "-c"),
+            tlv(O_ARG | O_CRITICAL, script),
+            tlv(O_CWD | O_CRITICAL, "/"),
+            tlv(O_PIPES | O_CRITICAL, ""),
+            tlv(O_USER, ""),
+        ];
+        assert_eq!(open.options, options, "PIPES critical, no TERM, USER empty");
+    }
+
+    #[test]
+    fn exec_feeds_300_kb_through_cat() {
+        let rig = rig_of(|| Prog::Cat);
+        let input = pattern(307_200, 0);
+        let cmd = Command::new("cat").stdin(input.clone()).output_cap(1 << 20);
+        let got = rig.machine.exec(&cmd).expect("cat's output");
+        assert!(got.stdout == input, "stdout differs");
+        assert_eq!((got.stderr.len(), got.status), (0, End::Exited(0)));
+        let kw = rig.kw.lock().unwrap();
+        let data: Vec<usize> = kw
+            .frames
+            .iter()
+            .filter(|f| f.kind == T_DATA)
+            .map(|f| f.payload.len())
+            .collect();
+        assert_eq!(data.iter().sum::<usize>(), 307_200);
+        assert!(data.iter().all(|&n| n <= 4_096), "{data:?}");
+    }
+
+    #[test]
+    fn an_exec_started_before_the_kernel_takes_packets_is_answered_after_it() {
+        let rig = rig_of(|| print(b"up", b"", 0, 0));
+        rig.pause_guest(300 * MS);
+        let t = Instant::now();
+        let got = rig.machine.exec(&Command::new("true")).expect("an answer");
+        let took = t.elapsed();
+        assert_eq!(got.stdout, b"up");
+        assert!(took >= 250 * MS && took < 5 * SEC, "{took:?}");
+    }
+
+    #[test]
+    fn start_failures_carry_stage_and_guest_code() {
+        let text = "chdir /no/such/dir: No such file or directory";
+        let rig = rig_of(move || Prog::Refuse(text.into()));
+        let want = SessionError {
+            code: SessionCode::Eremote,
+            message: format!("kwtty: {text}"),
+            stage: Some(Stage::Chdir),
+            guest_code: Some("ENOENT".into()),
+        };
+        let cmd = Command::new("ls").cwd("/no/such/dir");
+        assert_eq!(rig.machine.exec(&cmd), Err(want.clone()));
+        assert_eq!(rig.machine.spawn(&cmd).map(|p| p.pid()), Err(want));
+    }
+
+    #[test]
+    fn bad_commands_are_range_errors_before_anything_is_sent() {
+        let rig = rig_of(|| Prog::Sleep);
+        let m = &rig.machine;
+        let range = |e: SessionError, text: &str| {
+            assert_eq!((e.code, e.code.name()), (SessionCode::Range, "RangeError"));
+            assert_eq!(e.message, text);
+        };
+        let needs = "kwtty: exec needs a program (file)";
+        range(m.exec(&Command::shell()).unwrap_err(), needs);
+        let nul = "kwtty: argument \"a\\0b\" contains NUL";
+        range(m.exec(&Command::new("echo").arg("a\0b")).unwrap_err(), nul);
+        range(m.spawn(&Command::new("echo").arg("a\0b")).unwrap_err(), nul);
+        let stdin = "kwtty: spawn takes no stdin bytes: write them to Process.stdin";
+        range(m.spawn(&Command::new("cat").stdin("x")).unwrap_err(), stdin);
+        let run = "kwtty: spawn takes no run timeout: kill the process";
+        range(
+            m.spawn(&Command::new("cat").run_timeout(SEC)).unwrap_err(),
+            run,
+        );
+        let discard =
+            "kwtty: exec collects both streams: discard_stdout and discard_stderr are for spawn";
+        range(
+            m.exec(&Command::new("cat").discard_stdout()).unwrap_err(),
+            discard,
+        );
+        range(
+            m.exec(&Command::new("cat").discard_stderr()).unwrap_err(),
+            discard,
+        );
+        assert_eq!(rig.kw.lock().unwrap().requests, 0);
+    }
+
+    #[test]
+    fn a_cancel_from_another_thread_ends_exec_aborted() {
+        let rig = rig_of(|| Prog::Sleep);
+        let cancel_after = |token: &CancelToken, d: Duration| {
+            let token = token.clone();
+            thread::spawn(move || {
+                thread::sleep(d);
+                token.cancel();
+            })
+        };
+        let token = CancelToken::new();
+        let canceller = cancel_after(&token, 100 * MS);
+        let t = Instant::now();
+        let e = rig
+            .machine
+            .exec(&Command::new("sleep").arg("9").cancel(&token))
+            .unwrap_err();
+        assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
+        canceller.join().unwrap();
+        let killed = "kwtty: exec was cancelled; the program got SIGKILL";
+        assert_eq!((e.code, e.message.as_str()), (SessionCode::Aborted, killed));
+        assert_eq!(rig.kw.lock().unwrap().signals, ["KILL"]);
+
+        // A token cancelled before the call: nothing is sent.
+        assert!(token.is_cancelled());
+        let requests = rig.kw.lock().unwrap().requests;
+        let aborted = SessionError::new(
+            SessionCode::Aborted,
+            "kwtty: aborted while opening the session",
+        );
+        let cmd = Command::new("true").cancel(&token);
+        assert_eq!(rig.machine.exec(&cmd), Err(aborted.clone()));
+        let spawn = rig.machine.spawn(&cmd).map(|p| p.pid());
+        assert_eq!(spawn, Err(aborted.clone()));
+        assert_eq!(rig.kw.lock().unwrap().requests, requests);
+
+        // While opening: a guest that never answers OPEN.
+        let rig = rig_of(|| Prog::Mute);
+        for spawn in [false, true] {
+            let token = CancelToken::new();
+            let canceller = cancel_after(&token, 100 * MS);
+            let cmd = Command::new("sleep").cancel(&token);
+            let t = Instant::now();
+            let got = if spawn {
+                rig.machine.spawn(&cmd).map(|p| p.pid())
+            } else {
+                rig.machine.exec(&cmd).map(|_| 0)
+            };
+            assert_eq!(got, Err(aborted.clone()), "spawn {spawn}");
+            assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
+            canceller.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn without_the_device_every_call_is_enodev() {
+        let (_done, exit) = oneshot::<Exit>();
+        let m = Machine::for_test(Control::new(), None, exit);
+        for (what, e) in [
+            ("exec", m.exec(&Command::new("true")).unwrap_err()),
+            ("spawn", m.spawn(&Command::new("true")).unwrap_err()),
+        ] {
+            let text = format!(
+                "{what} needs the vsock device, which this machine has not (Options.vsock is None)"
+            );
+            assert_eq!((e.code, e.message), (SessionCode::Enodev, text));
+        }
+    }
+
+    #[test]
+    fn calls_after_the_machine_ended_answer_econnaborted() {
+        let rig = rig_of(|| Prog::Sleep);
+        let mut p = spawned(&rig.machine, &Command::new("sleep"));
+        rig.stop();
+        let t = Instant::now();
+        let exited = SessionError::new(SessionCode::Econnaborted, "kwtty: the kernel exited");
+        assert_eq!(rig.machine.exec(&Command::new("true")), Err(exited.clone()));
+        let spawn = rig.machine.spawn(&Command::new("true")).map(|p| p.pid());
+        assert_eq!(spawn, Err(exited));
+        assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
+        assert_eq!(p.kill("KILL"), Ok(()));
+        let w = p.stdin.as_mut().expect("stdin").write(b"x").unwrap_err();
+        let kinds = [ErrorKind::ConnectionAborted, ErrorKind::BrokenPipe];
+        assert!(kinds.contains(&w.kind()), "{w:?}");
+        assert_eq!(p.wait(), Ok(End::Lost));
+    }
+
+    #[test]
+    fn a_call_in_flight_returns_when_the_machine_stops() {
+        let rig = rig_of(|| Prog::Sleep);
+        let m = &rig.machine;
+        thread::scope(|s| {
+            let a = s.spawn(|| m.exec(&Command::new("sleep")));
+            let (spawned_tx, spawned_rx) = mpsc::channel();
+            let b = s.spawn(move || {
+                let mut p = spawned(m, &Command::new("sleep"));
+                spawned_tx.send(()).unwrap();
+                let mut buf = [0u8; 16];
+                let n = p.stdout.as_mut().expect("stdout").read(&mut buf);
+                (n.map_err(|e| e.kind()), p.wait())
+            });
+            spawned_rx.recv_timeout(5 * SEC).expect("B's program runs");
+            // A runs once its EOF went out, after OPENED.
+            let eof = || {
+                rig.kw
+                    .lock()
+                    .unwrap()
+                    .frames
+                    .iter()
+                    .any(|f| f.kind == T_EOF)
+            };
+            eventually("A's program runs", 5 * SEC, eof);
+            let requests = rig.kw.lock().unwrap().requests;
+            rig.kw.lock().unwrap().refuse_next(usize::MAX);
+            let c = s.spawn(|| m.exec(&Command::new("true")));
+            let retrying = || rig.kw.lock().unwrap().requests >= requests + 2;
+            eventually("C retries", 5 * SEC, retrying);
+            let t = Instant::now();
+            rig.stop();
+            assert_eq!(code(a.join().unwrap()), SessionCode::Econnreset);
+            assert_eq!(b.join().unwrap(), (Ok(0), Ok(End::Lost)));
+            assert_eq!(code(c.join().unwrap()), SessionCode::Econnaborted);
+            assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
+        });
+    }
+
+    #[test]
+    fn calls_against_a_guest_that_never_answers_time_out_and_stay_bounded() {
+        let limits = ChannelLimits {
+            conns: 4,
+            to_guest_queue: MIN_QUEUE,
+            ..ChannelLimits::closed()
+        };
+        let rig = ApiRig::deaf_guest(limits);
+        let cmd = Command::new("true").open_timeout(20 * MS);
+        let done = AtomicBool::new(false);
+        let call = || code(rig.machine.exec(&cmd));
+        let (codes, (bytes, open)) = thread::scope(|s| {
+            let sampler = s.spawn(|| {
+                let (mut bytes, mut open) = (0, 0);
+                while !done.load(SeqCst) {
+                    bytes = bytes.max(rig.shared.to_guest_bytes());
+                    open = open.max(rig.stats().expect("the loop runs").open);
+                    thread::sleep(MS);
+                }
+                (bytes, open)
+            });
+            let workers: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| (0..500).map(|_| call()).collect::<Vec<_>>()))
+                .collect();
+            let codes: Vec<SessionCode> = workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect();
+            done.store(true, SeqCst);
+            (codes, sampler.join().unwrap())
+        });
+        assert_eq!(codes.len(), 4_000);
+        let count = |c| codes.iter().filter(|&&x| x == c).count();
+        let timed_out = count(SessionCode::Etimedout);
+        let no_room = count(SessionCode::Enobufs);
+        assert_eq!(timed_out + no_room, 4_000, "only ETIMEDOUT and ENOBUFS");
+        assert!(timed_out > 0 && no_room > 0, "{timed_out} {no_room}");
+        assert!(bytes <= MIN_QUEUE + 65_580, "{bytes} bytes for the guest");
+        assert!(open <= 4, "{open} connections");
+        let t = Instant::now();
+        rig.stop();
+        assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
+        assert!(
+            rig.lines.lock().unwrap().is_empty(),
+            "the channel thread stopped in time"
+        );
+    }
+
+    #[test]
+    fn spawn_streams_stdin_and_ends_at_eof() {
+        let rig = rig_of(|| Prog::Cat);
+        let mut p = spawned(&rig.machine, &Command::new("cat"));
+        assert_eq!(p.pid(), 101);
+        let mut stdin = p.stdin.take().expect("stdin");
+        stdin.write_all(b"one\n").unwrap();
+        stdin.write_all(b"two\n").unwrap();
+        stdin.flush().unwrap();
+        stdin.close();
+        assert_eq!(read_all(p.stdout.as_mut().unwrap()), b"one\ntwo\n");
+        assert_eq!(read_all(p.stderr.as_mut().unwrap()), b"");
+        assert_eq!(p.wait(), Ok(End::Exited(0)));
+        assert_eq!(p.try_wait(), Some(Ok(End::Exited(0))));
+    }
+
+    #[test]
+    fn kill_sends_the_named_signal() {
+        let rig = rig_of(|| Prog::Sleep);
+        let term = End::Signaled {
+            signal: 15,
+            core_dumped: false,
+        };
+        for name in ["TERM", "SIGTERM"] {
+            let mut p = spawned(&rig.machine, &Command::new("sleep").arg("9"));
+            assert_eq!(p.try_wait(), None);
+            assert_eq!(p.kill(name), Ok(()));
+            assert_eq!(p.wait(), Ok(term.clone()), "{name}");
+            // Ended: nothing more is sent.
+            assert_eq!(p.kill("KILL"), Ok(()));
+        }
+        assert_eq!(rig.kw.lock().unwrap().signals, ["TERM", "TERM"]);
+        let p = spawned(&rig.machine, &Command::new("sleep").arg("9"));
+        let e = p.kill("NOPE").unwrap_err();
+        let unknown = "kwtty: unknown signal \"NOPE\"";
+        assert_eq!((e.code, e.message.as_str()), (SessionCode::Range, unknown));
+    }
+
+    #[test]
+    fn a_dropped_stdout_does_not_hold_the_program() {
+        let rig = rig_of(|| print(&[b'o'; 4 << 20], b"e", 0, 0));
+        for discard in [false, true] {
+            let cmd = Command::new("yes");
+            let cmd = if discard { cmd.discard_stdout() } else { cmd };
+            let mut p = spawned(&rig.machine, &cmd);
+            assert_eq!(p.stdout.is_none(), discard);
+            drop(p.stdout.take());
+            let t = Instant::now();
+            assert_eq!(read_all(p.stderr.as_mut().unwrap()), b"e");
+            assert_eq!(p.wait(), Ok(End::Exited(0)));
+            assert!(t.elapsed() < 5 * SEC, "{:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    fn wait_with_output_reads_both_streams_without_a_deadlock() {
+        let (out, err) = (pattern(1 << 20, 0), pattern(1 << 20, 7));
+        let (o, e) = (out.clone(), err.clone());
+        let rig = rig_of(move || print(&o, &e, 0, 0));
+        let p = spawned(&rig.machine, &Command::new("x").output_cap(2 << 20));
+        let got = p.wait_with_output().expect("both streams");
+        assert!(got.stdout == out && got.stderr == err, "the streams differ");
+        assert_eq!(got.status, End::Exited(0));
+
+        // Over the cap: a program that never ends by itself ends only by the kill.
+        let rig = rig_of(|| Prog::Flood);
+        let p = spawned(&rig.machine, &Command::new("yes").output_cap(1_000));
+        let e = p.wait_with_output().unwrap_err();
+        let text = "kwtty: stdout went over the output cap (1000 bytes); the program got SIGKILL";
+        assert_eq!((e.code, e.message.as_str()), (SessionCode::Enobufs, text));
+        assert_eq!(rig.kw.lock().unwrap().signals, ["KILL"]);
+    }
+
+    #[test]
+    fn wait_closes_stdin_first() {
+        let rig = rig_of(|| Prog::Cat);
+        let mut p = spawned(&rig.machine, &Command::new("cat"));
+        assert_eq!(p.wait(), Ok(End::Exited(0)));
+        assert!(p.stdin.is_none());
+    }
+
+    #[test]
+    fn dropping_a_process_hangs_it_up() {
+        let progs: [fn() -> Prog; 2] = [|| Prog::Sleep, || Prog::Flood];
+        for prog in progs {
+            let rig = rig_of(prog);
+            let p = spawned(&rig.machine, &Command::new("x"));
+            drop(p);
+            eventually("one hangup", SEC, || rig.kw.lock().unwrap().hangups == 1);
+            let open = || rig.stats().map(|s| s.open);
+            eventually("no connection left", SEC, || open() == Some(0));
+        }
+    }
+
+    #[test]
+    fn an_exec_whose_guest_reads_nothing_returns_after_the_kill_wait() {
+        let rig = rig_of(|| Prog::Deaf);
+        let cmd = Command::new("sleep")
+            .stdin(vec![b'x'; 1 << 20])
+            .run_timeout(200 * MS);
+        let t = Instant::now();
+        assert_eq!(code(rig.machine.exec(&cmd)), SessionCode::Etimedout);
+        let took = t.elapsed();
+        let grace = 200 * MS + KILL_WAIT;
+        assert!(took >= grace && took < grace + SEC, "{took:?}");
+        eventually("the hangup", SEC, || rig.kw.lock().unwrap().hangups == 1);
+        assert!(rig.kw.lock().unwrap().signals.is_empty());
+    }
+
+    /// A machine on the kernel that `UNKERNEL_TEST_KERNEL` names, with the base initramfs and
+    /// the closed device, once kwtty answers; None, with the skip line, without that variable.
+    fn real_machine() -> Option<(Machine, TempDir)> {
+        let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return None;
+        };
+        let dir = TempDir::new();
+        let opts = Options {
+            kernel: Some(k.into()),
+            cache_dir: Some(dir.cache()),
+            vsock: Some(Vsock::closed()),
+            ..Options::default()
+        };
+        let (m, _, _) = start(&opts);
+        let m = m.expect("the machine starts");
+        // The first call waits for the boot and kwtty.
+        let up = m.exec(&Command::new("true").open_timeout(60 * SEC));
+        assert_eq!(up.map(|o| o.status), Ok(End::Exited(0)), "kwtty answers");
+        Some((m, dir))
+    }
+
+    fn sh(script: &str) -> Command {
+        Command::new("sh").args(["-c", script])
+    }
+
+    /// `sh -c script` until it prints `want`, for up to `limit`.
+    fn until_it_prints(m: &Machine, script: &str, want: &str, limit: Duration) {
+        let t = Instant::now();
+        loop {
+            let got = m.exec(&sh(script)).expect("the script runs");
+            if got.stdout == want.as_bytes() {
+                return;
+            }
+            assert!(t.elapsed() < limit, "{script}: {got:?}");
+            thread::sleep(200 * MS);
+        }
+    }
+
+    #[test]
+    fn exec_on_the_real_kernel() {
+        let Some((m, _dir)) = real_machine() else {
+            return;
+        };
+        let uname = m.exec(&Command::new("uname").arg("-a")).expect("uname");
+        let text = String::from_utf8_lossy(&uname.stdout);
+        assert!(text.contains("Linux"), "{uname:?}");
+        let want = Output {
+            stdout: b"out\n".to_vec(),
+            stderr: b"err\n".to_vec(),
+            status: End::Exited(3),
+        };
+        assert_eq!(m.exec(&sh("echo out; echo err >&2; exit 3")), Ok(want));
+        let input = pattern(307_200, 3);
+        let got = m
+            .exec(&Command::new("cat").stdin(input.clone()))
+            .expect("cat");
+        assert!(got.stdout == input, "cat's output differs");
+        assert_eq!(got.status, End::Exited(0));
+        let e = m.exec(&Command::new("/no/such/program")).unwrap_err();
+        let failed = (e.code, e.stage, e.guest_code.as_deref());
+        let want = (SessionCode::Eremote, Some(Stage::Exec), Some("ENOENT"));
+        assert_eq!(failed, want, "{e:?}");
+        assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
+    #[test]
+    fn exec_of_a_program_that_ignores_its_stdin_can_be_cancelled() {
+        let Some((m, _dir)) = real_machine() else {
+            return;
+        };
+        let cmd = Command::new("sleep")
+            .arg("1000")
+            .stdin(vec![b'x'; 1 << 20])
+            .run_timeout(SEC);
+        let t = Instant::now();
+        assert_eq!(code(m.exec(&cmd)), SessionCode::Etimedout);
+        assert!(t.elapsed() < 5 * SEC, "{:?}", t.elapsed());
+        // The hangup's SIGHUP took the program's process group.
+        until_it_prints(&m, "ps | grep -c '[s]leep 1000'", "0\n", 3 * SEC);
+        assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
+    #[test]
+    fn connections_past_the_cap_get_rst_on_the_real_kernel() {
+        let Some((m, _dir)) = real_machine() else {
+            return;
+        };
+        let (c, w) = oneshot();
+        assert!(m.chan().expect("the device").send(Request::Hold(7000, c)));
+        let held = w
+            .wait(Some(5 * SEC))
+            .expect("a result")
+            .expect("a listener");
+        // stderr counts the guest's connects that timed out (Linux's 2 s) during a guest stall.
+        let script = ": > /tmp/e; for i in $(seq 1 70); do sleep 15 | kwbox vsock connect 7000 2>>/tmp/e & done; \
+                      sleep 8; grep -c \"Connection reset by peer\" /tmp/e; grep -c \"timed out\" /tmp/e >&2; kill 0";
+        for attempt in 1.. {
+            eventually("the last run's connections closed", 20 * SEC, || {
+                held.load(SeqCst) == 0
+            });
+            let done = AtomicBool::new(false);
+            let (got, most) = thread::scope(|s| {
+                let sampler = s.spawn(|| {
+                    let mut most = 0;
+                    while !done.load(SeqCst) {
+                        most = most.max(held.load(SeqCst));
+                        thread::sleep(10 * MS);
+                    }
+                    most
+                });
+                let got = m.exec(&sh(script));
+                done.store(true, SeqCst);
+                (got, sampler.join().unwrap())
+            });
+            let got = got.expect("the script's output");
+            // A timed-out connect can take a slot for an instant no sampler sees: run again.
+            if got.stderr != b"0\n" && attempt < 3 {
+                eprintln!("a guest connect timed out ({:?}); again", got.stderr);
+                continue;
+            }
+            assert_eq!(got.stdout, b"6\n", "{got:?}");
+            assert_eq!(most, 64, "the closed limits hold 64 per listener");
+            break;
+        }
+        assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
+    #[test]
+    fn a_host_writer_with_a_guest_that_does_not_read_stays_bounded() {
+        let Some((m, _dir)) = real_machine() else {
+            return;
+        };
+        let mut p = spawned(&m, &Command::new("sleep").arg("30"));
+        let mut stdin = p.stdin.take().expect("stdin");
+        stdin.set_timeout(Some(500 * MS));
+        let block = vec![b'w'; 65_536];
+        let mut taken = 0;
+        let e = loop {
+            match stdin.write(&block) {
+                Ok(n) => taken += n,
+                Err(e) => break e,
+            }
+            assert!(taken < 2 << 20, "{taken} bytes taken");
+        };
+        assert_eq!(e.kind(), ErrorKind::TimedOut, "{e:?}");
+        drop(stdin);
+        // The KILL waits behind the input the guest does not read; the hangup ends the program.
+        assert_eq!(p.kill("KILL"), Ok(()));
+        p.close();
+        assert_eq!(p.wait(), Ok(End::Closed));
+        until_it_prints(&m, "ps | grep -c '[s]leep 30'", "0\n", 3 * SEC);
+        assert_eq!(m.stop(test_stop()), test_stop());
     }
 }

@@ -265,6 +265,7 @@ impl PipeTx {
     }
 
     /// Bytes ever taken in, discarded ones too.
+    #[cfg(test)]
     pub(crate) fn written(&self) -> u64 {
         self.0.written.load(Relaxed)
     }
@@ -376,11 +377,13 @@ impl PipeRx {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.0.lock().buf.len()
     }
 
     /// Bytes ever read.
+    #[cfg(test)]
     pub(crate) fn taken(&self) -> u64 {
         self.0.lock().taken
     }
@@ -392,6 +395,7 @@ impl PipeRx {
     }
 
     /// Later writes are taken in full and dropped, as the bytes still in the pipe.
+    #[allow(dead_code)] // the tests' reader; a dropped handle's reader is gone, with the same effect
     pub(crate) fn discard(self) {
         self.0.end_reader(Reader::Discard, true);
     }

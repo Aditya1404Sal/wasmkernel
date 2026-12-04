@@ -53,7 +53,7 @@ pub(crate) fn sizes(pkts: &[Pkt]) -> Vec<usize> {
 }
 
 /// A log that keeps its lines, and the lines.
-fn kept_log() -> (Log, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn kept_log() -> (Log, Arc<Mutex<Vec<String>>>) {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let l = lines.clone();
     let log: Log = Arc::new(move |line: &str| l.lock().unwrap().push(line.to_string()));

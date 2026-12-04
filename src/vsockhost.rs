@@ -382,6 +382,7 @@ impl VsockHost {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn max_payload(&self) -> usize {
         self.max_payload
     }
@@ -502,6 +503,7 @@ impl VsockHost {
         self.timers.first().map(|&(at, ..)| at)
     }
 
+    #[allow(dead_code)] // used by 4c (vsock_listen); tests' Hold until then
     pub(crate) fn listen(&mut self, port: u32) -> Result<(), VsockError> {
         check_port(port)?;
         self.check_up()?;
@@ -516,6 +518,7 @@ impl VsockHost {
     }
 
     /// Stops listening on `port`; the connections that wait for `accept` there are reset.
+    #[allow(dead_code)] // used by 4c (vsock_listen)
     pub(crate) fn unlisten(&mut self, port: u32) {
         for id in self.listeners.remove(&port).unwrap_or_default() {
             self.reset_conn(id);
@@ -523,6 +526,7 @@ impl VsockHost {
     }
 
     /// The oldest connection that waits on `port`.
+    #[allow(dead_code)] // used by 4c (vsock_listen); tests' Hold until then
     pub(crate) fn accept(&mut self, port: u32) -> Option<ConnId> {
         self.listeners.get_mut(&port)?.pop_front()
     }
@@ -563,6 +567,7 @@ impl VsockHost {
     }
 
     /// (host port, guest port).
+    #[cfg(test)]
     pub(crate) fn ports(&self, id: ConnId) -> Option<(u32, u32)> {
         self.held(id).map(|c| (c.local, c.remote))
     }
@@ -572,6 +577,7 @@ impl VsockHost {
         self.held(id).map_or(ConnState::Closed, |c| c.state)
     }
 
+    #[cfg(test)]
     pub(crate) fn readable(&self, id: ConnId) -> usize {
         self.held(id).map_or(0, |c| c.rx.len())
     }
@@ -666,6 +672,7 @@ impl VsockHost {
     }
 
     /// The writer is done: SHUTDOWN(SEND) with the flags sent before; while connecting, a reset.
+    #[allow(dead_code)] // used by Task 10
     pub(crate) fn shutdown_write(&mut self, id: ConnId, now: Instant) {
         if self.held(id).is_some() {
             self.stop_writer(id, false);
@@ -674,6 +681,7 @@ impl VsockHost {
     }
 
     /// Node's cancel of the reader: what is unread and what comes counts as read and goes.
+    #[allow(dead_code)] // used by Task 10
     pub(crate) fn stop_reading(&mut self, id: ConnId, now: Instant) {
         let Some(c) = self.held_mut(id) else {
             return;
