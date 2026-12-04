@@ -3,6 +3,7 @@
 
 //! The unkernel kernel (Linux as one wasm module) on wasmtime.
 
+mod api;
 mod block;
 mod chanloop;
 mod console;
@@ -45,6 +46,7 @@ mod vsockhost;
 mod vsocktest;
 mod wasi;
 
+pub use api::Machine;
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};
 pub use images::is_name;

@@ -226,6 +226,20 @@ pub(crate) fn run_in(
     out: Box<dyn Write + Send>,
     log: Box<dyn Write + Send>,
 ) -> Exit {
+    run_machine(opts, l, control, out, log, |_| {})
+}
+
+/// Starts the channel, boots, runs and ends one machine on the calling thread. `on_boot` is called once: with the channel's API
+/// (None without the device) when the kernel is loaded, compiled and instantiated, or with the exit when the start failed.
+pub(crate) fn run_machine(
+    opts: &Options,
+    l: &Lookup,
+    control: Arc<Control>,
+    out: Box<dyn Write + Send>,
+    log: Box<dyn Write + Send>,
+    on_boot: impl FnOnce(Result<Option<ChanApi>, &Exit>),
+) -> Exit {
+    let mut on_boot = Some(on_boot);
     let shared = Arc::new(Shared::new(control.clone(), out, log));
     // Before the kernel is read: listeners and forwards exist before it runs (M2).
     let (exit, stats) = match start_channel(opts, &control, thread_log(&shared)) {
@@ -233,7 +247,13 @@ pub(crate) fn run_in(
         Ok(mut chan) => {
             let hook = opts.vsock.as_ref().is_some_and(|v| v.clock_hook);
             let vsock = VsockDevice::new(chan.as_ref().map(|c| c.shared.clone()), hook);
-            let ran = boot_and_run(opts, l, &shared, vsock);
+            let api = chan.as_ref().map(|c| c.api.clone());
+            let booted = || {
+                if let Some(f) = on_boot.take() {
+                    f(Ok(api));
+                }
+            };
+            let ran = boot_and_run(opts, l, &shared, vsock, booted);
             // After the CPU has returned and its counts are read, and when the boot failed.
             if let Some(c) = &mut chan {
                 c.handle.stop();
@@ -246,15 +266,21 @@ pub(crate) fn run_in(
     }
     // The machine is over: a thread blocked in push_input returns, later input is dropped.
     control.stop(exit.clone());
+    // A failed start is told once the machine is over, its channel thread ended.
+    if let Some(f) = on_boot.take() {
+        f(Err(&exit));
+    }
     exit
 }
 
 /// Boots CPU 0 with `vsock` and runs it to its exit: the exit, and the `--stats` lines when asked.
+/// `booted` is called before the first task runs.
 fn boot_and_run(
     opts: &Options,
     l: &Lookup,
     shared: &Arc<Shared>,
     vsock: VsockDevice,
+    booted: impl FnOnce(),
 ) -> (Exit, Option<Vec<String>>) {
     let (mut cpu, compile, kernel) = match boot(opts, l, shared, vsock) {
         Ok(booted) => booted,
@@ -262,6 +288,7 @@ fn boot_and_run(
     };
     // The CLI's --timeout and --input clocks start here, as in js/cli.ts.
     shared.control.mark_started();
+    booted();
     let ran = Instant::now();
     let exit = cpu.run();
     let ran = ran.elapsed();
@@ -289,7 +316,6 @@ fn boot_and_run(
 /// The guest channel of a machine: the CPU's queues, the API's end and the running thread.
 pub(crate) struct Channel {
     pub shared: Arc<VsockShared>,
-    #[allow(dead_code)] // used by the embedding API (Task 6)
     pub api: ChanApi,
     pub handle: ChanHandle,
 }
@@ -676,7 +702,7 @@ fn read_template(path: &Path, shown: &str, v: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::io::{self, Write};
@@ -719,8 +745,8 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Sink {
-        buf: Arc<Mutex<Vec<u8>>>,
+    pub(crate) struct Sink {
+        pub(crate) buf: Arc<Mutex<Vec<u8>>>,
         echo: bool,
     }
     impl Write for Sink {
@@ -736,7 +762,7 @@ mod tests {
         }
     }
     impl Sink {
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
         }
     }
@@ -759,7 +785,7 @@ mod tests {
     }
 
     /// `super::run` with the lookup `lookup` makes: the tests never read the environment.
-    fn run(
+    pub(crate) fn run(
         opts: &Options,
         control: Arc<Control>,
         out: Box<dyn Write + Send>,
@@ -769,7 +795,7 @@ mod tests {
     }
 
     /// A release that nobody serves, kept beside the compile cache (a temporary folder).
-    fn lookup(opts: &Options) -> Lookup {
+    pub(crate) fn lookup(opts: &Options) -> Lookup {
         Lookup {
             cwd: opts.cwd.clone(),
             release_url: Some("http://127.0.0.1:1/".into()),
@@ -783,7 +809,7 @@ mod tests {
     }
 
     /// Options for a tiny kernel: no initrd, 64 MiB (an initrd needs 32 MiB free), a temporary cache directory.
-    fn options(kernel: PathBuf, cache: &Path) -> Options {
+    pub(crate) fn options(kernel: PathBuf, cache: &Path) -> Options {
         Options {
             kernel: Some(kernel),
             initrd: Initrd::None,
@@ -807,6 +833,13 @@ mod tests {
         }
     }
 
+    /// `options` for `wasm`, written into `dir` beside the cache.
+    pub(crate) fn kernel_options(dir: &TempDir, wasm: &[u8]) -> Options {
+        let kernel = dir.0.join("kernel.wasm");
+        fs::write(&kernel, wasm).unwrap();
+        options(kernel, &dir.cache())
+    }
+
     fn run_with(
         wasm: &[u8],
         control: Arc<Control>,
@@ -814,9 +847,7 @@ mod tests {
         tune: impl FnOnce(&mut Options, &TempDir),
     ) -> (Exit, String) {
         let dir = TempDir::new();
-        let kernel = dir.0.join("kernel.wasm");
-        fs::write(&kernel, wasm).unwrap();
-        let mut opts = options(kernel, &dir.cache());
+        let mut opts = kernel_options(&dir, wasm);
         tune(&mut opts, &dir);
         let log = Sink::default();
         let exit = run(&opts, control, out, Box::new(log.clone()));
@@ -833,7 +864,7 @@ mod tests {
         }
     }
 
-    fn wat(text: &str) -> Vec<u8> {
+    pub(crate) fn wat(text: &str) -> Vec<u8> {
         wat::parse_str(text).unwrap()
     }
 
@@ -862,7 +893,7 @@ mod tests {
         )
     }
 
-    fn tiny(extra: &str, start: &str) -> String {
+    pub(crate) fn tiny(extra: &str, start: &str) -> String {
         kernel("i32", extra, start, "unreachable")
     }
 
@@ -2394,22 +2425,30 @@ mod tests {
         })
     }
 
+    /// A tiny kernel that calls `sched_yield` until it is stopped.
+    pub(crate) fn yielding_kernel() -> Vec<u8> {
+        wat(&tiny(YIELD, "(loop $l (drop (call $yield)) (br $l))"))
+    }
+
+    /// A tiny kernel that waits idle, 30 s at a time, until it is stopped.
+    pub(crate) fn idle_kernel() -> Vec<u8> {
+        wat(&tiny(
+            POLL,
+            &format!(
+                r#"{IDLE_30S}
+                   (loop $l (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200))) (br $l))"#
+            ),
+        ))
+    }
+
     #[test]
     fn stop_ends_a_kernel_that_yields() {
-        let k = wat(&tiny(YIELD, "(loop $l (drop (call $yield)) (br $l))"));
-        let e = stopped_after_50ms(&k);
+        let e = stopped_after_50ms(&yielding_kernel());
         assert_eq!((e.code, e.reason.as_str()), (124, "timeout after 1s"));
     }
 
     #[test]
     fn stop_ends_a_kernel_that_waits_or_only_switches() {
-        // An idle wait of 30 s.
-        let idle = wat(&tiny(
-            r#"(import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))"#,
-            r#"(i32.store (i32.const 16) (i32.const 1))
-               (i64.store (i32.const 24) (i64.const 30000000000))
-               (loop $l (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200))) (br $l))"#,
-        ));
         // Two tasks that switch to each other forever.
         let ping = "(loop $l (drop (call $switch (i64.const 1) (i64.const 2) (i32.const 0) (i32.const 0))) (br $l))";
         let pong = "(loop $l (drop (call $switch (i64.const 2) (i64.const 1) (i32.const 0) (i32.const 0))) (br $l))";
@@ -2421,7 +2460,7 @@ mod tests {
             ),
             pong,
         ));
-        for k in [idle, switching] {
+        for k in [idle_kernel(), switching] {
             let e = stopped_after_50ms(&k);
             assert_eq!((e.code, e.reason.as_str()), (124, "timeout after 1s"));
         }
