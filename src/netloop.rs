@@ -7,18 +7,16 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{
-    AtomicBool,
-    Ordering::{Acquire, Release},
-};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::Ordering::Acquire;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use mio::{Events, Poll, Registry, Token, Waker};
 
 use crate::console::Control;
 use crate::disk::Log;
+use crate::loopthread::LoopThread;
 use crate::net::{NetBackendKind, NetShared};
 use crate::netdirect::{DirectBackend, DirectConfig};
 use crate::netstack::{Backend, Event, MAX_FRAME, NetStack, StackConfig};
@@ -27,14 +25,14 @@ use crate::netstack::{ConnId, FlowId, LookupError, NetError, QueryId};
 use crate::netwisp::{WispBackend, WispConfig};
 #[cfg(test)]
 use std::net::SocketAddrV4;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering::Release};
 
 /// The waker's token; backends register their sockets from `Token(1)` on.
 pub(crate) const WAKE: Token = Token(0);
 /// The least receive-queue cap, four maximum frames: a frame that waits for room fits once the
 /// guest has taken the queue down to three quarters.
 pub(crate) const MIN_RX_QUEUE: usize = 4 * MAX_FRAME;
-/// How long a stop waits for the thread before it leaves it running.
-const STOP_WAIT: Duration = Duration::from_secs(2);
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -133,7 +131,6 @@ pub(crate) struct Loop {
     events: Events,
     sink: EventSink,
     shared: Arc<NetShared>,
-    stop: Arc<AtomicBool>,
     log: Log,
     poll_failed: bool,
 }
@@ -178,7 +175,6 @@ impl Loop {
             events: Events::with_capacity(256),
             sink,
             shared: shared.clone(),
-            stop: Arc::default(),
             log,
             poll_failed: false,
         };
@@ -253,57 +249,18 @@ impl Loop {
 }
 
 /// The running thread of a `Loop`. Dropping it stops the thread.
-pub(crate) struct LoopHandle {
-    stop: Arc<AtomicBool>,
-    waker: Arc<Waker>,
-    /// The thread and the channel that closes when it ends.
-    thread: Option<(JoinHandle<()>, mpsc::Receiver<()>)>,
-    log: Log,
-}
-
-impl LoopHandle {
-    /// Ends the thread after its turn and waits up to 2 s for it; then leaves it with a log line.
-    pub(crate) fn stop(&mut self) {
-        let Some((thread, ended)) = self.thread.take() else {
-            return;
-        };
-        self.stop.store(true, Release);
-        let _ = self.waker.wake();
-        match ended.recv_timeout(STOP_WAIT) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                (self.log)("[host] net: the network thread did not stop within 2 s; left running")
-            }
-            _ => {
-                let _ = thread.join();
-            }
-        }
-    }
-}
-
-impl Drop for LoopHandle {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
+pub(crate) type LoopHandle = LoopThread;
 
 /// Runs `lp` on the thread `net`: turns until stopped, then shuts it.
 pub(crate) fn start(lp: Loop) -> io::Result<LoopHandle> {
-    let (stop, waker, log) = (lp.stop.clone(), lp.sink.waker.clone(), lp.log.clone());
-    let (done, ended) = mpsc::channel::<()>();
-    let thread = thread::Builder::new().name("net".into()).spawn(move || {
-        // Dropped after `lp`, also in a panic, so a stop's wait covers the backend's end.
-        let _done = done;
+    let stuck = "[host] net: the network thread did not stop within 2 s; left running";
+    let (waker, log) = (lp.sink.waker.clone(), lp.log.clone());
+    LoopThread::spawn("net", stuck, waker, log, move |stop| {
         let mut lp = lp;
-        while !lp.stop.load(Acquire) {
+        while !stop.load(Acquire) {
             lp.turn(None);
         }
         lp.shut();
-    })?;
-    Ok(LoopHandle {
-        stop,
-        waker,
-        thread: Some((thread, ended)),
-        log,
     })
 }
 

@@ -11,8 +11,8 @@ use std::sync::atomic::{
     AtomicBool,
     Ordering::{Acquire, Release},
 };
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use mio::{Events, Poll, Token, Waker};
@@ -20,6 +20,7 @@ use mio::{Events, Poll, Token, Waker};
 use crate::console::Control;
 use crate::disk::Log;
 use crate::limits::ChannelLimits;
+use crate::loopthread::LoopThread;
 use crate::netloop::lock;
 use crate::vsock::VsockShared;
 use crate::vsockhost::VsockHost;
@@ -35,8 +36,6 @@ use std::{collections::HashMap, sync::atomic::AtomicUsize};
 pub(crate) const WAKE: Token = Token(0);
 /// API requests that wait for the loop; a sender past them waits for room.
 pub(crate) const REQUESTS: usize = 1_024;
-/// How long `end` waits for the thread before it leaves it running.
-const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// What an API caller asks of the loop; each is handled without waiting.
 pub(crate) enum Request {
@@ -118,7 +117,6 @@ pub(crate) struct ChanLoop {
     shared: Arc<VsockShared>,
     api: ChanApi,
     log: Log,
-    stop: Arc<AtomicBool>,
     poll_failed: bool,
     #[cfg(test)]
     held: Held,
@@ -153,7 +151,6 @@ impl ChanLoop {
             shared: shared.clone(),
             api: api.clone(),
             log,
-            stop: Arc::default(),
             poll_failed: false,
             #[cfg(test)]
             held: Held::default(),
@@ -278,58 +275,19 @@ impl Drop for ChanLoop {
     }
 }
 
-/// The running thread of a `ChanLoop`. Dropping it ends the thread.
-pub(crate) struct ChanHandle {
-    stop: Arc<AtomicBool>,
-    waker: Arc<Waker>,
-    /// The thread and the channel that closes when it ends.
-    thread: Option<(JoinHandle<()>, mpsc::Receiver<()>)>,
-    log: Log,
-}
-
-impl ChanHandle {
-    /// Ends the thread after its turn and waits up to 2 s for it; then leaves it with a log line.
-    pub(crate) fn end(&mut self) {
-        let Some((thread, ended)) = self.thread.take() else {
-            return;
-        };
-        self.stop.store(true, Release);
-        let _ = self.waker.wake();
-        match ended.recv_timeout(STOP_WAIT) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                (self.log)("[host] vsock: the channel thread did not stop within 2 s; left running")
-            }
-            _ => {
-                let _ = thread.join();
-            }
-        }
-    }
-}
-
-impl Drop for ChanHandle {
-    fn drop(&mut self) {
-        self.end();
-    }
-}
+/// The running thread of a `ChanLoop`. Dropping it stops the thread.
+pub(crate) type ChanHandle = LoopThread;
 
 /// Runs `lp` on the thread `chan`: turns until stopped, then shuts it.
 pub(crate) fn start(lp: ChanLoop) -> io::Result<ChanHandle> {
-    let (stop, waker, log) = (lp.stop.clone(), lp.api.0.waker.clone(), lp.log.clone());
-    let (done, ended) = mpsc::channel::<()>();
-    let thread = thread::Builder::new().name("chan".into()).spawn(move || {
-        // Dropped after `lp`, also in a panic, so an end's wait covers the loop's end.
-        let _done = done;
+    let stuck = "[host] vsock: the channel thread did not stop within 2 s; left running";
+    let (waker, log) = (lp.api.0.waker.clone(), lp.log.clone());
+    LoopThread::spawn("chan", stuck, waker, log, move |stop| {
         let mut lp = lp;
-        while !lp.stop.load(Acquire) {
+        while !stop.load(Acquire) {
             lp.turn(None);
         }
         lp.shut("the kernel exited");
-    })?;
-    Ok(ChanHandle {
-        stop,
-        waker,
-        thread: Some((thread, ended)),
-        log,
     })
 }
 
@@ -508,7 +466,7 @@ mod tests {
         let mut handle = start(lp).unwrap();
         thread::sleep(Duration::from_millis(50));
         let t = Instant::now();
-        handle.end();
+        handle.stop();
         assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
         assert!(api.is_down());
         let (c, w) = oneshot();

@@ -236,7 +236,7 @@ pub(crate) fn run_in(
             let ran = boot_and_run(opts, l, &shared, vsock);
             // After the CPU has returned and its counts are read, and when the boot failed.
             if let Some(c) = &mut chan {
-                c.handle.end();
+                c.handle.stop();
             }
             ran
         }

@@ -16,6 +16,7 @@ mod jit;
 mod kwsparse;
 mod limits;
 mod load;
+mod loopthread;
 mod machine;
 mod mem;
 mod net;
