@@ -4,6 +4,7 @@
 //! The unkernel kernel (Linux as one wasm module) on wasmtime.
 
 mod block;
+mod chanloop;
 mod console;
 mod cpu;
 mod devices;
@@ -13,7 +14,6 @@ mod http;
 mod images;
 mod jit;
 mod kwsparse;
-#[allow(dead_code)] // used by the channel thread and the embedding API
 mod limits;
 mod load;
 mod machine;
@@ -37,9 +37,8 @@ mod testhttp;
 #[cfg(test)]
 mod testwisp;
 mod tmpfile;
-#[allow(dead_code)] // used by the kwvsock imports and the channel thread
 mod vsock;
-#[allow(dead_code)] // used by the channel thread and the embedding API
+#[allow(dead_code)] // its connections are used by the embedding API (Task 9)
 mod vsockhost;
 #[cfg(test)]
 mod vsocktest;
@@ -49,6 +48,8 @@ pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};
 pub use images::is_name;
 pub use jit::JitTuning;
+pub use limits::ChannelLimits;
 pub use machine::{DataArg, DiskArg, Distro, Initrd, Options, disk_of, run};
 pub use net::{Net, NetBackendKind};
 pub use netpolicy::{Kind, Policy, Range};
+pub use vsock::{ForwardSpec, Vsock};

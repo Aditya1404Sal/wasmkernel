@@ -20,8 +20,8 @@ pub(crate) trait HasMemory {
     fn memory(&self) -> Option<Memory>;
 }
 
-/// Every device import but the disks and the network (kwvirtio's too), each with its "not
-/// present" answer.
+/// Every device import but the disks, the network and vsock (kwvirtio's too), each with its
+/// "not present" answer.
 pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
     linker: &mut Linker<T>,
 ) -> wasmtime::Result<()> {
@@ -44,13 +44,6 @@ pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
         |_: i32, _: i32, _: i32, _: i32| {},
     )?;
     linker.func_wrap(U, "wasm_driver_sound_write", |_: i64, len: i64| len)?;
-    linker.func_wrap(U, "wasm_driver_vsock_init", |_: i32, _: i32| -ENODEV)?;
-    linker.func_wrap(U, "wasm_driver_vsock_send", |_: i64, _: i64, _: i32| {
-        -ENODEV
-    })?;
-    linker.func_wrap(U, "wasm_driver_vsock_rx_len", || 0i32)?;
-    linker.func_wrap(U, "wasm_driver_vsock_recv", |_: i64, _: i32| 0i32)?;
-    linker.func_wrap(U, "wasm_driver_vsock_keep", |_: i32, _: i32| 0i32)?;
     linker.func_wrap(U, "wasm_driver_shm_init", |_: i32| -ENODEV)?;
     linker.func_wrap(U, "wasm_driver_shm_request", |_: i64, _: i32| 0i32)?;
     linker.func_wrap(

@@ -5,6 +5,7 @@
 //! answers of its five imports. A lock is held for one queue operation, never across a wake.
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -18,10 +19,119 @@ use crate::vsockhost::{HEADER, HostStats, MAX_PAYLOAD};
 
 /// The kernel's IRQ bit for kwvsock.
 pub(crate) const IRQ_VSOCK: u32 = 1 << 6;
-/// Linux's errno values, which the kernel's driver reads.
+// Linux's errno values, which the kernel's driver reads.
 const EAGAIN: i32 = 11;
 const EFAULT: i32 = 14;
+const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
+
+/// A host TCP address whose connections go to a guest vsock port.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForwardSpec {
+    pub host: SocketAddr,
+    pub guest_port: u16,
+}
+
+/// The guest channel's device: its bounds, its port forwards, and the clock hook's switch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vsock {
+    pub limits: ChannelLimits,
+    pub forwards: Vec<ForwardSpec>,
+    /// `clock_time_get` raises bit 6 when a raise waits (design M4).
+    pub clock_hook: bool,
+}
+
+impl Vsock {
+    /// The CLI's: the open limits, no forwards, the hook on.
+    pub fn cli() -> Vsock {
+        Vsock {
+            limits: ChannelLimits::open(),
+            forwards: Vec::new(),
+            clock_hook: true,
+        }
+    }
+
+    /// The library's default: the closed limits, no forwards, the hook on.
+    pub fn closed() -> Vsock {
+        Vsock {
+            limits: ChannelLimits::closed(),
+            ..Vsock::cli()
+        }
+    }
+
+    /// `UNKERNEL_VSOCK_CLOCK_HOOK=0`, read through `read`, turns the hook off; any other value
+    /// counts as unset.
+    pub fn with_env(self, read: impl Fn(&str) -> Option<String>) -> Vsock {
+        let off = read("UNKERNEL_VSOCK_CLOCK_HOOK").as_deref() == Some("0");
+        Vsock {
+            clock_hook: self.clock_hook && !off,
+            ..self
+        }
+    }
+}
+
+impl Default for Vsock {
+    fn default() -> Vsock {
+        Vsock::closed()
+    }
+}
+
+/// The device CPU 0 serves: the channel's queues, or none (`--no-vsock`).
+pub(crate) struct VsockDevice {
+    shared: Option<Arc<VsockShared>>,
+    hook: bool,
+}
+
+impl VsockDevice {
+    pub(crate) fn new(shared: Option<Arc<VsockShared>>, clock_hook: bool) -> VsockDevice {
+        VsockDevice {
+            shared,
+            hook: clock_hook,
+        }
+    }
+
+    /// 0; -ENODEV without the device, so the kernel registers no transport.
+    pub(crate) fn init(&self, guest_cid: i32, rx_max: i32) -> i32 {
+        self.shared
+            .as_ref()
+            .map_or(-ENODEV, |s| s.init(guest_cid, rx_max))
+    }
+
+    pub(crate) fn send(&self, m: &GuestMem, hdr: u64, data: u64, len: i32) -> i32 {
+        self.shared
+            .as_ref()
+            .map_or(-ENODEV, |s| s.send(m, hdr, data, len))
+    }
+
+    pub(crate) fn rx_len(&self) -> i32 {
+        self.shared.as_ref().map_or(0, |s| s.rx_len())
+    }
+
+    pub(crate) fn recv(&self, m: &mut GuestMem, buf: u64, max: i32) -> i32 {
+        self.shared.as_ref().map_or(0, |s| s.recv(m, buf, max))
+    }
+
+    pub(crate) fn keep(&self, guest_port: i32, host_port: i32) -> i32 {
+        self.shared
+            .as_ref()
+            .map_or(0, |s| s.keep(guest_port, host_port))
+    }
+
+    /// Bit 6 is owed; the caller raises it.
+    pub(crate) fn take_irq(&self) -> bool {
+        self.shared.as_ref().is_some_and(|s| s.take_irq())
+    }
+
+    /// The hook is on and a raise waits: one atomic load.
+    pub(crate) fn hook_pending(&self) -> bool {
+        self.hook && self.shared.as_ref().is_some_and(|s| s.irq_pending())
+    }
+
+    /// None without the device.
+    pub(crate) fn stats(&self) -> Option<VsockStats> {
+        self.shared.as_ref().map(|s| s.stats())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct VsockStats {
@@ -614,6 +724,21 @@ mod tests {
             ..HostStats::default()
         });
         assert_eq!(r.v.stats().connections, 5);
+    }
+
+    #[test]
+    fn the_hook_switch_reads_the_environment_through_a_reader() {
+        let hook = |v: Option<&str>| {
+            let read = |k: &str| {
+                assert_eq!(k, "UNKERNEL_VSOCK_CLOCK_HOOK");
+                v.map(str::to_string)
+            };
+            Vsock::closed().with_env(read).clock_hook
+        };
+        assert!(!hook(Some("0")));
+        for v in [Some("1"), Some(""), Some("no"), None] {
+            assert!(hook(v), "{v:?}");
+        }
     }
 
     #[test]

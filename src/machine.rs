@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::block::{BlockHost, BlockStats, MAX_DISKS};
+use crate::chanloop::{self, ChanApi, ChanHandle, ChanLoop};
 use crate::console::{Control, Exit, Output};
 use crate::cpu::Cpu;
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
@@ -18,6 +19,7 @@ use crate::images::Finder;
 use crate::jit::{self, DEFAULT_JIT_BUDGET, JitHost, JitStats, JitTuning};
 use crate::net::{Net, NetDevice, NetStats};
 use crate::release::Lookup;
+use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::{engine, images, kwsparse, load};
 
@@ -103,6 +105,9 @@ pub struct Options {
     pub cwd: PathBuf,
     /// The network device; None: no device, as Node's SDK.
     pub net: Option<Net>,
+    /// The guest channel; None: no device (`--no-vsock`). `Options::default()` has it with the
+    /// closed limits and nothing listening, as Node's SDK, and reads its clock hook's switch.
+    pub vsock: Option<Vsock>,
 }
 
 impl Options {
@@ -140,6 +145,7 @@ impl Default for Options {
             snapshot: false,
             cwd: PathBuf::new(),
             net: None,
+            vsock: Some(Vsock::closed().with_env(|k| std::env::var(k).ok())),
         }
     }
 }
@@ -221,32 +227,18 @@ pub(crate) fn run_in(
     log: Box<dyn Write + Send>,
 ) -> Exit {
     let shared = Arc::new(Shared::new(control.clone(), out, log));
-    let (exit, stats) = match boot(opts, l, &shared) {
+    // Before the kernel is read: listeners and forwards exist before it runs (M2).
+    let (exit, stats) = match start_channel(opts, &control, thread_log(&shared)) {
         Err(reason) => (Exit { code: 1, reason }, None),
-        Ok((mut cpu, compile, kernel)) => {
-            // The CLI's --timeout and --input clocks start here, as in js/cli.ts.
-            control.mark_started();
-            let ran = Instant::now();
-            let exit = cpu.run();
-            let ran = ran.elapsed();
-            let c = cpu.counts();
-            let name = kernel.file_name().unwrap_or(kernel.as_os_str());
-            let stats = format!(
-                "[host] {} (32-bit memory), compile {:.0} ms, ran {:.2} s, switches {}, idles {}, yields {}",
-                name.to_string_lossy(),
-                compile.as_secs_f64() * 1e3,
-                ran.as_secs_f64(),
-                c.switches,
-                c.idles,
-                c.yields
-            );
-            let lines = opts.stats.then(|| {
-                let mut lines = vec![stats, jit_line(opts.jit, &c.jit)];
-                lines.extend(c.block.as_ref().map(block_line));
-                lines.extend(c.net.as_ref().map(net_line));
-                lines
-            });
-            (exit, lines)
+        Ok(mut chan) => {
+            let hook = opts.vsock.as_ref().is_some_and(|v| v.clock_hook);
+            let vsock = VsockDevice::new(chan.as_ref().map(|c| c.shared.clone()), hook);
+            let ran = boot_and_run(opts, l, &shared, vsock);
+            // After the CPU has returned and its counts are read, and when the boot failed.
+            if let Some(c) = &mut chan {
+                c.handle.end();
+            }
+            ran
         }
     };
     for line in stats.into_iter().flatten() {
@@ -255,6 +247,76 @@ pub(crate) fn run_in(
     // The machine is over: a thread blocked in push_input returns, later input is dropped.
     control.stop(exit.clone());
     exit
+}
+
+/// Boots CPU 0 with `vsock` and runs it to its exit: the exit, and the `--stats` lines when asked.
+fn boot_and_run(
+    opts: &Options,
+    l: &Lookup,
+    shared: &Arc<Shared>,
+    vsock: VsockDevice,
+) -> (Exit, Option<Vec<String>>) {
+    let (mut cpu, compile, kernel) = match boot(opts, l, shared, vsock) {
+        Ok(booted) => booted,
+        Err(reason) => return (Exit { code: 1, reason }, None),
+    };
+    // The CLI's --timeout and --input clocks start here, as in js/cli.ts.
+    shared.control.mark_started();
+    let ran = Instant::now();
+    let exit = cpu.run();
+    let ran = ran.elapsed();
+    let c = cpu.counts();
+    let name = kernel.file_name().unwrap_or(kernel.as_os_str());
+    let stats = format!(
+        "[host] {} (32-bit memory), compile {:.0} ms, ran {:.2} s, switches {}, idles {}, yields {}",
+        name.to_string_lossy(),
+        compile.as_secs_f64() * 1e3,
+        ran.as_secs_f64(),
+        c.switches,
+        c.idles,
+        c.yields
+    );
+    let lines = opts.stats.then(|| {
+        let mut lines = vec![stats, jit_line(opts.jit, &c.jit)];
+        lines.extend(c.block.as_ref().map(block_line));
+        lines.extend(c.net.as_ref().map(net_line));
+        lines.extend(c.vsock.as_ref().map(vsock_line));
+        lines
+    });
+    (exit, lines)
+}
+
+/// The guest channel of a machine: the CPU's queues, the API's end and the running thread.
+pub(crate) struct Channel {
+    pub shared: Arc<VsockShared>,
+    #[allow(dead_code)] // used by the embedding API (Task 6)
+    pub api: ChanApi,
+    pub handle: ChanHandle,
+}
+
+/// The channel loop of `opts.vsock`, running; None without the device.
+pub(crate) fn start_channel(
+    opts: &Options,
+    control: &Arc<Control>,
+    log: Log,
+) -> Result<Option<Channel>, String> {
+    let Some(v) = &opts.vsock else {
+        return Ok(None);
+    };
+    let cannot = |e: std::io::Error| format!("cannot start the guest channel: {e}");
+    let (lp, shared, api) = ChanLoop::new(&v.limits, control.clone(), log).map_err(cannot)?;
+    let handle = chanloop::start(lp).map_err(cannot)?;
+    Ok(Some(Channel {
+        shared,
+        api,
+        handle,
+    }))
+}
+
+/// A log for the network and channel threads: they write the host's log from their own thread.
+fn thread_log(shared: &Arc<Shared>) -> Log {
+    let shared = shared.clone();
+    Arc::new(move |l: &str| shared.log_line(l))
 }
 
 /// `n / div` with `digits` decimals, as JavaScript's `toFixed` prints the quotient: a half
@@ -315,12 +377,22 @@ fn net_line(n: &NetStats) -> String {
     )
 }
 
+/// The vsock line of `--stats`, which `js/cli.ts` does not have: packets the guest sent and took,
+/// sends answered -EAGAIN, and the connections the host accepted or made.
+fn vsock_line(v: &VsockStats) -> String {
+    format!(
+        "[host] vsock: {} packets out, {} packets in, {} refused, {} connections",
+        v.packets_out, v.packets_in, v.refused, v.connections
+    )
+}
+
 /// Everything before the first task runs; an error is the reason of exit code 1. Also returns
 /// the compile time and the kernel file.
 fn boot(
     opts: &Options,
     l: &Lookup,
     shared: &Arc<Shared>,
+    vsock: VsockDevice,
 ) -> Result<(Cpu, Duration, PathBuf), String> {
     opts.check_disk_count()?;
     let log = |line: &str| shared.log_line(line);
@@ -418,12 +490,7 @@ fn boot(
     let fma = opts.jit && jit::fma_fused(&engine);
     let budget = opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET);
     let jit = JitHost::new(opts.jit, budget, opts.jit_tuning, fma);
-    // The network thread logs from its own thread.
-    let net_log: Log = {
-        let shared = shared.clone();
-        Arc::new(move |l: &str| shared.log_line(l))
-    };
-    let net = NetDevice::new(opts.net.clone(), shared.control.clone(), net_log);
+    let net = NetDevice::new(opts.net.clone(), shared.control.clone(), thread_log(shared));
     let cpu = Cpu::boot(
         shared.clone(),
         &engine,
@@ -433,6 +500,7 @@ fn boot(
         jit,
         block,
         net,
+        vsock,
     )?;
     Ok((cpu, compile, kernel))
 }
@@ -633,6 +701,8 @@ mod tests {
     use crate::testdir::{NoWrites, TempDir};
     use crate::testhttp::{self, Reply, Server};
     use crate::testwisp::{Mode, WispServer};
+    use crate::vsock::Vsock;
+    use crate::vsocktest::GuestSock;
     use sha2::Digest;
 
     #[test]
@@ -732,6 +802,8 @@ mod tests {
             snapshot: false,
             cwd: cache.parent().unwrap().to_path_buf(),
             net: None,
+            // Tests that want the device set it.
+            vsock: None,
         }
     }
 
@@ -1722,13 +1794,15 @@ mod tests {
         )
     }
 
+    /// `b` as the text of a wat data string.
+    fn data_string(b: &[u8]) -> String {
+        b.iter().map(|b| format!("\\{b:02x}")).collect()
+    }
+
     /// A tiny kernel with the network, poll and clock imports, and the guest's ARP request for
     /// the gateway at 0x2000.
     fn net_kernel(start: &str) -> Vec<u8> {
-        let arp: String = nettest::arp_request(GATEWAY)
-            .iter()
-            .map(|b| format!("\\{b:02x}"))
-            .collect();
+        let arp = data_string(&nettest::arp_request(GATEWAY));
         wat(&tiny(
             &format!(r#"{NET} {POLL} {CLOCK} (data (i32.const 0x2000) "{arp}")"#),
             start,
@@ -1900,13 +1974,26 @@ mod tests {
                  (br $idle))"#
         ));
         let probe = Probe::default();
+        let net = null_net(&probe, DEFAULT_MAC);
+        let (exit, log, took) = stopped_after_200ms(k, move |o| o.net = Some(net));
+        assert_eq!((exit.code, exit.reason.as_str()), (124, "timeout after 1s"));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        // With no "left running" line in the log, run joined the thread before it returned.
+        assert!(probe.ended(), "the network thread ended");
+        assert_eq!(log, "");
+    }
+
+    /// Runs `k` on its own thread and stops it 200 ms after its first task: the exit, the log, and
+    /// the time from the stop to the end.
+    fn stopped_after_200ms(
+        k: Vec<u8>,
+        tune: impl FnOnce(&mut Options) + Send + 'static,
+    ) -> (Exit, String, Duration) {
         let control = Control::new();
         let (tx, rx) = std::sync::mpsc::channel();
-        let (c, p) = (control.clone(), probe.clone());
+        let c = control.clone();
         thread::spawn(move || {
-            let net = null_net(&p, DEFAULT_MAC);
-            let run = run_with(&k, c, Box::new(io::sink()), |o, _| o.net = Some(net));
-            let _ = tx.send((run, p.ended()));
+            let _ = tx.send(run_with(&k, c, Box::new(io::sink()), |o, _| tune(o)));
         });
         assert!(control.wait_started());
         thread::sleep(Duration::from_millis(200));
@@ -1915,14 +2002,133 @@ mod tests {
             code: 124,
             reason: "timeout after 1s".into(),
         });
-        let ((exit, log), ended) = rx
+        let (exit, log) = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the run did not end within 10 s of the stop");
-        let took = stopped.elapsed();
+        (exit, log, stopped.elapsed())
+    }
+
+    const VSOCK: &str = r#"(import "unkernel" "wasm_driver_vsock_init" (func $vs_init (param i32 i32) (result i32)))
+        (import "unkernel" "wasm_driver_vsock_send" (func $vs_send (param i64 i64 i32) (result i32)))
+        (import "unkernel" "wasm_driver_vsock_rx_len" (func $vs_rx_len (result i32)))
+        (import "unkernel" "wasm_driver_vsock_recv" (func $vs_recv (param i64 i32) (result i32)))
+        (import "unkernel" "wasm_driver_vsock_keep" (func $vs_keep (param i32 i32) (result i32)))"#;
+    /// Starts the device as the kernel does: CID 3, an rx_max of 32 KiB (else exit 9).
+    const VSOCK_INIT: &str = r#"
+        (if (call $vs_init (i32.const 3) (i32.const 32768)) (then (call $exit (i32.const 9))))"#;
+    /// Sends the 44-byte REQUEST at 0x2000 (else exit 10).
+    const SEND_REQUEST: &str = r#"
+        (if (call $vs_send (i64.const 0x2000) (i64.const 0) (i32.const 0))
+          (then (call $exit (i32.const 10))))"#;
+
+    /// A tiny kernel with the vsock, poll and clock imports, and the guest's REQUEST from port
+    /// 1000 to host port 9 at 0x2000.
+    fn vsock_kernel(start: &str) -> Vec<u8> {
+        let req = data_string(&GuestSock::new(1000, 9).request());
+        wat(&tiny(
+            &format!(r#"{VSOCK} {POLL} {CLOCK} (data (i32.const 0x2000) "{req}")"#),
+            start,
+        ))
+    }
+
+    /// Connects to host port 9, idles until bit 6, and reads the host's RST (else exit 11 to 15).
+    fn refused_connect() -> Vec<u8> {
+        vsock_kernel(&format!(
+            r#"{VSOCK_INIT} {SEND_REQUEST} {IDLE_30S} {}
+               (if (i32.ne (call $vs_rx_len) (i32.const 44)) (then (call $exit (i32.const 11))))
+               (if (i32.ne (call $vs_recv (i64.const 0x3000) (i32.const 44)) (i32.const 44))
+                 (then (call $exit (i32.const 12))))
+               (if (i32.ne (i32.load16_u (i32.const 0x301e)) (i32.const 3))
+                 (then (call $exit (i32.const 13))))
+               (if (i32.ne (i32.load (i32.const 0x3010)) (i32.const 9))
+                 (then (call $exit (i32.const 14))))
+               (if (i32.ne (i32.load (i32.const 0x3014)) (i32.const 1000))
+                 (then (call $exit (i32.const 15))))
+               (call $exit (i32.const 0))"#,
+            idle_until(64)
+        ))
+    }
+
+    #[test]
+    fn without_the_device_vsock_init_is_enodev() {
+        let k = vsock_kernel(
+            r#"(if (i32.ne (call $vs_send (i64.const 0x2000) (i64.const 0) (i32.const 0)) (i32.const -19))
+                 (then (call $exit (i32.const 10))))
+               (if (call $vs_rx_len) (then (call $exit (i32.const 11))))
+               (if (call $vs_recv (i64.const 0x3000) (i32.const 44)) (then (call $exit (i32.const 12))))
+               (if (call $vs_keep (i32.const 1022) (i32.const 49152)) (then (call $exit (i32.const 13))))
+               (call $exit (i32.sub (i32.const 0) (call $vs_init (i32.const 3) (i32.const 32768))))"#,
+        );
+        let r = run_wasm(&k, |o| o.vsock = None);
+        assert_eq!((r.exit.code, r.exit.reason.as_str()), (19, "halt"), "{r:?}");
+    }
+
+    #[test]
+    fn a_refused_connect_raises_bit_6_and_ends_the_idle_wait() {
+        let t = Instant::now();
+        let r = run_wasm(&refused_connect(), |o| o.vsock = Some(Vsock::closed()));
+        let took = t.elapsed();
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn the_clock_hook_raises_bit_6_without_a_yield() {
+        // After the REQUEST only clock_time_get until bit 6 is up: exit 0, or 124 after 3 s.
+        let k = vsock_kernel(&format!(
+            r#"{VSOCK_INIT} {SEND_REQUEST}
+               (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 300)))
+               (loop $spin
+                 (if (i32.and (i32.load (i32.const 1024)) (i32.const 64))
+                   (then (call $exit (i32.const 0))))
+                 (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 308)))
+                 (br_if $spin
+                   (i64.lt_u (i64.sub (i64.load (i32.const 308)) (i64.load (i32.const 300)))
+                             (i64.const 3000000000))))
+               (call $exit (i32.const 124))"#
+        ));
+        for (hook, code) in [(true, 0), (false, 124)] {
+            let t = Instant::now();
+            let vsock = Vsock {
+                clock_hook: hook,
+                ..Vsock::closed()
+            };
+            let r = run_wasm(&k, |o| o.vsock = Some(vsock));
+            let took = t.elapsed();
+            assert_eq!(r.exit.code, code, "hook {hook}: {r:?}");
+            assert!(!hook || took < Duration::from_secs(2), "{took:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_with_the_channel_running_ends_at_once() {
+        let k = vsock_kernel(&format!(
+            r#"{VSOCK_INIT} {IDLE_30S}
+               (loop $idle
+                 (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+                 (br $idle))"#
+        ));
+        let (exit, log, took) = stopped_after_200ms(k, |o| o.vsock = Some(Vsock::closed()));
         assert_eq!((exit.code, exit.reason.as_str()), (124, "timeout after 1s"));
         assert!(took < Duration::from_secs(2), "{took:?}");
-        assert!(ended, "the network thread ended before run returned");
+        // Not even "[host] vsock: the channel thread did not stop within 2 s; left running".
         assert_eq!(log, "");
+    }
+
+    #[test]
+    fn the_stats_have_a_vsock_line() {
+        let r = run_wasm(&refused_connect(), |o| {
+            o.vsock = Some(Vsock::closed());
+            o.stats = true;
+        });
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let last = r.log.lines().last().unwrap_or_default();
+        let want = "[host] vsock: 1 packets out, 1 packets in, 0 refused, 0 connections";
+        assert_eq!(last, want, "{r:?}");
+        let quiet = wat(&tiny("", "(call $exit (i32.const 0))"));
+        let r = run_wasm(&quiet, |o| (o.vsock, o.stats) = (None, true));
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert!(!r.log.contains("[host] vsock:"), "{r:?}");
     }
 
     fn data_arg(file: &Path) -> DataArg {
@@ -3130,6 +3336,33 @@ mod tests {
         assert!(r.out.lines().any(|l| l.trim_end() == "lo"), "{r:?}");
         assert!(!r.out.contains("eth0"), "{r:?}");
         assert!(r.out.contains("kwnet: no host network"), "{r:?}");
+    }
+
+    #[test]
+    fn the_real_kernel_gets_a_reset_from_a_port_nobody_listens_on() {
+        let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return;
+        };
+        let dir = TempDir::new();
+        // The console echoes the typed line: rc-42 shows only once the connect has returned.
+        let line = "kwbox vsock connect 9 </dev/null; echo rc-$((6*7))\n";
+        let rows = [
+            (Some(Vsock::closed()), "Connection reset by peer"),
+            (None, "No such device"),
+        ];
+        for (vsock, want) in rows {
+            let opts = Options {
+                kernel: Some(PathBuf::from(&k)),
+                cache_dir: Some(dir.cache()),
+                vsock,
+                ..Options::default()
+            };
+            let r = in_the_shell(&opts, line, "rc-42");
+            assert_eq!(r.exit.code, 0, "{r:?}");
+            assert!(r.out.contains(want), "{want}: {r:?}");
+            assert_clean_log(&r.log);
+        }
     }
 
     #[test]

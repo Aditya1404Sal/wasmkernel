@@ -6,14 +6,16 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use unkernel_wasmtime::{DataArg, Distro, Initrd, Net, NetBackendKind, Options, disk_of, is_name};
+use unkernel_wasmtime::{
+    DataArg, Distro, Initrd, Net, NetBackendKind, Options, Vsock, disk_of, is_name,
+};
 
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm]
        [--distro NAME|FILE|URL|none] [--disk FILE|URL[:ro]]... [--data FILE]
        [--data-template TPL] [--snapshot] [--initrd none|NAME|FILE]
        [--append "cmdline"] [--user NAME] [--mem MiB] [--timeout seconds]
        [--input "text"] [--input-delay seconds] [--size COLSxROWS]
-       [--no-net | --net-wisp URL] [--net-mtu N]
+       [--no-net | --net-wisp URL] [--net-mtu N] [--no-vsock]
        [--no-jit] [--stats] [--jit-budget N] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU,
@@ -72,8 +74,8 @@ seconds after the kernel has started; otherwise a piped stdin is the console
 input. The console gets the window size of stdout when it is a terminal and
 follows its resizes; --size COLSxROWS sets a fixed size instead. --timeout
 stops the machine that many seconds after the kernel has started (loaded,
-compiled and instantiated). --no-vsock and --cpus 1 are accepted, since they
-state what this host does anyway.
+compiled and instantiated). --cpus 1 is accepted, since it states what this
+host does anyway.
 
 Exit codes: 0 power off (or Ctrl-]), 1 halt or boot failure, 2 restart,
 124 --timeout, 129/130/131/143 SIGHUP/SIGINT/SIGQUIT/SIGTERM, 253 kernel
@@ -236,7 +238,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut size, mut budget, mut jit, mut stats) = (None, None, true, false);
     let (mut disks, mut data, mut template) = (Vec::new(), None, None);
     let (mut distro, mut snapshot) = (None, false);
-    let (mut no_net, mut mtu, mut wisp) = (false, None, None);
+    let (mut no_net, mut mtu, mut wisp, mut no_vsock) = (false, None, None, false);
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
         if !a.starts_with('-') {
@@ -313,7 +315,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--no-jit" => jit = false,
             "--stats" => stats = true,
             "--no-net" => no_net = true,
-            "--no-vsock" => {}
+            "--no-vsock" => no_vsock = true,
             "--net-mtu" => {
                 let v = value("N")?;
                 let m = count::<u16>(v).filter(|&m| m > 0);
@@ -399,6 +401,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                 mtu,
             )
         }),
+        // Node's device, with the open limits.
+        vsock: (!no_vsock).then(|| Vsock::cli().with_env(|k| std::env::var(k).ok())),
         ..defaults
     };
     opts.check_disk_count()?;
@@ -466,7 +470,7 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unkernel_wasmtime::{DataArg, DiskArg, Distro, Initrd, Net, NetBackendKind};
+    use unkernel_wasmtime::{ChannelLimits, DataArg, DiskArg, Distro, Initrd, Net, NetBackendKind};
 
     fn p(a: &[&str]) -> Parsed {
         parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -720,11 +724,21 @@ mod tests {
         for a in [
             &["k", "--distro", "none"][..],
             &["k", "--no-net"],
-            &["k", "--no-vsock"],
             &["k", "--cpus", "1"],
         ] {
             assert!(matches!(p(a), Parsed::Run(_)), "{a:?}");
         }
+    }
+
+    #[test]
+    fn no_vsock_turns_the_device_off() {
+        let vsock = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts.vsock,
+            _ => panic!("{a:?} was refused"),
+        };
+        let on = vsock(&["k"]).expect("the device is on by default");
+        assert_eq!((on.limits, on.forwards), (ChannelLimits::open(), vec![]));
+        assert_eq!(vsock(&["k", "--no-vsock"]), None);
     }
 
     #[test]
@@ -878,7 +892,8 @@ mod tests {
         assert!(USAGE.starts_with("Usage: unkernel-wasmtime "));
         // The network's flags, as js/cli.ts lists them; --no-net is not among the no-ops.
         assert!(USAGE.contains("[--no-net | --net-wisp URL] [--net-mtu N]"));
-        assert!(USAGE.contains("--no-vsock and --cpus 1 are accepted"));
+        assert!(USAGE.contains("[--no-vsock]"));
+        assert!(!USAGE.contains("--no-vsock and --cpus 1 are accepted"));
         assert!(!USAGE.contains("--no-net, --no-vsock"));
     }
 

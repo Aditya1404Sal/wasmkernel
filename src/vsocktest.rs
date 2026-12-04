@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! A guest end of vsock for tests: the host driven by packets on a clock of the test's own, and a
-//! guest socket that keeps the counters Linux's virtio transport keeps.
+//! A guest end of vsock for tests: the host driven by packets on a clock of the test's own, a
+//! guest socket that keeps the counters Linux's virtio transport keeps, and the channel loop.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::chanloop::{ChanApi, ChanLoop};
+use crate::console::Control;
 use crate::disk::Log;
 use crate::limits::ChannelLimits;
+use crate::vsock::VsockShared;
 use crate::vsockhost::{
     ConnId, Event, GUEST_CID, Got, HEADER, HOST_CID, Header, OP_REQUEST, OP_RESPONSE, OP_RST,
     OP_RW, OP_SHUTDOWN, TYPE_STREAM, VsockCode, VsockHost, decode_header, encode_packet,
@@ -49,6 +52,65 @@ pub(crate) fn sizes(pkts: &[Pkt]) -> Vec<usize> {
     pkts.iter().map(|p| p.data.len()).collect()
 }
 
+/// A log that keeps its lines, and the lines.
+fn kept_log() -> (Log, Arc<Mutex<Vec<String>>>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let l = lines.clone();
+    let log: Log = Arc::new(move |line: &str| l.lock().unwrap().push(line.to_string()));
+    (log, lines)
+}
+
+/// The channel loop on the test thread, its queues and API, and its log lines.
+pub(crate) struct LoopRig {
+    pub lp: ChanLoop,
+    pub shared: Arc<VsockShared>,
+    pub api: ChanApi,
+    pub control: Arc<Control>,
+    pub lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl LoopRig {
+    pub(crate) fn new(limits: ChannelLimits) -> LoopRig {
+        let control = Control::new();
+        let (log, lines) = kept_log();
+        let (lp, shared, api) = ChanLoop::new(&limits, control.clone(), log).unwrap();
+        LoopRig {
+            lp,
+            shared,
+            api,
+            control,
+            lines,
+        }
+    }
+
+    /// A packet from the guest, as its `send` import queues it: false when refused.
+    pub(crate) fn guest(&mut self, pkt: Vec<u8>) -> bool {
+        self.shared.queue_from_guest(pkt)
+    }
+
+    /// Turns the loop and takes the guest's packets until `done` holds for them; all of them,
+    /// decoded. Panics past `limit`.
+    pub(crate) fn until(
+        &mut self,
+        mut done: impl FnMut(&[Pkt]) -> bool,
+        limit: Duration,
+    ) -> Vec<Pkt> {
+        let end = Instant::now() + limit;
+        let mut got = Vec::new();
+        loop {
+            while let Some(p) = self.shared.take_to_guest() {
+                got.push(Pkt::parse(&p));
+            }
+            if done(&got) {
+                return got;
+            }
+            let now = Instant::now();
+            assert!(now < end, "not done within {limit:?}: {got:?}");
+            self.lp.turn(Some(end - now));
+        }
+    }
+}
+
 /// A host, a clock of the test's own and the host's log lines.
 pub(crate) struct Wire {
     pub host: VsockHost,
@@ -59,9 +121,7 @@ pub(crate) struct Wire {
 impl Wire {
     /// A budget of 1 GiB, so only the tests of the budget meet it.
     pub(crate) fn new(limits: ChannelLimits) -> Wire {
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let l = lines.clone();
-        let log: Log = Arc::new(move |line: &str| l.lock().unwrap().push(line.to_string()));
+        let (log, lines) = kept_log();
         let now = Instant::now();
         let mut host = VsockHost::new(&limits, log);
         host.set_budget(1 << 30, now);

@@ -23,6 +23,7 @@ use crate::machine::Shared;
 use crate::mem::GuestMem;
 use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks};
+use crate::vsock::{IRQ_VSOCK, VsockDevice, VsockStats};
 use crate::wasi::{self, WasiState};
 
 const W: &str = "wasi_snapshot_preview1";
@@ -58,6 +59,7 @@ pub(crate) struct HostState {
     pub irqs: Option<u64>,
     pub block: BlockHost,
     pub net: NetDevice,
+    pub vsock: VsockDevice,
 }
 
 impl HasSwitch for HostState {
@@ -124,8 +126,8 @@ fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostSta
 }
 
 /// Raises the console interrupt when input waits or the window was resized, the block
-/// interrupt when a pending request can be reaped, the network interrupt once per new frame,
-/// and raises or clears the sync bit as a sync asks; only from an import.
+/// interrupt when a pending request can be reaped, the network and vsock interrupts once per
+/// new batch, and raises or clears the sync bit as a sync asks; only from an import.
 fn device_irqs(c: &mut Caller<'_, HostState>) {
     let (mut m, h) = guest(c);
     let ctl = &h.shared.control;
@@ -139,13 +141,21 @@ fn device_irqs(c: &mut Caller<'_, HostState>) {
     if h.net.take_irq() {
         bits |= IRQ_NET;
     }
+    if h.vsock.take_irq() {
+        bits |= IRQ_VSOCK;
+    }
     match ctl.take_sync_irq() {
         Some(true) => bits |= IRQ_SYNC,
         Some(false) => clear |= IRQ_SYNC,
         None => {}
     }
+    set_irqs(&mut m, h.irqs, bits, clear);
+}
+
+/// Sets `bits` and clears `clear` in the interrupt word at `at`.
+fn set_irqs(m: &mut GuestMem, at: Option<u64>, bits: u32, clear: u32) {
     if bits | clear != 0
-        && let Some(at) = h.irqs
+        && let Some(at) = at
         && let Ok(word) = m.read_u32(at)
     {
         let _ = m.write_u32(at, (word | bits) & !clear);
@@ -159,7 +169,12 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
         "clock_time_get",
         |mut c: Caller<'_, HostState>, id: i32, _precision: i64, out: i32| {
             let (mut m, h) = guest(&mut c);
-            wasi::clock_time_get(&mut m, &h.wasi, id as u32, out as u32)
+            let r = wasi::clock_time_get(&mut m, &h.wasi, id as u32, out as u32);
+            // The kernel reads the clock at every slice end, before it looks at its bits (M4).
+            if h.vsock.hook_pending() && h.vsock.take_irq() {
+                set_irqs(&mut m, h.irqs, IRQ_VSOCK, 0);
+            }
+            r
         },
     )?;
     linker.func_wrap(
@@ -379,7 +394,46 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
         },
     )?;
     add_net_imports(linker)?;
+    add_vsock_imports(linker)?;
     devices::add_device_stubs(linker)
+}
+
+/// The kwvsock device (`vsock.rs`), with Appendix A's types.
+fn add_vsock_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        U,
+        "wasm_driver_vsock_init",
+        |c: Caller<'_, HostState>, guest_cid: i32, rx_max: i32| {
+            c.data().vsock.init(guest_cid, rx_max)
+        },
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_vsock_send",
+        |mut c: Caller<'_, HostState>, hdr: i64, data: i64, len: i32| {
+            let (m, h) = guest(&mut c);
+            h.vsock.send(&m, hdr as u64, data as u64, len)
+        },
+    )?;
+    linker.func_wrap(U, "wasm_driver_vsock_rx_len", |c: Caller<'_, HostState>| {
+        c.data().vsock.rx_len()
+    })?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_vsock_recv",
+        |mut c: Caller<'_, HostState>, buf: i64, max: i32| {
+            let (mut m, h) = guest(&mut c);
+            h.vsock.recv(&mut m, buf as u64, max)
+        },
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_vsock_keep",
+        |c: Caller<'_, HostState>, guest_port: i32, host_port: i32| {
+            c.data().vsock.keep(guest_port, host_port)
+        },
+    )?;
+    Ok(())
 }
 
 /// The kwnet device (`net.rs`).
@@ -489,6 +543,8 @@ pub(crate) struct Counts {
     pub block: Option<BlockStats>,
     /// None without a network.
     pub net: Option<NetStats>,
+    /// None without the vsock device.
+    pub vsock: Option<VsockStats>,
 }
 
 /// One CPU: its Store, its kernel instance and its task stacks.
@@ -509,6 +565,7 @@ impl Cpu {
         jit: JitHost,
         block: BlockHost,
         net: NetDevice,
+        vsock: VsockDevice,
     ) -> Result<Cpu, String> {
         let initrd_len = wasi.initrd.as_ref().map_or(0, |i| i.len() as u64);
         let state = HostState {
@@ -521,6 +578,7 @@ impl Cpu {
             irqs: None,
             block,
             net,
+            vsock,
         };
         let mut store = Store::new(engine, state);
         jit::limit_instances(&mut store);
@@ -586,6 +644,7 @@ impl Cpu {
             jit: h.jit.stats().clone(),
             block: (!h.block.is_empty()).then(|| h.block.stats().clone()),
             net: h.net.stats(),
+            vsock: h.vsock.stats(),
         }
     }
 }
