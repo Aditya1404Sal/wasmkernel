@@ -214,7 +214,7 @@ pub(crate) fn encode_open(o: &OpenOpts) -> Result<Vec<u8>, String> {
             Some(User::Name(s)) => s.clone(),
         };
         let named_ok = !matches!(o.user, Some(User::Name(s)) if s.is_empty()
-            || s.chars().count() > 64
+            || s.encode_utf16().count() > 64
             || s.contains([':', '\n', '\0']));
         if !named_ok {
             return Err(format!(
@@ -263,22 +263,14 @@ pub(crate) fn signal_name(s: &str) -> Option<&'static str> {
     SIGNALS.iter().copied().find(|n| *n == name)
 }
 
-/// 128 random bits as 32 hex digits.
-pub(crate) fn new_session_id() -> String {
+/// 128 random bits as 32 hex digits; Err when the system gives no entropy.
+pub(crate) fn new_session_id() -> std::io::Result<String> {
     let mut b = [0u8; 16];
     // SAFETY: `b` is valid for writes of its 16 bytes, under getentropy's 256.
-    let rc = unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) };
-    if rc != 0 {
-        // No entropy: mix the clock and a counter so ids still differ.
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static N: AtomicU64 = AtomicU64::new(0);
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
-        b[..8].copy_from_slice(&t.to_le_bytes());
-        b[8..].copy_from_slice(&N.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -673,6 +665,13 @@ mod tests {
             };
             refused(&o, "TERM");
         }
+        for term in ["a\x7fb", "\x1f"] {
+            let o = OpenOpts {
+                term: Some(term),
+                ..opts(s)
+            };
+            refused(&o, "TERM");
+        }
         for (k, v) in [("", "v"), ("a=b", "v"), ("a\0", "v"), ("a", "v\0")] {
             let env = [(k.to_string(), v.to_string())];
             refused(
@@ -817,6 +816,22 @@ mod tests {
             Some((Exec, Some("ELOOP")))
         );
         assert_eq!(f("exec /x: Something new"), Some((Exec, None)));
+        assert_eq!(
+            f("exec a: b: Text file busy"),
+            Some((Exec, Some("ETXTBSY")))
+        );
+        assert_eq!(
+            f("exec : No such file or directory"),
+            Some((Exec, Some("ENOENT")))
+        );
+        assert_eq!(f("forkpty: Out of memory"), None);
+        assert_eq!(f("kwtty: exec /x: No such file or directory"), None);
+        assert_eq!(f("ENOENT: no detachable session 00"), None);
+        assert_eq!(f("unknown critical OPEN option"), None);
+        let long = format!("exec /{}: Permission denied", "a".repeat(220));
+        assert_eq!(cut(&long), Some((Exec, None)));
+        let no_colon = format!("exec /{}", "a".repeat(250));
+        assert_eq!(cut(&no_colon), Some((Exec, None)));
         assert_eq!(cut("exec /x: Permission denied"), Some((Exec, None)));
         assert_eq!(cut("chdir /d: Not a directory"), Some((Chdir, None)));
         assert_eq!(cut("no user bob"), Some((User, None)));
@@ -868,6 +883,8 @@ mod tests {
     fn signal_names_take_or_leave_the_sig_prefix() {
         assert_eq!(signal_name("TERM"), Some("TERM"));
         assert_eq!(signal_name("SIGTERM"), Some("TERM"));
+        assert_eq!(signal_name("TERMX"), None);
+        assert_eq!(signal_name("SIGTERMX"), None);
         assert_eq!(SIGNALS.len(), 30);
         for n in SIGNALS {
             assert_eq!(signal_name(n), Some(n));
@@ -880,7 +897,7 @@ mod tests {
 
     #[test]
     fn a_session_id_is_32_hex_digits_and_differs_each_time() {
-        let (a, b) = (new_session_id(), new_session_id());
+        let (a, b) = (new_session_id().unwrap(), new_session_id().unwrap());
         for id in [&a, &b] {
             assert_eq!(id.len(), 32);
             assert!(id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
@@ -891,5 +908,89 @@ mod tests {
     #[test]
     fn resize_is_rows_cols_and_the_pixels() {
         assert_eq!(encode_resize(size(132, 50)), [0x32, 0, 0x84, 0, 0, 0, 0, 0]);
+        let all = Size {
+            cols: 1,
+            rows: 2,
+            xpixel: 3,
+            ypixel: 4,
+        };
+        assert_eq!(encode_resize(all), [2, 0, 1, 0, 3, 0, 4, 0]);
+    }
+
+    #[test]
+    fn the_accepted_lower_and_charset_edges_are_ok() {
+        let s = Size::default();
+        // Space (0x20) and tilde (0x7e) are printable.
+        let o = OpenOpts {
+            term: Some(" ~"),
+            ..opts(s)
+        };
+        assert!(encode_open(&o).is_ok());
+        let id = "Az09._-";
+        assert!(encode_attach(s, id, false).is_ok());
+        let o = OpenOpts {
+            detach: Some((id, 0)),
+            ..opts(s)
+        };
+        assert!(encode_open(&o).is_ok());
+    }
+
+    #[test]
+    fn the_accepted_upper_limits_are_ok() {
+        let s = Size::default();
+        let ok = |o: &OpenOpts| encode_open(o).unwrap();
+        let term = "t".repeat(64);
+        ok(&OpenOpts {
+            term: Some(&term),
+            ..opts(s)
+        });
+        let name = User::Name("u".repeat(64));
+        ok(&OpenOpts {
+            user: Some(&name),
+            ..opts(s)
+        });
+        let id = "a".repeat(64);
+        ok(&OpenOpts {
+            detach: Some((&id, 0)),
+            ..opts(s)
+        });
+        encode_attach(s, &id, false).unwrap();
+        // KEY=VALUE of exactly 65,535 bytes, alone in an OPEN that is larger: refused only by the total.
+        let env = [("K".to_string(), "v".repeat(MAX_FRAME - 2))];
+        let e = encode_open(&OpenOpts {
+            env: &env,
+            term: Some("x"),
+            ..opts(s)
+        })
+        .unwrap_err();
+        assert!(e.contains("the OPEN frame"), "{e}");
+        // An OPEN payload of exactly 65,535 bytes: head 10, CONNECT 5, CWD 3 + n.
+        let cwd = "d".repeat(MAX_FRAME - 10 - 5 - 3);
+        let o = OpenOpts {
+            cwd: Some(&cwd),
+            connect: Some(1),
+            ..opts(s)
+        };
+        assert_eq!(ok(&o).len(), MAX_FRAME);
+        let cwd = "d".repeat(MAX_FRAME - 10 - 5 - 3 + 1);
+        let o = OpenOpts {
+            cwd: Some(&cwd),
+            ..o
+        };
+        assert!(encode_open(&o).is_err());
+    }
+
+    #[test]
+    fn a_user_names_length_counts_utf16_units() {
+        let s = Size::default();
+        let try_name = |n: usize| {
+            let u = User::Name("\u{1F600}".repeat(n));
+            encode_open(&OpenOpts {
+                user: Some(&u),
+                ..opts(s)
+            })
+        };
+        assert!(try_name(32).is_ok());
+        assert!(try_name(33).unwrap_err().contains("user"));
     }
 }
