@@ -961,3 +961,95 @@ fn wasi_runs_a_program_from_the_console() {
     assert!(d.out.contains("hi\r\n") || d.out.contains("hi\n"), "{d:?}");
     assert!(d.out.contains("rc=42"), "{d:?}");
 }
+
+/// A many-CPU kernel: CPU 0 starts CPU 1 and exits 0 (the host's SMP imports, as machine.rs's).
+fn smp_kernel_that_exits() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+          (import "env" "memory" (memory 1 65536 shared))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+          (import "unkernel" "wasm_switch_to" (func $switch (param i64 i64 i32 i32) (result i64)))
+          (import "unkernel" "wasm_cpu_count" (func $count (result i32)))
+          (import "unkernel" "wasm_cpu_start" (func $start (param i32 i64) (result i32)))
+          (import "unkernel" "wasm_init_flag" (func $flag (result i64)))
+          (table (export "__indirect_function_table") 1 funcref)
+          (global (export "wasm_host_irqs") i32 (i32.const 1024))
+          (global (export "__wasm_init_memory_flag") i32 (i32.const 2048))
+          (global (export "kw_prof") i32 (i32.const 3072))
+          (global (export "_end") i32 (i32.const 8192))
+          (func (export "ret_from_fork") (param i64 i64) unreachable)
+          (func (export "_start")
+            (i32.atomic.store (i32.const 2048) (i32.const 2))
+            (i32.store (i32.const 3072) (i32.const 2))
+            (i32.store (i32.const 3128) (i32.const 1024))
+            (i32.store (i32.const 3132) (i32.const 1088))
+            (i32.store (i32.const 3136) (i32.const 1152))
+            (i32.store (i32.const 3140) (i32.const 1216))
+            (drop (call $start (i32.const 1) (i64.const 0)))
+            (call $exit (i32.const 0)))
+          (func (export "kw_secondary_entry") (param i64)
+            (loop $idle
+              (drop (memory.atomic.wait32 (i32.const 1088) (i32.const 0) (i64.const -1)))
+              (drop (call $yield))
+              (br $idle))))"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn cpus_2_prints_the_per_cpu_jit_lines() {
+    let dir = TempDir::new();
+    let k = dir.kernel(&smp_kernel_that_exits());
+    let mut a = tiny_args(&k);
+    a.extend(["--cpus", "2", "--stats"]);
+    let d = wait(host(&dir, &a).spawn().unwrap(), Duration::from_secs(30));
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    for want in [
+        "[host] jit: not in this kernel\n",
+        "[host] jit cpu0: not in this kernel\n",
+        "[host] jit cpu1: not in this kernel\n",
+    ] {
+        assert!(d.err.contains(want), "{d:?}");
+    }
+    assert!(!d.err.contains("jit cpu2"), "{d:?}");
+}
+
+#[test]
+fn cpus_33_exits_255_with_nodes_text() {
+    let dir = TempDir::new();
+    for bad in ["33", "0", "x"] {
+        let d = wait(
+            host(&dir, &["k.wasm", "--cpus", bad]).spawn().unwrap(),
+            Duration::from_secs(20),
+        );
+        assert_eq!(d.status.code(), Some(255), "{d:?}");
+        assert_eq!(
+            d.err,
+            format!("[host] --cpus {bad}: 1 to 32 CPUs\n"),
+            "{d:?}"
+        );
+    }
+}
+
+#[test]
+fn cpus_above_the_host_threads_warns() {
+    let dir = TempDir::new();
+    let k = dir.kernel(&tiny("", "(call $exit (i32.const 0))"));
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut a = tiny_args(&k);
+    a.extend(["--cpus", "32"]);
+    let d = wait(host(&dir, &a).spawn().unwrap(), Duration::from_secs(30));
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    let warning = format!(
+        "[host] warning: 32 CPUs on {threads} host CPU thread{} (std::thread::available_parallelism()): the CPUs take turns, and waits for another CPU (IPIs, TLB shootdowns) get slow\n",
+        if threads == 1 { "" } else { "s" }
+    );
+    assert_eq!(d.err.contains(&warning), 32 > threads, "{d:?}");
+    // And with as many CPUs as threads, no warning.
+    let n = threads.min(32).to_string();
+    let mut a = tiny_args(&k);
+    a.extend(["--cpus", &n]);
+    let d = wait(host(&dir, &a).spawn().unwrap(), Duration::from_secs(30));
+    assert!(!d.err.contains("warning"), "{d:?}");
+}

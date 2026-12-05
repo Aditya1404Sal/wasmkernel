@@ -99,6 +99,10 @@ fn main() {
     }
 
     let mut opts = cli.opts;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if let Some(w) = cli::cpus_warning(opts.cpus, threads) {
+        say(&w);
+    }
     // Before the kernel is read, as js/cli.ts does it.
     match cli::open_mounts(&cli.mounts, &opts.cwd) {
         Ok(specs) => {

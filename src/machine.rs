@@ -327,8 +327,7 @@ fn boot_and_run(
     let ran = Instant::now();
     let exit = cpu.run();
     let ran = ran.elapsed();
-    // The other CPUs' counts, which `--stats` does not print yet.
-    let _ends = smp.as_ref().map(|s| s.end());
+    let ends = smp.as_ref().map(|s| s.end()).unwrap_or_default();
     let c = cpu.counts();
     let name = kernel.file_name().unwrap_or(kernel.as_os_str());
     let stats = format!(
@@ -341,7 +340,20 @@ fn boot_and_run(
         c.yields
     );
     let lines = opts.stats.then(|| {
-        let mut lines = vec![stats, jit_line(opts.jit, &c.jit)];
+        let others: Vec<JitStats> = ends.iter().map(|e| e.counts.jit.clone()).collect();
+        let total = sum_jit_stats(&c.jit, &others);
+        let mut lines = vec![stats, jit_line("jit", opts.jit, &total)];
+        if cpus > 1 {
+            lines.push(jit_line("jit cpu0", opts.jit, &c.jit));
+            for n in 1..cpus {
+                let j = ends.iter().find(|e| e.cpu == n).map(|e| &e.counts.jit);
+                lines.push(jit_line(
+                    &format!("jit cpu{n}"),
+                    opts.jit,
+                    j.unwrap_or(&JitStats::default()),
+                ));
+            }
+        }
         lines.extend(c.block.as_ref().map(block_line));
         lines.extend(c.net.as_ref().map(net_line));
         lines.extend(c.vsock.as_ref().map(vsock_line));
@@ -416,16 +428,34 @@ fn to_fixed(n: u64, div: u64, digits: u32) -> String {
     }
 }
 
+/// The CPUs' counters summed as `js/core/jit.ts` does: the longest compile is the largest one.
+fn sum_jit_stats(first: &JitStats, rest: &[JitStats]) -> JitStats {
+    let mut s = first.clone();
+    for o in rest {
+        s.asked |= o.asked;
+        s.compiled += o.compiled;
+        s.live += o.live;
+        s.max_live += o.max_live;
+        s.freed += o.freed;
+        s.failed += o.failed;
+        s.refused += o.refused;
+        s.compile_ns += o.compile_ns;
+        s.bytes += o.bytes;
+        s.max_compile_ns = s.max_compile_ns.max(o.max_compile_ns);
+    }
+    s
+}
+
 /// The JIT line of `--stats`, in the format of `js/cli.ts` where both hosts have the number.
-fn jit_line(on: bool, j: &JitStats) -> String {
+fn jit_line(who: &str, on: bool, j: &JitStats) -> String {
     if !j.asked {
-        return "[host] jit: not in this kernel".into();
+        return format!("[host] {who}: not in this kernel");
     }
     if !on {
-        return "[host] jit: off".into();
+        return format!("[host] {who}: off");
     }
     format!(
-        "[host] jit: {} compiled, {} live (max {}), {} freed, {} failed, {} ms compiling {} KiB (longest {} ms); {} refused",
+        "[host] {who}: {} compiled, {} live (max {}), {} freed, {} failed, {} ms compiling {} KiB (longest {} ms); {} refused",
         j.compiled,
         j.live,
         j.max_live,
@@ -1256,6 +1286,10 @@ pub(crate) mod tests {
     const START_1: &str = r#"
         (if (i32.ne (call $start (i32.const 1) (i64.const 0)) (i32.const 0))
           (then (call $exit (i32.const 10))))"#;
+    /// CPU 0 tries to start CPU 1 (it cannot on one CPU) and exits 0.
+    const START_1_THEN_EXIT: &str = r#"
+        (drop (call $start (i32.const 1) (i64.const 0)))
+        (call $exit (i32.const 0))"#;
     /// The bit the test kernels' CPUs raise in CPU 0's word to say they are done.
     const DONE: u32 = 1 << 16;
 
@@ -3733,7 +3767,7 @@ pub(crate) mod tests {
             bytes: 2_500_000,
         };
         assert_eq!(
-            jit_line(true, &j),
+            jit_line("jit", true, &j),
             "[host] jit: 420 compiled, 300 live (max 310), 120 freed, 1 failed, 1235 ms compiling 2441 KiB (longest 9.88 ms); 7 refused"
         );
         // Halves round up, as JavaScript's toFixed rounds them.
@@ -3743,10 +3777,77 @@ pub(crate) mod tests {
             bytes: 2560,
             ..j
         };
-        let line = jit_line(true, &j);
+        let line = jit_line("jit", true, &j);
         assert!(
             line.contains(" 3 ms compiling 3 KiB (longest 0.13 ms);"),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn the_jit_sum_is_nodes_sum() {
+        let a = JitStats {
+            asked: true,
+            compiled: 5,
+            live: 3,
+            max_live: 4,
+            freed: 2,
+            failed: 1,
+            refused: 6,
+            compile_ns: 100,
+            max_compile_ns: 70,
+            bytes: 1000,
+        };
+        let b = JitStats {
+            asked: false,
+            compiled: 1,
+            live: 1,
+            max_live: 9,
+            freed: 1,
+            failed: 0,
+            refused: 1,
+            compile_ns: 50,
+            max_compile_ns: 90,
+            bytes: 24,
+        };
+        let sum = sum_jit_stats(&a, &[b.clone(), b.clone()]);
+        assert!(sum.asked);
+        assert_eq!(
+            (sum.compiled, sum.live, sum.max_live, sum.freed, sum.failed),
+            (7, 5, 22, 4, 1)
+        );
+        assert_eq!((sum.refused, sum.compile_ns, sum.bytes), (8, 200, 1048));
+        // The longest compile is the largest one, not the sum.
+        assert_eq!(sum.max_compile_ns, 90);
+        // Without the others it is the first's own.
+        assert_eq!(sum_jit_stats(&a, &[]).compiled, 5);
+        // `asked` is any CPU's.
+        assert!(sum_jit_stats(&b, &[a]).asked);
+    }
+
+    #[test]
+    fn the_jit_lines_per_cpu_only_with_more_than_one() {
+        let jit_lines = |cpus: u32| {
+            let r = run_wasm(&wat(&smp_kernel(START_1_THEN_EXIT, "")), |o| {
+                (o.stats, o.cpus) = (true, cpus)
+            });
+            assert_eq!(r.exit.code, 0, "{r:?}");
+            r.log
+                .lines()
+                .filter(|l| l.starts_with("[host] jit"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let one = jit_lines(1);
+        assert_eq!(one, ["[host] jit: not in this kernel"]);
+        let two = jit_lines(2);
+        assert_eq!(
+            two,
+            [
+                "[host] jit: not in this kernel",
+                "[host] jit cpu0: not in this kernel",
+                "[host] jit cpu1: not in this kernel"
+            ]
         );
     }
 

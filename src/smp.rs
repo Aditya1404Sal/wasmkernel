@@ -87,7 +87,6 @@ pub(crate) struct SmpParts {
 }
 
 /// What a CPU other than 0 leaves when its thread ends.
-#[allow(dead_code)] // read by the stats lines (Task 10)
 pub(crate) struct CpuEnd {
     pub cpu: u32,
     pub counts: Counts,

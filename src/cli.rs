@@ -21,9 +21,9 @@ pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kern
        [--no-net | --net-wisp URL] [--net-mtu N]
        [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--shm] [--wasi]
-       [--no-jit] [--stats] [--jit-budget N] [--help]
+       [--cpus N] [--no-jit] [--stats] [--jit-budget N] [--help]
 
-Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU,
+Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU by default,
 with the console on stdio. With no arguments it boots Alpine; Ctrl-] quits.
 The flags mean what they mean in js/cli.ts; the differences are at the end.
 
@@ -117,8 +117,10 @@ seconds after the kernel has started; otherwise a piped stdin is the console
 input. The console gets the window size of stdout when it is a terminal and
 follows its resizes; --size COLSxROWS sets a fixed size instead. --timeout
 stops the machine that many seconds after the kernel has started (loaded,
-compiled and instantiated). --cpus 1 is accepted, since it states what this
-host does anyway.
+compiled and instantiated). --cpus N runs the SMP kernel on N CPUs (1 to 32
+asked, at most 16 run): with a bundle that carries the SMP patch the host
+derives that kernel, as js/cli.ts does. More CPUs than the host has threads
+boot with a warning. --stats adds a "[host] jit cpuN:" line per CPU.
 
 Exit codes: 0 power off (or Ctrl-]), 1 halt or boot failure, 2 restart,
 124 --timeout, 129/130/131/143 SIGHUP/SIGINT/SIGQUIT/SIGTERM, 253 kernel
@@ -262,6 +264,16 @@ const NOT_YET: &[&str] = &[
 const NOT_YET_TOKENS: &[&str] = &[
     "fb", "save", "suspend", "key", "rel", "btn", "wheel", "abs", "abtn", "awheel",
 ];
+
+/// js/cli.ts's warning for more CPUs than host threads, with `std::thread::available_parallelism()`.
+pub(crate) fn cpus_warning(cpus: u32, threads: usize) -> Option<String> {
+    (cpus as usize > threads).then(|| {
+        format!(
+            "[host] warning: {cpus} CPUs on {threads} host CPU thread{} (std::thread::available_parallelism()): the CPUs take turns, and waits for another CPU (IPIs, TLB shootdowns) get slow",
+            if threads == 1 { "" } else { "s" }
+        )
+    })
+}
 
 /// `args` without the program name.
 pub(crate) fn parse_args(args: &[String]) -> Parsed {
@@ -422,6 +434,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut no_net, mut mtu, mut wisp, mut no_vsock) = (false, None, None, false);
     let (mut forwards, mut mounts) = (Vec::new(), Vec::<MountArg>::new());
     let (mut shm, mut wasi) = (false, false);
+    let mut cpus = None;
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
@@ -532,19 +545,15 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                 "" => return Err("--distro needs a NAME, FILE, URL or none".into()),
                 v => once(&mut distro, distro_of(v, |p| Path::new(p).exists()), a)?,
             },
-            "--cpus" => match value("N")? {
-                v if count::<u32>(v) == Some(1) => {}
-                v => {
-                    return Err(format!(
-                        "--cpus {v}: this host runs on one CPU; more are not in it yet"
-                    ));
+            "--cpus" => {
+                let v = value("N")?;
+                match count::<u32>(v).filter(|n| (1..=32).contains(n)) {
+                    Some(n) => once(&mut cpus, n, a)?,
+                    None => return Err(format!("--cpus {v}: 1 to 32 CPUs")),
                 }
-            },
+            }
             "--smp" => {
-                return Err(
-                    "--smp is not a flag of js/cli.ts (it has --cpus N); this host runs on one CPU"
-                        .into(),
-                );
+                return Err("--smp is not a flag of js/cli.ts (it has --cpus N)".into());
             }
             _ => return Err(format!("unknown flag {a} (see --help)")),
         }
@@ -592,6 +601,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         jit,
         jit_budget: budget,
         stats,
+        cpus: cpus.unwrap_or(defaults.cpus),
         distro,
         distro_is_default,
         disks,
@@ -946,6 +956,34 @@ mod tests {
     }
 
     #[test]
+    fn cpus_takes_1_to_32() {
+        let cpus = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts.cpus,
+            _ => panic!("{a:?}"),
+        };
+        assert_eq!(cpus(&["k"]), 1);
+        for n in [1, 2, 16, 32] {
+            assert_eq!(cpus(&["k", "--cpus", &n.to_string()]), n);
+        }
+        for bad in ["0", "33", "x", "-1", "", "2.5"] {
+            assert_eq!(
+                refused(&["k", "--cpus", bad]),
+                format!("--cpus {bad}: 1 to 32 CPUs")
+            );
+        }
+        assert!(refused(&["k", "--cpus"]).contains("--cpus"));
+        assert!(refused(&["k", "--cpus", "2", "--cpus", "3"]).contains("--cpus"));
+    }
+
+    #[test]
+    fn smp_is_refused_with_its_new_text() {
+        assert_eq!(
+            refused(&["k", "--smp", "2"]),
+            "--smp is not a flag of js/cli.ts (it has --cpus N)"
+        );
+    }
+
+    #[test]
     fn no_vsock_turns_the_device_off() {
         let vsock = |a: &[&str]| match p(a) {
             Parsed::Run(c) => c.opts.vsock,
@@ -1164,8 +1202,7 @@ mod tests {
     #[test]
     fn everything_else_is_refused_by_name() {
         for (a, word) in [
-            (&["k", "--cpus", "2"][..], "--cpus"),
-            (&["k", "--smp", "2"], "--smp"),
+            (&["k", "--smp", "2"][..], "--smp"),
             (&["k", "--display"], "--display"),
             (&["k", "--sound"], "--sound"),
             (&["k", "--worker"], "--worker"),
@@ -1231,6 +1268,8 @@ mod tests {
         assert!(USAGE.contains("[--no-net | --net-wisp URL] [--net-mtu N]"));
         assert_eq!(USAGE.matches("[--no-vsock]").count(), 1);
         assert!(!USAGE.contains("--no-vsock and --cpus 1 are accepted"));
+        assert!(USAGE.contains("--cpus N runs the SMP kernel on N CPUs (1 to 32"));
+        assert!(!USAGE.contains("--cpus 1 is accepted"));
         assert!(!USAGE.contains("--no-net, --no-vsock"));
         // The guest channel: its flags, its stats line and the clock hook's variable.
         for s in [
