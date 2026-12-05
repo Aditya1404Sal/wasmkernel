@@ -440,6 +440,8 @@ struct Slot<T> {
 struct SlotState<T> {
     value: Option<Result<T, Lost>>,
     hook: Option<WakeFn>,
+    /// The waiter gave up: `offer` hands its value back.
+    cancelled: bool,
 }
 
 impl<T> Slot<T> {
@@ -447,7 +449,7 @@ impl<T> Slot<T> {
     fn set(&self, v: Result<T, Lost>) {
         let hook = {
             let mut s = lock(&self.state);
-            if s.value.is_some() {
+            if s.value.is_some() || s.cancelled {
                 return;
             }
             s.value = Some(v);
@@ -461,11 +463,12 @@ impl<T> Slot<T> {
 }
 
 /// A result set once and read by any number of waiters.
-pub(crate) fn oneshot<T: Clone>() -> (Completer<T>, Waiter<T>) {
+pub(crate) fn oneshot<T>() -> (Completer<T>, Waiter<T>) {
     let slot = Arc::new(Slot {
         state: Mutex::new(SlotState {
             value: None,
             hook: None,
+            cancelled: false,
         }),
         done: Condvar::new(),
     });
@@ -475,9 +478,26 @@ pub(crate) fn oneshot<T: Clone>() -> (Completer<T>, Waiter<T>) {
 /// Sets the result. Dropped without `complete`, the waiters get `Lost`.
 pub(crate) struct Completer<T>(Arc<Slot<T>>);
 
-impl<T: Clone> Completer<T> {
+impl<T> Completer<T> {
     pub(crate) fn complete(self, v: T) {
         self.0.set(Ok(v));
+    }
+
+    /// Sets the value unless the waiter has cancelled: then it comes back.
+    pub(crate) fn offer(self, v: T) -> Result<(), T> {
+        {
+            let s = lock(&self.0.state);
+            if s.cancelled {
+                return Err(v);
+            }
+        }
+        self.0.set(Ok(v));
+        Ok(())
+    }
+
+    /// The waiter has cancelled, so a value would not be taken.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        lock(&self.0.state).cancelled
     }
 }
 
@@ -487,8 +507,39 @@ impl<T> Drop for Completer<T> {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct Waiter<T>(Arc<Slot<T>>);
+
+impl<T> Clone for Waiter<T> {
+    fn clone(&self) -> Waiter<T> {
+        Waiter(self.0.clone())
+    }
+}
+
+impl<T> Waiter<T> {
+    /// Takes the value (one taker) once it is set, or `None` once `limit` has passed.
+    pub(crate) fn take(&self, limit: Option<Duration>) -> Option<Result<T, Lost>> {
+        let deadline = deadline(limit);
+        let mut s = lock(&self.0.state);
+        loop {
+            if let Some(v) = s.value.take() {
+                return Some(v);
+            }
+            s = wait_until(&self.0.done, s, deadline)?;
+        }
+    }
+
+    /// Gives up: `Some(v)` when the value came first, else `None` and a later `offer` fails.
+    pub(crate) fn cancel(&self) -> Option<T> {
+        let mut s = lock(&self.0.state);
+        match s.value.take() {
+            Some(Ok(v)) => Some(v),
+            _ => {
+                s.cancelled = true;
+                None
+            }
+        }
+    }
+}
 
 impl<T: Clone> Waiter<T> {
     /// The result, or `None` once `limit` has passed.
@@ -508,7 +559,6 @@ impl<T: Clone> Waiter<T> {
     }
 
     /// Runs `f` once when the result is set, at once when it already is.
-    #[allow(dead_code)] // used by item 8
     pub(crate) fn on_done(&self, f: WakeFn) {
         let (now, old) = {
             let mut s = lock(&self.0.state);
@@ -849,6 +899,33 @@ mod tests {
         assert_eq!(tx.try_write(b"ef"), Ok(2));
         drop(tx);
         assert_eq!((count.get(), count.clone().get()), (6, 6));
+    }
+
+    #[test]
+    fn offer_to_a_cancelled_waiter_gives_the_value_back() {
+        let (c, w) = oneshot::<u8>();
+        assert_eq!(w.cancel(), None);
+        assert!(c.is_cancelled());
+        assert_eq!(c.offer(5), Err(5));
+        assert_eq!(w.peek(), None);
+    }
+
+    #[test]
+    fn cancel_after_the_value_came_returns_it() {
+        let (c, w) = oneshot::<u8>();
+        assert_eq!(c.offer(5), Ok(()));
+        assert_eq!(w.cancel(), Some(5));
+        assert_eq!(w.cancel(), None);
+    }
+
+    #[test]
+    fn a_value_that_is_not_clone_is_taken_once() {
+        struct Plain(u8);
+        let (c, w) = oneshot::<Plain>();
+        assert!(w.take(Some(Duration::from_millis(5))).is_none());
+        assert!(c.offer(Plain(7)).is_ok());
+        assert!(matches!(w.take(None), Some(Ok(Plain(7)))));
+        assert!(w.take(Some(Duration::from_millis(5))).is_none());
     }
 
     #[test]

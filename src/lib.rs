@@ -57,6 +57,7 @@ mod tty;
 #[cfg(test)]
 mod ttytest;
 mod vsock;
+mod vsockapi;
 mod vsockhost;
 #[cfg(test)]
 mod vsocktest;
@@ -92,3 +93,5 @@ pub use netpolicy::{Kind, Policy, Range};
 pub use shm::{Shm, ShmClose, ShmCode, ShmError, ShmFile, ShmInfo, ShmOrigin, ShmStats};
 pub use tty::{End, Output, SessionCode, SessionError, Size, Stage, User};
 pub use vsock::{ForwardSpec, Vsock};
+pub use vsockapi::{VsockClose, VsockListener, VsockStats, VsockStream};
+pub use vsockhost::{VsockCode, VsockError};

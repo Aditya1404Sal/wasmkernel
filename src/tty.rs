@@ -1243,6 +1243,7 @@ impl Session {
             VsockCode::Econnreset => SessionCode::Econnreset,
             VsockCode::Epipe => SessionCode::Epipe,
             VsockCode::Enobufs => SessionCode::Enobufs,
+            VsockCode::Enodev => SessionCode::Enodev,
             VsockCode::Eaddrinuse | VsockCode::Einval => SessionCode::Range,
         };
         SessionError::new(code, format!("kwtty: {}", e.message))

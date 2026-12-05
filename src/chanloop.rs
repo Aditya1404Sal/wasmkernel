@@ -33,9 +33,8 @@ use crate::tty::{
     Cmd, Detachable, Ends, Mode, OpenSpec, Session, SessionCode, SessionError, aborted, kernel_gone,
 };
 use crate::vsock::{ForwardSpec, VsockShared};
-#[cfg(test)]
-use crate::vsockhost::HostStats;
-use crate::vsockhost::{ConnId, Event, VsockError, VsockHost};
+use crate::vsockapi::{ConnSink, ListenerId, RawConns, RawParts};
+use crate::vsockhost::{ConnId, Event, HostStats, VsockError, VsockHost};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 
@@ -78,11 +77,30 @@ pub(crate) enum Request {
         done: Completer<Result<(), MountError>>,
     },
     Mounts(Completer<Vec<MountInfo>>),
+    /// Listens on a host vsock port: for `accept`, or for the service sink's connections.
+    Listen {
+        port: u32,
+        sink: Option<ConnSink>,
+        done: Completer<Result<ListenerId, VsockError>>,
+    },
+    /// Stops a raw listener; its waiting accepts end and its backlog is reset.
+    Unlisten(ListenerId),
+    /// The next connection of a raw listener; None once it is closed.
+    Accept {
+        listener: ListenerId,
+        done: Completer<Option<RawParts>>,
+    },
+    /// Connects to a guest port as a raw connection.
+    RawConnect {
+        port: u32,
+        timeout: Duration,
+        done: Completer<Result<RawParts, VsockError>>,
+    },
+    /// The vsock counts.
+    Stats(Completer<HostStats>),
     /// Listens on a host port, accepts and holds; the count of connections held.
     #[cfg(test)]
     Hold(u32, Completer<Arc<AtomicUsize>>),
-    #[cfg(test)]
-    Stats(Completer<HostStats>),
     #[cfg(test)]
     Detachables(Completer<Vec<Detachable>>),
     /// The opens that wait at the gate.
@@ -103,6 +121,8 @@ struct ApiShared {
     next_key: AtomicU64,
     /// Sessions whose pipes moved since the loop's last turn.
     marked: Mutex<HashSet<SessionKey>>,
+    /// The counts at the machine's end, for a caller that asks after it.
+    last_stats: Mutex<Option<HostStats>>,
 }
 
 /// The API's end of the loop: any thread queues requests here.
@@ -161,6 +181,11 @@ impl ChanApi {
 
     pub(crate) fn is_down(&self) -> bool {
         self.0.down.load(Acquire)
+    }
+
+    /// The vsock counts the loop left at the machine's end.
+    pub(crate) fn last_stats(&self) -> Option<HostStats> {
+        *lock(&self.0.last_stats)
     }
 
     /// Refuses later requests, frees the senders that wait, and drops the queued requests.
@@ -267,6 +292,8 @@ pub(crate) struct ChanLoop {
     closer: Option<Closer>,
     /// The host file systems mounted in the guest.
     mounts: MountTable,
+    /// The raw vsock listeners, and the raw connections.
+    raw: RawConns,
     /// Opens held until the machine's own mounts have finished.
     gated: Vec<(SessionKey, OpenSpec, Ends)>,
     /// Jobs handed to workers, and results taken back.
@@ -303,6 +330,7 @@ impl ChanLoop {
             limits: limits.clone(),
             next_key: AtomicU64::new(0),
             marked: Mutex::new(HashSet::new()),
+            last_stats: Mutex::new(None),
         }));
         let a = api.clone();
         let mark = Arc::new(move |key| a.mark(key));
@@ -325,6 +353,7 @@ impl ChanLoop {
             results,
             closer: None,
             mounts,
+            raw: RawConns::default(),
             gated: Vec::new(),
             #[cfg(test)]
             p9_jobs: (0, 0),
@@ -372,6 +401,7 @@ impl ChanLoop {
             self.p9.on_timer(&mut self.host, now);
         }
         self.session_timers(now);
+        self.raw.on_timers(&mut self.host, now);
         self.mounts_run(now);
         self.flush(now);
         self.pay(now);
@@ -388,6 +418,7 @@ impl ChanLoop {
             self.host.next_deadline(),
             self.p9.next_deadline(),
             self.mounts.next_deadline(),
+            self.raw.next_deadline(),
             sessions.min(),
         ]
         .into_iter()
@@ -425,10 +456,22 @@ impl ChanLoop {
                 self.mounts_run(now);
             }
             Request::Mounts(done) => done.complete(self.mounts.list()),
+            Request::Listen { port, sink, done } => done.complete(self.listen(port, sink)),
+            Request::Unlisten(id) => self.raw.remove_listener(id, &mut self.host, now),
+            Request::Accept { listener, done } => {
+                self.raw
+                    .accept(listener, done, &mut self.host, &self.api, now);
+            }
+            Request::RawConnect {
+                port,
+                timeout,
+                done,
+            } => self
+                .raw
+                .connect(port, timeout, done, &mut self.host, &self.api, now),
+            Request::Stats(done) => done.complete(self.host.stats()),
             #[cfg(test)]
             Request::Hold(port, done) => self.held.listen(&mut self.host, port, done),
-            #[cfg(test)]
-            Request::Stats(done) => done.complete(self.host.stats()),
             #[cfg(test)]
             Request::Detachables(done) => done.complete(self.detachables()),
             #[cfg(test)]
@@ -478,21 +521,49 @@ impl ChanLoop {
         }
     }
 
-    /// An event to the session of its connection; the others go to the 9p server, which takes
+    /// An event to the session or raw connection that has its connection; `Incoming` to the
+    /// raw listener or sink of its port; the others go to the 9p server, which takes
     /// `Incoming(564)` and its own connections' events and ignores the rest.
     fn dispatch(&mut self, ev: &Event, now: Instant) {
         let owner = match ev {
-            Event::Incoming(_) => None,
+            Event::Incoming(port) => {
+                if self.raw.owns_port(*port) {
+                    return self.raw.incoming(*port, &mut self.host, &self.api, now);
+                }
+                None
+            }
             Event::Established(id)
             | Event::ConnectFailed(id, _)
             | Event::Readable(id)
             | Event::Writable(id)
-            | Event::Closed(id) => self.by_conn.get(id).copied(),
+            | Event::Closed(id) => {
+                if self.raw.owns(*id) {
+                    return self.raw.on_event(ev, &mut self.host, now);
+                }
+                self.by_conn.get(id).copied()
+            }
         };
         match owner {
             Some(key) => self.with_session(key, |s, h| s.on_event(ev, h, now)),
             None => self.p9.on_event(ev, &mut self.host, now),
         }
+    }
+
+    /// Listens on `port` for `accept`, or for `sink`.
+    fn listen(&mut self, port: u32, sink: Option<ConnSink>) -> Result<ListenerId, VsockError> {
+        self.host.listen(port)?;
+        Ok(self.raw.add_listener(port, sink))
+    }
+
+    /// Hands the connections to `port` to `sink`, on the loop: before `start` or on the loop
+    /// thread; the sink is this crate's code and never blocks.
+    #[allow(dead_code)] // used by the host commands (Task 5)
+    pub(crate) fn serve_port(
+        &mut self,
+        port: u32,
+        sink: ConnSink,
+    ) -> Result<ListenerId, VsockError> {
+        self.listen(port, Some(sink))
     }
 
     /// Starts a session, unless it is exec, spawn or connect while the machine's own mounts run:
@@ -519,6 +590,9 @@ impl ChanLoop {
     /// A command to a session, or to an open that waits at the gate: it fails there on a cancel,
     /// close or reset.
     fn command(&mut self, key: SessionKey, cmd: Cmd, now: Instant) {
+        if self.raw.has(key) {
+            return self.raw.command(key, cmd, &mut self.host, now);
+        }
         let Some(at) = self.gated.iter().position(|g| g.0 == key) else {
             return self.with_session(key, |s, h| s.command(cmd, h, now));
         };
@@ -570,6 +644,7 @@ impl ChanLoop {
         let keys = std::mem::take(&mut *lock(&self.api.0.marked));
         for key in keys {
             self.with_session(key, |s, h| s.pump(h, now));
+            self.raw.pump(key, &mut self.host, now);
             self.flush(now);
             self.forwards.mark(key);
         }
@@ -776,6 +851,7 @@ impl ChanLoop {
         }
         self.sessions.clear();
         self.by_conn.clear();
+        self.raw.kernel_exited(&mut self.host);
         self.forwards.shut();
         let (table, mut lp) = self.parts();
         table.shutdown(&mut lp);
@@ -788,6 +864,7 @@ impl ChanLoop {
         self.host.shutdown(reason);
         let now = Instant::now();
         self.flush(now);
+        *lock(&self.api.0.last_stats) = Some(self.host.stats());
         // Later results are dropped on their workers; the queued ones let go of their files.
         self.results.close();
         self.p9_results(now);
@@ -912,9 +989,11 @@ mod tests {
     use crate::tty::{
         Cmd, End, FEAT_PIPES, Mode, SessionCode, SessionError, T_DATA, T_STDERR, TTY_PORT,
     };
-    use crate::ttytest::{Handles, ends, frame, opened, spec};
+    use crate::ttytest::{FakeKwtty, Handles, Prog, ends, frame, opened, spec};
+    use crate::vsockapi::{ConnSink, RawParts, VsockStream};
     use crate::vsockhost::{HEADER, MAX_PAYLOAD, OP_REQUEST, OP_RESPONSE, OP_RST, OP_RW};
     use crate::vsocktest::{GuestSock, LoopRig, Pkt, ops};
+    use std::io::{Read as _, Write as _};
 
     const SEC: Duration = Duration::from_secs(1);
     const PIPE: usize = 262_144;
@@ -951,6 +1030,43 @@ mod tests {
         assert!(r.guest(g.pkt(OP_RST, 0, &[])));
         r.until(|_| held.load(SeqCst) == 0, SEC);
         assert_eq!(r.lp.host.conn_count(), 0);
+    }
+
+    #[test]
+    fn serve_port_hands_connections_to_its_sink() {
+        let kw = FakeKwtty::new(Box::new(|_| Prog::Mute));
+        let mut r = LoopRig::with_guest(ChannelLimits::closed(), kw);
+        let got: Arc<std::sync::Mutex<Vec<RawParts>>> = Arc::default();
+        let g = got.clone();
+        let sink: ConnSink = Box::new(move |parts| g.lock().unwrap().push(parts));
+        r.lp.serve_port(7000, sink).expect("the port is free");
+        assert_eq!(
+            r.lp.serve_port(7000, Box::new(|_| {})).unwrap_err().code,
+            crate::vsockhost::VsockCode::Eaddrinuse
+        );
+        let end = r.kw().dial(7000);
+        r.turn_until(|_| !got.lock().unwrap().is_empty(), SEC);
+        let parts = got.lock().unwrap().remove(0);
+        assert_eq!(parts.local, 7000);
+        let stream = VsockStream::from_parts(parts, r.api.clone());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut b = [0; 4];
+            (&stream).read_exact(&mut b).unwrap();
+            (&stream).write_all(&b).unwrap();
+            tx.send(b).unwrap();
+        });
+        end.write(b"ping");
+        let mut echoed = None;
+        r.turn_until(
+            |_| {
+                echoed = echoed.take().or_else(|| end.read_exact(4, Duration::ZERO));
+                echoed.is_some()
+            },
+            SEC,
+        );
+        assert_eq!(echoed.as_deref(), Some(&b"ping"[..]));
+        assert_eq!(rx.recv_timeout(SEC), Ok(*b"ping"));
     }
 
     #[test]

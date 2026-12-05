@@ -107,7 +107,7 @@ pub(crate) struct ConnId(pub u64);
 
 /// The errno names of Node's VsockError codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VsockCode {
+pub enum VsockCode {
     Econnrefused,
     Etimedout,
     Econnaborted,
@@ -116,13 +116,41 @@ pub(crate) enum VsockCode {
     Eaddrinuse,
     Einval,
     Enobufs,
+    /// The machine has no vsock device.
+    Enodev,
 }
 
+impl VsockCode {
+    /// The errno name, as Node's `VsockError.code`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            VsockCode::Econnrefused => "ECONNREFUSED",
+            VsockCode::Etimedout => "ETIMEDOUT",
+            VsockCode::Econnaborted => "ECONNABORTED",
+            VsockCode::Econnreset => "ECONNRESET",
+            VsockCode::Epipe => "EPIPE",
+            VsockCode::Eaddrinuse => "EADDRINUSE",
+            VsockCode::Einval => "EINVAL",
+            VsockCode::Enobufs => "ENOBUFS",
+            VsockCode::Enodev => "ENODEV",
+        }
+    }
+}
+
+/// A failure of the raw vsock API.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct VsockError {
+pub struct VsockError {
     pub code: VsockCode,
     pub message: String,
 }
+
+impl std::fmt::Display for VsockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for VsockError {}
 
 impl VsockError {
     pub(crate) fn new(code: VsockCode, message: impl Into<String>) -> VsockError {
@@ -564,7 +592,6 @@ impl VsockHost {
     }
 
     /// (host port, guest port).
-    #[cfg(test)]
     pub(crate) fn ports(&self, id: ConnId) -> Option<(u32, u32)> {
         self.held(id).map(|c| (c.local, c.remote))
     }

@@ -29,6 +29,8 @@ use crate::tty::{
     over_cap, signal_name,
 };
 use crate::vsock::ForwardSpec;
+use crate::vsockapi::{VsockListener, VsockStats, VsockStream, kernel_exited_error};
+use crate::vsockhost::{CONNECT_TIMEOUT, GUEST_CID, VsockCode, VsockError};
 
 /// The largest integer Node's numbers hold exactly; a shm size past it is refused as Node does.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -192,14 +194,78 @@ impl Machine {
         let (out, rx) = pipe(api.limits().pipe);
         let cancel = opts.cancel.as_ref();
         let s = open_streams(api, spec, Sink::Pipe(out), Sink::Discard, cancel)?;
-        Ok(GuestStream(Arc::new(Connection {
-            session: Some(s.session),
-            rx,
-            tx: s.input,
-            read_timeout: Mutex::new(None),
-            write_timeout: Mutex::new(None),
-            port,
-        })))
+        let conn = Connection::new(s.session, rx, s.input, port);
+        Ok(GuestStream(Arc::new(conn)))
+    }
+
+    /// Listens on host vsock `port`; the guest's connections wait for `accept` (Node's
+    /// `vm.vsock.listen`, without the callback: it would run on the channel thread).
+    pub fn vsock_listen(&self, port: u32) -> Result<VsockListener, VsockError> {
+        let api = self.vsock_channel("vsock_listen")?;
+        let (done, result) = oneshot();
+        let sent = !api.is_down()
+            && api.send(Request::Listen {
+                port,
+                sink: None,
+                done,
+            });
+        match sent.then(|| result.wait(None)).flatten() {
+            Some(Ok(Ok(id))) => Ok(VsockListener::new(id, port, api.clone())),
+            Some(Ok(Err(e))) => Err(e),
+            // Lost: the loop went away with the machine.
+            _ => Err(kernel_exited_error()),
+        }
+    }
+
+    /// Connects to the guest's vsock `port`; `timeout` None is 10 s.
+    pub fn vsock_connect(
+        &self,
+        port: u32,
+        timeout: Option<Duration>,
+    ) -> Result<VsockStream, VsockError> {
+        let api = self.vsock_channel("vsock_connect")?;
+        let (done, result) = oneshot();
+        let timeout = timeout.unwrap_or(CONNECT_TIMEOUT);
+        let sent = !api.is_down()
+            && api.send(Request::RawConnect {
+                port,
+                timeout,
+                done,
+            });
+        match sent.then(|| result.take(None)).flatten() {
+            Some(Ok(Ok(parts))) => Ok(VsockStream::from_parts(parts, api.clone())),
+            Some(Ok(Err(e))) => Err(e),
+            _ => Err(kernel_exited_error()),
+        }
+    }
+
+    /// The vsock counts; after the machine's end, the last counts.
+    pub fn vsock_stats(&self) -> Result<VsockStats, VsockError> {
+        let api = self.vsock_channel("vsock_stats")?;
+        let (done, result) = oneshot();
+        if !api.is_down()
+            && api.send(Request::Stats(done))
+            && let Some(Ok(stats)) = result.wait(None)
+        {
+            return Ok(stats.into());
+        }
+        api.last_stats()
+            .map(VsockStats::from)
+            .ok_or_else(kernel_exited_error)
+    }
+
+    /// The guest's vsock CID.
+    pub fn guest_cid(&self) -> u32 {
+        GUEST_CID as u32
+    }
+
+    fn vsock_channel(&self, what: &str) -> Result<&ChanApi, VsockError> {
+        self.0.chan.as_ref().ok_or_else(|| {
+            let text = format!(
+                "{what} needs the vsock device, which this machine has not (Options.vsock is None)"
+            );
+            VsockError::new(VsockCode::Enodev, text)
+        })
     }
 
     /// One HTTP/1.1 request to a server on a guest port, through `connect`; `bytes()` of the
@@ -721,16 +787,16 @@ fn open_streams(
 }
 
 /// What every session handle holds: the session's key, its end and its input's written count.
-struct SessionHandle {
-    key: SessionKey,
-    api: ChanApi,
-    ended: Waiter<Result<End, SessionError>>,
-    count: WrittenCount,
+pub(crate) struct SessionHandle {
+    pub(crate) key: SessionKey,
+    pub(crate) api: ChanApi,
+    pub(crate) ended: Waiter<Result<End, SessionError>>,
+    pub(crate) count: WrittenCount,
 }
 
 impl SessionHandle {
     /// `cmd` to the session, unless it has ended.
-    fn command(&self, cmd: Cmd) {
+    pub(crate) fn command(&self, cmd: Cmd) {
         if self.ended.peek().is_none() {
             self.api.send(Request::Cmd(self.key, cmd));
         }
@@ -1135,16 +1201,58 @@ impl Default for ConnectOptions {
 pub struct GuestStream(Arc<Connection>);
 
 /// What the clones share. Each pipe has its own lock inside, so no call of one clone waits
-/// behind another clone's read or write.
-struct Connection {
+/// behind another clone's read or write. A `VsockStream` has the same.
+pub(crate) struct Connection {
     /// First, so a drop closes the session before its pipes end; None only in tests.
-    session: Option<SessionHandle>,
+    pub(crate) session: Option<SessionHandle>,
     rx: PipeRx,
     /// `shutdown(Write)` ends it: a write waiting for room, and every later one, fail.
     tx: PipeTx,
     read_timeout: Mutex<Option<Duration>>,
     write_timeout: Mutex<Option<Duration>>,
     port: u16,
+}
+
+impl Connection {
+    pub(crate) fn new(session: SessionHandle, rx: PipeRx, tx: PipeTx, port: u16) -> Connection {
+        Connection {
+            session: Some(session),
+            rx,
+            tx,
+            read_timeout: Mutex::new(None),
+            write_timeout: Mutex::new(None),
+            port,
+        }
+    }
+
+    pub(crate) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match how {
+            Shutdown::Write => self.tx.end(PipeEnd::Eof),
+            Shutdown::Read => self.session.iter().for_each(|s| s.command(Cmd::ShutRead)),
+            Shutdown::Both => self.session.iter().for_each(SessionHandle::close),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        *lock(&self.read_timeout) = nonzero(d)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        *lock(&self.write_timeout) = nonzero(d)?;
+        Ok(())
+    }
+
+    pub(crate) fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let limit = *lock(&self.read_timeout);
+        self.rx.read(buf, limit)
+    }
+
+    pub(crate) fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        let limit = *lock(&self.write_timeout);
+        self.tx.write(buf, limit)
+    }
 }
 
 impl GuestStream {
@@ -1156,12 +1264,7 @@ impl GuestStream {
     /// Write: a half-close after what was written; Read: the guest's later bytes are dropped;
     /// Both: a close, which still sends what was written.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        match how {
-            Shutdown::Write => self.0.tx.end(PipeEnd::Eof),
-            Shutdown::Read => self.0.session.iter().for_each(|s| s.command(Cmd::ShutRead)),
-            Shutdown::Both => self.0.session.iter().for_each(SessionHandle::close),
-        }
-        Ok(())
+        self.0.shutdown(how)
     }
 
     /// Resets the connection: both ways fail at once and the guest sees a reset.
@@ -1215,14 +1318,12 @@ impl GuestStream {
 
     /// A read that waits longer than `d` fails with `TimedOut`; None waits without end.
     pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        *lock(&self.0.read_timeout) = nonzero(d)?;
-        Ok(())
+        self.0.set_read_timeout(d)
     }
 
     /// A write that waits longer than `d` for room fails with `TimedOut`; None waits without end.
     pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        *lock(&self.0.write_timeout) = nonzero(d)?;
-        Ok(())
+        self.0.set_write_timeout(d)
     }
 }
 
@@ -1237,16 +1338,14 @@ fn nonzero(d: Option<Duration>) -> io::Result<Option<Duration>> {
 
 impl io::Read for &GuestStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let limit = *lock(&self.0.read_timeout);
-        self.0.rx.read(buf, limit)
+        self.0.read(buf)
     }
 }
 
 impl io::Write for &GuestStream {
     /// `BrokenPipe` after `shutdown(Write)` or a close, or once the guest shut its reading side.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let limit = *lock(&self.0.write_timeout);
-        self.0.tx.write(buf, limit)
+        self.0.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1362,9 +1461,11 @@ mod tests {
         Detachable, F_CRITICAL, KILL_WAIT, O_ARG, O_ATTACH, O_CONNECT, O_CRITICAL, O_CWD, O_DETACH,
         O_ENV, O_PIPES, O_REPLAY, O_TERM, O_USER, Size, Stage, T_DATA, T_EOF, T_RESIZE, T_SIGNAL,
     };
+    use crate::ttytest::GuestEndState;
     use crate::ttytest::{ApiRig, OpenSeen, Prog, places};
     use crate::vsock::Vsock;
-    use crate::vsockhost::{OP_RST, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND};
+    use crate::vsockapi::VsockClose;
+    use crate::vsockhost::{OP_RST, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND, VsockCode, VsockError};
 
     /// `Machine::start_in` on `opts` with the tests' lookup; `out` and `log` both go to the sink.
     fn start(opts: &Options) -> (Result<Machine, Exit>, Arc<Control>, Sink) {
@@ -3861,5 +3962,323 @@ mod tests {
             Errno::Enoent,
             &format!("openId: no export {id}"),
         );
+    }
+
+    /// The guest's rig, locked.
+    fn guest(rig: &ApiRig) -> std::sync::MutexGuard<'_, crate::ttytest::FakeKwtty> {
+        rig.kw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `n` bytes of xorshift output from the seed `0x4a11`.
+    fn xorshift_bytes(n: usize) -> Vec<u8> {
+        let mut rng = crate::vsocktest::Rng::new(0x4a11);
+        let mut v = Vec::with_capacity(n);
+        while v.len() < n {
+            v.extend_from_slice(&rng.next().to_le_bytes());
+        }
+        v.truncate(n);
+        v
+    }
+
+    fn sha(b: &[u8]) -> Vec<u8> {
+        use sha2::Digest;
+        sha2::Sha256::digest(b).to_vec()
+    }
+
+    const MIB4: usize = 4 << 20;
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// The guest sends 4 MiB to a host listener and half-closes; the host echoes it and half-closes.
+    fn guest_to_host_listener(rig: &ApiRig) {
+        let m = &rig.machine;
+        let l = m.vsock_listen(5000).expect("a listener");
+        assert_eq!(l.port(), 5000);
+        assert_eq!(
+            m.vsock_listen(5000).expect_err("taken").code,
+            VsockCode::Eaddrinuse
+        );
+        let data = xorshift_bytes(MIB4);
+        let end = guest(rig).dial(5000);
+        end.write(&data);
+        end.shutdown_write();
+        let s = l
+            .accept_timeout(LONG)
+            .expect("no error")
+            .expect("a connection");
+        assert_eq!(s.local_port(), 5000);
+        assert!(s.peer_port() > 0);
+        let mut got = Vec::new();
+        (&s).read_to_end(&mut got).expect("the guest's bytes");
+        assert_eq!(sha(&got), sha(&data));
+        (&s).write_all(&got).expect("the echo");
+        s.shutdown(Shutdown::Write).unwrap();
+        let back = end.read_to_end(LONG).expect("the echo reaches the guest");
+        assert_eq!(sha(&back), sha(&data));
+        assert_eq!(s.wait_closed(Some(LONG)), Some(VsockClose::Closed));
+    }
+
+    /// The host connects to a guest listener, which speaks first and half-closes.
+    fn host_to_guest_listener(rig: &ApiRig) {
+        let m = &rig.machine;
+        guest(rig).listen_guest(5001);
+        let s = m.vsock_connect(5001, None).expect("connected");
+        assert!(s.local_port() >= 49_152);
+        assert_eq!(s.peer_port(), 5001);
+        let end = guest(rig).accepted_guest(5001).expect("the guest accepted");
+        end.write(b"reply-42\n");
+        end.shutdown_write();
+        let data = xorshift_bytes(MIB4);
+        for chunk in data.chunks(100_000) {
+            (&s).write_all(chunk).expect("a write");
+        }
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        (&s).read_to_end(&mut got).expect("the guest's bytes");
+        assert_eq!(got, b"reply-42\n");
+        let sent = end.read_to_end(LONG).expect("the guest got the bytes");
+        assert_eq!(sha(&sent), sha(&data));
+        assert_eq!(s.wait_closed(Some(LONG)), Some(VsockClose::Closed));
+    }
+
+    /// Refusals both ways, and a reset by the host.
+    fn refused_and_reset(rig: &ApiRig) {
+        let m = &rig.machine;
+        let e = m.vsock_connect(5999, Some(5 * SEC)).expect_err("refused");
+        assert_eq!(e.code, VsockCode::Econnrefused);
+        let end = guest(rig).dial(5002);
+        eventually("the dial is refused", LONG, || {
+            end.state() == GuestEndState::Refused
+        });
+        let l = m.vsock_listen(5003).expect("a listener");
+        let end = guest(rig).dial(5003);
+        end.write(b"hello");
+        let s = l
+            .accept_timeout(LONG)
+            .expect("no error")
+            .expect("a connection");
+        let mut b = [0; 16];
+        assert!((&s).read(&mut b).expect("a chunk") > 0);
+        s.reset();
+        eventually("the guest sees the RST", LONG, || {
+            end.state() == GuestEndState::Reset
+        });
+        assert_eq!(s.wait_closed(Some(LONG)), Some(VsockClose::Reset));
+        assert_eq!(
+            (&s).read(&mut b).unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+        assert_eq!(
+            (&s).write(b"x").unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+    }
+
+    fn mute_rig() -> ApiRig {
+        rig_of(|| Prog::Mute)
+    }
+
+    #[test]
+    fn guest_to_a_host_listener_both_ways_with_a_half_close() {
+        guest_to_host_listener(&mute_rig());
+    }
+
+    #[test]
+    fn host_to_a_guest_listener_after_the_guests_half_close() {
+        host_to_guest_listener(&mute_rig());
+    }
+
+    #[test]
+    fn refused_both_ways_and_a_reset_by_the_host() {
+        refused_and_reset(&mute_rig());
+    }
+
+    #[test]
+    fn a_reset_by_the_guest_fails_the_host_stream() {
+        let rig = mute_rig();
+        let l = rig.machine.vsock_listen(5009).expect("a listener");
+        let end = guest(&rig).dial(5009);
+        end.write(b"abc");
+        let s = l
+            .accept_timeout(LONG)
+            .expect("no error")
+            .expect("a connection");
+        let mut b = [0; 3];
+        s.set_read_timeout(Some(LONG)).unwrap();
+        (&s).read_exact(&mut b).expect("the bytes");
+        end.reset();
+        assert_eq!(s.wait_closed(Some(LONG)), Some(VsockClose::Reset));
+        assert_eq!(
+            (&s).read(&mut b).unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+        assert!((&s).write(b"x").is_err());
+    }
+
+    #[test]
+    fn stats_have_nodes_fields() {
+        let rig = mute_rig();
+        assert_eq!(rig.machine.guest_cid(), 3);
+        guest_to_host_listener(&rig);
+        host_to_guest_listener(&rig);
+        refused_and_reset(&rig);
+        // The last connection's release comes after its reset; the counts settle.
+        eventually("no connection is open", LONG, || {
+            rig.machine.vsock_stats().is_ok_and(|s| s.open == 0)
+        });
+        let s = rig.machine.vsock_stats().expect("the counts");
+        assert!(s.accepted >= 2, "{s:?}");
+        assert!(s.connected >= 1, "{s:?}");
+        assert!(s.refused >= 2, "{s:?}");
+        assert!(s.resets >= 1, "{s:?}");
+        assert_eq!((s.violations, s.open), (0, 0), "{s:?}");
+        assert_eq!(s.bytes_out, 2 * MIB4 as u64, "{s:?}");
+    }
+
+    #[test]
+    fn a_host_buffer_larger_than_the_guests_window_does_not_stall() {
+        let limits = ChannelLimits {
+            vsock_buffer: 1 << 20,
+            ..ChannelLimits::closed()
+        };
+        let rig = ApiRig::new(limits, |_| Prog::Mute);
+        let l = rig.machine.vsock_listen(5000).expect("a listener");
+        let data = xorshift_bytes(2 << 20);
+        let end = guest(&rig).dial(5000);
+        end.write(&data);
+        let s = l
+            .accept_timeout(LONG)
+            .expect("no error")
+            .expect("a connection");
+        let mut got = vec![0; data.len()];
+        s.set_read_timeout(Some(LONG)).unwrap();
+        (&s).read_exact(&mut got).expect("2 MiB");
+        assert_eq!(sha(&got), sha(&data));
+    }
+
+    #[test]
+    fn an_accept_that_times_out_as_a_connection_arrives_loses_nothing() {
+        const N: usize = 200;
+        let limits = ChannelLimits {
+            backlog: 256,
+            conns_per_listener: 256,
+            conns: 512,
+            ..ChannelLimits::closed()
+        };
+        let rig = ApiRig::new(limits, |_| Prog::Mute);
+        let l = rig.machine.vsock_listen(5004).expect("a listener");
+        let kw = rig.kw.clone();
+        let dialer = thread::spawn(move || {
+            let mut ends = Vec::new();
+            for _ in 0..N {
+                let end = kw
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dial(5004);
+                ends.push(end);
+                thread::sleep(Duration::from_micros(300));
+            }
+            ends
+        });
+        let mut streams = Vec::new();
+        while !dialer.is_finished() {
+            match l.accept_timeout(MS) {
+                Ok(Some(s)) => streams.push(s),
+                Ok(None) => panic!("the listener ended"),
+                Err(e) => assert_eq!(e.code, VsockCode::Etimedout),
+            }
+        }
+        let ends = dialer.join().unwrap();
+        while streams.len() < N {
+            let s = l.accept_timeout(SEC).expect("no error");
+            streams.push(s.expect("every connection is accepted"));
+        }
+        assert_eq!((streams.len(), ends.len()), (N, N));
+        for end in &ends {
+            assert_eq!(end.state(), GuestEndState::Open);
+        }
+    }
+
+    #[test]
+    fn an_accept_that_finds_nothing_times_out_with_etimedout() {
+        let rig = mute_rig();
+        let l = rig.machine.vsock_listen(5008).expect("a listener");
+        let e = l.accept_timeout(50 * MS).expect_err("a timeout");
+        assert_eq!(e.code, VsockCode::Etimedout);
+        assert_eq!(
+            e.message,
+            "accept on vsock port 5008: no connection within 50 ms"
+        );
+    }
+
+    #[test]
+    fn closing_a_listener_ends_waiting_accepts_and_resets_waiting_connections() {
+        let rig = mute_rig();
+        let l = Arc::new(rig.machine.vsock_listen(5005).expect("a listener"));
+        let (tx, rx) = mpsc::channel();
+        let l2 = l.clone();
+        thread::spawn(move || tx.send(l2.accept().map(|s| s.is_some())));
+        thread::sleep(50 * MS);
+        let waiting = rig.machine.vsock_listen(5006).expect("a listener");
+        let end = guest(&rig).dial(5006);
+        eventually("the guest is connected", LONG, || {
+            end.state() == GuestEndState::Open
+        });
+        waiting.close();
+        eventually("the guest sees the RST", LONG, || {
+            end.state() == GuestEndState::Reset
+        });
+        l.close();
+        assert_eq!(rx.recv_timeout(LONG), Ok(Ok(false)));
+        assert!(matches!(l.accept(), Ok(None)));
+    }
+
+    #[test]
+    fn the_machine_end_ends_listeners_and_streams() {
+        let rig = mute_rig();
+        let l = Arc::new(rig.machine.vsock_listen(5007).expect("a listener"));
+        let end = guest(&rig).dial(5007);
+        end.write(b"x");
+        let s = l
+            .accept_timeout(LONG)
+            .expect("no error")
+            .expect("a connection");
+        let (tx, rx) = mpsc::channel();
+        let l2 = l.clone();
+        thread::spawn(move || tx.send(l2.accept().map(|s| s.is_some())));
+        thread::sleep(50 * MS);
+        rig.stop();
+        assert_eq!(rx.recv_timeout(LONG), Ok(Ok(false)));
+        let mut b = [0; 8];
+        s.set_read_timeout(Some(LONG)).unwrap();
+        // The byte the guest sent before the end is read first, then the failure.
+        let kind = loop {
+            match (&s).read(&mut b) {
+                Ok(n) => assert!(n > 0, "no end of file"),
+                Err(e) => break e.kind(),
+            }
+        };
+        assert_eq!(kind, ErrorKind::ConnectionAborted);
+        assert_eq!(s.wait_closed(Some(LONG)), Some(VsockClose::Reset));
+        let e = rig.machine.vsock_connect(5001, None).expect_err("aborted");
+        assert_eq!(e.code, VsockCode::Econnaborted);
+        assert_eq!(e.message, "vsock: the kernel exited");
+        let stats = rig.machine.vsock_stats().expect("the last counts");
+        assert!(stats.accepted >= 1, "{stats:?}");
+    }
+
+    #[test]
+    fn without_the_device_the_calls_are_enodev() {
+        let (m, _done) = without_device();
+        let no = |what: &str| VsockError {
+            code: VsockCode::Enodev,
+            message: format!(
+                "{what} needs the vsock device, which this machine has not (Options.vsock is None)"
+            ),
+        };
+        assert_eq!(m.vsock_listen(1).unwrap_err(), no("vsock_listen"));
+        assert_eq!(m.vsock_connect(1, None).unwrap_err(), no("vsock_connect"));
+        assert_eq!(m.vsock_stats().unwrap_err(), no("vsock_stats"));
     }
 }

@@ -5,8 +5,9 @@
 //! kwtty on port 1022 over `Wire`, and a fake kwtty behind a `Machine` on a channel thread.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -417,6 +418,233 @@ impl Rig {
     }
 }
 
+/// Where a raw guest socket's end is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuestEndState {
+    Connecting,
+    Open,
+    /// The host answered a connect with RST.
+    Refused,
+    /// The host's RST.
+    Reset,
+    /// Both sides shut down and the guest answered RST.
+    Closed,
+}
+
+#[derive(Default)]
+struct EndInner {
+    /// Bytes the guest's program wrote, not sent yet.
+    out: Vec<u8>,
+    shut: bool,
+    reset: bool,
+    /// Bytes the host sent, taken by the program.
+    inbox: VecDeque<u8>,
+    eof: bool,
+    state: Option<GuestEndState>,
+}
+
+/// The program side of a raw guest socket: its queues are shared with the rig's guest thread.
+pub(crate) struct GuestEnd {
+    m: Mutex<EndInner>,
+    cv: Condvar,
+}
+
+/// How long `io::Read for &GuestEnd` waits for a byte.
+const END_READ: Duration = Duration::from_secs(10);
+
+impl GuestEnd {
+    fn new(state: GuestEndState) -> Arc<GuestEnd> {
+        let inner = EndInner {
+            state: Some(state),
+            ..EndInner::default()
+        };
+        Arc::new(GuestEnd {
+            m: Mutex::new(inner),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn inner(&self) -> MutexGuard<'_, EndInner> {
+        lock(&self.m)
+    }
+
+    /// Queues `data` for the host; the rig's guest sends it as the credit allows.
+    pub(crate) fn write(&self, data: &[u8]) {
+        self.inner().out.extend_from_slice(data);
+    }
+
+    /// SHUTDOWN(SEND) once what was written is out.
+    pub(crate) fn shutdown_write(&self) {
+        self.inner().shut = true;
+    }
+
+    /// An RST to the host.
+    pub(crate) fn reset(&self) {
+        self.inner().reset = true;
+    }
+
+    pub(crate) fn state(&self) -> GuestEndState {
+        self.inner().state.unwrap_or(GuestEndState::Closed)
+    }
+
+    /// Waits until `done` holds of the end, or `limit` passes.
+    fn wait_for(&self, limit: Duration, done: impl Fn(&EndInner) -> bool) -> bool {
+        let end = Instant::now() + limit;
+        let mut g = self.inner();
+        while !done(&g) {
+            let now = Instant::now();
+            if now >= end {
+                return false;
+            }
+            g = self
+                .cv
+                .wait_timeout(g, end - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
+    fn terminal(g: &EndInner) -> bool {
+        g.eof
+            || matches!(
+                g.state,
+                Some(GuestEndState::Refused | GuestEndState::Reset | GuestEndState::Closed)
+            )
+    }
+
+    /// Exactly `n` bytes, or None when the end or `limit` comes first.
+    pub(crate) fn read_exact(&self, n: usize, limit: Duration) -> Option<Vec<u8>> {
+        let ok = self.wait_for(limit, |g| g.inbox.len() >= n || GuestEnd::terminal(g));
+        let mut g = self.inner();
+        if !ok || g.inbox.len() < n {
+            return None;
+        }
+        Some(g.inbox.drain(..n).collect())
+    }
+
+    /// Everything until the host's SHUTDOWN SEND or RST; None past `limit`.
+    pub(crate) fn read_to_end(&self, limit: Duration) -> Option<Vec<u8>> {
+        if !self.wait_for(limit, GuestEnd::terminal) {
+            return None;
+        }
+        Some(self.inner().inbox.drain(..).collect())
+    }
+}
+
+impl io::Read for &GuestEnd {
+    /// `Ok(0)` at the host's end; TimedOut after 10 s.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if !self.wait_for(END_READ, |g| !g.inbox.is_empty() || GuestEnd::terminal(g)) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no byte in 10 s"));
+        }
+        let mut g = self.inner();
+        let n = buf.len().min(g.inbox.len());
+        for (b, v) in buf.iter_mut().zip(g.inbox.drain(..n)) {
+            *b = v;
+        }
+        Ok(n)
+    }
+}
+
+impl io::Write for &GuestEnd {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        GuestEnd::write(self, buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A raw guest socket of the fake: its counters and the program's end.
+struct RawSock {
+    sock: GuestSock,
+    end: Arc<GuestEnd>,
+    /// A dialled socket's REQUEST is not out yet.
+    dial: bool,
+    shut_sent: bool,
+}
+
+impl RawSock {
+    /// One packet from the host for this socket.
+    fn packet(&mut self, p: &Pkt, out: &mut Vec<Vec<u8>>) {
+        self.sock.take(p);
+        let mut g = self.end.inner();
+        match p.h.op {
+            OP_RESPONSE => g.state = Some(GuestEndState::Open),
+            OP_RW => {
+                let n = self.sock.rx.len();
+                g.inbox.extend(self.sock.app_read(n));
+                out.push(self.sock.pkt(OP_CREDIT_UPDATE, 0, &[]));
+            }
+            OP_CREDIT_REQUEST => out.push(self.sock.pkt(OP_CREDIT_UPDATE, 0, &[])),
+            OP_SHUTDOWN => {
+                g.eof |= p.h.flags & SHUT_SEND != 0;
+                // As Linux: a peer that shut both ways gets RST.
+                if self.sock.peer_shut == SHUT_RCV | SHUT_SEND && self.sock.established {
+                    out.push(self.sock.pkt(OP_RST, 0, &[]));
+                    self.sock.established = false;
+                    g.state = Some(GuestEndState::Closed);
+                }
+            }
+            OP_RST => {
+                g.eof = true;
+                g.state = Some(if g.state == Some(GuestEndState::Connecting) {
+                    GuestEndState::Refused
+                } else {
+                    GuestEndState::Reset
+                });
+            }
+            _ => {}
+        }
+        drop(g);
+        self.end.cv.notify_all();
+    }
+
+    /// What the program queued, as the host's credit allows; false once the socket is done.
+    fn tick(&mut self, out: &mut Vec<Vec<u8>>) -> bool {
+        if std::mem::take(&mut self.dial) {
+            out.push(self.sock.request());
+        }
+        let mut g = self.end.inner();
+        let live = !matches!(
+            g.state,
+            Some(GuestEndState::Refused | GuestEndState::Reset | GuestEndState::Closed)
+        );
+        if live && g.reset {
+            out.push(self.sock.pkt(OP_RST, 0, &[]));
+            self.sock.established = false;
+            g.state = Some(GuestEndState::Reset);
+            g.eof = true;
+        }
+        while self.sock.established && !g.out.is_empty() && self.sock.credit() > 0 {
+            let n = g
+                .out
+                .len()
+                .min(self.sock.credit() as usize)
+                .min(MAX_PAYLOAD);
+            let chunk: Vec<u8> = g.out.drain(..n).collect();
+            out.push(self.sock.data(&chunk));
+        }
+        if g.shut && g.out.is_empty() && self.sock.established && !self.shut_sent {
+            out.push(self.sock.pkt(OP_SHUTDOWN, SHUT_SEND, &[]));
+            self.shut_sent = true;
+        }
+        let done = matches!(
+            g.state,
+            Some(GuestEndState::Refused | GuestEndState::Reset | GuestEndState::Closed)
+        );
+        drop(g);
+        self.end.cv.notify_all();
+        !done
+    }
+}
+
 /// What a fake kwtty session runs.
 pub(crate) enum Prog {
     /// DATA comes back as DATA; EOF: EXIT 0.
@@ -607,6 +835,12 @@ pub(crate) struct FakeKwtty {
     next_local: u32,
     /// Sessions opened with DETACH, until the host hangs up the connection that has one.
     kept: HashMap<String, Kept>,
+    /// The raw guest sockets: dialled, or accepted on a `listen_guest` port.
+    raws: Vec<RawSock>,
+    guest_listens: Vec<u32>,
+    /// Accepted ends, until `accepted_guest` takes them.
+    accepted: Vec<(u32, Arc<GuestEnd>)>,
+    next_dial: u32,
     pick: Box<dyn FnMut(&OpenSeen) -> Prog + Send>,
     refuse: usize,
     pid: u32,
@@ -628,11 +862,39 @@ impl FakeKwtty {
             queued: Vec::new(),
             next_local: 6_000,
             kept: HashMap::new(),
+            raws: Vec::new(),
+            guest_listens: Vec::new(),
+            accepted: Vec::new(),
+            next_dial: 20_000,
             pick,
             refuse: 0,
             pid: 100,
             pts: 0,
         }
+    }
+
+    /// The guest connects to the host's `port`; its REQUEST goes at the next tick.
+    pub(crate) fn dial(&mut self, port: u32) -> Arc<GuestEnd> {
+        self.next_dial += 1;
+        let end = GuestEnd::new(GuestEndState::Connecting);
+        self.raws.push(RawSock {
+            sock: GuestSock::new(self.next_dial, port),
+            end: end.clone(),
+            dial: true,
+            shut_sent: false,
+        });
+        end
+    }
+
+    /// The guest accepts the host's connects to `port`.
+    pub(crate) fn listen_guest(&mut self, port: u32) {
+        self.guest_listens.push(port);
+    }
+
+    /// The oldest connection the host made to a `listen_guest` `port`, once.
+    pub(crate) fn accepted_guest(&mut self, port: u32) -> Option<Arc<GuestEnd>> {
+        let i = self.accepted.iter().position(|(p, _)| *p == port)?;
+        Some(self.accepted.remove(i).1)
     }
 
     /// The next `n` REQUESTs get an RST (kwtty is not up yet).
@@ -732,6 +994,30 @@ impl FakeKwtty {
             }
             return out;
         }
+        let pair = (p.h.dst_port, p.h.src_port);
+        if let Some(r) = self
+            .raws
+            .iter_mut()
+            .find(|r| (r.sock.local, r.sock.peer) == pair)
+        {
+            r.packet(p, &mut out);
+            return out;
+        }
+        if p.h.op == OP_REQUEST && self.guest_listens.contains(&p.h.dst_port) {
+            let mut sock = GuestSock::new(p.h.dst_port, p.h.src_port);
+            sock.take(p);
+            out.push(sock.pkt(OP_RESPONSE, 0, &[]));
+            sock.established = true;
+            let end = GuestEnd::new(GuestEndState::Open);
+            self.accepted.push((p.h.dst_port, end.clone()));
+            self.raws.push(RawSock {
+                sock,
+                end,
+                dial: false,
+                shut_sent: false,
+            });
+            return out;
+        }
         let port = p.h.src_port;
         if p.h.dst_port == TTY_PORT && matches!(p.h.op, OP_SHUTDOWN | OP_RST) {
             self.closes.push((p.h.op, p.h.flags));
@@ -791,6 +1077,7 @@ impl FakeKwtty {
     /// What its programs send unasked, within credit.
     pub(crate) fn tick(&mut self) -> Vec<Vec<u8>> {
         let mut out = std::mem::take(&mut self.queued);
+        self.raws.retain_mut(|r| r.tick(&mut out));
         for l in &mut self.links {
             if l.due.is_some_and(|d| Instant::now() >= d) {
                 l.due = None;
