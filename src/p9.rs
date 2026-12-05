@@ -1306,7 +1306,7 @@ struct Gate {
 
 impl Gate {
     fn open_to(&self, alone: bool) -> bool {
-        !self.alone && !(alone && self.shared > 0)
+        !(self.alone || (alone && self.shared > 0))
     }
 
     fn enter(&mut self, alone: bool) {
