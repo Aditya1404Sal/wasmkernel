@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::Machine;
 use crate::chanloop::{self, ChanHandle, ChanLoop, Request};
+use crate::commands::CommandSpec;
 use crate::console::{Control, Exit, Wake};
 use crate::limits::ChannelLimits;
 use crate::mounts::MountSpec;
@@ -682,6 +683,8 @@ pub(crate) enum Prog {
     Kw9p { delay: Duration },
     /// umount: closes the 9p connection of the path in its arguments, then EXIT 0.
     Umount,
+    /// `kwbox cmd sync NAMES...`: records the names; EXIT 0, or the code with the text on stderr.
+    CmdSync { fail: Option<(u8, String)> },
 }
 
 /// kwtty's largest output frame.
@@ -827,6 +830,8 @@ pub(crate) struct FakeKwtty {
     pub requests: usize,
     /// Raw bytes that Drain and Say read.
     pub drained: usize,
+    /// The names of each `kwbox cmd sync` it ran.
+    synced: Vec<Vec<String>>,
     socks: HashMap<u32, KwConn>,
     /// The 9p connections of the guest's kw9p runs.
     links: Vec<P9Link>,
@@ -857,6 +862,7 @@ impl FakeKwtty {
             closes: Vec::new(),
             requests: 0,
             drained: 0,
+            synced: Vec::new(),
             socks: HashMap::new(),
             links: Vec::new(),
             queued: Vec::new(),
@@ -871,6 +877,11 @@ impl FakeKwtty {
             pid: 100,
             pts: 0,
         }
+    }
+
+    /// The names of each `kwbox cmd sync` that ran, in order.
+    pub fn synced(&self) -> &[Vec<String>] {
+        &self.synced
     }
 
     /// The guest connects to the host's `port`; its REQUEST goes at the next tick.
@@ -1258,6 +1269,17 @@ impl FakeKwtty {
                 c.pending.push_back(exit(0, 0, 0));
                 (Run::Reads, opened)
             }
+            Prog::CmdSync { fail } => {
+                self.synced.push(args.iter().skip(3).cloned().collect());
+                match fail {
+                    Some((code, text)) => {
+                        c.pending.push_back(frame(T_STDERR, 0, text.as_bytes()));
+                        c.pending.push_back(exit(0, code, 0));
+                    }
+                    None => c.pending.push_back(exit(0, 0, 0)),
+                }
+                (Run::Reads, opened)
+            }
             Prog::Cat => (Run::Cat, opened),
             Prog::Flood => (Run::Flood, opened),
             Prog::Sleep => (Run::Reads, opened),
@@ -1353,7 +1375,26 @@ impl ApiRig {
         mounts: Vec<MountSpec>,
         pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
     ) -> ApiRig {
-        let (mut rig, control) = ApiRig::build(limits, mounts);
+        ApiRig::with_boot_both(limits, mounts, Vec::new(), pick)
+    }
+
+    /// `new`, with the machine's own host `commands` linked before any exec runs.
+    pub(crate) fn with_boot_commands(
+        limits: ChannelLimits,
+        commands: Vec<CommandSpec>,
+        pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
+    ) -> ApiRig {
+        ApiRig::with_boot_both(limits, Vec::new(), commands, pick)
+    }
+
+    /// `new`, with boot mounts and boot commands.
+    pub(crate) fn with_boot_both(
+        limits: ChannelLimits,
+        mounts: Vec<MountSpec>,
+        commands: Vec<CommandSpec>,
+        pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
+    ) -> ApiRig {
+        let (mut rig, control) = ApiRig::build(limits, mounts, commands);
         *lock(&rig.kw) = FakeKwtty::new(Box::new(pick));
         let done = Arc::new(AtomicBool::new(false));
         let (shared, kw, paused) = (rig.shared.clone(), rig.kw.clone(), rig.paused_until.clone());
@@ -1365,15 +1406,20 @@ impl ApiRig {
 
     /// A guest that takes no packet at all.
     pub(crate) fn deaf_guest(limits: ChannelLimits) -> ApiRig {
-        ApiRig::build(limits, Vec::new()).0
+        ApiRig::build(limits, Vec::new(), Vec::new()).0
     }
 
     /// The channel thread and the machine, with the device's driver up; no guest yet.
-    fn build(limits: ChannelLimits, mounts: Vec<MountSpec>) -> (ApiRig, Arc<Control>) {
+    fn build(
+        limits: ChannelLimits,
+        mounts: Vec<MountSpec>,
+        commands: Vec<CommandSpec>,
+    ) -> (ApiRig, Arc<Control>) {
         let control = Control::new();
         let (log, lines) = kept_log();
         let (mut lp, shared, api) = ChanLoop::new(&limits, control.clone(), log).unwrap();
         lp.boot_mounts(mounts);
+        lp.boot_commands(commands);
         shared.init(3, (HEADER + MAX_PAYLOAD) as i32);
         let handle = chanloop::start(lp).unwrap();
         let (done, exit) = oneshot();

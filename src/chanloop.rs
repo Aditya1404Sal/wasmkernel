@@ -18,14 +18,18 @@ use std::time::{Duration, Instant};
 
 use mio::{Events, Poll, Token, Waker};
 
+use crate::commands::{
+    CMD_PORT, CommandCode, CommandDone, CommandError, CommandSpec, CommandTable,
+};
 use crate::console::Control;
 use crate::disk::Log;
 use crate::forward::{ForwardId, Forwards};
 use crate::fs::Fs;
 use crate::fswork::{Closer, Pool, Results};
+use crate::guestrun::Op;
 use crate::limits::ChannelLimits;
 use crate::loopthread::LoopThread;
-use crate::mounts::{Gate, MountError, MountId, MountInfo, MountSpec, MountTable, Op};
+use crate::mounts::{Gate, MountError, MountId, MountInfo, MountSpec, MountTable};
 use crate::netloop::lock;
 use crate::p9::{self, ExportId, ExportOpts, Note, P9Server, StatCounters};
 use crate::stream::{Completer, WakeFn};
@@ -77,6 +81,20 @@ pub(crate) enum Request {
         done: Completer<Result<(), MountError>>,
     },
     Mounts(Completer<Vec<MountInfo>>),
+    /// Adds or replaces a host command; a new name waits for its sync.
+    AddCommand {
+        spec: CommandSpec,
+        timeout: Duration,
+        done: CommandDone,
+    },
+    /// Removes a host command; a name the table lacks is Ok.
+    RemoveCommand {
+        name: String,
+        timeout: Duration,
+        done: CommandDone,
+    },
+    /// The host commands' names, in the order they were added.
+    Commands(Completer<Vec<String>>),
     /// Listens on a host vsock port: for `accept`, or for the service sink's connections.
     Listen {
         port: u32,
@@ -106,6 +124,13 @@ pub(crate) enum Request {
     /// The opens that wait at the gate.
     #[cfg(test)]
     Gated(Completer<usize>),
+}
+
+/// Whether an exec, spawn or connect may start.
+enum Verdict {
+    Open,
+    Waiting,
+    Fail(SessionError),
 }
 
 /// A forward's id and address, or the error of its bind (`io::Error` is not `Clone`).
@@ -150,6 +175,18 @@ impl ChanApi {
             self.wake();
         }
         true
+    }
+
+    /// Queues `r` from the loop thread itself, which never waits for room: it is who makes it.
+    /// One per connection the loop gives up, so the queue stays within the connection caps.
+    pub(crate) fn queue_local(&self, r: Request) {
+        let mut q = lock(&self.0.queue);
+        if self.0.down.load(Acquire) {
+            return;
+        }
+        q.push_back(r);
+        drop(q);
+        self.wake();
     }
 
     pub(crate) fn wake(&self) {
@@ -266,6 +303,14 @@ impl LoopParts<'_> {
             .get_or_insert_with(|| Closer::new(log.clone()))
             .send(r);
     }
+
+    /// Anything else the loop must not drop (a host command's handler) goes the same way.
+    pub(crate) fn let_go_any(&mut self, v: Box<dyn Send>) {
+        let log = self.log;
+        self.closer
+            .get_or_insert_with(|| Closer::new(log.clone()))
+            .send_any(v);
+    }
 }
 
 /// One channel loop: its Poll, waker, protocol end, sessions, forwards and queues. `start` runs
@@ -292,6 +337,9 @@ pub(crate) struct ChanLoop {
     closer: Option<Closer>,
     /// The host file systems mounted in the guest.
     mounts: MountTable,
+    /// The host commands, and the listener of port 1020 once the first is added.
+    commands: CommandTable,
+    cmd_listener: Option<ListenerId>,
     /// The raw vsock listeners, and the raw connections.
     raw: RawConns,
     /// Opens held until the machine's own mounts have finished.
@@ -337,6 +385,7 @@ impl ChanLoop {
         let forwards = Forwards::new(poll.registry().try_clone()?, &limits, log.clone(), mark);
         let p9 = P9Server::new(log.clone());
         let mounts = MountTable::new(&limits, log.clone(), api.clone());
+        let commands = CommandTable::new(&limits, log.clone(), api.clone());
         let lp = ChanLoop {
             host: VsockHost::new(&limits, log.clone()),
             poll,
@@ -353,6 +402,8 @@ impl ChanLoop {
             results,
             closer: None,
             mounts,
+            commands,
+            cmd_listener: None,
             raw: RawConns::default(),
             gated: Vec::new(),
             #[cfg(test)]
@@ -402,7 +453,7 @@ impl ChanLoop {
         }
         self.session_timers(now);
         self.raw.on_timers(&mut self.host, now);
-        self.mounts_run(now);
+        self.run_tables(now);
         self.flush(now);
         self.pay(now);
         self.shared.publish(&self.host.stats());
@@ -418,6 +469,7 @@ impl ChanLoop {
             self.host.next_deadline(),
             self.p9.next_deadline(),
             self.mounts.next_deadline(),
+            self.commands.next_deadline(),
             self.raw.next_deadline(),
             sessions.min(),
         ]
@@ -453,9 +505,24 @@ impl ChanLoop {
             Request::Mount { spec, done } => self.mount(spec, false, Some(done), now),
             Request::Unmount { id, timeout, done } => {
                 self.mounts.unmount(id, timeout, done, now);
-                self.mounts_run(now);
+                self.run_tables(now);
             }
             Request::Mounts(done) => done.complete(self.mounts.list()),
+            Request::AddCommand {
+                spec,
+                timeout,
+                done,
+            } => self.add_command(spec, timeout, done, now),
+            Request::RemoveCommand {
+                name,
+                timeout,
+                done,
+            } => {
+                let (_, commands, mut lp) = self.parts();
+                commands.remove(&name, timeout, done, &mut lp, now);
+                self.run_tables(now);
+            }
+            Request::Commands(done) => done.complete(self.commands.names()),
             Request::Listen { port, sink, done } => done.complete(self.listen(port, sink)),
             Request::Unlisten(id) => self.raw.remove_listener(id, &mut self.host, now),
             Request::Accept { listener, done } => {
@@ -557,7 +624,6 @@ impl ChanLoop {
 
     /// Hands the connections to `port` to `sink`, on the loop: before `start` or on the loop
     /// thread; the sink is this crate's code and never blocks.
-    #[allow(dead_code)] // used by the host commands (Task 5)
     pub(crate) fn serve_port(
         &mut self,
         port: u32,
@@ -572,17 +638,35 @@ impl ChanLoop {
         if spec.mode == Mode::Attach {
             return self.open_now(key, spec, ends, now);
         }
-        match self.mounts.gate() {
-            Gate::Open => self.open_now(key, spec, ends, now),
-            Gate::Waiting => self.gated.push((key, spec, ends)),
-            Gate::Failed(e) => self.fail_open(key, ends, &e),
+        match self.verdict() {
+            Verdict::Open => self.open_now(key, spec, ends, now),
+            Verdict::Waiting => self.gated.push((key, spec, ends)),
+            Verdict::Fail(e) => self.fail_open(key, ends, e),
         }
     }
 
-    /// The open that waited at the gate failed with the mount's own error.
-    fn fail_open(&mut self, key: SessionKey, ends: Ends, e: &MountError) {
-        let code = SessionCode::Mount(e.code);
-        ends.fail(SessionError::new(code, e.message.clone()));
+    /// The gates in Node's order: the machine's own mounts, then its own commands. A mount's
+    /// failure is the one the calls hear; the commands' is then only logged.
+    fn verdict(&mut self) -> Verdict {
+        match self.mounts.gate() {
+            Gate::Waiting => Verdict::Waiting,
+            Gate::Failed(e) => {
+                self.commands.forgive();
+                Verdict::Fail(SessionError::new(SessionCode::Mount(e.code), e.message))
+            }
+            Gate::Open => match self.commands.gate() {
+                Gate::Open => Verdict::Open,
+                Gate::Waiting => Verdict::Waiting,
+                Gate::Failed(e) => {
+                    Verdict::Fail(SessionError::new(SessionCode::Command(e.code), e.message))
+                }
+            },
+        }
+    }
+
+    /// The open that waited at the gate failed with the gate's own error.
+    fn fail_open(&mut self, key: SessionKey, ends: Ends, e: SessionError) {
+        ends.fail(e);
         // A forward's connection hears of it at its next pump.
         self.api.mark(key);
     }
@@ -696,8 +780,8 @@ impl ChanLoop {
         }
     }
 
-    /// The parts of the loop that the mount table works with, and the table.
-    fn parts(&mut self) -> (&mut MountTable, LoopParts<'_>) {
+    /// The parts of the loop that the tables work with, and the tables.
+    fn parts(&mut self) -> (&mut MountTable, &mut CommandTable, LoopParts<'_>) {
         let parts = LoopParts {
             p9: &mut self.p9,
             host: &mut self.host,
@@ -707,7 +791,56 @@ impl ChanLoop {
             log: &self.log,
             limits: &self.api.0.limits,
         };
-        (&mut self.mounts, parts)
+        (&mut self.mounts, &mut self.commands, parts)
+    }
+
+    /// Adds a host command: the first one serves port 1020.
+    fn add_command(
+        &mut self,
+        spec: CommandSpec,
+        timeout: Duration,
+        done: CommandDone,
+        now: Instant,
+    ) {
+        if let Err(e) = self.serve_commands() {
+            return done.complete(Err(e));
+        }
+        let (_, commands, mut lp) = self.parts();
+        commands.add(spec, timeout, done, &mut lp, now);
+        self.run_tables(now);
+    }
+
+    /// Listens on port 1020 for the guest's `kwcmd`, once.
+    fn serve_commands(&mut self) -> Result<(), CommandError> {
+        if self.cmd_listener.is_some() {
+            return Ok(());
+        }
+        let sink = self.commands.sink();
+        let id = self.serve_port(CMD_PORT, sink).map_err(|e| CommandError {
+            code: CommandCode::Eaddrinuse,
+            message: format!(
+                "cannot serve host commands on vsock port {CMD_PORT}: {}",
+                e.message
+            ),
+        })?;
+        self.cmd_listener = Some(id);
+        Ok(())
+    }
+
+    /// The machine's own commands: listened on and added before the kernel runs; exec, spawn and
+    /// connect wait for their sync, after the mounts'.
+    pub(crate) fn boot_commands(&mut self, specs: Vec<CommandSpec>) {
+        if specs.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let listened = self.serve_commands();
+        let (_, commands, mut lp) = self.parts();
+        match listened {
+            Ok(()) => commands.boot(specs, &mut lp, now),
+            Err(e) => commands.boot_failed(e),
+        }
+        self.run_tables(now);
     }
 
     /// Serves `fs` as a mount in the guest; its result goes to `done`.
@@ -718,9 +851,9 @@ impl ChanLoop {
         done: Option<Completer<Result<MountInfo, MountError>>>,
         now: Instant,
     ) {
-        let (table, mut lp) = self.parts();
+        let (table, _, mut lp) = self.parts();
         table.mount(spec, boot, done, &mut lp, now);
-        self.mounts_run(now);
+        self.run_tables(now);
     }
 
     /// The machine's own mounts: started before the kernel runs, all at once. Exec, spawn and
@@ -728,17 +861,18 @@ impl ChanLoop {
     pub(crate) fn boot_mounts(&mut self, specs: Vec<MountSpec>) {
         let now = Instant::now();
         for spec in specs {
-            let (table, mut lp) = self.parts();
+            let (table, _, mut lp) = self.parts();
             table.mount(spec, true, None, &mut lp, now);
         }
-        self.mounts_run(now);
+        self.run_tables(now);
     }
 
-    /// The table's turn, until it has nothing more to start; then the gate.
-    fn mounts_run(&mut self, now: Instant) {
+    /// The tables' turn, until they have nothing more to start; then the gate.
+    fn run_tables(&mut self, now: Instant) {
         loop {
-            let (table, mut lp) = self.parts();
-            let ops = table.turn(&mut lp, now);
+            let (mounts, commands, mut lp) = self.parts();
+            let mut ops = mounts.turn(&mut lp, now);
+            ops.extend(commands.turn(&mut lp, now));
             if ops.is_empty() {
                 break;
             }
@@ -754,18 +888,18 @@ impl ChanLoop {
         self.release_gate(now);
     }
 
-    /// When the boot mounts have finished, the opens that waited run, or fail with the first
-    /// failure; later opens run.
+    /// When the boot mounts and commands have finished, the opens that waited run, or fail with
+    /// the first failure; later opens run.
     fn release_gate(&mut self, now: Instant) {
-        let verdict = match self.mounts.gate() {
-            Gate::Waiting => return,
-            Gate::Open => None,
-            Gate::Failed(e) => Some(e),
+        let verdict = match self.verdict() {
+            Verdict::Waiting => return,
+            Verdict::Open => None,
+            Verdict::Fail(e) => Some(e),
         };
         for (key, spec, ends) in std::mem::take(&mut self.gated) {
             match &verdict {
                 None => self.open_now(key, spec, ends, now),
-                Some(e) => self.fail_open(key, ends, e),
+                Some(e) => self.fail_open(key, ends, e.clone()),
             }
             self.flush(now);
         }
@@ -780,14 +914,14 @@ impl ChanLoop {
         opts: ExportOpts,
         stats: Arc<StatCounters>,
     ) -> Result<(ExportId, String), VsockError> {
-        self.parts().1.add_export(fs, opts, stats)
+        self.parts().2.add_export(fs, opts, stats)
     }
 
     /// Stops serving `id`: its connection is reset, its workers end after their calls (one still
     /// in a call 2 s later is logged), and what it held is let go on the Closer.
     #[cfg(test)]
     pub(crate) fn remove_export(&mut self, id: ExportId) {
-        self.parts().1.remove_export(id);
+        self.parts().2.remove_export(id);
         self.flush(Instant::now());
     }
 
@@ -816,7 +950,7 @@ impl ChanLoop {
                 pool.push(job);
             }
             for note in notes {
-                let (table, mut lp) = self.parts();
+                let (table, _, mut lp) = self.parts();
                 match note {
                     Note::Release(r) => lp.let_go(r),
                     Note::Connected(id, up) => table.connected(id, up, &mut lp),
@@ -842,6 +976,12 @@ impl ChanLoop {
     /// then forwards reset their sockets and every export is removed; connections end
     /// ECONNABORTED, requests `Lost` or refused. Last, up to 1 s for the backends' `close`.
     pub(crate) fn shut(&mut self, reason: &str) {
+        if let Some(id) = self.cmd_listener.take() {
+            self.raw.remove_listener(id, &mut self.host, Instant::now());
+        }
+        let (_, commands, mut lp) = self.parts();
+        commands.shutdown(&mut lp);
+        self.flush(Instant::now());
         for (key, _, ends) in std::mem::take(&mut self.gated) {
             ends.fail(kernel_gone());
             self.api.mark(key);
@@ -853,11 +993,11 @@ impl ChanLoop {
         self.by_conn.clear();
         self.raw.kernel_exited(&mut self.host);
         self.forwards.shut();
-        let (table, mut lp) = self.parts();
+        let (table, _, mut lp) = self.parts();
         table.shutdown(&mut lp);
         let exports: Vec<ExportId> = self.pools.keys().copied().collect();
         for id in exports {
-            self.parts().1.remove_export(id);
+            self.parts().2.remove_export(id);
             self.flush(Instant::now());
         }
         self.p9.shutdown(&mut self.host);

@@ -3,15 +3,25 @@
 
 //! Host commands: one guest process that runs a command of the host, over kwcmd's frames (port 1020).
 
+use crate::chanloop::{ChanApi, LoopParts, Request};
 use crate::disk::Log;
+use crate::guestrun::{ExecOutcome, GuestRuns, Op, RunId};
+use crate::limits::ChannelLimits;
+use crate::mounts::{Gate, KWBOX, exit_text, last_line, split_errno};
 use crate::netstack::escape;
-use crate::tty::{F_CRITICAL, Frame, FrameParser, T_DATA, T_EOF, T_ERROR, T_EXIT, T_STDERR};
-use crate::tty::{encode_frame, signal_name};
-use std::collections::BTreeMap;
+use crate::stream::{Completer, PipeEnd, WakeFn};
+use crate::tty::{Cmd, End, F_CRITICAL, Frame, FrameParser, SessionCode};
+use crate::tty::{T_DATA, T_EOF, T_ERROR, T_EXIT, T_STDERR, encode_frame, signal_name};
+use crate::vsockapi::{ConnSink, RawParts, VsockStream};
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub(crate) const CMD_PORT: u32 = 1020;
 const CMD_VERSION_MIN: u16 = 1;
@@ -21,6 +31,12 @@ const T_STDIN: u8 = 9;
 const T_ARG: u8 = 10;
 const T_ENV: u8 = 11;
 const START_SIZE: usize = 20;
+/// How long a call's sync may take by default.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same for the machine's own commands.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// A run's thread: its handler's stack is the embedder's, so give it room.
+const RUN_STACK: usize = 2 << 20;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -509,6 +525,485 @@ fn failed(wire: &Wire, name: &str, gone: &Gone, log: &Log, msg: &str) -> Served 
     Served::Done
 }
 
+/// A command and its handler, as `Vsock.commands` and `add_command` take them.
+#[derive(Clone)]
+pub struct CommandSpec {
+    pub name: String,
+    pub handler: Arc<dyn CommandHandler>,
+}
+
+impl CommandSpec {
+    pub fn new(name: &str, handler: impl CommandHandler + 'static) -> CommandSpec {
+        CommandSpec {
+            name: name.to_string(),
+            handler: Arc::new(handler),
+        }
+    }
+}
+
+impl fmt::Debug for CommandSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandSpec")
+            .field("name", &self.name)
+            .field("handler", &"handler")
+            .finish()
+    }
+}
+
+impl PartialEq for CommandSpec {
+    fn eq(&self, other: &CommandSpec) -> bool {
+        self.name == other.name && Arc::ptr_eq(&self.handler, &other.handler)
+    }
+}
+
+/// What `add_command` and `remove_command` wait for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandOptions {
+    /// The guest's link may take this long (the sync's whole run); 30 s.
+    pub timeout: Duration,
+}
+
+impl Default for CommandOptions {
+    fn default() -> CommandOptions {
+        CommandOptions {
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+}
+
+type HandlerList = Arc<Mutex<Vec<(String, Arc<dyn CommandHandler>)>>>;
+
+/// What a call hears: the handler it replaced or removed (to drop on its own thread), or why not.
+pub(crate) type CommandDone = Completer<Result<Option<Arc<dyn CommandHandler>>, CommandError>>;
+
+fn down_error(text: &str) -> CommandError {
+    CommandError {
+        code: CommandCode::Econnaborted,
+        message: text.to_string(),
+    }
+}
+
+/// Node's mapping of a failed `kwbox cmd sync`. `opened`: kwtty answered OPENED.
+pub(crate) fn sync_failure(
+    r: &ExecOutcome,
+    timeout: Duration,
+    opened: bool,
+    down: bool,
+) -> CommandError {
+    let ms = timeout.as_millis();
+    let fail = |code, text: String| CommandError {
+        code,
+        message: format!("host commands: {text}"),
+    };
+    let exited = || fail(CommandCode::Econnaborted, "the kernel exited".into());
+    let silent = || {
+        let text = format!(
+            "no answer from the guest's kwtty within {ms} ms (an image without kwtty, or still booting?)"
+        );
+        fail(CommandCode::Etimedout, text)
+    };
+    if down {
+        return exited();
+    }
+    match r {
+        ExecOutcome::Failed(e) => match e.code {
+            SessionCode::Econnaborted | SessionCode::Econnreset => exited(),
+            SessionCode::Etimedout => silent(),
+            SessionCode::Eremote if e.message.contains(&format!("exec {KWBOX}: No such file")) => {
+                let text = format!("the guest has no {KWBOX} (a base from before kwbox)");
+                fail(CommandCode::Enoent, text)
+            }
+            _ => fail(CommandCode::Eremote, e.message.clone()),
+        },
+        ExecOutcome::Deadline if opened => {
+            let text = format!("{KWBOX} did not finish within {ms} ms (it was killed)");
+            fail(CommandCode::Etimedout, text)
+        }
+        ExecOutcome::Deadline => silent(),
+        ExecOutcome::Output(o) => {
+            let line = last_line(o);
+            let (text, _) = split_errno(&line);
+            let text = text.strip_prefix("kwcmd: ").unwrap_or(text);
+            let text = if text.is_empty() {
+                exit_text("kwbox cmd sync", &o.status)
+            } else {
+                text.to_string()
+            };
+            fail(CommandCode::Eremote, text)
+        }
+    }
+}
+
+/// A queued sync and who waits for it.
+struct SyncJob {
+    timeout: Duration,
+    kind: SyncKind,
+}
+
+enum SyncKind {
+    /// `serial` names this add: a later replace or remove of the name makes it stale.
+    Add {
+        name: String,
+        serial: u64,
+        done: CommandDone,
+    },
+    /// The handler that was removed goes back to the caller with the result.
+    Remove {
+        old: Option<Arc<dyn CommandHandler>>,
+        done: CommandDone,
+    },
+    /// The machine's own commands.
+    Boot,
+}
+
+/// The host commands of one machine, on the channel loop. Its list is shared with the run
+/// threads; a handler it lets go goes back to the caller or to the Closer, never dropped here.
+pub(crate) struct CommandTable {
+    log: Log,
+    api: ChanApi,
+    limits: ChannelLimits,
+    list: HandlerList,
+    /// The serial of each name's handler, to tell a failed add's own handler from a later one.
+    serials: BTreeMap<String, u64>,
+    next_serial: u64,
+    /// Syncs wait here, one caller thread each, and run one at a time.
+    queue: VecDeque<SyncJob>,
+    current: Option<(RunId, SyncJob)>,
+    runs: GuestRuns,
+    running: Arc<AtomicUsize>,
+    /// The machine's own commands are still being linked.
+    boot: bool,
+    /// The boot sync's failure, until the gate gives it.
+    failure: Option<CommandError>,
+    /// A mount failure was given to the calls that waited: this one is only logged.
+    forgiven: bool,
+    down: bool,
+}
+
+impl CommandTable {
+    pub(crate) fn new(limits: &ChannelLimits, log: Log, api: ChanApi) -> CommandTable {
+        CommandTable {
+            log,
+            runs: GuestRuns::new(api.clone()),
+            api,
+            limits: limits.clone(),
+            list: Arc::new(Mutex::new(Vec::new())),
+            serials: BTreeMap::new(),
+            next_serial: 1,
+            queue: VecDeque::new(),
+            current: None,
+            running: Arc::new(AtomicUsize::new(0)),
+            boot: false,
+            failure: None,
+            forgiven: false,
+            down: false,
+        }
+    }
+
+    /// Sets `name`'s handler; the one it replaced, if any, keeps the list's place.
+    fn put(
+        &mut self,
+        name: String,
+        handler: Arc<dyn CommandHandler>,
+    ) -> Option<Arc<dyn CommandHandler>> {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        self.serials.insert(name.clone(), serial);
+        let mut list = lock(&self.list);
+        match list.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => Some(std::mem::replace(&mut slot.1, handler)),
+            None => {
+                list.push((name, handler));
+                None
+            }
+        }
+    }
+
+    /// The names in the order they were added.
+    pub(crate) fn names(&self) -> Vec<String> {
+        lock(&self.list).iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Adds or replaces `spec`'s handler. A replace is Ok at once with the old handler; a new name
+    /// waits for its sync.
+    pub(crate) fn add(
+        &mut self,
+        spec: CommandSpec,
+        timeout: Duration,
+        done: CommandDone,
+        _lp: &mut LoopParts,
+        _now: Instant,
+    ) {
+        if self.down {
+            return done.complete(Err(down_error("the kernel exited")));
+        }
+        let serial = self.next_serial;
+        let CommandSpec { name, handler } = spec;
+        if let Some(old) = self.put(name.clone(), handler) {
+            return done.complete(Ok(Some(old)));
+        }
+        let kind = SyncKind::Add { name, serial, done };
+        self.queue.push_back(SyncJob { timeout, kind });
+    }
+
+    /// Removes `name`: a name the table lacks is Ok at once; else a sync follows.
+    pub(crate) fn remove(
+        &mut self,
+        name: &str,
+        timeout: Duration,
+        done: CommandDone,
+        _lp: &mut LoopParts,
+        _now: Instant,
+    ) {
+        let old = {
+            let mut list = lock(&self.list);
+            list.iter()
+                .position(|(n, _)| n == name)
+                .map(|at| list.remove(at).1)
+        };
+        self.serials.remove(name);
+        match old {
+            Some(old) if !self.down => {
+                let kind = SyncKind::Remove {
+                    old: Some(old),
+                    done,
+                };
+                self.queue.push_back(SyncJob { timeout, kind });
+            }
+            old => done.complete(Ok(old)),
+        }
+    }
+
+    /// The machine's own commands: all added, then one sync of 120 s. A name that is not valid
+    /// fails the whole set.
+    pub(crate) fn boot(&mut self, specs: Vec<CommandSpec>, lp: &mut LoopParts, _now: Instant) {
+        if let Some(e) = specs.iter().find_map(|s| check_command_name(&s.name).err()) {
+            return self.boot_failed(e);
+        }
+        self.boot = true;
+        for spec in specs {
+            if let Some(old) = self.put(spec.name, spec.handler) {
+                lp.let_go_any(Box::new(old));
+            }
+        }
+        let kind = SyncKind::Boot;
+        self.queue.push_back(SyncJob {
+            timeout: BOOT_TIMEOUT,
+            kind,
+        });
+    }
+
+    /// The machine's own commands cannot be served (`error` says why): logged, and given to the
+    /// calls that wait.
+    pub(crate) fn boot_failed(&mut self, error: CommandError) {
+        (self.log)(&format!("[host] {}", error.message));
+        self.failure = Some(error);
+    }
+
+    /// The runs that ended, the next sync's start; the sessions to open and to cancel.
+    pub(crate) fn turn(&mut self, lp: &mut LoopParts, now: Instant) -> Vec<Op> {
+        loop {
+            let ended = self.runs.turn(now);
+            let current = self.current.as_ref().map(|(id, _)| *id);
+            if let Some((id, out)) = ended.into_iter().find(|(id, _)| Some(*id) == current) {
+                let opened = self.runs.opened(id);
+                if let Some((_, sync)) = self.current.take() {
+                    self.settle(sync, out, opened, lp);
+                }
+            }
+            if self.current.is_some() || self.down {
+                break;
+            }
+            let Some(sync) = self.queue.pop_front() else {
+                break;
+            };
+            let mut args = vec!["cmd".to_string(), "sync".to_string()];
+            args.extend(self.names());
+            let id = self.runs.run(KWBOX, args, sync.timeout, now);
+            self.current = Some((id, sync));
+        }
+        self.runs.take_ops()
+    }
+
+    /// A sync ended with `out`: its caller hears, and a failed add is taken back.
+    fn settle(&mut self, sync: SyncJob, out: ExecOutcome, opened: bool, lp: &mut LoopParts) {
+        let ok = matches!(&out, ExecOutcome::Output(o) if o.status == End::Exited(0));
+        let (down, timeout) = (self.down, sync.timeout);
+        let failed = || sync_failure(&out, timeout, opened, down);
+        match sync.kind {
+            SyncKind::Add { done, .. } if ok => done.complete(Ok(None)),
+            SyncKind::Remove { old, done } if ok => done.complete(Ok(old)),
+            SyncKind::Boot if ok => self.boot = false,
+            SyncKind::Add { name, serial, done } => {
+                let err = failed();
+                if self.serials.get(&name) == Some(&serial) {
+                    self.serials.remove(&name);
+                    let mut list = lock(&self.list);
+                    let gone = list
+                        .iter()
+                        .position(|(n, _)| *n == name)
+                        .map(|at| list.remove(at).1);
+                    drop(list);
+                    if let Some(h) = gone {
+                        lp.let_go_any(Box::new(h));
+                    }
+                }
+                done.complete(Err(err));
+            }
+            SyncKind::Remove { old, done } => {
+                if let Some(h) = old {
+                    lp.let_go_any(Box::new(h));
+                }
+                done.complete(Err(failed()));
+            }
+            SyncKind::Boot => {
+                self.boot = false;
+                let err = failed();
+                (self.log)(&format!("[host] {}", err.message));
+                if !std::mem::take(&mut self.forgiven) {
+                    self.failure = Some(err);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.runs.next_deadline()
+    }
+
+    /// Whether exec, spawn and connect may run: not while the machine's own commands link; a
+    /// failure is given once.
+    pub(crate) fn gate(&mut self) -> Gate<CommandError> {
+        if self.boot {
+            return Gate::Waiting;
+        }
+        match self.failure.take() {
+            Some(e) => Gate::Failed(e),
+            None => Gate::Open,
+        }
+    }
+
+    /// The mounts' failure went to the calls that waited: this table's own is only logged.
+    pub(crate) fn forgive(&mut self) {
+        if self.boot {
+            self.forgiven = true;
+        } else {
+            self.failure = None;
+        }
+    }
+
+    /// The machine ended: every waiting call fails ECONNABORTED, and the handlers go to the
+    /// Closer to drop.
+    pub(crate) fn shutdown(&mut self, lp: &mut LoopParts) {
+        self.down = true;
+        self.boot = false;
+        let waiting = self
+            .current
+            .take()
+            .map(|(_, s)| s)
+            .into_iter()
+            .chain(self.queue.drain(..));
+        for sync in waiting {
+            let err = down_error("host commands: the kernel exited");
+            match sync.kind {
+                SyncKind::Add { done, .. } => done.complete(Err(err)),
+                SyncKind::Remove { old, done } => {
+                    if let Some(h) = old {
+                        lp.let_go_any(Box::new(h));
+                    }
+                    done.complete(Err(err));
+                }
+                SyncKind::Boot => {}
+            }
+        }
+        self.runs.shutdown();
+        self.serials.clear();
+        let handlers = std::mem::take(&mut *lock(&self.list));
+        lp.let_go_any(Box::new(handlers));
+    }
+
+    /// What the loop does with a connection to port 1020: a thread of its own up to the cap, an
+    /// ERROR past it. It never blocks and never runs a handler.
+    pub(crate) fn sink(&self) -> ConnSink {
+        let (list, running, log) = (self.list.clone(), self.running.clone(), self.log.clone());
+        let (api, limits) = (self.api.clone(), self.limits.clone());
+        let mut next = 0u64;
+        Box::new(move |parts| {
+            if running.load(SeqCst) >= limits.commands_running {
+                let text = format!(
+                    "the host runs its limit of {} commands",
+                    limits.commands_running
+                );
+                return refuse(parts, &text);
+            }
+            next += 1;
+            let key = parts.key;
+            running.fetch_add(1, SeqCst);
+            let guard = RunGuard(running.clone());
+            let (list2, log2, api2) = (list.clone(), log.clone(), api.clone());
+            let args = limits.command_args;
+            let run = move || {
+                let _guard = guard;
+                serve_connection(parts, api2, &list2, args, &log2);
+            };
+            let built = thread::Builder::new()
+                .name(format!("cmd-{next}"))
+                .stack_size(RUN_STACK)
+                .spawn(run);
+            if let Err(e) = built {
+                log(&format!("[host] host command: cannot start a thread: {e}"));
+                api.queue_local(Request::Cmd(key, Cmd::Reset));
+            }
+        })
+    }
+}
+
+/// Lowers the count of running commands when its thread ends.
+struct RunGuard(Arc<AtomicUsize>);
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+/// Past the cap: ERROR and a half-close at once; what the guest still sends is dropped, and the
+/// connection ends when the guest's does.
+fn refuse(parts: RawParts, text: &str) {
+    let RawParts { tx, rx, .. } = parts;
+    let _ = tx.try_write(&encode_frame(T_ERROR, 0, text.as_bytes()));
+    tx.end(PipeEnd::Eof);
+    drop((tx, rx));
+}
+
+/// One guest process on its own thread: serves it, then half-closes or resets.
+fn serve_connection(parts: RawParts, api: ChanApi, list: &HandlerList, arg_cap: usize, log: &Log) {
+    let gone = Gone::default();
+    let g = gone.clone();
+    let on_closed: WakeFn = Arc::new(move || g.set());
+    let stream = VsockStream::from_parts_with(parts, api, Some(on_closed));
+    let (Ok(input), Ok(output)) = (stream.try_clone(), stream.try_clone()) else {
+        return stream.reset();
+    };
+    let lookup = |name: &str| {
+        let list = lock(list);
+        list.iter().find(|(n, _)| n == name).map(|(_, h)| h.clone())
+    };
+    match serve_command(
+        Box::new(input),
+        Box::new(output),
+        &gone,
+        &lookup,
+        arg_cap,
+        log,
+    ) {
+        Served::Done => {
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+        Served::Reset => stream.reset(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,6 +1433,10 @@ mod tests {
                 Ok(CommandExit::Status(0))
             });
             let (log, _) = log_sink();
+            // macOS sometimes loses the half-close of a socket pair; a read that waits this long
+            // ends as the end of the stream.
+            b.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
             let t = serve_on(b, handlers(vec![("x", h)]), Gone::default(), cap, log);
             let mut drain = a.try_clone().unwrap();
             let d = std::thread::spawn(move || {
@@ -970,5 +1469,82 @@ mod tests {
             t.join().unwrap_or_else(|_| panic!("run {run} panicked"));
             d.join().unwrap();
         }
+    }
+
+    /// A machine on the kernel that `UNKERNEL_TEST_KERNEL` names, with `vsock`; None, with the
+    /// skip line, without that variable.
+    fn real_machine(
+        vsock: crate::vsock::Vsock,
+    ) -> Option<(crate::api::Machine, crate::testdir::TempDir)> {
+        let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return None;
+        };
+        let dir = crate::testdir::TempDir::new();
+        let opts = crate::machine::Options {
+            kernel: Some(k.into()),
+            cache_dir: Some(dir.cache()),
+            vsock: Some(vsock),
+            ..crate::machine::Options::default()
+        };
+        let (control, sink) = (
+            crate::console::Control::new(),
+            crate::machine::tests::Sink::default(),
+        );
+        let (out, log) = (Box::new(sink.clone()), Box::new(sink));
+        let lookup = crate::machine::tests::lookup(&opts);
+        let m = crate::api::Machine::start_in(opts.clone(), lookup, control, out, log);
+        Some((m.expect("the machine starts"), dir))
+    }
+
+    #[test]
+    fn host_commands_on_the_real_kernel() {
+        use crate::api::Command;
+        use crate::tty::End;
+        use crate::vsock::Vsock;
+        let boot = Vsock {
+            commands: vec![CommandSpec::new("upper", |ctx: &mut CommandContext| {
+                let mut text = String::new();
+                ctx.stdin().read_to_string(&mut text)?;
+                Ok(CommandExit::Output(text.to_uppercase().into_bytes()))
+            })],
+            ..Vsock::closed()
+        };
+        let Some((m, _dir)) = real_machine(boot) else {
+            return;
+        };
+        // The first call waits for the boot, kwtty and the boot commands' link.
+        let up = m.exec(&Command::new("true").open_timeout(Duration::from_secs(60)));
+        assert_eq!(up.map(|o| o.status), Ok(End::Exited(0)), "kwtty answers");
+        assert_eq!(m.commands(), ["upper"]);
+        let hello = |ctx: &mut CommandContext| {
+            let text = format!("hello {}\n", ctx.args.join(" "));
+            ctx.stderr().write_all(b"to stderr\n")?;
+            Ok(CommandExit::Output(text.into_bytes()))
+        };
+        m.add_command("hello", hello, &CommandOptions::default())
+            .expect("added");
+        let run = m
+            .exec(&Command::new("hello").args(["a", "b"]))
+            .expect("hello");
+        assert_eq!(run.stdout, b"hello a b\n");
+        assert_eq!(run.stderr, b"to stderr\n");
+        let sh = Command::new("sh").args(["-c", "echo quiet | upper"]);
+        let piped = m.exec(&sh).expect("upper");
+        assert_eq!(piped.stdout, b"QUIET\n");
+        m.remove_command("hello", &CommandOptions::default())
+            .expect("removed");
+        let gone = m.exec(&Command::new("sh").args(["-c", "command -v hello"]));
+        assert_ne!(
+            gone.map(|o| o.status),
+            Ok(End::Exited(0)),
+            "the link is gone"
+        );
+        assert_eq!(m.commands(), ["upper"]);
+        let exit = crate::console::Exit {
+            code: 124,
+            reason: "test".into(),
+        };
+        assert_eq!(m.stop(exit.clone()), exit);
     }
 }

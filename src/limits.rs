@@ -34,6 +34,10 @@ pub struct ChannelLimits {
     pub p9_fids: usize,
     /// Files open at once per mount; past them EMFILE.
     pub p9_open_files: usize,
+    /// Host command runs at once; past them the guest process gets ERROR.
+    pub commands_running: usize,
+    /// Bytes of one run's arguments and environment together.
+    pub command_args: usize,
 }
 
 /// Four of the kernel's largest packets.
@@ -57,6 +61,8 @@ impl ChannelLimits {
             mounts: usize::MAX,
             p9_fids: usize::MAX,
             p9_open_files: usize::MAX,
+            commands_running: 256,
+            command_args: 16 * MIB,
         }
     }
 
@@ -75,6 +81,8 @@ impl ChannelLimits {
             mounts: 16,
             p9_fids: 1_048_576,
             p9_open_files: 1_024,
+            commands_running: 16,
+            command_args: 2 * MIB,
         }
     }
 
@@ -117,6 +125,8 @@ mod tests {
                 mounts: usize::MAX,
                 p9_fids: usize::MAX,
                 p9_open_files: usize::MAX,
+                commands_running: 256,
+                command_args: 16 * MIB,
             }
         );
         assert_eq!(
@@ -134,6 +144,8 @@ mod tests {
                 mounts: 16,
                 p9_fids: 1_048_576,
                 p9_open_files: 1_024,
+                commands_running: 16,
+                command_args: 2 * MIB,
             }
         );
         assert_eq!(ChannelLimits::default(), ChannelLimits::closed());
@@ -154,6 +166,8 @@ mod tests {
             mounts: 0,
             p9_fids: 0,
             p9_open_files: 0,
+            commands_running: 0,
+            command_args: 0,
         };
         assert_eq!(
             small.clamped(),

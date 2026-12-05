@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::{Connection, SessionHandle};
 use crate::chanloop::{ChanApi, Request, SessionKey};
-use crate::stream::{Completer, Lost, PipeEnd, PipeRx, PipeTx, Waiter, oneshot, pipe};
+use crate::stream::{Completer, Lost, PipeEnd, PipeRx, PipeTx, Waiter, WakeFn, oneshot, pipe};
 use crate::tty::{Cmd, End};
 use crate::vsockhost::{
     CLOSE_WAIT, ConnId, ConnState, Event, Got, HostStats, MAX_PAYLOAD, VsockCode, VsockError,
@@ -182,6 +182,16 @@ pub struct VsockStream {
 
 impl VsockStream {
     pub(crate) fn from_parts(parts: RawParts, api: ChanApi) -> VsockStream {
+        VsockStream::from_parts_with(parts, api, None)
+    }
+
+    /// `from_parts`, and `on_closed` runs once the connection has ended (on the loop: it must not
+    /// block).
+    pub(crate) fn from_parts_with(
+        parts: RawParts,
+        api: ChanApi,
+        on_closed: Option<WakeFn>,
+    ) -> VsockStream {
         let RawParts {
             key,
             rx,
@@ -197,6 +207,9 @@ impl VsockStream {
             let c = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(c) = c {
                 c.complete(Ok(End::Closed));
+            }
+            if let Some(f) = &on_closed {
+                f();
             }
         }));
         let count = tx.written_count();

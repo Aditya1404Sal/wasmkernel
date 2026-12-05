@@ -8,7 +8,6 @@ mod block;
 mod chanloop;
 #[cfg(test)]
 mod cmdtest;
-#[allow(dead_code)] // used by the command table (Task 5)
 mod commands;
 mod console;
 mod cpu;
@@ -19,6 +18,7 @@ mod fetch;
 mod forward;
 mod fs;
 mod fswork;
+mod guestrun;
 mod hostdir;
 mod http;
 mod images;
@@ -76,7 +76,7 @@ pub use api::{
 pub use block::MAX_DISKS;
 pub use commands::{
     CommandCode, CommandContext, CommandError, CommandExit, CommandFailure, CommandHandler,
-    CommandInput, CommandOutput, Ttys,
+    CommandInput, CommandOptions, CommandOutput, CommandSpec, Ttys,
 };
 pub use console::{Control, Exit, SyncEnd};
 pub use fetch::{

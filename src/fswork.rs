@@ -205,6 +205,8 @@ struct CloserShared {
 #[derive(Default)]
 struct CloserState {
     releases: VecDeque<Release>,
+    /// Values the loop let go that are not files or backends (host command handlers).
+    junk: VecDeque<Box<dyn Send>>,
     watches: Vec<Watch>,
     sent: u64,
     done: u64,
@@ -240,6 +242,16 @@ impl Closer {
         {
             let mut s = lock(&self.shared.state);
             s.releases.push_back(r);
+            s.sent += 1;
+        }
+        self.shared.cv.notify_one();
+    }
+
+    /// Drops `v` on "fs-close"; a panic in its drop is logged.
+    pub(crate) fn send_any(&self, v: Box<dyn Send>) {
+        {
+            let mut s = lock(&self.shared.state);
+            s.junk.push_back(v);
             s.sent += 1;
         }
         self.shared.cv.notify_one();
@@ -301,7 +313,8 @@ fn close_loop(shared: &CloserShared) {
             .partition(|w| w.at <= now);
         s.watches = waiting;
         let releases = mem::take(&mut s.releases);
-        if due.is_empty() && releases.is_empty() {
+        let junk = mem::take(&mut s.junk);
+        if due.is_empty() && releases.is_empty() && junk.is_empty() {
             if s.stop && s.watches.is_empty() {
                 return;
             }
@@ -327,9 +340,14 @@ fn close_loop(shared: &CloserShared) {
                 ));
             }
         }
-        let n = releases.len() as u64;
+        let n = (releases.len() + junk.len()) as u64;
         for r in releases {
             let_go(r, &shared.log);
+        }
+        for v in junk {
+            if let Err(p) = catch_unwind(AssertUnwindSafe(move || drop(v))) {
+                (shared.log)(&format!("[9p] close: a drop panicked: {}", panic_text(&*p)));
+            }
         }
         s = lock(&shared.state);
         s.done += n;

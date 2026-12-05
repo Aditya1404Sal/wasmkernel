@@ -12,6 +12,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::chanloop::{ChanApi, Request, SessionKey};
+use crate::commands::{
+    CommandCode, CommandError, CommandHandler, CommandOptions, CommandSpec, check_command_name,
+};
 use crate::console::{Control, Exit};
 use crate::fetch::{FetchError, FetchRequest, FetchResponse, fetch_over};
 use crate::forward::{ForwardId, connect_spec};
@@ -381,6 +384,90 @@ impl Machine {
             .collect()
     }
 
+    /// Makes `name` a command of the guest that runs `handler` on a thread of its own, and waits
+    /// until the guest has linked it. A name that is already a command gets the new handler at
+    /// once (the guest has its link).
+    pub fn add_command(
+        &self,
+        name: &str,
+        handler: impl CommandHandler + 'static,
+        opts: &CommandOptions,
+    ) -> Result<(), CommandError> {
+        check_command_name(name)?;
+        let Some(api) = &self.0.chan else {
+            let text = "add_command needs the vsock device, which this machine has not (Options.vsock is None)";
+            return Err(command_error(CommandCode::Enodev, text));
+        };
+        let ended = || command_error(CommandCode::Econnaborted, "the kernel exited");
+        // Kept until this returns, so a request that the loop drops at its end never drops the
+        // last clone on the loop.
+        let handler: Arc<dyn CommandHandler> = Arc::new(handler);
+        let kept = handler.clone();
+        let spec = CommandSpec {
+            name: name.to_string(),
+            handler,
+        };
+        let (done, result) = oneshot();
+        let timeout = opts.timeout;
+        let request = Request::AddCommand {
+            spec,
+            timeout,
+            done,
+        };
+        let r = (!api.is_down() && api.send(request))
+            .then(|| result.take(None))
+            .flatten();
+        drop(kept);
+        match r {
+            Some(Ok(Ok(replaced))) => {
+                // The handler it replaced is dropped here, on the caller's thread.
+                drop(replaced);
+                Ok(())
+            }
+            Some(Ok(Err(e))) => Err(e),
+            // Lost: the loop went away with the machine.
+            _ => Err(ended()),
+        }
+    }
+
+    /// Removes the command `name` and waits until the guest has unlinked it; a name that is not
+    /// a command, or a machine that has ended, is Ok.
+    pub fn remove_command(&self, name: &str, opts: &CommandOptions) -> Result<(), CommandError> {
+        let Some(api) = &self.0.chan else {
+            return Ok(());
+        };
+        let (done, result) = oneshot();
+        let request = Request::RemoveCommand {
+            name: name.to_string(),
+            timeout: opts.timeout,
+            done,
+        };
+        if api.is_down() || !api.send(request) {
+            return Ok(());
+        }
+        match result.take(None) {
+            Some(Ok(Ok(removed))) => {
+                drop(removed);
+                Ok(())
+            }
+            Some(Ok(Err(e))) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// The commands, in the order they were added; a replaced one keeps its place. Empty after
+    /// the machine has ended.
+    pub fn commands(&self) -> Vec<String> {
+        let Some(api) = &self.0.chan else {
+            return Vec::new();
+        };
+        let (done, result) = oneshot();
+        if api.is_down() || !api.send(Request::Commands(done)) {
+            return Vec::new();
+        }
+        result.wait(None).and_then(Result::ok).unwrap_or_default()
+    }
+
     /// The channel for the call `what`; ENODEV without the device.
     fn channel(&self, what: &str) -> Result<&ChanApi, SessionError> {
         self.0.chan.as_ref().ok_or_else(|| {
@@ -477,6 +564,13 @@ const READ_CHUNK: usize = 65_536;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn command_error(code: CommandCode, message: &str) -> CommandError {
+    CommandError {
+        code,
+        message: message.to_string(),
+    }
 }
 
 fn range(message: impl Into<String>) -> SessionError {
@@ -4280,5 +4374,497 @@ mod tests {
         assert_eq!(m.vsock_listen(1).unwrap_err(), no("vsock_listen"));
         assert_eq!(m.vsock_connect(1, None).unwrap_err(), no("vsock_connect"));
         assert_eq!(m.vsock_stats().unwrap_err(), no("vsock_stats"));
+    }
+
+    // Host commands, through the rig's fake kwtty (Prog::CmdSync) and kwcmd (FakeKwcmd).
+
+    use crate::cmdtest::{CmdResult, CmdStart, FakeKwcmd};
+    use crate::commands::{
+        CommandCode, CommandContext, CommandError, CommandExit, CommandFailure, CommandHandler,
+        CommandOptions, CommandSpec,
+    };
+
+    fn is_sync(o: &OpenSeen) -> bool {
+        matches!(argv(o).as_slice(), [k, c, s, ..] if k == KWBOX && c == "cmd" && s == "sync")
+    }
+
+    /// The guest of the command tests: every sync works; anything else exits 0.
+    fn syncing(o: &OpenSeen) -> Prog {
+        match is_sync(o) {
+            true => Prog::CmdSync { fail: None },
+            false => print(b"", b"", 0, 0),
+        }
+    }
+
+    fn cmd_rig() -> ApiRig {
+        ApiRig::new(ChannelLimits::closed(), syncing)
+    }
+
+    fn hello(ctx: &mut CommandContext) -> Result<CommandExit, CommandFailure> {
+        let mut text = ctx.name.clone();
+        for a in &ctx.args {
+            text.push(' ');
+            text.push_str(a);
+        }
+        text.push('\n');
+        Ok(CommandExit::Output(text.into_bytes()))
+    }
+
+    fn shout(ctx: &mut CommandContext) -> Result<CommandExit, CommandFailure> {
+        let mut text = String::new();
+        io::Read::read_to_string(ctx.stdin(), &mut text)?;
+        Ok(CommandExit::Output(text.to_uppercase().into_bytes()))
+    }
+
+    fn boom(_: &mut CommandContext) -> Result<CommandExit, CommandFailure> {
+        Err("it broke".into())
+    }
+
+    /// One run of `argv` by a guest process, over a dial to port 1020.
+    fn run_cmd(rig: &ApiRig, argv: &[&str]) -> CmdResult {
+        let end = guest(rig).dial(1020);
+        FakeKwcmd::start(&*end, argv, &[], &CmdStart::default()).run(&[])
+    }
+
+    fn synced(rig: &ApiRig) -> Vec<Vec<String>> {
+        guest(rig).synced().to_vec()
+    }
+
+    fn opts(ms: u64) -> CommandOptions {
+        CommandOptions {
+            timeout: Duration::from_millis(ms),
+        }
+    }
+
+    /// A handler that exits with its code and records the thread that dropped it.
+    struct Tracked {
+        code: u8,
+        drops: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl CommandHandler for Tracked {
+        fn run(&self, _: &mut CommandContext) -> Result<CommandExit, CommandFailure> {
+            Ok(CommandExit::Status(self.code))
+        }
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            let name = thread::current().name().map(str::to_string);
+            lock(&self.drops).push(name);
+        }
+    }
+
+    fn cmd_err<T: std::fmt::Debug>(r: Result<T, CommandError>) -> (CommandCode, String) {
+        let e = r.expect_err("an error");
+        (e.code, e.message)
+    }
+
+    #[test]
+    fn add_links_the_name_and_a_guest_run_reaches_it() {
+        let rig = cmd_rig();
+        let m = &rig.machine;
+        m.add_command("hello", hello, &CommandOptions::default())
+            .expect("added");
+        assert_eq!(synced(&rig), [["hello"]]);
+        let r = run_cmd(&rig, &["hello", "a"]);
+        assert_eq!(r.stdout, b"hello a\n");
+        assert_eq!(r.exit, Some(vec![0, 0]));
+        assert_eq!(m.commands(), ["hello"]);
+    }
+
+    #[test]
+    fn boot_commands_hold_exec_until_synced() {
+        let list = vec![
+            CommandSpec::new("hello", hello),
+            CommandSpec::new("upper", shout),
+            CommandSpec::new("boom", boom),
+        ];
+        let rig = ApiRig::with_boot_commands(ChannelLimits::closed(), list, syncing);
+        let m = rig.machine.clone();
+        let exec = thread::spawn(move || m.exec(&Command::new("true")));
+        let got = exec.join().unwrap().expect("the exec runs");
+        assert_eq!(got.status, End::Exited(0));
+        assert_eq!(synced(&rig), [["hello", "upper", "boom"]]);
+        let kw = guest(&rig);
+        assert!(is_sync(&kw.opens[0]), "the sync's OPEN came first");
+        assert_eq!(argv(&kw.opens[1]), ["true"]);
+        drop(kw);
+        assert_eq!(rig.machine.commands(), ["hello", "upper", "boom"]);
+    }
+
+    #[test]
+    fn replace_needs_no_sync_and_remove_syncs() {
+        let rig = cmd_rig();
+        let m = &rig.machine;
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let tracked = |code| Tracked {
+            code,
+            drops: drops.clone(),
+        };
+        m.add_command("late", tracked(7), &CommandOptions::default())
+            .unwrap();
+        assert_eq!(run_cmd(&rig, &["late"]).exit, Some(vec![0, 7]));
+        m.add_command("other", hello, &CommandOptions::default())
+            .unwrap();
+        m.add_command("late", tracked(8), &CommandOptions::default())
+            .unwrap();
+        assert_eq!(synced(&rig).len(), 2, "a replace is not synced");
+        assert_eq!(run_cmd(&rig, &["late"]).exit, Some(vec![0, 8]));
+        assert_eq!(
+            m.commands(),
+            ["late", "other"],
+            "a replaced one keeps its place"
+        );
+        let here = thread::current().name().map(str::to_string);
+        assert_eq!(
+            *lock(&drops),
+            std::slice::from_ref(&here),
+            "the old handler dropped here"
+        );
+        m.remove_command("late", &CommandOptions::default())
+            .unwrap();
+        assert_eq!(synced(&rig).last().unwrap(), &["other"]);
+        let r = run_cmd(&rig, &["late"]);
+        assert_eq!(
+            r.error.as_deref(),
+            Some("the host does not provide this command")
+        );
+        assert_eq!(m.commands(), ["other"]);
+        assert_eq!(*lock(&drops), [here.clone(), here], "the removed one too");
+        m.remove_command("late", &CommandOptions::default())
+            .unwrap();
+        assert_eq!(
+            synced(&rig).len(),
+            3,
+            "a name the table lacks is Ok at once"
+        );
+    }
+
+    #[test]
+    fn bad_names_are_einval_before_anything_else() {
+        let rig = cmd_rig();
+        for name in ["", "-x", ".x", "kwcmd", "kwbox", "a/b", &"n".repeat(65)] {
+            let e = rig
+                .machine
+                .add_command(name, hello, &CommandOptions::default())
+                .expect_err(name);
+            assert_eq!(e.code, CommandCode::Einval, "{name}");
+        }
+        assert!(synced(&rig).is_empty());
+        rig.machine
+            .vsock_listen(1020)
+            .expect("1020 was never listened on");
+    }
+
+    #[test]
+    fn sync_failures_map_to_nodes_codes() {
+        let try_with = |pick: fn(&OpenSeen) -> Prog, ms: u64| {
+            let rig = ApiRig::new(ChannelLimits::closed(), pick);
+            let r = rig.machine.add_command("x", hello, &opts(ms));
+            assert!(rig.machine.commands().is_empty(), "the name is gone again");
+            cmd_err(r)
+        };
+        let denied = |o: &OpenSeen| match is_sync(o) {
+            true => Prog::CmdSync {
+                fail: Some((1, "kwcmd: sync: Permission denied (errno 13)".into())),
+            },
+            false => print(b"", b"", 0, 0),
+        };
+        assert_eq!(
+            try_with(denied, 5_000),
+            (
+                CommandCode::Eremote,
+                "host commands: sync: Permission denied".into()
+            )
+        );
+        let missing =
+            |_: &OpenSeen| Prog::Refuse("exec /usr/bin/kwbox: No such file or directory".into());
+        assert_eq!(
+            try_with(missing, 5_000),
+            (
+                CommandCode::Enoent,
+                "host commands: the guest has no /usr/bin/kwbox (a base from before kwbox)".into()
+            )
+        );
+        let slow = |_: &OpenSeen| Prog::Sleep;
+        assert_eq!(
+            try_with(slow, 200),
+            (
+                CommandCode::Etimedout,
+                "host commands: /usr/bin/kwbox did not finish within 200 ms (it was killed)".into()
+            )
+        );
+        let rig = ApiRig::deaf_guest(ChannelLimits::closed());
+        let r = rig.machine.add_command("x", hello, &opts(200));
+        assert_eq!(
+            cmd_err(r),
+            (
+                CommandCode::Etimedout,
+                "host commands: no answer from the guest's kwtty within 200 ms (an image without kwtty, or still booting?)".into()
+            )
+        );
+        assert!(rig.machine.commands().is_empty());
+        let coded = |_: &OpenSeen| print(b"", b"", 0, 3);
+        assert_eq!(
+            try_with(coded, 5_000),
+            (
+                CommandCode::Eremote,
+                "host commands: kwbox cmd sync exited with 3".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_stop_during_a_sync_fails_the_add_with_econnaborted() {
+        let rig = ApiRig::new(ChannelLimits::closed(), |_: &OpenSeen| Prog::Sleep);
+        let m = rig.machine.clone();
+        let add = thread::spawn(move || m.add_command("x", hello, &CommandOptions::default()));
+        eventually("the sync's OPEN", SEC, || !guest(&rig).opens.is_empty());
+        rig.stop();
+        assert_eq!(
+            cmd_err(add.join().unwrap()),
+            (
+                CommandCode::Econnaborted,
+                "host commands: the kernel exited".into()
+            )
+        );
+        let e = rig
+            .machine
+            .add_command("y", hello, &CommandOptions::default());
+        assert_eq!(
+            cmd_err(e),
+            (CommandCode::Econnaborted, "the kernel exited".into())
+        );
+        assert!(rig.machine.commands().is_empty());
+    }
+
+    fn failing_sync(o: &OpenSeen) -> Prog {
+        match is_sync(o) {
+            true => Prog::CmdSync {
+                fail: Some((1, "kwcmd: link: File exists (errno 17)".into())),
+            },
+            false => print(b"", b"", 0, 0),
+        }
+    }
+
+    #[test]
+    fn a_failed_boot_sync_fails_the_waiting_calls_and_later_ones_run() {
+        let list = vec![CommandSpec::new("hello", hello)];
+        let rig = ApiRig::with_boot_commands(ChannelLimits::closed(), list, failing_sync);
+        let m = rig.machine.clone();
+        let e = thread::spawn(move || m.exec(&Command::new("true")))
+            .join()
+            .unwrap()
+            .expect_err("the call that waited fails");
+        assert_eq!(e.code, SessionCode::Command(CommandCode::Eremote));
+        assert_eq!(e.message, "host commands: link: File exists");
+        let ok = rig.machine.exec(&Command::new("true"));
+        assert_eq!(
+            ok.map(|o| o.status),
+            Ok(End::Exited(0)),
+            "a later call runs"
+        );
+        let log = lock(&rig.lines).clone();
+        let mine: Vec<_> = log
+            .iter()
+            .filter(|l| l.starts_with("[host] host commands: "))
+            .collect();
+        assert_eq!(mine.len(), 1, "{log:?}");
+    }
+
+    #[test]
+    fn mounts_gate_first_then_commands() {
+        let enotdir = "kw9p: mount /etc/passwd: Not a directory (errno 20)\n";
+        let pick = move |o: &OpenSeen| match is_sync(o) {
+            true => Prog::CmdSync {
+                fail: Some((1, "kwcmd: link: File exists (errno 17)".into())),
+            },
+            false => match argv(o).as_slice() {
+                [k, ..] if k == KWBOX => print(b"", enotdir.as_bytes(), 1, 1),
+                _ => print(b"", b"", 0, 0),
+            },
+        };
+        let mounts = vec![boot_spec("/etc/passwd")];
+        let list = vec![CommandSpec::new("hello", hello)];
+        let rig = ApiRig::with_boot_both(ChannelLimits::closed(), mounts, list, pick);
+        let m = rig.machine.clone();
+        let e = thread::spawn(move || m.exec(&Command::new("true")))
+            .join()
+            .unwrap()
+            .expect_err("the call that waited fails");
+        assert_eq!(e.code, SessionCode::Mount(MountCode::Enotdir), "{e:?}");
+        let ok = rig.machine.exec(&Command::new("true"));
+        assert_eq!(
+            ok.map(|o| o.status),
+            Ok(End::Exited(0)),
+            "a later call runs"
+        );
+    }
+
+    #[test]
+    fn port_1020_taken_is_eaddrinuse() {
+        let rig = cmd_rig();
+        let _l = rig.machine.vsock_listen(1020).expect("listened first");
+        let e = rig
+            .machine
+            .add_command("x", hello, &CommandOptions::default());
+        assert_eq!(
+            cmd_err(e),
+            (
+                CommandCode::Eaddrinuse,
+                "cannot serve host commands on vsock port 1020: vsock port 1020 is already listening".into()
+            )
+        );
+        assert!(synced(&rig).is_empty());
+    }
+
+    /// A handler that counts itself in and waits for the guest process to go.
+    struct Waits {
+        entered: Arc<AtomicUsize>,
+        seen: mpsc::Sender<bool>,
+    }
+
+    impl CommandHandler for Waits {
+        fn run(&self, ctx: &mut CommandContext) -> Result<CommandExit, CommandFailure> {
+            self.entered.fetch_add(1, SeqCst);
+            let _ = self.seen.send(ctx.wait_gone(None));
+            Ok(CommandExit::Status(0))
+        }
+    }
+
+    #[test]
+    fn commands_past_the_cap_get_error() {
+        let limits = ChannelLimits {
+            commands_running: 2,
+            ..ChannelLimits::closed()
+        };
+        let rig = ApiRig::new(limits, syncing);
+        let (seen, gone) = mpsc::channel();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let waits = Waits {
+            entered: entered.clone(),
+            seen,
+        };
+        let m = &rig.machine;
+        m.add_command("wait", waits, &CommandOptions::default())
+            .unwrap();
+        m.add_command("hello", hello, &CommandOptions::default())
+            .unwrap();
+        let a = guest(&rig).dial(1020);
+        let b = guest(&rig).dial(1020);
+        let _runs: Vec<_> = [&a, &b]
+            .into_iter()
+            .map(|e| FakeKwcmd::start(&**e, &["wait"], &[], &CmdStart::default()))
+            .collect();
+        eventually("two runs", 5 * SEC, || entered.load(SeqCst) == 2);
+        let third = run_cmd(&rig, &["hello"]);
+        assert_eq!(
+            third.error.as_deref(),
+            Some("the host runs its limit of 2 commands")
+        );
+        a.reset();
+        assert_eq!(gone.recv_timeout(5 * SEC), Ok(true));
+        let t = Instant::now();
+        let fourth = loop {
+            let r = run_cmd(&rig, &["hello"]);
+            if r.error.is_none() || t.elapsed() > 5 * SEC {
+                break r;
+            }
+            thread::sleep(10 * MS);
+        };
+        assert_eq!(fourth.stdout, b"hello\n");
+    }
+
+    #[test]
+    fn the_guest_process_gone_sets_the_flag() {
+        let rig = cmd_rig();
+        let (seen, gone) = mpsc::channel();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let waits = Waits {
+            entered: entered.clone(),
+            seen,
+        };
+        rig.machine
+            .add_command("wait", waits, &CommandOptions::default())
+            .unwrap();
+        let end = guest(&rig).dial(1020);
+        let _run = FakeKwcmd::start(&*end, &["wait"], &[], &CmdStart::default());
+        eventually("the handler runs", 5 * SEC, || entered.load(SeqCst) == 1);
+        let t = Instant::now();
+        end.reset();
+        assert_eq!(gone.recv_timeout(SEC), Ok(true));
+        assert!(t.elapsed() < SEC);
+    }
+
+    /// A handler that ignores `gone`, sleeps, then writes; its drop is recorded.
+    struct Hung {
+        wrote: mpsc::Sender<io::ErrorKind>,
+        entered: Arc<AtomicUsize>,
+        drops: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl CommandHandler for Hung {
+        fn run(&self, ctx: &mut CommandContext) -> Result<CommandExit, CommandFailure> {
+            self.entered.fetch_add(1, SeqCst);
+            thread::sleep(3 * SEC);
+            let kind = ctx
+                .stdout()
+                .write(b"late")
+                .map_or_else(|e| e.kind(), |_| ErrorKind::Other);
+            let _ = self.wrote.send(kind);
+            Ok(CommandExit::Status(0))
+        }
+    }
+
+    impl Drop for Hung {
+        fn drop(&mut self) {
+            let name = thread::current().name().map(str::to_string);
+            lock(&self.drops).push(name);
+        }
+    }
+
+    #[test]
+    fn the_machine_end_with_a_hung_handler_completes() {
+        let rig = cmd_rig();
+        let (wrote, written) = mpsc::channel();
+        let (entered, drops) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let hung = Hung {
+            wrote,
+            entered: entered.clone(),
+            drops: drops.clone(),
+        };
+        rig.machine
+            .add_command("hung", hung, &CommandOptions::default())
+            .unwrap();
+        let end = guest(&rig).dial(1020);
+        let _run = FakeKwcmd::start(&*end, &["hung"], &[], &CmdStart::default());
+        eventually("the handler runs", 5 * SEC, || entered.load(SeqCst) == 1);
+        let t = Instant::now();
+        rig.stop();
+        assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
+        assert_eq!(written.recv_timeout(10 * SEC), Ok(ErrorKind::BrokenPipe));
+        eventually("the handler's drop", 10 * SEC, || !lock(&drops).is_empty());
+        let names = lock(&drops).clone();
+        assert_eq!(names.len(), 1);
+        assert_ne!(names[0].as_deref(), Some("chan"), "{names:?}");
+    }
+
+    #[test]
+    fn without_the_device_add_command_is_enodev() {
+        let (m, _done) = without_device();
+        let e = m.add_command("x", hello, &CommandOptions::default());
+        assert_eq!(
+            cmd_err(e),
+            (
+                CommandCode::Enodev,
+                "add_command needs the vsock device, which this machine has not (Options.vsock is None)".into()
+            )
+        );
+        assert_eq!(m.remove_command("x", &CommandOptions::default()), Ok(()));
+        assert!(m.commands().is_empty());
     }
 }

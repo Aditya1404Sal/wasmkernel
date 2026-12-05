@@ -8,6 +8,7 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
 
+use crate::commands::CommandCode;
 use crate::mounts::MountCode;
 use crate::stream::{Completer, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, oneshot, pipe};
 use crate::vsockhost::{
@@ -457,6 +458,8 @@ pub enum SessionCode {
     Range,
     /// A mount that the call waited for failed.
     Mount(MountCode),
+    /// The host commands that the call waited for failed to link.
+    Command(CommandCode),
 }
 
 impl SessionCode {
@@ -475,6 +478,7 @@ impl SessionCode {
             SessionCode::Enobufs => "ENOBUFS",
             SessionCode::Range => "RangeError",
             SessionCode::Mount(c) => c.name(),
+            SessionCode::Command(c) => c.name(),
         }
     }
 }

@@ -15,27 +15,23 @@ use std::sync::atomic::{
 };
 use std::time::{Duration, Instant};
 
-use crate::chanloop::{ChanApi, LoopParts, Request, SessionKey};
+use crate::chanloop::{ChanApi, LoopParts, Request};
 use crate::disk::Log;
 use crate::fs::Fs;
+use crate::guestrun::{ExecOutcome, GuestRuns, Op, RunId};
 use crate::limits::ChannelLimits;
 use crate::p9::{ExportId, ExportOpts, P9_PORT, Release as Released, StatCounters};
-use crate::stream::{Completer, Lost, Waiter, oneshot};
-use crate::tty::{
-    Cmd, End, Ends, Exec, ExecResult, OpenOpts, OpenSpec, Opening, Output, PIPES_SIZE, SessionCode,
-    SessionError, TTY_PORT, User, kernel_gone,
-};
+use crate::stream::{Completer, oneshot};
+use crate::tty::{End, Output, SessionCode, SessionError};
 
 /// The guest's tools as one program.
-const KWBOX: &str = "/usr/bin/kwbox";
+pub(crate) const KWBOX: &str = "/usr/bin/kwbox";
 /// How long a mount or an unmount may take, kwtty's start included.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The same for the mounts a machine starts with.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long an unmount waits for the guest to close the 9p connection.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
-/// kw9p and umount print one line.
-const OUTPUT_CAP: usize = 65_536;
 /// What the guest's kernel says when a path is already a mount point of another kind.
 const CONFIG_9P: &str = "the guest's kernel has no 9p file system, CONFIG_9P_FS";
 
@@ -271,32 +267,17 @@ fn json_quote(s: &str) -> String {
     out
 }
 
-/// What the loop does for the table: a session to open, or a command to one.
-pub(crate) enum Op {
-    Open(SessionKey, OpenSpec, Box<Ends>),
-    Cmd(SessionKey, Cmd),
-}
-
 /// Whether exec, spawn and connect may run.
-pub(crate) enum Gate {
+pub(crate) enum Gate<E = MountError> {
     Open,
-    /// The machine's own mounts have not all finished.
+    /// The machine's own mounts or commands have not all finished.
     Waiting,
     /// They finished and one failed: given once, to the calls that waited; then `Open`.
-    Failed(MountError),
-}
-
-/// How a run of kwbox or umount ended.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ExecOutcome {
-    Output(Output),
-    Failed(SessionError),
-    /// The table's own deadline passed; the program got `Cmd::Cancel`.
-    Deadline,
+    Failed(E),
 }
 
 /// The last line of what a program printed: its stderr, else its stdout.
-fn last_line(o: &Output) -> String {
+pub(crate) fn last_line(o: &Output) -> String {
     let text = if o.stderr.is_empty() {
         &o.stdout
     } else {
@@ -307,7 +288,7 @@ fn last_line(o: &Output) -> String {
 }
 
 /// `(errno N)` at the end of a line, and the line without it.
-fn split_errno(line: &str) -> (&str, u32) {
+pub(crate) fn split_errno(line: &str) -> (&str, u32) {
     let parsed = line.strip_suffix(')').and_then(|l| {
         let at = l.rfind("(errno ")?;
         let n = l[at + "(errno ".len()..].parse::<u32>().ok()?;
@@ -317,7 +298,7 @@ fn split_errno(line: &str) -> (&str, u32) {
 }
 
 /// How a program that did not exit with 0 ended.
-fn exit_text(program: &str, status: &End) -> String {
+pub(crate) fn exit_text(program: &str, status: &End) -> String {
     match status {
         End::Exited(c) => format!("{program} exited with {c}"),
         End::Signaled { signal, .. } => format!("{program} exited with signal {signal}"),
@@ -427,50 +408,23 @@ pub(crate) fn umount_result(path: &str, r: &ExecOutcome) -> Result<(), MountErro
     }
 }
 
-/// A program of the table's, run through exec, with its results.
-struct Run {
-    key: SessionKey,
-    opened: Waiter<Result<Opening, SessionError>>,
-    result: Waiter<ExecResult>,
-    timeout: Duration,
-    /// Over the whole run, from the request; None past the clock's range.
-    deadline: Option<Instant>,
-}
-
-impl Run {
-    /// How it ended, if it has or its deadline passed (then it must be cancelled).
-    fn check(&self, now: Instant) -> Option<(ExecOutcome, bool)> {
-        let ended = |o| Some((o, false));
-        match self.result.peek() {
-            Some(Ok(Ok(o))) => return ended(ExecOutcome::Output(o)),
-            Some(Ok(Err(e))) => return ended(ExecOutcome::Failed(e)),
-            Some(Err(Lost)) => return ended(ExecOutcome::Failed(kernel_gone())),
-            None => {}
-        }
-        match self.deadline {
-            Some(d) if now >= d => Some((ExecOutcome::Deadline, true)),
-            _ => None,
-        }
-    }
-
-    fn opened(&self) -> bool {
-        matches!(self.opened.peek(), Some(Ok(Ok(_))))
-    }
-}
-
 struct Unmount {
-    run: Run,
+    run: RunId,
+    timeout: Duration,
     done: Completer<Result<(), MountError>>,
     /// umount succeeded; until then the guest may still close the 9p connection.
     closing: Option<Instant>,
 }
 
 enum State {
-    Mounting(Run),
+    Mounting {
+        run: RunId,
+        timeout: Duration,
+    },
     Mounted,
     Unmounting(Unmount),
     /// Unmounted while it was mounting: dropped at the next turn, its program cancelled.
-    Gone(Option<SessionKey>),
+    Gone(Option<RunId>),
 }
 
 struct Entry {
@@ -489,12 +443,13 @@ struct Boot {
 
 /// The mounts of one machine, on the channel loop: by path in the order they were made.
 pub(crate) struct MountTable {
-    api: ChanApi,
     log: Log,
     limit: usize,
     next: u32,
     entries: Vec<Entry>,
-    ops: Vec<Op>,
+    runs: GuestRuns,
+    /// The runs that ended in this turn and are not taken yet.
+    finished: Vec<(RunId, ExecOutcome)>,
     boot: Option<Boot>,
     /// The boot set's first failure, until the gate gives it.
     failure: Option<MountError>,
@@ -504,12 +459,12 @@ pub(crate) struct MountTable {
 impl MountTable {
     pub(crate) fn new(limits: &ChannelLimits, log: Log, api: ChanApi) -> MountTable {
         MountTable {
-            api,
             log,
             limit: limits.mounts,
             next: 1,
             entries: Vec::new(),
-            ops: Vec::new(),
+            runs: GuestRuns::new(api.clone()),
+            finished: Vec::new(),
             boot: None,
             failure: None,
             down: false,
@@ -551,7 +506,7 @@ impl MountTable {
                 self.entries.push(Entry {
                     info,
                     export,
-                    state: State::Mounting(run),
+                    state: State::Mounting { run, timeout },
                     boot,
                     done,
                 });
@@ -579,7 +534,7 @@ impl MountTable {
         timeout: Duration,
         lp: &mut LoopParts,
         now: Instant,
-    ) -> Result<(ExportId, Run, Arc<StatCounters>), MountError> {
+    ) -> Result<(ExportId, RunId, Arc<StatCounters>), MountError> {
         let path = normalize_mount_path(&spec.path)?;
         if self.down {
             return Err(MountError::new(
@@ -612,7 +567,7 @@ impl MountTable {
         if spec.opts.read_only {
             args.push("ro".into());
         }
-        match self.exec(KWBOX, args, timeout, now) {
+        match self.runs.try_run(KWBOX, args, timeout, now) {
             Ok(run) => Ok((export, run, stats)),
             Err(text) => {
                 lp.remove_export(export);
@@ -622,46 +577,6 @@ impl MountTable {
                 ))
             }
         }
-    }
-
-    /// Queues the open of `program` as root on pipes, with the table's own results and deadline.
-    fn exec(
-        &mut self,
-        program: &str,
-        args: Vec<String>,
-        timeout: Duration,
-        now: Instant,
-    ) -> Result<Run, String> {
-        let root = User::Name("root".into());
-        let opts = OpenOpts {
-            size: PIPES_SIZE,
-            term: None,
-            env: &[],
-            file: Some(program),
-            args: &args,
-            cwd: None,
-            pipes: true,
-            connect: None,
-            user: Some(&root),
-            detach: None,
-        };
-        let exec = Exec {
-            cap: OUTPUT_CAP,
-            run_timeout: None,
-        };
-        let spec = OpenSpec::open(&opts, TTY_PORT, timeout, Some(exec))?;
-        let (mut ends, result, _) = Ends::exec(Vec::new(), OUTPUT_CAP);
-        let (opened_c, opened) = oneshot();
-        ends.opened = opened_c;
-        let key = self.api.next_key();
-        self.ops.push(Op::Open(key, spec, Box::new(ends)));
-        Ok(Run {
-            key,
-            opened,
-            result,
-            timeout,
-            deadline: now.checked_add(timeout),
-        })
     }
 
     /// Unmounts `id` in the guest; `done` hears of the result.
@@ -679,9 +594,9 @@ impl MountTable {
         let path = e.info.path.clone();
         match &e.state {
             State::Gone(_) => done.complete(Ok(())),
-            State::Mounting(run) => {
-                let key = run.key;
-                e.state = State::Gone(Some(key));
+            State::Mounting { run, .. } => {
+                let run = *run;
+                e.state = State::Gone(Some(run));
                 done.complete(Ok(()));
             }
             State::Unmounting(_) => {
@@ -689,10 +604,14 @@ impl MountTable {
                 done.complete(Err(MountError::new(MountCode::Ebusy, text)));
             }
             State::Mounted if self.down => done.complete(Ok(())),
-            State::Mounted => match self.exec("umount", vec![path.clone()], timeout, now) {
+            State::Mounted => match self
+                .runs
+                .try_run("umount", vec![path.clone()], timeout, now)
+            {
                 Ok(run) => {
                     self.entries[at].state = State::Unmounting(Unmount {
                         run,
+                        timeout,
                         done,
                         closing: None,
                     });
@@ -738,14 +657,22 @@ impl MountTable {
 
     /// Takes what has ended or run out; the programs to start and to cancel.
     pub(crate) fn turn(&mut self, lp: &mut LoopParts, now: Instant) -> Vec<Op> {
+        self.finished = self.runs.turn(now);
         let mut at = 0;
         while at < self.entries.len() {
             if !self.step(at, lp, now) {
                 at += 1;
             }
         }
+        self.finished.clear();
         self.settle();
-        std::mem::take(&mut self.ops)
+        self.runs.take_ops()
+    }
+
+    /// How `run` ended in this turn, if it did.
+    fn take_finished(&mut self, run: RunId) -> Option<ExecOutcome> {
+        let at = self.finished.iter().position(|(r, _)| *r == run)?;
+        Some(self.finished.remove(at).1)
     }
 
     /// One entry's turn; true when it left the table.
@@ -755,9 +682,9 @@ impl MountTable {
         let path = e.info.path.clone();
         match &mut e.state {
             State::Mounted => false,
-            State::Gone(key) => {
-                if let Some(key) = key.take() {
-                    self.ops.push(Op::Cmd(key, Cmd::Cancel));
+            State::Gone(run) => {
+                if let Some(run) = run.take() {
+                    self.runs.cancel(run);
                 }
                 let (info, boot) = (e.info.clone(), e.boot);
                 if let Some(d) = self.entries[at].done.take() {
@@ -767,13 +694,13 @@ impl MountTable {
                 self.settle_one(info.id, boot, None);
                 true
             }
-            State::Mounting(run) => {
-                let Some((out, cancel)) = run.check(now) else {
+            State::Mounting { run, timeout } => {
+                let (run, timeout) = (*run, *timeout);
+                let Some(out) = self.take_finished(run) else {
                     return false;
                 };
-                if cancel {
-                    self.ops.push(Op::Cmd(run.key, Cmd::Cancel));
-                }
+                let opened = self.runs.opened(run);
+                let e = &mut self.entries[at];
                 let ok = matches!(&out, ExecOutcome::Output(o) if o.status == End::Exited(0));
                 if ok && !down {
                     e.state = State::Mounted;
@@ -787,7 +714,7 @@ impl MountTable {
                     self.settle_one(id, boot, None);
                     return false;
                 }
-                let err = mount_failure(&path, &out, run.timeout, run.opened(), down);
+                let err = mount_failure(&path, &out, timeout, opened, down);
                 let (id, boot) = (e.info.id, e.boot);
                 let done = e.done.take();
                 self.remove(at, lp);
@@ -804,16 +731,14 @@ impl MountTable {
                     }
                     return self.finish_unmount(at, lp);
                 }
-                let Some((out, cancel)) = u.run.check(now) else {
+                let (run, timeout) = (u.run, u.timeout);
+                let Some(out) = self.take_finished(run) else {
                     return false;
                 };
-                if cancel {
-                    self.ops.push(Op::Cmd(u.run.key, Cmd::Cancel));
-                }
                 // The deadline's text names the timeout, which umount_result has not.
                 let out = match out {
                     ExecOutcome::Deadline => {
-                        let ms = u.run.timeout.as_millis();
+                        let ms = timeout.as_millis();
                         let text = format!("umount did not finish within {ms} ms (it was killed)");
                         ExecOutcome::Failed(SessionError::new(SessionCode::Etimedout, text))
                     }
@@ -822,6 +747,7 @@ impl MountTable {
                 let ran = matches!(out, ExecOutcome::Output(_));
                 match umount_result(&path, &out) {
                     Err(err) => {
+                        let e = &mut self.entries[at];
                         let State::Unmounting(u) = std::mem::replace(&mut e.state, State::Mounted)
                         else {
                             return false;
@@ -830,7 +756,9 @@ impl MountTable {
                         false
                     }
                     Ok(()) if ran && !down => {
-                        u.closing = Some(now.checked_add(CLOSE_WAIT).unwrap_or(now));
+                        if let State::Unmounting(u) = &mut self.entries[at].state {
+                            u.closing = Some(now.checked_add(CLOSE_WAIT).unwrap_or(now));
+                        }
                         false
                     }
                     Ok(()) => self.finish_unmount(at, lp),
@@ -887,12 +815,18 @@ impl MountTable {
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         let at = |e: &Entry| match &e.state {
-            State::Mounting(run) => run.deadline,
-            State::Unmounting(u) => u.closing.or(u.run.deadline),
-            State::Mounted => None,
+            State::Unmounting(Unmount {
+                closing: Some(until),
+                ..
+            }) => Some(*until),
             State::Gone(_) => Some(Instant::now()),
+            _ => None,
         };
-        self.entries.iter().filter_map(at).min()
+        let entries = self.entries.iter().filter_map(at).min();
+        [entries, self.runs.next_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub(crate) fn gate(&mut self) -> Gate {
@@ -921,7 +855,7 @@ impl MountTable {
             lp.remove_export(e.export);
         }
         self.boot = None;
-        self.ops.clear();
+        self.runs.shutdown();
     }
 }
 

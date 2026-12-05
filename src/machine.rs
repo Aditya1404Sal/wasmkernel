@@ -363,6 +363,7 @@ pub(crate) fn start_channel(
         ));
     }
     lp.boot_mounts(v.mounts.clone());
+    lp.boot_commands(v.commands.clone());
     let handle = chanloop::start(lp).map_err(cannot)?;
     Ok(Some(Channel {
         shared,

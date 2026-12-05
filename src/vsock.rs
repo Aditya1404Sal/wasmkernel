@@ -12,6 +12,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::commands::CommandSpec;
 use crate::console::Control;
 use crate::limits::ChannelLimits;
 use crate::mem::GuestMem;
@@ -41,6 +42,9 @@ pub struct Vsock {
     /// The machine's own mounts: made before the kernel runs; exec, spawn and connect wait for
     /// them.
     pub mounts: Vec<MountSpec>,
+    /// The machine's own host commands: linked in the guest before the kernel's first exec,
+    /// spawn or connect runs (after the mounts).
+    pub commands: Vec<CommandSpec>,
     /// `clock_time_get` raises bit 6 when a raise waits (design M4).
     pub clock_hook: bool,
 }
@@ -52,6 +56,7 @@ impl Vsock {
             limits: ChannelLimits::open(),
             forwards: Vec::new(),
             mounts: Vec::new(),
+            commands: Vec::new(),
             clock_hook: true,
         }
     }
