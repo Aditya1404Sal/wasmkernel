@@ -668,7 +668,7 @@ impl Cpu {
         }
         store.data_mut().irqs = Some(irqs);
         Ok(Cpu {
-            tasks: Tasks::new(store, start, ret_from_fork),
+            tasks: Tasks::new(store, tasks::Entry::Start(start), ret_from_fork),
             shared,
         })
     }

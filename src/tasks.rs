@@ -8,15 +8,21 @@
 //! `unkernel.wasm_switch_to(prev, next, is_new, prev_dead)`. Here every task is a `call_async`
 //! future on the one Store, polled by hand with a no-op waker:
 //!
-//! 1. The boot task is a `call_async` of the export `_start`.
+//! 1. The first task is a `call_async` of the CPU's [`Entry`]: `_start` on CPU 0,
+//!    `kw_secondary_entry(idle)` on the others.
 //! 2. `wasm_switch_to` asks `HasSwitch::before_switch` first; an error from it ends the task's
 //!    call, with no switch. Then it records the request in the Store's data and returns
 //!    `Pending` once.
-//! 3. The driver sees `Pending`, takes the request, and parks the current future under the key
-//!    `prev`, or drops it when `prev_dead` is set. When `is_new` is set it drops any parked future
-//!    of `next` and starts a `call_async` of `ret_from_fork(prev, next)`. Otherwise it takes the
-//!    parked future of `next` and polls it; its `wasm_switch_to` then returns `prev`.
+//! 3. The driver sees `Pending`, takes the request, and first drops the parked futures that
+//!    `wasm_stack_drop` named since the last switch (a task the kernel moved to another CPU).
+//!    Then it parks the current future under the key `prev`, or drops it when `prev_dead` is set.
+//!    When `is_new` is set it drops any parked future of `next` and starts a `call_async` of
+//!    `ret_from_fork(prev, next)`. Otherwise it takes the parked future of `next` and polls it;
+//!    its `wasm_switch_to` then returns `prev`.
 //! 4. It stops when a task's future ends, or on a broken rule ([`Stop`]). A stop is final.
+//!
+//! `wasm_stack_drop` only records the id: dropping a parked future runs code on the Store, which
+//! must not happen inside another task's poll (R2). At most [`MAX_DROPS`] wait for one switch.
 //!
 //! # Rules
 //!
@@ -102,6 +108,18 @@ pub(crate) struct Switch {
     pub prev_dead: bool,
 }
 
+/// The first task of a CPU.
+pub(crate) enum Entry {
+    /// CPU 0's boot task: `_start`.
+    Start(TypedFunc<(), ()>),
+    /// A secondary CPU's first task: `kw_secondary_entry(idle)`.
+    #[allow(dead_code)] // used by the secondary CPUs
+    Secondary(TypedFunc<i64, ()>, i64),
+}
+
+/// How many `wasm_stack_drop` calls may wait for one switch.
+pub(crate) const MAX_DROPS: usize = 4_096;
+
 /// The switch state of one CPU, kept in the data of its Store.
 #[derive(Default)]
 pub(crate) struct SwitchState {
@@ -109,6 +127,8 @@ pub(crate) struct SwitchState {
     request: Option<Switch>,
     /// Set by the driver before it resumes a task: the task that switched to it.
     resume: Option<i64>,
+    /// The tasks whose stacks `wasm_stack_drop` named since the last switch.
+    drops: Vec<i64>,
 }
 
 /// Store data that holds a `SwitchState`. `Send`, because wasmtime's async calls ask for it.
@@ -154,6 +174,28 @@ pub(crate) fn add_switch_import<T: HasSwitch + 'static>(
     Ok(())
 }
 
+/// Defines `unkernel.wasm_stack_drop` (i64)->(): records the id; the driver drops that task's
+/// parked stack at the next switch. More than `MAX_DROPS` before a switch is a `HostError`.
+#[allow(dead_code)] // used by the SMP imports
+pub(crate) fn add_stack_drop_import<T: HasSwitch + 'static>(
+    linker: &mut Linker<T>,
+) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        "unkernel",
+        "wasm_stack_drop",
+        |mut caller: Caller<'_, T>, task: i64| -> wasmtime::Result<()> {
+            // Only a record: a parked future is never dropped inside another task's poll (R2).
+            let drops = &mut caller.data_mut().switch().drops;
+            if drops.len() >= MAX_DROPS {
+                return Err(HostError("too many wasm_stack_drop calls before a switch").into());
+            }
+            drops.push(task);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// A broken rule of the host, found inside an import: the machine ends with exit 255.
 #[derive(Debug)]
 pub(crate) struct HostError(pub &'static str);
@@ -170,7 +212,7 @@ impl std::error::Error for HostError {}
 pub(crate) enum Stop {
     /// A task's call ended with an error: a trap, or an error an import returned.
     Error(wasmtime::Error),
-    /// `_start` or `ret_from_fork` returned.
+    /// The entry or `ret_from_fork` returned.
     Returned,
     /// A switch to a task with no stack; a suspension outside `wasm_switch_to`; `run` after a stop.
     Protocol(&'static str),
@@ -190,24 +232,31 @@ pub(crate) struct Tasks<T: 'static> {
     store: NonNull<Store<T>>,
     ret_from_fork: TypedFunc<(i64, i64), ()>,
     switches: u64,
+    /// Parked stacks freed because `wasm_stack_drop` named them.
+    dropped: u64,
     /// R1: not `Send`, not `Sync`.
     _one_thread: PhantomData<*mut ()>,
 }
 
 impl<T: HasSwitch + 'static> Tasks<T> {
-    /// Takes the Store of one CPU. The boot task, a call of `start`, runs on the first `run`.
+    /// Takes the Store of one CPU. The first task, a call of `entry`, runs on the first `run`.
     pub(crate) fn new(
         store: Store<T>,
-        start: TypedFunc<(), ()>,
+        entry: Entry,
         ret_from_fork: TypedFunc<(i64, i64), ()>,
     ) -> Self {
         let store = NonNull::from(Box::leak(Box::new(store)));
+        let first = match entry {
+            Entry::Start(start) => Self::task(store, start, ()),
+            Entry::Secondary(secondary, idle) => Self::task(store, secondary, idle),
+        };
         Tasks {
-            running: Some(Self::task(store, start, ())),
+            running: Some(first),
             parked: HashMap::new(),
             store,
             ret_from_fork,
             switches: 0,
+            dropped: 0,
             _one_thread: PhantomData,
         }
     }
@@ -239,9 +288,20 @@ impl<T: HasSwitch + 'static> Tasks<T> {
                 Poll::Ready(Err(e)) => return Stop::Error(e),
                 Poll::Pending => {}
             }
-            let Some(switch) = self.with_switch(|s| s.request.take()) else {
+            let (request, drops) =
+                self.with_switch(|s| (s.request.take(), std::mem::take(&mut s.drops)));
+            let Some(switch) = request else {
                 return Stop::Protocol("a task suspended outside wasm_switch_to");
             };
+            for id in drops {
+                // `prev` is still running; an id with no parked stack is a no-op.
+                if id != switch.prev
+                    && let Some(stale) = self.parked.remove(&id)
+                {
+                    drop(stale);
+                    self.dropped += 1;
+                }
+            }
             if switch.prev_dead {
                 // Unwinds the dead task's wasm frames and frees its stack.
                 drop(task);
@@ -288,6 +348,12 @@ impl<T: HasSwitch + 'static> Tasks<T> {
     /// How many switches the driver has made.
     pub(crate) fn switches(&self) -> u64 {
         self.switches
+    }
+
+    /// How many parked stacks the driver freed for `wasm_stack_drop`.
+    #[cfg(test)]
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped
     }
 }
 
