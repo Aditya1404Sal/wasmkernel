@@ -4,6 +4,7 @@
 //! What one CPU owns: its Store with the kernel instance and the task stacks, and its imports.
 //! The imports come in two sets: those of every CPU, and those of CPU 0 only.
 
+use std::cell::UnsafeCell;
 use std::fmt;
 use std::future::Future;
 use std::pin::pin;
@@ -20,7 +21,7 @@ use crate::devices::{self, HasMemory};
 use crate::jit::{self, HasJit, JitHost, JitStats};
 use crate::load;
 use crate::machine::Shared;
-use crate::mem::GuestMem;
+use crate::mem::{GuestMem, Ram};
 use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::shm::{IRQ_SHM, ShmDevice};
 use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks};
@@ -53,7 +54,7 @@ pub(crate) struct HostState {
     pub switch: SwitchState,
     pub wasi: WasiState,
     pub shared: Arc<Shared>,
-    pub memory: Option<Memory>,
+    pub memory: Option<Ram>,
     pub jit: JitHost,
     pub yields: u64,
     /// The address of `wasm_host_irqs`, once the instance exists.
@@ -75,8 +76,8 @@ impl HasSwitch for HostState {
 }
 
 impl HasMemory for HostState {
-    fn memory(&self) -> Option<Memory> {
-        self.memory
+    fn memory(&self) -> Option<&Ram> {
+        self.memory.as_ref()
     }
 }
 
@@ -117,14 +118,21 @@ fn record(shared: &Shared, exit: Exit) {
 
 /// The guest memory and the Store data. Before the memory exists every access is a fault.
 fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostState) {
-    let memory = c.data().memory;
-    match memory {
-        Some(m) => {
+    let (base, len) = match &c.data().memory {
+        Some(Ram::Plain(m)) => {
+            let m = *m;
             let (bytes, h) = m.data_and_store_mut(c);
-            (GuestMem::new(bytes), h)
+            return (GuestMem::new(bytes), h);
         }
-        None => (GuestMem::new(Default::default()), c.data_mut()),
-    }
+        Some(Ram::Shared(m)) => {
+            let bytes = m.data();
+            (UnsafeCell::raw_get(bytes.as_ptr()), bytes.len())
+        }
+        None => return (GuestMem::new(Default::default()), c.data_mut()),
+    };
+    // SAFETY: the Store keeps the shared memory (set at boot, imported by the instance), which
+    // never moves, for 'a; other CPUs keep off an import's bytes (the second known gap).
+    (unsafe { GuestMem::from_raw(base, len) }, c.data_mut())
 }
 
 /// Raises the console interrupt when input waits or the window was resized, the block
@@ -154,16 +162,18 @@ fn device_irqs(c: &mut Caller<'_, HostState>) {
         Some(false) => clear |= IRQ_SYNC,
         None => {}
     }
-    set_irqs(&mut m, h.irqs, bits, clear);
+    set_irqs(&m, h.irqs, bits, clear);
 }
 
-/// Sets `bits` and clears `clear` in the interrupt word at `at`.
-fn set_irqs(m: &mut GuestMem, at: Option<u64>, bits: u32, clear: u32) {
-    if bits | clear != 0
-        && let Some(at) = at
-        && let Ok(word) = m.read_u32(at)
-    {
-        let _ = m.write_u32(at, (word | bits) & !clear);
+/// Sets `bits` and clears `clear` in the interrupt word at `at`, atomically: other CPUs set
+/// their IPI bits in the same word.
+fn set_irqs(m: &GuestMem, at: Option<u64>, bits: u32, clear: u32) {
+    let Some(at) = at else { return };
+    if bits != 0 {
+        let _ = m.or_u32(at, bits);
+    }
+    if clear != 0 {
+        let _ = m.and_u32(at, !clear);
     }
 }
 
@@ -177,10 +187,10 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
             let r = wasi::clock_time_get(&mut m, &h.wasi, id as u32, out as u32);
             // The kernel reads the clock at every slice end, before it looks at its bits (M4).
             if h.vsock.hook_pending() && h.vsock.take_irq() {
-                set_irqs(&mut m, h.irqs, IRQ_VSOCK, 0);
+                set_irqs(&m, h.irqs, IRQ_VSOCK, 0);
             }
             if h.shm.hook_pending() && h.shm.serve(&mut m) {
-                set_irqs(&mut m, h.irqs, IRQ_SHM, 0);
+                set_irqs(&m, h.irqs, IRQ_SHM, 0);
             }
             r
         },
@@ -637,7 +647,7 @@ impl Cpu {
         jit::limit_instances(&mut store);
         let memory = Memory::new(&mut store, MemoryType::new(pages, Some(pages)))
             .map_err(|e| format!("cannot make {} MiB of guest memory: {e:#}", pages / 16))?;
-        store.data_mut().memory = Some(memory);
+        store.data_mut().memory = Some(Ram::Plain(memory));
 
         let mut linker = Linker::new(engine);
         let mut link = || -> wasmtime::Result<()> {
@@ -659,7 +669,7 @@ impl Cpu {
         let table = instance
             .get_table(&mut store, "__indirect_function_table")
             .ok_or_else(|| no_export("__indirect_function_table", "a table"))?;
-        store.data_mut().jit.attach(memory, table);
+        store.data_mut().jit.attach(Ram::Plain(memory), table);
         let irqs = address(&instance, &mut store, "wasm_host_irqs")?;
         let end = address(&instance, &mut store, "_end")?;
         let mem_bytes = u64::from(pages) * 65536;
@@ -722,5 +732,24 @@ mod tests {
         }
         let trap = exit_of(&shared, Stop::Error(wasmtime::Error::msg("boom")));
         assert_eq!(trap.map(|e| e.code), Some(254));
+    }
+
+    #[test]
+    fn set_irqs_keeps_bits_it_does_not_own() {
+        let engine = Engine::new(&crate::engine::config()).unwrap();
+        let mut store = Store::new(&engine, ());
+        let memory = Memory::new(&mut store, MemoryType::new(1, Some(1))).unwrap();
+        let ram = Ram::Plain(memory);
+        let at = 128;
+        let mut m = ram.view(&mut store);
+        m.write_u32(at, 0xFF00_0012).unwrap();
+        set_irqs(&m, Some(at), 1 << 2, 1 << 4);
+        assert_eq!(m.read_u32(at), Ok(0xFF00_0006));
+        // Without the word's address nothing is written.
+        set_irqs(&m, None, 1 << 3, 1 << 1);
+        assert_eq!(m.read_u32(at), Ok(0xFF00_0006));
+        let word = at as usize..at as usize + 4;
+        let mut others = m.get(0, 65536).unwrap().iter().enumerate();
+        assert!(others.all(|(i, &b)| b == 0 || word.contains(&i)));
     }
 }

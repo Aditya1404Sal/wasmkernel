@@ -18,11 +18,11 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use wasmtime::{
-    Caller, Engine, Extern, ExternType, Func, FuncType, Instance, Linker, Memory, Module, Ref,
-    Store, StoreLimits, StoreLimitsBuilder, Table, ValType,
+    Caller, Engine, Extern, ExternType, Func, FuncType, Instance, Linker, Module, Ref, Store,
+    StoreLimits, StoreLimitsBuilder, Table, ValType,
 };
 
-use crate::mem::GuestMem;
+use crate::mem::Ram;
 
 const U: &str = "unkernel";
 /// kwemu's emit buffer is 32 KiB; a module much larger is not from kwemu (`js/core/jit.ts`).
@@ -216,7 +216,7 @@ pub(crate) struct JitHost {
     slow: bool,
     /// Modules given to the Store. It keeps each one until it ends, also after a free.
     kept: u32,
-    attached: Option<(Memory, Table)>,
+    attached: Option<(Ram, Table)>,
     /// Slot -> the function it held before the first compile into it (kwemu's stub).
     saved: HashMap<u32, Func>,
     stats: JitStats,
@@ -245,8 +245,8 @@ impl JitHost {
     }
 
     /// The kernel's memory and function table: after instantiation, before `_start`.
-    pub(crate) fn attach(&mut self, memory: Memory, table: Table) {
-        self.attached = Some((memory, table));
+    pub(crate) fn attach(&mut self, ram: Ram, table: Table) {
+        self.attached = Some((ram, table));
     }
 
     pub(crate) fn stats(&self) -> &JitStats {
@@ -368,13 +368,14 @@ fn compile<T: HasJit + 'static>(
     slot: i32,
 ) -> Result<(), String> {
     let j = c.data_mut().jit();
-    let Some((memory, table)) = j.attached.filter(|_| j.enabled) else {
+    let Some((ram, table)) = j.attached.clone().filter(|_| j.enabled) else {
         return Err("the JIT is off".into());
     };
     if len == 0 || len > MAX_JIT_MODULE {
         return Err(format!("bad module length {len}"));
     }
-    let wasm = GuestMem::new(memory.data_mut(&mut *c))
+    let wasm = ram
+        .view(&mut *c)
         .get(ptr, len)
         .map_err(|_| format!("the module at {ptr:#x}+{len} is outside memory"))?
         .to_vec();
@@ -395,7 +396,7 @@ fn compile<T: HasJit + 'static>(
     let mut imports = Vec::new();
     for import in module.imports() {
         imports.push(match (import.module(), import.name(), import.ty()) {
-            ("env", "memory", ExternType::Memory(_)) => Extern::Memory(memory),
+            ("env", "memory", ExternType::Memory(_)) => ram.to_extern(),
             ("env", "table", ExternType::Table(_)) => Extern::Table(table),
             (m, n, _) => return Err(format!("the import {m}.{n} is not allowed")),
         });
@@ -445,7 +446,7 @@ fn free<T: HasJit + 'static>(c: &mut Caller<'_, T>, slot: i32) {
     let first = u32::try_from(slot)
         .ok()
         .and_then(|index| j.saved.remove(&index).map(|first| (index, first)));
-    let (Some((index, first)), Some((_, table))) = (first, j.attached) else {
+    let (Some((index, first)), Some(&(_, table))) = (first, j.attached.as_ref()) else {
         j.failed(format!(
             "free of slot {slot}, which holds no compiled module"
         ));
@@ -548,7 +549,7 @@ mod tests {
         let table = inst
             .get_table(&mut store, "__indirect_function_table")
             .unwrap();
-        store.data_mut().0.attach(memory, table);
+        store.data_mut().0.attach(Ram::Plain(memory), table);
         K {
             store,
             inst,

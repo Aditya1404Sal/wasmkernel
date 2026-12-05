@@ -6,9 +6,9 @@
 
 use std::io::Write;
 
-use wasmtime::{Caller, Linker, Memory, UnknownImportError};
+use wasmtime::{Caller, Linker, UnknownImportError};
 
-use crate::mem::GuestMem;
+use crate::mem::Ram;
 
 // Linux errno values (the kernel's drivers read them), not WASI's.
 const ENOENT: i32 = 2;
@@ -17,7 +17,7 @@ const EOPNOTSUPP: i32 = 95;
 
 /// Store data that knows the guest memory, for the stubs that write to it.
 pub(crate) trait HasMemory {
-    fn memory(&self) -> Option<Memory>;
+    fn memory(&self) -> Option<&Ram>;
 }
 
 /// Every device import but the disks, the network, vsock and shm (kwvirtio's too), each with its
@@ -119,10 +119,10 @@ pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
         U,
         "wasm_dump_stacktrace",
         |mut c: Caller<'_, T>, buf: i64, max: i64| {
-            let Some(memory) = c.data().memory() else {
+            let Some(ram) = c.data().memory().cloned() else {
                 return;
             };
-            let mut m = GuestMem::new(memory.data_mut(&mut c));
+            let mut m = ram.view(&mut c);
             if max > 0
                 && let Ok(b) = m.get_mut(buf as u64, 1)
             {
@@ -166,12 +166,12 @@ pub(crate) fn stub_unknown_imports<T: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmtime::{Engine, Linker, Memory, Module, Store};
+    use wasmtime::{Engine, Linker, Module, Store};
 
-    struct Data(Option<Memory>);
+    struct Data(Option<Ram>);
     impl HasMemory for Data {
-        fn memory(&self) -> Option<Memory> {
-            self.0
+        fn memory(&self) -> Option<&Ram> {
+            self.0.as_ref()
         }
     }
 
@@ -242,7 +242,7 @@ mod tests {
             .unwrap();
         dump.call(&mut store, (16, 8)).unwrap();
         let mem = inst.get_memory(&mut store, "memory").unwrap();
-        store.data_mut().0 = Some(mem);
+        store.data_mut().0 = Some(Ram::Plain(mem));
         mem.data_mut(&mut store)[16..18].fill(0xff);
         dump.call(&mut store, (16, 0)).unwrap();
         assert_eq!(&mem.data(&store)[16..18], [0xff, 0xff]);
