@@ -155,34 +155,16 @@ impl Machine {
         }
         let spec = cmd.spec(None)?;
         let pipe_size = api.limits().pipe;
-        let (opened, opening) = oneshot();
-        let (ended, end) = oneshot();
-        let (input, input_rx) = pipe(pipe_size);
         let (out, stdout) = output_stream(pipe_size, cmd.discard_stdout);
         let (err, stderr) = output_stream(pipe_size, cmd.discard_stderr);
-        let count = input.written_count();
-        let ends = Ends {
-            opened,
-            ended,
-            input: Input::Pipe(input_rx),
-            out,
-            err,
-            collected: None,
-        };
-        let (key, _hook) = open_session(api, spec, ends, cmd.cancel.as_ref())?;
-        let pid = wait_opened(&opening)?.pid;
+        let s = open_streams(api, spec, out, err, cmd.cancel.as_ref())?;
         Ok(Process {
-            stdin: Some(StreamWriter::new(input)),
+            stdin: Some(StreamWriter::new(s.input)),
             stdout,
             stderr,
-            pid,
+            pid: s.opening.pid,
             cap: cmd.cap(api),
-            session: SessionHandle {
-                key,
-                api: api.clone(),
-                ended: end,
-                count,
-            },
+            session: s.session,
         })
     }
 
@@ -212,31 +194,13 @@ impl Machine {
             detach_id: None,
             exec: None,
         };
-        let pipe_size = api.limits().pipe;
-        let (opened, opening) = oneshot();
-        let (ended, end) = oneshot();
-        let (input, input_rx) = pipe(pipe_size);
-        let (out, rx) = pipe(pipe_size);
-        let count = input.written_count();
-        let ends = Ends {
-            opened,
-            ended,
-            input: Input::Pipe(input_rx),
-            out: Sink::Pipe(out),
-            err: Sink::Discard,
-            collected: None,
-        };
-        let (key, _hook) = open_session(api, spec, ends, opts.cancel.as_ref())?;
-        wait_opened(&opening)?;
+        let (out, rx) = pipe(api.limits().pipe);
+        let cancel = opts.cancel.as_ref();
+        let s = open_streams(api, spec, Sink::Pipe(out), Sink::Discard, cancel)?;
         Ok(GuestStream(Arc::new(Connection {
-            session: SessionHandle {
-                key,
-                api: api.clone(),
-                ended: end,
-                count,
-            },
-            rx: Mutex::new(rx),
-            tx: Mutex::new(Some(input)),
+            session: s.session,
+            rx,
+            tx: s.input,
             read_timeout: Mutex::new(None),
             write_timeout: Mutex::new(None),
             port,
@@ -542,12 +506,51 @@ fn open_session(
     Ok((key, hook))
 }
 
-/// kwtty's OPENED, or the open's failure; one the loop dropped is ECONNABORTED.
-fn wait_opened(w: &Waiter<Result<Opening, SessionError>>) -> Result<Opening, SessionError> {
-    match w.wait(None) {
-        Some(Ok(r)) => r,
-        _ => Err(kernel_gone()),
-    }
+/// A session kwtty has opened: what OPENED said, the writer of its input and its handle.
+struct Started {
+    opening: Opening,
+    input: PipeTx,
+    session: SessionHandle,
+}
+
+/// Opens a session whose input is a pipe and whose output goes to `out` and `err`, and waits
+/// for OPENED; `cancel` stays hooked until then.
+fn open_streams(
+    api: &ChanApi,
+    spec: OpenSpec,
+    out: Sink,
+    err: Sink,
+    cancel: Option<&CancelToken>,
+) -> Result<Started, SessionError> {
+    let (opened, opening) = oneshot();
+    let (ended, end) = oneshot();
+    let (input, input_rx) = pipe(api.limits().pipe);
+    let count = input.written_count();
+    let ends = Ends {
+        opened,
+        ended,
+        input: Input::Pipe(input_rx),
+        out,
+        err,
+        collected: None,
+    };
+    let (key, _hook) = open_session(api, spec, ends, cancel)?;
+    // Lost: the loop went away with the machine.
+    let opening = match opening.wait(None) {
+        Some(Ok(r)) => r?,
+        _ => return Err(kernel_gone()),
+    };
+    let session = SessionHandle {
+        key,
+        api: api.clone(),
+        ended: end,
+        count,
+    };
+    Ok(Started {
+        opening,
+        input,
+        session,
+    })
 }
 
 /// What every session handle holds: the session's key, its end and its input's written count.
@@ -806,13 +809,14 @@ impl Default for ConnectOptions {
 /// last clone's drop closes it.
 pub struct GuestStream(Arc<Connection>);
 
-/// What the clones share; a lock per direction, so one clone reads while another writes.
+/// What the clones share. Each pipe has its own lock inside, so no call of one clone waits
+/// behind another clone's read or write.
 struct Connection {
     /// First, so a drop closes the session before its pipes end.
     session: SessionHandle,
-    rx: Mutex<PipeRx>,
-    /// None after `shutdown(Write)`.
-    tx: Mutex<Option<PipeTx>>,
+    rx: PipeRx,
+    /// `shutdown(Write)` ends it: a write waiting for room, and every later one, fail.
+    tx: PipeTx,
     read_timeout: Mutex<Option<Duration>>,
     write_timeout: Mutex<Option<Duration>>,
     port: u16,
@@ -828,11 +832,7 @@ impl GuestStream {
     /// Both: a close, which still sends what was written.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match how {
-            Shutdown::Write => {
-                if let Some(tx) = lock(&self.0.tx).take() {
-                    tx.end(PipeEnd::Eof);
-                }
-            }
+            Shutdown::Write => self.0.tx.end(PipeEnd::Eof),
             Shutdown::Read => self.0.session.command(Cmd::ShutRead),
             Shutdown::Both => self.0.session.close(),
         }
@@ -869,21 +869,15 @@ fn nonzero(d: Option<Duration>) -> io::Result<Option<Duration>> {
 impl io::Read for &GuestStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let limit = *lock(&self.0.read_timeout);
-        lock(&self.0.rx).read(buf, limit)
+        self.0.rx.read(buf, limit)
     }
 }
 
 impl io::Write for &GuestStream {
-    /// After `shutdown(Write)`, or once the guest's reading side has shut, `BrokenPipe`.
+    /// `BrokenPipe` after `shutdown(Write)` or a close, or once the guest shut its reading side.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let limit = *lock(&self.0.write_timeout);
-        match &*lock(&self.0.tx) {
-            Some(tx) => tx.write(buf, limit),
-            None => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "kwtty: the stream was shut down for writing",
-            )),
-        }
+        self.0.tx.write(buf, limit)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1734,7 +1728,8 @@ mod tests {
 
     #[test]
     fn dropping_the_last_clone_closes_the_stream() {
-        let rig = rig_of(|| Prog::Tcp(Vec::new()));
+        // An echo that never half-closes: only the host's close gives SHUTDOWN(3).
+        let rig = rig_of(|| Prog::Echo);
         let a = connected(&rig);
         let mut b = a.try_clone().expect("a clone");
         drop(a);
@@ -1759,6 +1754,55 @@ mod tests {
         );
         let open = || rig.stats().map(|s| s.open);
         eventually("no connection left", SEC, || open() == Some(0));
+    }
+
+    #[test]
+    fn a_half_close_wakes_a_write_waiting_on_another_clone() {
+        // A guest that reads nothing: the write side fills and stays full.
+        let rig = rig_of(|| Prog::Deaf);
+        let s = connected(&rig);
+        s.set_write_timeout(Some(50 * MS)).unwrap();
+        let block = vec![b'w'; 65_536];
+        let full = loop {
+            if let Err(e) = (&s).write(&block) {
+                break e;
+            }
+        };
+        assert_eq!(full.kind(), ErrorKind::TimedOut);
+        s.set_write_timeout(None).unwrap();
+        let other = s.try_clone().expect("a clone");
+        thread::scope(|sc| {
+            let waiting = sc.spawn(|| (&other).write(&block).map_err(|e| e.kind()));
+            thread::sleep(100 * MS);
+            assert!(!waiting.is_finished(), "the write waits for room");
+            let t = Instant::now();
+            s.shutdown(Shutdown::Write).unwrap();
+            assert!(t.elapsed() < 100 * MS, "{:?}", t.elapsed());
+            assert_eq!(waiting.join().unwrap(), Err(ErrorKind::BrokenPipe));
+        });
+        let after = (&s).write(b"x").unwrap_err();
+        assert_eq!(after.kind(), ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn a_read_timeout_holds_while_another_clone_waits_to_read() {
+        let rig = rig_of(|| Prog::Echo);
+        let s = connected(&rig);
+        let other = s.try_clone().expect("a clone");
+        thread::scope(|sc| {
+            // This read began without a timeout: it waits until the stream ends.
+            let waiting = sc.spawn(|| (&other).read(&mut [0u8; 16]).map_err(|e| e.kind()));
+            thread::sleep(100 * MS);
+            s.set_read_timeout(Some(50 * MS)).unwrap();
+            let t = Instant::now();
+            let e = (&s).read(&mut [0u8; 16]).unwrap_err();
+            let took = t.elapsed();
+            assert_eq!(e.kind(), ErrorKind::TimedOut);
+            assert!(took >= 50 * MS && took < SEC, "{took:?}");
+            assert!(!waiting.is_finished());
+            s.shutdown(Shutdown::Read).unwrap();
+            assert_eq!(waiting.join().unwrap(), Ok(0));
+        });
     }
 
     #[test]

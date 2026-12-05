@@ -1501,6 +1501,12 @@ impl Session {
         let Some(id) = self.conn else {
             return;
         };
+        // After the guest's EOF or ShutRead no read is left to meet a reset or the kernel's exit.
+        match host.reset_error(id).filter(|_| self.read_eof) {
+            Some(e) if e.code == VsockCode::Econnaborted => return self.kernel_exited(host),
+            Some(e) => return self.raw_reset(&e, host, now),
+            None => {}
+        }
         // next_frame reads the input's end only once the bytes before it are out.
         let sent = self.input_over;
         if sent && !self.closing && !self.write_shut {
@@ -3218,6 +3224,19 @@ mod session_tests {
             h.input.try_write(b"x"),
             Err(PipeEnd::Failed(ErrorKind::ConnectionAborted, _))
         ));
+
+        // CONNECT after the guest's EOF: no read is left to meet the exit.
+        let (mut rig, mut s, h) = open(Mode::Connect(80));
+        rig.guest_op(&mut s, OP_SHUTDOWN, SHUT_SEND);
+        assert_eq!(drained(&h.out), (vec![], Some(PipeEnd::Eof)));
+        rig.wire.host.shutdown("the kernel exited");
+        rig.step(&mut s);
+        assert_eq!(result(&h.ended), Some(Ok(End::Lost)));
+        assert!(matches!(
+            h.input.try_write(b"x"),
+            Err(PipeEnd::Failed(ErrorKind::ConnectionAborted, _))
+        ));
+        assert!(s.is_over());
     }
 
     /// The raw bytes the host sent after OPEN.
@@ -3396,6 +3415,15 @@ mod session_tests {
         assert_eq!(got.len(), PIPE);
         assert!(reset(&end), "{end:?}");
         assert_eq!(result(&h.ended), Some(Ok(End::Lost)));
+
+        // After the guest's EOF: the reader has its end, the writer gets the reset.
+        let (mut rig, mut s, h) = open(Mode::Connect(80));
+        rig.guest_op(&mut s, OP_SHUTDOWN, SHUT_SEND);
+        assert_eq!(drained(&h.out), (vec![], Some(PipeEnd::Eof)));
+        rig.guest_op(&mut s, OP_RST, 0);
+        assert!(reset(&h.input.try_write(b"x").err()));
+        assert_eq!(result(&h.ended), Some(Ok(End::Lost)));
+        assert!(s.is_over());
     }
 
     #[test]

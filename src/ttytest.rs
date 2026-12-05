@@ -410,6 +410,8 @@ pub(crate) enum Prog {
     /// CONNECT: OPENED and these bytes in one packet, then an echo of the raw bytes; it
     /// half-closes once the host has and the echo is out.
     Tcp(Vec<u8>),
+    /// CONNECT: Tcp's echo, without a greeting, that never half-closes: only a close ends it.
+    Echo,
     /// No OPENED.
     Mute,
 }
@@ -428,8 +430,8 @@ enum Run {
     Reads,
     Deaf,
     DeafFlood,
-    /// Raw bytes after OPEN, echoed.
-    Tcp,
+    /// Raw bytes after OPEN, echoed; true: it half-closes after the host.
+    Tcp(bool),
 }
 
 /// One connection of the fake kwtty and its program.
@@ -457,7 +459,7 @@ impl KwConn {
         match self.run {
             None => true,
             Some(Run::Deaf | Run::DeafFlood) => false,
-            Some(Run::Cat | Run::Tcp) => self.queued() < KW_QUEUE,
+            Some(Run::Cat | Run::Tcp(_)) => self.queued() < KW_QUEUE,
             Some(_) => true,
         }
     }
@@ -597,18 +599,18 @@ impl FakeKwtty {
             let n = c.sock.rx.len();
             let bytes = c.sock.app_read(n);
             read = true;
-            if c.run == Some(Run::Tcp) {
+            if matches!(c.run, Some(Run::Tcp(_))) {
                 c.pending.push_back(bytes);
                 continue;
             }
             c.parser.push(&bytes);
-            while c.run != Some(Run::Tcp)
+            while !matches!(c.run, Some(Run::Tcp(_)))
                 && let Some(f) = c.parser.next()
             {
                 self.frame(&mut c, f);
             }
             // After CONNECT's OPEN the bytes are the stream's.
-            if c.run == Some(Run::Tcp) {
+            if matches!(c.run, Some(Run::Tcp(_))) {
                 c.pending
                     .extend(Some(c.parser.rest()).filter(|b| !b.is_empty()));
             }
@@ -635,7 +637,7 @@ impl FakeKwtty {
             c.to_host.drain(..n);
         }
         let host_done = c.sock.peer_shut & SHUT_SEND != 0 && c.sock.rx.is_empty();
-        if c.run == Some(Run::Tcp) && host_done && c.queued() == 0 && !c.shut {
+        if c.run == Some(Run::Tcp(true)) && host_done && c.queued() == 0 && !c.shut {
             out.push(c.sock.pkt(OP_SHUTDOWN, SHUT_SEND, &[]));
             c.shut = true;
         }
@@ -680,8 +682,9 @@ impl FakeKwtty {
             Prog::DeafFlood => (Run::DeafFlood, opened),
             Prog::Tcp(greet) => {
                 let first = [self::opened(FEAT_CONNECT, 0, u32::MAX), greet].concat();
-                (Run::Tcp, first)
+                (Run::Tcp(true), first)
             }
+            Prog::Echo => (Run::Tcp(false), self::opened(FEAT_CONNECT, 0, u32::MAX)),
             Prog::Print {
                 out,
                 err,

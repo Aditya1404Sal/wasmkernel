@@ -83,6 +83,11 @@ impl Shared {
         if let Some(e) = s.broken() {
             return Err(e);
         }
+        // The writer ended the pipe (`end` takes `&self`): later and waiting writes fail.
+        if s.end.is_some() {
+            let e = "the writing side was shut down".to_string();
+            return Err((io::ErrorKind::BrokenPipe, e));
+        }
         #[cfg(test)]
         if let Reader::Discard = s.reader {
             self.written.fetch_add(data.len() as u64, Relaxed);
@@ -296,7 +301,8 @@ impl PipeTx {
         }
     }
 
-    pub(crate) fn end(self, how: PipeEnd) {
+    /// Ends the pipe after its bytes (the first end stays); a write waiting for room wakes.
+    pub(crate) fn end(&self, how: PipeEnd) {
         self.0.end_writer(how);
     }
 
@@ -631,6 +637,25 @@ mod tests {
             rx.try_read(4),
             Read::End(PipeEnd::Failed(ConnectionReset, "x".into()))
         );
+    }
+
+    #[test]
+    fn a_writer_that_ended_its_pipe_takes_no_more_and_a_waiting_write_wakes() {
+        let (tx, rx) = pipe(4);
+        assert_eq!(tx.try_write(b"abcd"), Ok(4));
+        thread::scope(|s| {
+            let w = s.spawn(|| tx.write(b"e", None));
+            thread::sleep(MS50);
+            assert!(!w.is_finished(), "the write waits for room");
+            tx.end(PipeEnd::Eof);
+            assert_eq!(w.join().unwrap().unwrap_err().kind(), BrokenPipe);
+        });
+        assert!(matches!(
+            tx.try_write(b"f"),
+            Err(PipeEnd::Failed(BrokenPipe, _))
+        ));
+        assert_eq!(read_once(&rx).unwrap(), b"abcd");
+        assert_eq!(read_once(&rx).unwrap(), b"");
     }
 
     #[test]

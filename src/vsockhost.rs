@@ -577,6 +577,12 @@ impl VsockHost {
         self.held(id).map_or(ConnState::Closed, |c| c.state)
     }
 
+    /// What ended the connection: a reset or the kernel's exit; None while open or after an
+    /// orderly end.
+    pub(crate) fn reset_error(&self, id: ConnId) -> Option<VsockError> {
+        self.held(id).and_then(|c| c.reset.clone())
+    }
+
     #[cfg(test)]
     pub(crate) fn readable(&self, id: ConnId) -> usize {
         self.held(id).map_or(0, |c| c.rx.len())
