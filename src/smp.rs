@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use wasmtime::{Engine, Module, SharedMemory};
 
-use crate::console::Exit;
+use crate::console::{Control, Exit};
 use crate::cpu::{self, Counts, Cpu};
 use crate::jit::{JitBudget, JitConfig};
 use crate::load::KernelKind;
@@ -32,6 +32,8 @@ const PROF_WORDS: u64 = 56;
 const ENOSYS: i32 = -38;
 /// How long the end waits for the other CPUs.
 const END_WAIT: Duration = Duration::from_secs(2);
+/// How much longer the end waits for `irq0`.
+const WATCH_WAIT: Duration = Duration::from_millis(100);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -77,7 +79,6 @@ pub(crate) struct SmpParts {
     pub jit: JitConfig,
     pub budget: Arc<JitBudget>,
     /// CPU 0's interrupt word, `wasm_host_irqs`.
-    #[allow(dead_code)] // the stop bit of a CPU that ends the machine (Task 8)
     pub word0: u64,
     /// The address of `__wasm_init_memory_flag`, 0 without it.
     pub init_flag: u64,
@@ -102,6 +103,9 @@ pub(crate) struct Smp {
     /// CPU 0's run has returned: every CPU ends at its next stop point.
     ending: AtomicBool,
     threads: Mutex<Vec<(u32, JoinHandle<CpuEnd>)>>,
+    /// `irq0`, from the first started CPU to the end.
+    watcher: Mutex<Option<JoinHandle<()>>>,
+    watching: AtomicBool,
 }
 
 impl Smp {
@@ -112,6 +116,8 @@ impl Smp {
             words: Mutex::new(vec![None; n]),
             ending: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
+            watcher: Mutex::new(None),
+            watching: AtomicBool::new(false),
             parts: p,
         })
     }
@@ -122,6 +128,11 @@ impl Smp {
 
     pub(crate) fn ending(&self) -> bool {
         self.ending.load(Ordering::Relaxed)
+    }
+
+    /// `irq0` watches CPU 0's word: CPU 0's idle waits also end on an IPI.
+    pub(crate) fn watching(&self) -> bool {
+        self.watching.load(Ordering::Relaxed)
     }
 
     /// `wasm_cpu_start(cpu, idle)` on CPU 0, whose memory `m` is: 0 once CPU `cpu`'s thread
@@ -150,6 +161,10 @@ impl Smp {
             ));
         }
         lock(&self.words)[n as usize] = word;
+        if let Err(e) = self.start_watcher() {
+            log(&format!("[host] cannot start CPU {n}: {e}"));
+            return ENOSYS;
+        }
         let smp = self.clone();
         let spawned = thread::Builder::new()
             .name(format!("cpu-{n}"))
@@ -164,6 +179,21 @@ impl Smp {
                 ENOSYS
             }
         }
+    }
+
+    /// Starts `irq0` with the first other CPU, which is the first that can send an IPI.
+    fn start_watcher(&self) -> std::io::Result<()> {
+        let mut w = lock(&self.watcher);
+        if w.is_none() {
+            let ctl = self.parts.shared.control.clone();
+            let (memory, word0) = (self.parts.memory.clone(), self.parts.word0);
+            let t = thread::Builder::new()
+                .name("irq0".into())
+                .spawn(move || watch_word0(&ctl, &memory, word0))?;
+            *w = Some(t);
+            self.watching.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// CPU `cpu`'s interrupt word from `kw_prof`: version 2, the word inside memory and aligned.
@@ -219,8 +249,60 @@ impl Smp {
                 "[host] CPU {cpu} did not stop within 2 s; left running"
             ));
         }
+        self.watching.store(false, Ordering::Relaxed);
+        if let Some(irq0) = lock(&self.watcher).take() {
+            let p = &self.parts;
+            if !close_watcher(
+                &p.shared.control,
+                &p.memory,
+                p.word0,
+                irq0,
+                deadline + WATCH_WAIT,
+            ) {
+                p.shared
+                    .log_line("[host] the interrupt watcher did not stop; left running");
+            }
+        }
         ends.sort_by_key(|e| e.cpu);
         ends
+    }
+}
+
+/// The `irq0` thread (D3.4): in each idle period of CPU 0 it waits on CPU 0's word and ends the
+/// period once another CPU raises it. It returns once the watch is closed.
+pub(crate) fn watch_word0(ctl: &Control, memory: &SharedMemory, word0: u64) {
+    let mut seen = 0;
+    while let Some(seq) = ctl.next_idle(seen) {
+        seen = seq;
+        // A raised word returns at once; a word it cannot wait on ends the watch, never a spin.
+        if memory.atomic_wait32(word0, 0, None).is_err() {
+            return;
+        }
+        ctl.ipi();
+    }
+}
+
+/// Closes the watch and notifies CPU 0's word every 1 ms until `irq0` ends or `deadline`;
+/// true when it ended.
+fn close_watcher(
+    ctl: &Control,
+    memory: &SharedMemory,
+    word0: u64,
+    irq0: JoinHandle<()>,
+    deadline: Instant,
+) -> bool {
+    ctl.close_watch();
+    loop {
+        // Inside its wait32 only a notify reaches it.
+        let _ = memory.atomic_notify(word0, u32::MAX);
+        if irq0.is_finished() {
+            let _ = irq0.join();
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -246,6 +328,181 @@ fn run_secondary(smp: Arc<Smp>, cpu: u32, idle: i64) -> CpuEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::console::{Control, Wake};
+    use crate::mem::Ram;
+    use std::sync::mpsc;
+    use wasmtime::{MemoryType, Store};
+
+    /// CPU 0's word in the watcher tests.
+    const WORD: u64 = 1024;
+    const LONG: Option<Duration> = Some(Duration::from_secs(30));
+    const SHORT: Option<Duration> = Some(Duration::from_millis(20));
+
+    /// A shared memory, a Control and the real `irq0` loop on the word at `WORD`.
+    struct Watched {
+        engine: Engine,
+        memory: SharedMemory,
+        ctl: Arc<Control>,
+        irq0: Option<JoinHandle<()>>,
+    }
+
+    impl Watched {
+        fn new() -> Watched {
+            let engine = Engine::new(&crate::engine::config()).unwrap();
+            let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)).unwrap();
+            let ctl = Control::new();
+            let (c, m) = (ctl.clone(), memory.clone());
+            let irq0 = thread::spawn(move || watch_word0(&c, &m, WORD));
+            Watched {
+                engine,
+                memory,
+                ctl,
+                irq0: Some(irq0),
+            }
+        }
+
+        /// The memory as a CPU thread sees it.
+        fn ram(&self) -> (Ram, Store<()>) {
+            (
+                Ram::Shared(self.memory.clone()),
+                Store::new(&self.engine, ()),
+            )
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            if let Some(t) = self.irq0.take() {
+                let ended = close_watcher(
+                    &self.ctl,
+                    &self.memory,
+                    WORD,
+                    t,
+                    Instant::now() + LONG.unwrap(),
+                );
+                assert!(ended || thread::panicking(), "irq0 did not end");
+            }
+        }
+    }
+
+    /// Another CPU's IPI to CPU 0: an OR into its word, then a notify.
+    fn raise(memory: &SharedMemory, m: &GuestMem) {
+        m.or_u32(WORD, 1 << 2).unwrap();
+        memory.atomic_notify(WORD, 1).unwrap();
+    }
+
+    #[test]
+    fn an_ipi_racing_the_idle_entry_still_ends_the_wait() {
+        const ROUNDS: u32 = 10_000;
+        let w = Watched::new();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let (sent_tx, sent) = mpsc::channel::<()>();
+        let (engine, memory) = (w.engine.clone(), w.memory.clone());
+        let sender = thread::spawn(move || {
+            let (ram, mut store) = (Ram::Shared(memory.clone()), Store::new(&engine, ()));
+            let m = ram.view(&mut store);
+            let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+            for () in go_rx {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // 0 to 50 µs after CPU 0 cleared the word: before, inside or after its entry.
+                let at = Instant::now() + Duration::from_nanos(x % 50_001);
+                while Instant::now() < at {
+                    std::hint::spin_loop();
+                }
+                raise(&memory, &m);
+                if sent_tx.send(()).is_err() {
+                    return;
+                }
+            }
+        });
+        let (ram, mut store) = w.ram();
+        let m = ram.view(&mut store);
+        let pending = || m.load_u32(WORD).is_ok_and(|v| v != 0);
+        let timeout = Duration::from_secs(1);
+        for round in 0..ROUNDS {
+            m.and_u32(WORD, 0).unwrap();
+            go.send(()).unwrap();
+            let t = Instant::now();
+            let wake = w.ctl.wait_idle_watched(Some(timeout), &pending);
+            // A wait that ran to its timeout lost the wake, whatever it reports then.
+            let took = t.elapsed();
+            assert!(
+                wake == Wake::Ipi && took < timeout,
+                "round {round}: {wake:?} after {took:?}"
+            );
+            sent.recv().unwrap();
+        }
+        drop(go);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn an_ipi_while_cpu_0_runs_ends_the_next_idle_at_once() {
+        let w = Watched::new();
+        let (ram, mut store) = w.ram();
+        let m = ram.view(&mut store);
+        let pending = || m.load_u32(WORD).is_ok_and(|v| v != 0);
+        // An idle period puts the watcher in its wait, where the IPI wakes it while CPU 0 runs.
+        assert_eq!(w.ctl.wait_idle_watched(SHORT, &pending), Wake::Timeout);
+        thread::sleep(Duration::from_millis(20));
+        raise(&w.memory, &m);
+        thread::sleep(Duration::from_millis(20));
+        let t = Instant::now();
+        assert_eq!(w.ctl.wait_idle_watched(LONG, &pending), Wake::Ipi);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // The raised word alone ends the wait, without a watcher.
+        let lone = Control::new();
+        let t = Instant::now();
+        assert_eq!(lone.wait_idle_watched(LONG, &pending), Wake::Ipi);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_watched_wait_without_an_ipi_sleeps() {
+        let w = Watched::new();
+        let (ram, mut store) = w.ram();
+        let m = ram.view(&mut store);
+        let pending = || m.load_u32(WORD).is_ok_and(|v| v != 0);
+        for round in 0..5 {
+            let t = Instant::now();
+            let wake = w.ctl.wait_idle_watched(SHORT, &pending);
+            assert_eq!(wake, Wake::Timeout, "round {round}");
+            assert!(t.elapsed() >= SHORT.unwrap(), "round {round}");
+        }
+    }
+
+    /// Waits up to 5 s for `t` to end.
+    fn ends(t: JoinHandle<()>) {
+        let since = Instant::now();
+        while !t.is_finished() {
+            assert!(since.elapsed() < Duration::from_secs(5), "irq0 did not end");
+            thread::sleep(Duration::from_millis(1));
+        }
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn the_watcher_ends_when_closed_even_inside_its_wait() {
+        let mut w = Watched::new();
+        let quiet = || false;
+        // An idle period puts the watcher in its wait32 on the word, which a close cannot end.
+        assert_eq!(w.ctl.wait_idle_watched(SHORT, &quiet), Wake::Timeout);
+        thread::sleep(Duration::from_millis(30));
+        let irq0 = w.irq0.take().unwrap();
+        w.ctl.close_watch();
+        thread::sleep(Duration::from_millis(50));
+        assert!(!irq0.is_finished(), "it was not inside its wait");
+        w.memory.atomic_notify(WORD, 1).unwrap();
+        ends(irq0);
+        assert_eq!(w.ctl.next_idle(0), None);
+        // One that waits for an idle period ends on the close alone.
+        let mut w = Watched::new();
+        let irq0 = w.irq0.take().unwrap();
+        w.ctl.close_watch();
+        ends(irq0);
+    }
 
     fn count(asked: u32, smp: bool, shared: bool) -> (u32, String) {
         let lines = Mutex::new(String::new());

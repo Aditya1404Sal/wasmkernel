@@ -444,11 +444,15 @@ fn ready(
 }
 
 /// Returns at once when something is ready; otherwise blocks the thread in `Control::wait_idle`
-/// until a clock deadline, input, a resize or a stop. It may return with zero events.
+/// until a clock deadline, input, a resize or a stop, and with `watch` (CPU 0's interrupt word,
+/// while `irq0` watches it) also until another CPU raises that word. It may return with zero
+/// events.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn poll_oneoff(
     m: &mut GuestMem,
     st: &mut WasiState,
     ctl: &Control,
+    watch: Option<u64>,
     subs: u32,
     events: u32,
     n: u32,
@@ -477,7 +481,11 @@ pub(crate) fn poll_oneoff(
             })
             .min();
         st.idles += 1;
-        ctl.wait_idle(wait.map(Duration::from_nanos));
+        let timeout = wait.map(Duration::from_nanos);
+        match watch {
+            Some(w) => ctl.wait_idle_watched(timeout, &|| m.load_u32(w).is_ok_and(|v| v != 0)),
+            None => ctl.wait_idle(timeout),
+        };
         count = match ready(m, st, ctl, &list, events) {
             Ok(c) => c,
             Err(Fault) => return EFAULT,
@@ -806,7 +814,7 @@ mod tests {
         sub_stdin(&mut m, 48, 2);
         let t = Instant::now();
         assert_eq!(
-            poll_oneoff(&mut m, &mut st, &ctl, 0, 1000, 2, 2000),
+            poll_oneoff(&mut m, &mut st, &ctl, None, 0, 1000, 2, 2000),
             ESUCCESS
         );
         assert!(t.elapsed() < Duration::from_millis(250));
@@ -814,7 +822,7 @@ mod tests {
 
         ctl.push_input(b"xyz");
         assert_eq!(
-            poll_oneoff(&mut m, &mut st, &ctl, 0, 1000, 2, 2000),
+            poll_oneoff(&mut m, &mut st, &ctl, None, 0, 1000, 2, 2000),
             ESUCCESS
         );
         assert!(events(&m, 1000, 2000).contains(&(2, 0, 1, 3)));
@@ -823,14 +831,17 @@ mod tests {
         sub_fd(&mut m, 0, 5, 2, 1);
         sub_fd(&mut m, 48, 6, 1, 9);
         assert_eq!(
-            poll_oneoff(&mut m, &mut st, &ctl, 0, 1000, 2, 2000),
+            poll_oneoff(&mut m, &mut st, &ctl, None, 0, 1000, 2, 2000),
             ESUCCESS
         );
         assert_eq!(
             events(&m, 1000, 2000),
             [(5, 0, 2, 0), (6, EBADF as u16, 1, 0)]
         );
-        assert_eq!(poll_oneoff(&mut m, &mut st, &ctl, 0, 1000, 0, 2000), EINVAL);
+        assert_eq!(
+            poll_oneoff(&mut m, &mut st, &ctl, None, 0, 1000, 0, 2000),
+            EINVAL
+        );
         assert_eq!(st.idles, 0, "no call waited");
     }
 
@@ -843,7 +854,7 @@ mod tests {
         sub_clock(&mut m, 0, 7, 60_000_000);
         let t = Instant::now();
         assert_eq!(
-            poll_oneoff(&mut m, &mut st, &ctl, 0, 1000, 1, 2000),
+            poll_oneoff(&mut m, &mut st, &ctl, None, 0, 1000, 1, 2000),
             ESUCCESS
         );
         let e = t.elapsed();
@@ -878,7 +889,7 @@ mod tests {
                 }
             });
             assert_eq!(
-                poll_oneoff(&mut m, &mut st, &ctl, 0, 1000, 2, 2000),
+                poll_oneoff(&mut m, &mut st, &ctl, None, 0, 1000, 2, 2000),
                 ESUCCESS
             );
             let e = t.elapsed();
@@ -899,7 +910,7 @@ mod tests {
                     // A stop stays: the next poll returns at once.
                     let t = Instant::now();
                     assert_eq!(
-                        poll_oneoff(&mut m, &mut st, &ctl, 0, 1000, 2, 2000),
+                        poll_oneoff(&mut m, &mut st, &ctl, None, 0, 1000, 2, 2000),
                         ESUCCESS
                     );
                     assert!(t.elapsed() < Duration::from_secs(1));
@@ -937,15 +948,21 @@ mod tests {
             assert_eq!(fd_write(&mut m, &out, 1, p, 1, 0), EFAULT);
             assert_eq!(fd_read(&mut m, &mut st, &ctl, 0, p, 1, 0), EFAULT);
             sub_clock(&mut m, 0, 1, 0);
-            assert_eq!(poll_oneoff(&mut m, &mut st, &ctl, p, 100, 1, 200), EFAULT);
-            assert_eq!(poll_oneoff(&mut m, &mut st, &ctl, 0, p, 1, 200), EFAULT);
+            assert_eq!(
+                poll_oneoff(&mut m, &mut st, &ctl, None, p, 100, 1, 200),
+                EFAULT
+            );
+            assert_eq!(
+                poll_oneoff(&mut m, &mut st, &ctl, None, 0, p, 1, 200),
+                EFAULT
+            );
         }
         assert_eq!(random_get(&mut m, 0, u32::MAX), EFAULT);
         assert_eq!(fd_prestat_dir_name(&mut m, 3, 65_536, 1), EFAULT);
         assert_eq!(fd_prestat_dir_name(&mut m, 3, u32::MAX, 1), EFAULT);
         sub_clock(&mut m, 0, 1, 0);
         assert_eq!(
-            poll_oneoff(&mut m, &mut st, &ctl, 0, 100, 1, NEAR32),
+            poll_oneoff(&mut m, &mut st, &ctl, None, 0, 100, 1, NEAR32),
             EFAULT
         );
 
@@ -982,7 +999,7 @@ mod tests {
         assert!(r == EFAULT || r == EINVAL, "{r}");
         let r = fd_read(&mut m, &mut st, &ctl, 0, 0, u32::MAX, 100);
         assert!(r == EFAULT || r == EINVAL, "{r}");
-        let r = poll_oneoff(&mut m, &mut st, &ctl, 0, 100, u32::MAX, 200);
+        let r = poll_oneoff(&mut m, &mut st, &ctl, None, 0, 100, u32::MAX, 200);
         assert!(r == EFAULT || r == EINVAL, "{r}");
         assert!(t.elapsed() < Duration::from_secs(1));
         assert!(sink.0.lock().unwrap().is_empty());

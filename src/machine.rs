@@ -1127,47 +1127,102 @@ pub(crate) mod tests {
         assert_eq!(r.exit.code, 0, "{r:?}");
     }
 
-    #[test]
-    fn kwtest_passes_on_the_smp_kernel_on_one_cpu() {
+    /// Runs `UNKERNEL_TEST_SMP_KERNEL` on `cpus` CPUs with `initramfs/<cpio>` from beside
+    /// `UNKERNEL_TEST_KERNEL`'s bundle and the command line `append`, stopped after 900 s: the
+    /// console text and the exit. Without them, None and the skip line.
+    fn run_real_smp(cpus: u32, cpio: &str, append: &str) -> Option<(String, Exit)> {
         let (Some(k), Some(smp)) = (
             std::env::var_os("UNKERNEL_TEST_KERNEL"),
             std::env::var_os("UNKERNEL_TEST_SMP_KERNEL"),
         ) else {
             eprintln!("skipped: set UNKERNEL_TEST_SMP_KERNEL (and UNKERNEL_TEST_KERNEL)");
-            return;
+            return None;
         };
         let initrd = PathBuf::from(k)
             .parent()
             .and_then(Path::parent)
-            .map(|b| b.join("initramfs/base-test.cpio"));
+            .map(|b| b.join("initramfs").join(cpio));
         let Some(initrd) = initrd.filter(|i| i.is_file()) else {
-            eprintln!("skipped: no initramfs/base-test.cpio beside the kernel's bundle");
-            return;
+            eprintln!("skipped: no initramfs/{cpio} beside the kernel's bundle");
+            return None;
         };
         let dir = TempDir::new();
         let opts = Options {
             kernel: Some(smp.into()),
             initrd: Initrd::File(initrd),
-            append: Some("console=hvc0 rdinit=/usr/bin/kwtest".into()),
+            append: Some(append.into()),
             cache_dir: Some(dir.cache()),
+            cpus,
             ..Options::default()
         };
         let control = Control::new();
         let (out, log) = (Sink::default(), Sink::default());
-        let giver = control.clone();
+        let (giver, (done, ran)) = (control.clone(), std::sync::mpsc::channel::<()>());
         let guard = thread::spawn(move || {
-            thread::sleep(Duration::from_secs(900));
-            giver.stop(Exit {
-                code: 124,
-                reason: "the test gave up".into(),
-            });
+            let gave_up = Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            if ran.recv_timeout(Duration::from_secs(900)) == gave_up {
+                giver.stop(Exit {
+                    code: 124,
+                    reason: "the test gave up".into(),
+                });
+            }
         });
         let exit = run(&opts, control, Box::new(out.clone()), Box::new(log.clone()));
-        drop(guard);
+        drop(done);
+        guard.join().unwrap();
         let text = out.text();
         eprintln!("{text}\n[test] log:\n{}[test] exit: {exit:?}", log.text());
+        Some((text, exit))
+    }
+
+    const KWTEST: &str = "console=hvc0 rdinit=/usr/bin/kwtest";
+
+    #[test]
+    fn kwtest_passes_on_the_smp_kernel_on_one_cpu() {
+        let Some((text, exit)) = run_real_smp(1, "base-test.cpio", KWTEST) else {
+            return;
+        };
         assert!(text.contains("kwtest: 0 failure(s)"), "{text}");
         assert_eq!(exit.code, 0, "{exit:?}");
+    }
+
+    #[test]
+    fn kwtest_passes_on_2_and_4_cpus() {
+        for cpus in [2, 4] {
+            let Some((text, exit)) = run_real_smp(cpus, "base-test.cpio", KWTEST) else {
+                return;
+            };
+            assert!(text.contains("kwtest: 0 failure(s)"), "{cpus} CPUs: {text}");
+            assert_eq!(exit.code, 0, "{cpus} CPUs: {exit:?}");
+        }
+    }
+
+    #[test]
+    fn kwtest_smp_checks_pass_5_times_on_2_cpus() {
+        let append = format!("{KWTEST} -- smp");
+        for run in 1..=5 {
+            let Some((text, exit)) = run_real_smp(2, "base-test.cpio", &append) else {
+                return;
+            };
+            assert!(text.contains("kwtest: 0 failure(s)"), "run {run}: {text}");
+            assert_eq!(exit.code, 0, "run {run}: {exit:?}");
+        }
+    }
+
+    #[test]
+    fn nproc_is_the_cpu_count() {
+        let append = r#"console=hvc0 rdinit=/bin/sh -- -c "nproc; poweroff -f""#;
+        for cpus in [2, 4] {
+            let Some((text, exit)) = run_real_smp(cpus, "base.cpio", append) else {
+                return;
+            };
+            let want = cpus.to_string();
+            assert!(
+                text.lines().any(|l| l.trim() == want),
+                "{cpus} CPUs: {text}"
+            );
+            assert_eq!(exit.code, 0, "{cpus} CPUs: {exit:?}");
+        }
     }
 
     /// The store that marks the data as initialised, first in `smp_kernel`'s `_start`.
@@ -1490,6 +1545,29 @@ pub(crate) mod tests {
         assert_eq!(ends.len(), 1, "{}", log.text());
         assert_eq!((ends[0].cpu, ends[0].counts.switches), (1, 2));
         assert!(!log.text().contains("did not stop"), "{}", log.text());
+    }
+
+    #[test]
+    fn an_ipi_from_cpu_1_ends_cpu_0s_idle_wait() {
+        // CPU 0 idles in one poll_oneoff of 10 s; CPU 1 raises DONE 100 ms after its start.
+        let cpu0 = format!(
+            r#"{START_1}
+            (i32.store (i32.const 16) (i32.const 1))
+            (i64.store (i32.const 24) (i64.const 10000000000))
+            (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+            (if (i32.and (i32.atomic.load (i32.const 1024)) (i32.const {DONE}))
+              (then (call $exit (i32.const 0))))
+            (call $exit (i32.const 5))"#
+        );
+        let cpu1 = format!(
+            r#"(drop (memory.atomic.wait32 (i32.const 1344) (i32.const 0) (i64.const 100000000)))
+               (call $raise0 (i32.const {DONE}))"#
+        );
+        let t = Instant::now();
+        let r = run_smp(2, &cpu0, &cpu1);
+        let took = t.elapsed();
+        assert_eq!((r.exit.code, r.log.as_str()), (0, ""), "{r:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
     #[test]

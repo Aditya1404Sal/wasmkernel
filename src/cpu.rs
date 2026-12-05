@@ -427,11 +427,17 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             let r = {
                 let (mut m, h) = guest(&mut c);
                 let ctl = &h.shared.control;
+                let watch = h
+                    .smp
+                    .as_ref()
+                    .filter(|s| s.watching())
+                    .map(|s| s.parts.word0);
                 let (subs, events) = (subs as u32, events as u32);
                 wasi::poll_oneoff(
                     &mut m,
                     &mut h.wasi,
                     ctl,
+                    watch,
                     subs,
                     events,
                     n as u32,

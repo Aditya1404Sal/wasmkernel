@@ -32,6 +32,7 @@ pub(crate) enum Wake {
     Net,
     Vsock,
     Shm,
+    Ipi,
 }
 
 /// Why `Control::sync` ended without the flushes.
@@ -65,6 +66,35 @@ struct State {
     sync_irq: Option<bool>,
     /// The syncs that wait.
     syncs: usize,
+    /// CPU 0 is in `wait_idle_watched`: an idle period, which `ipi()` ends.
+    idle: bool,
+    /// The idle periods so far.
+    idle_seq: u64,
+    /// `ipi()` came during this idle period.
+    ipi_wake: bool,
+    /// The machine ends: `next_idle` returns None.
+    watch_closed: bool,
+}
+
+impl State {
+    /// The wake that ends an idle wait now, if any. A stop stays; the others are reported once.
+    fn take_wake(&mut self) -> Option<Wake> {
+        if self.stop.is_some() {
+            return Some(Wake::Stop);
+        }
+        let wakes = [
+            (&mut self.resize_wake, Wake::Resize),
+            (&mut self.input_wake, Wake::Input),
+            (&mut self.block_wake, Wake::Block),
+            (&mut self.net_wake, Wake::Net),
+            (&mut self.vsock_wake, Wake::Vsock),
+            (&mut self.shm_wake, Wake::Shm),
+            (&mut self.sync_wake, Wake::Sync),
+        ];
+        wakes
+            .into_iter()
+            .find_map(|(flag, wake)| std::mem::take(flag).then_some(wake))
+    }
 }
 
 /// Shared by the CPU thread and the threads that feed it input, window sizes, stop and sync
@@ -76,6 +106,8 @@ pub struct Control {
     start: Condvar,
     /// A flush of a persistent disk, or a stop.
     flush: Condvar,
+    /// A new idle period, or the watch's close: for the `irq0` thread.
+    watch: Condvar,
 }
 
 impl Control {
@@ -98,11 +130,16 @@ impl Control {
                 raised: 0,
                 sync_irq: None,
                 syncs: 0,
+                idle: false,
+                idle_seq: 0,
+                ipi_wake: false,
+                watch_closed: false,
             }),
             idle: Condvar::new(),
             room: Condvar::new(),
             start: Condvar::new(),
             flush: Condvar::new(),
+            watch: Condvar::new(),
         })
     }
 
@@ -314,38 +351,51 @@ impl Control {
     /// wake, a sync request or the timeout. A stop stays and ends every wait.
     pub(crate) fn wait_idle(&self, timeout: Option<Duration>) -> Wake {
         let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        self.wait(self.lock(), deadline, false).1
+    }
+
+    /// As `wait_idle`, and also ends on `ipi()`; returns `Ipi` at once when `pending()`.
+    pub(crate) fn wait_idle_watched(
+        &self,
+        timeout: Option<Duration>,
+        pending: &dyn Fn() -> bool,
+    ) -> Wake {
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let mut s = self.lock();
+        s.idle = true;
+        s.idle_seq += 1;
+        self.watch.notify_all();
+        // Read under the lock with `idle` set: a raise after this reaches the watcher (D3.4).
+        let (mut s, wake) = if pending() {
+            (s, Wake::Ipi)
+        } else {
+            self.wait(s, deadline, true)
+        };
+        s.idle = false;
+        s.ipi_wake = false;
+        wake
+    }
+
+    /// The wait of `wait_idle`; when `watched`, also for `ipi()`.
+    fn wait<'a>(
+        &'a self,
+        mut s: MutexGuard<'a, State>,
+        deadline: Option<Instant>,
+        watched: bool,
+    ) -> (MutexGuard<'a, State>, Wake) {
         loop {
-            if s.stop.is_some() {
-                return Wake::Stop;
+            if let Some(wake) = s.take_wake() {
+                return (s, wake);
             }
-            if std::mem::take(&mut s.resize_wake) {
-                return Wake::Resize;
-            }
-            if std::mem::take(&mut s.input_wake) {
-                return Wake::Input;
-            }
-            if std::mem::take(&mut s.block_wake) {
-                return Wake::Block;
-            }
-            if std::mem::take(&mut s.net_wake) {
-                return Wake::Net;
-            }
-            if std::mem::take(&mut s.vsock_wake) {
-                return Wake::Vsock;
-            }
-            if std::mem::take(&mut s.shm_wake) {
-                return Wake::Shm;
-            }
-            if std::mem::take(&mut s.sync_wake) {
-                return Wake::Sync;
+            if watched && s.ipi_wake {
+                return (s, Wake::Ipi);
             }
             s = match deadline {
                 None => self.idle.wait(s).unwrap_or_else(PoisonError::into_inner),
                 Some(d) => {
                     let now = Instant::now();
                     if now >= d {
-                        return Wake::Timeout;
+                        return (s, Wake::Timeout);
                     }
                     match self.idle.wait_timeout(s, d - now) {
                         Ok((g, _)) => g,
@@ -354,6 +404,34 @@ impl Control {
                 }
             };
         }
+    }
+
+    /// The watcher: blocks until an idle period newer than `after` starts; None once closed.
+    pub(crate) fn next_idle(&self, after: u64) -> Option<u64> {
+        let mut s = self.lock();
+        loop {
+            if s.watch_closed {
+                return None;
+            }
+            if s.idle_seq > after {
+                return Some(s.idle_seq);
+            }
+            s = self.watch.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Ends the current idle wait, if CPU 0 is in one.
+    pub(crate) fn ipi(&self) {
+        let mut s = self.lock();
+        if s.idle {
+            s.ipi_wake = true;
+            self.idle.notify_all();
+        }
+    }
+
+    pub(crate) fn close_watch(&self) {
+        self.lock().watch_closed = true;
+        self.watch.notify_all();
     }
 }
 
@@ -577,6 +655,30 @@ mod tests {
     #[test]
     fn a_shm_wake_ends_the_idle_wait() {
         a_wake_ends_the_idle_wait(Control::wake_shm, Wake::Shm);
+    }
+
+    #[test]
+    fn a_device_wake_still_ends_a_watched_wait() {
+        let ctl = Control::new();
+        let long = Some(Duration::from_secs(30));
+        let quiet = || false;
+        let c = ctl.clone();
+        let t = Instant::now();
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            c.wake_net();
+        });
+        assert_eq!(ctl.wait_idle_watched(long, &quiet), Wake::Net);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        waker.join().unwrap();
+        // A wake before the wait ends it at once and once; an ipi() outside an idle wait is no wake.
+        ctl.wake_net();
+        ctl.ipi();
+        assert_eq!(ctl.wait_idle_watched(long, &quiet), Wake::Net);
+        let short = Some(Duration::from_millis(30));
+        assert_eq!(ctl.wait_idle_watched(short, &quiet), Wake::Timeout);
+        ctl.stop(exit(0, "halt"));
+        assert_eq!(ctl.wait_idle_watched(None, &quiet), Wake::Stop);
     }
 
     /// A sync on another thread, and the CPU thread's wake for it.
