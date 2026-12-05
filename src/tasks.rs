@@ -176,7 +176,6 @@ pub(crate) fn add_switch_import<T: HasSwitch + 'static>(
 
 /// Defines `unkernel.wasm_stack_drop` (i64)->(): records the id; the driver drops that task's
 /// parked stack at the next switch. More than `MAX_DROPS` before a switch is a `HostError`.
-#[allow(dead_code)] // used by the SMP imports
 pub(crate) fn add_stack_drop_import<T: HasSwitch + 'static>(
     linker: &mut Linker<T>,
 ) -> wasmtime::Result<()> {

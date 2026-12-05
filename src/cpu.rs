@@ -12,12 +12,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use wasmtime::{
-    Caller, Engine, Instance, Linker, Memory, MemoryType, Module, Store, Val, WasmBacktrace,
+    Caller, Engine, Instance, Linker, Memory, MemoryType, Module, SharedMemory, Store, Val,
+    WasmBacktrace,
 };
 
 use crate::block::{BlockHost, BlockStats, IRQ_BLOCK};
-use crate::console::Exit;
+use crate::console::{Control, Exit};
 use crate::devices::{self, HasMemory};
+use crate::disk::Completions;
 use crate::jit::{self, HasJit, JitHost, JitStats};
 use crate::load;
 use crate::machine::Shared;
@@ -63,6 +65,11 @@ pub(crate) struct HostState {
     pub net: NetDevice,
     pub vsock: VsockDevice,
     pub shm: ShmDevice,
+    /// This CPU's number; 0 is the CPU that owns the devices.
+    #[allow(dead_code)] // read by the secondary CPUs (Task 6)
+    pub cpu: u32,
+    /// The address of `__wasm_init_memory_flag`, 0 without that export.
+    pub init_flag: u64,
 }
 
 impl HasSwitch for HostState {
@@ -175,6 +182,18 @@ fn set_irqs(m: &GuestMem, at: Option<u64>, bits: u32, clear: u32) {
     if clear != 0 {
         let _ = m.and_u32(at, !clear);
     }
+}
+
+/// The SMP imports of a kernel built with CONFIG_SMP. On one CPU: the init flag's address, one
+/// CPU, no CPU to start.
+fn add_smp_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
+    linker.func_wrap(U, "wasm_init_flag", |c: Caller<'_, HostState>| {
+        c.data().init_flag as i64
+    })?;
+    linker.func_wrap(U, "wasm_cpu_count", || 1_i32)?;
+    // -ENOSYS: there is no other CPU to start.
+    linker.func_wrap(U, "wasm_cpu_start", |_cpu: i32, _idle: i64| -38_i32)?;
+    tasks::add_stack_drop_import(linker)
 }
 
 /// Clocks, random, console output, yield, exit, the task switch and the JIT.
@@ -608,6 +627,42 @@ pub(crate) struct Counts {
     pub vsock: Option<VsockStats>,
 }
 
+/// The devices CPU 0 owns.
+pub(crate) struct Devices {
+    pub block: BlockHost,
+    pub net: NetDevice,
+    pub vsock: VsockDevice,
+    pub shm: ShmDevice,
+}
+
+impl Devices {
+    /// No disks, no network, no vsock and no shm: what a CPU without devices holds.
+    #[allow(dead_code)] // used by the secondary CPUs
+    pub(crate) fn absent() -> Devices {
+        let control = Control::new();
+        Devices {
+            block: BlockHost::new(Vec::new(), Completions::new(control.clone()))
+                .expect("no disks is within the limit"),
+            net: NetDevice::new(None, control, Arc::new(|_: &str| {})),
+            vsock: VsockDevice::new(None, false),
+            shm: ShmDevice::new(None, false),
+        }
+    }
+}
+
+/// What a CPU is made from.
+pub(crate) struct CpuParts {
+    pub shared: Arc<Shared>,
+    pub engine: Engine,
+    pub module: Module,
+    pub pages: u32,
+    /// Some: the kernel's memory is shared, made by the machine.
+    pub memory: Option<SharedMemory>,
+    pub wasi: WasiState,
+    pub jit: JitHost,
+    pub devices: Devices,
+}
+
 /// One CPU: its Store, its kernel instance and its task stacks.
 pub(crate) struct Cpu {
     tasks: Tasks<HostState>,
@@ -616,19 +671,24 @@ pub(crate) struct Cpu {
 
 impl Cpu {
     /// Makes CPU 0: the memory of `pages` pages, both import sets, the instance, the boot task.
-    #[allow(clippy::too_many_arguments)] // one per part CPU 0 owns
-    pub(crate) fn boot(
-        shared: Arc<Shared>,
-        engine: &Engine,
-        module: &Module,
-        pages: u32,
-        wasi: WasiState,
-        jit: JitHost,
-        block: BlockHost,
-        net: NetDevice,
-        vsock: VsockDevice,
-        shm: ShmDevice,
-    ) -> Result<Cpu, String> {
+    pub(crate) fn boot(p: CpuParts) -> Result<Cpu, String> {
+        let CpuParts {
+            shared,
+            engine,
+            module,
+            pages,
+            memory,
+            wasi,
+            jit,
+            devices,
+        } = p;
+        let Devices {
+            block,
+            net,
+            vsock,
+            shm,
+        } = devices;
+        let (engine, module) = (&engine, &module);
         let initrd_len = wasi.initrd.as_ref().map_or(0, |i| i.len() as u64);
         let state = HostState {
             switch: SwitchState::default(),
@@ -642,18 +702,32 @@ impl Cpu {
             net,
             vsock,
             shm,
+            cpu: 0,
+            init_flag: 0,
         };
         let mut store = Store::new(engine, state);
         jit::limit_instances(&mut store);
-        let memory = Memory::new(&mut store, MemoryType::new(pages, Some(pages)))
-            .map_err(|e| format!("cannot make {} MiB of guest memory: {e:#}", pages / 16))?;
-        store.data_mut().memory = Some(Ram::Plain(memory));
+        let ram = match memory {
+            Some(m) => Ram::Shared(m),
+            None => Ram::Plain(
+                Memory::new(&mut store, MemoryType::new(pages, Some(pages))).map_err(|e| {
+                    format!("cannot make {} MiB of guest memory: {e:#}", pages / 16)
+                })?,
+            ),
+        };
+        store.data_mut().memory = Some(ram.clone());
 
+        let smp = module
+            .imports()
+            .any(|i| i.module() == U && i.name() == "wasm_cpu_start");
         let mut linker = Linker::new(engine);
         let mut link = || -> wasmtime::Result<()> {
             add_every_cpu_imports(&mut linker)?;
             add_cpu0_imports(&mut linker)?;
-            linker.define(&store, "env", "memory", memory)?;
+            if smp {
+                add_smp_imports(&mut linker)?;
+            }
+            linker.define(&store, "env", "memory", ram.to_extern())?;
             devices::stub_unknown_imports(&mut linker, module, &mut *shared.log())?;
             Ok(())
         };
@@ -669,7 +743,14 @@ impl Cpu {
         let table = instance
             .get_table(&mut store, "__indirect_function_table")
             .ok_or_else(|| no_export("__indirect_function_table", "a table"))?;
-        store.data_mut().jit.attach(Ram::Plain(memory), table);
+        store.data_mut().jit.attach(ram, table);
+        if instance
+            .get_global(&mut store, "__wasm_init_memory_flag")
+            .is_some()
+        {
+            let flag = address(&instance, &mut store, "__wasm_init_memory_flag")?;
+            store.data_mut().init_flag = flag;
+        }
         let irqs = address(&instance, &mut store, "wasm_host_irqs")?;
         let end = address(&instance, &mut store, "_end")?;
         let mem_bytes = u64::from(pages) * 65536;

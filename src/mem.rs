@@ -106,7 +106,6 @@ impl<'a> GuestMem<'a> {
 #[derive(Clone)]
 pub(crate) enum Ram {
     Plain(Memory),
-    #[allow(dead_code)] // made by the machine for a shared-memory kernel (Task 5)
     Shared(SharedMemory),
 }
 
@@ -118,7 +117,6 @@ impl Ram {
             Ram::Shared(m) => Extern::SharedMemory(m.clone()),
         }
     }
-    #[allow(dead_code)] // used by the SMP imports and the IPI wait (Tasks 5 to 7)
     pub(crate) fn shared(&self) -> Option<&SharedMemory> {
         match self {
             Ram::Plain(_) => None,

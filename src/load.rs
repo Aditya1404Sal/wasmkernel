@@ -17,7 +17,6 @@ pub(crate) enum LoadError {
     NotWasm,
     BadSection,
     NoMemoryImport,
-    SharedMemory,
     Memory64,
     MemoryOutOfRange {
         pages: u64,
@@ -38,10 +37,6 @@ impl fmt::Display for LoadError {
             Self::NotWasm => write!(f, "this file is not a WebAssembly module"),
             Self::BadSection => write!(f, "the kernel file has a damaged section"),
             Self::NoMemoryImport => write!(f, "this kernel does not import a memory"),
-            Self::SharedMemory => write!(
-                f,
-                "this kernel imports a shared memory (a many-CPU kernel); this host runs 1-CPU kernels for now"
-            ),
             Self::Memory64 => write!(
                 f,
                 "this kernel imports a 64-bit memory, which this host does not support"
@@ -130,7 +125,7 @@ pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
     })
 }
 
-#[allow(dead_code)] // used by the boot (Task 6)
+#[allow(dead_code)] // `smp` is read by the boot of Task 6
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KernelKind {
     pub smp: bool,
@@ -138,7 +133,6 @@ pub(crate) struct KernelKind {
 }
 
 /// A LEB128 of up to 10 bytes (a u64 limit or a heap type); only skipped.
-#[allow(dead_code)] // used by the boot (Task 6)
 fn skip_leb(b: &[u8], pos: &mut usize) -> Result<(), LoadError> {
     for _ in 0..10 {
         let byte = *b.get(*pos).ok_or(LoadError::BadSection)?;
@@ -151,7 +145,6 @@ fn skip_leb(b: &[u8], pos: &mut usize) -> Result<(), LoadError> {
 }
 
 /// Skips a limits entry; returns its flags byte.
-#[allow(dead_code)] // used by the boot (Task 6)
 fn skip_limits(b: &[u8], pos: &mut usize) -> Result<u8, LoadError> {
     let flags = *b.get(*pos).ok_or(LoadError::BadSection)?;
     *pos += 1;
@@ -166,7 +159,6 @@ fn skip_limits(b: &[u8], pos: &mut usize) -> Result<u8, LoadError> {
 }
 
 /// Skips a value or reference type; `(ref null? ht)` carries a heap type.
-#[allow(dead_code)] // used by the boot (Task 6)
 fn skip_valtype(b: &[u8], pos: &mut usize) -> Result<(), LoadError> {
     let t = *b.get(*pos).ok_or(LoadError::BadSection)?;
     *pos += 1;
@@ -178,7 +170,6 @@ fn skip_valtype(b: &[u8], pos: &mut usize) -> Result<(), LoadError> {
 
 /// Reads the import section: `unkernel.wasm_cpu_start` makes the kernel SMP, `env.memory`'s
 /// flags say whether its memory is shared (`js/core/kernel.ts`). Never panics on bad bytes.
-#[allow(dead_code)] // used by the boot (Task 6)
 pub(crate) fn kernel_kind(wasm: &[u8]) -> Result<KernelKind, LoadError> {
     if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
         return Err(LoadError::NotWasm);
@@ -255,9 +246,6 @@ pub(crate) fn memory_pages(module: &wasmtime::Module, mem_mib: u64) -> Result<u3
         .imports()
         .find_map(|i| i.ty().memory().cloned())
         .ok_or(LoadError::NoMemoryImport)?;
-    if ty.is_shared() {
-        return Err(LoadError::SharedMemory);
-    }
     if ty.is_64() {
         return Err(LoadError::Memory64);
     }
@@ -358,7 +346,7 @@ mod tests {
         assert_eq!(read_kernel_file(b).err(), Some(LoadError::BadSection));
     }
     #[test]
-    fn memory_rules() {
+    fn memory_pages_takes_a_shared_import_and_refuses_memory64() {
         let k = m(r#"(module (import "env" "memory" (memory 151 65536)))"#);
         assert_eq!(memory_pages(&k, 512), Ok(8192));
         assert_eq!(memory_pages(&k, 1024), Ok(16384));
@@ -381,10 +369,21 @@ mod tests {
         );
         assert_eq!(
             memory_pages(
-                &m(r#"(module (import "env" "memory" (memory 1 2 shared)))"#),
+                &m(r#"(module (import "env" "memory" (memory 1 8192 shared)))"#),
                 512
             ),
-            Err(LoadError::SharedMemory)
+            Ok(8192)
+        );
+        assert_eq!(
+            memory_pages(
+                &m(r#"(module (import "env" "memory" (memory 151 65536 shared)))"#),
+                8
+            ),
+            Err(LoadError::MemoryOutOfRange {
+                pages: 128,
+                min: 151,
+                max: 65536
+            })
         );
         assert_eq!(
             memory_pages(
@@ -412,19 +411,19 @@ mod tests {
         );
         assert_eq!(
             kind_of(&format!(
-                r#"(module (import "env" "x" (table 1 funcref)) (import "env" "g" (global i32)) {START} (import "env" "memory" (memory 1 2 shared)))"#
+                r#"(module (import "env" "x" (table 1 funcref)) (import "env" "g" (global i32)) {START} (import "env" "memory" (memory 1 8192 shared)))"#
             )),
             k(true, true)
         );
         assert_eq!(
-            kind_of(r#"(module (import "env" "memory" (memory 1 2 shared)))"#),
+            kind_of(r#"(module (import "env" "memory" (memory 1 8192 shared)))"#),
             k(false, true)
         );
     }
     #[test]
     fn kernel_kind_of_cut_or_bad_bytes_is_an_error() {
         let w = wat::parse_str(format!(
-            r#"(module (import "env" "t" (table 1 2 funcref)) {START} (import "env" "memory" (memory 1 2 shared)))"#
+            r#"(module (import "env" "t" (table 1 2 funcref)) {START} (import "env" "memory" (memory 1 8192 shared)))"#
         ))
         .unwrap();
         for n in 0..w.len() {

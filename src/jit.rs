@@ -29,6 +29,8 @@ const U: &str = "unkernel";
 pub(crate) const MAX_JIT_MODULE: u64 = 1 << 20;
 /// Available, 32-bit memory, the kernel's table as `env.table`, SIMD: offered whenever the JIT is.
 pub(crate) const BASE_CAPS: i32 = 1 | 2 | 16 | 32;
+/// The kernel's memory is shared: compiled modules import it as a shared memory.
+pub(crate) const CAP_SHARED: i32 = 8;
 /// The engine's relaxed multiply-adds are fused (`fma_fused`).
 const CAP_FMA: i32 = 64;
 /// Tail calls between kwemu's functions and modules.
@@ -260,10 +262,16 @@ impl JitHost {
 
     fn caps(&mut self) -> i32 {
         self.stats.asked = true;
-        if self.enabled && self.attached.is_some() {
-            self.tuning.caps(self.fma)
-        } else {
-            0
+        match &self.attached {
+            Some((ram, _)) if self.enabled => {
+                let shared = if ram.shared().is_some() {
+                    CAP_SHARED
+                } else {
+                    0
+                };
+                self.tuning.caps(self.fma) | shared
+            }
+            _ => 0,
         }
     }
 
@@ -1087,5 +1095,72 @@ mod tests {
         assert_eq!(t.call(3, 10), -1);
         assert_eq!((t.stats().failed, t.stats().compiled), (1, 0));
         assert_eq!(JitHost::new(true, 8, JitTuning::default(), true).caps(), 0);
+    }
+
+    /// A `K` over a shared memory the kernel defines, instead of a plain one.
+    fn shared_k() -> (Store<Data>, Instance, Ram) {
+        let engine = Engine::new(&crate::engine::config()).unwrap();
+        let src = KERNEL.replace(
+            "(memory (export \"memory\") 1)",
+            "(memory (export \"memory\") 1 1 shared)",
+        );
+        let module = Module::new(&engine, src).unwrap();
+        let mut linker = Linker::new(&engine);
+        add_jit_imports(&mut linker).unwrap();
+        linker
+            .func_wrap("test", "suspend", |_: Caller<'_, Data>| {})
+            .unwrap();
+        let fma = fma_fused(&engine);
+        let mut store = Store::new(
+            &engine,
+            Data(JitHost::new(true, 1000, JitTuning::default(), fma)),
+        );
+        limit_instances(&mut store);
+        let inst = now(linker.instantiate_async(&mut store, &module)).unwrap();
+        let ram = Ram::Shared(inst.get_shared_memory(&mut store, "memory").unwrap());
+        let table = inst
+            .get_table(&mut store, "__indirect_function_table")
+            .unwrap();
+        store.data_mut().0.attach(ram.clone(), table);
+        (store, inst, ram)
+    }
+
+    #[test]
+    fn a_shared_jit_module_links_with_cap_shared() {
+        let (mut store, inst, ram) = shared_k();
+        let caps = inst.get_typed_func::<(), i32>(&mut store, "caps").unwrap();
+        assert_ne!(
+            now(caps.call_async(&mut store, ())).unwrap() & CAP_SHARED,
+            0
+        );
+        let compile = inst
+            .get_typed_func::<(i64, i64, i32), i32>(&mut store, "compile")
+            .unwrap();
+        let try_compile = |store: &mut Store<Data>, memory: &str| {
+            let module = wat(&format!(
+                r#"(module
+                  (import "env" "memory" {memory})
+                  (import "env" "table" (table 0 funcref))
+                  (func (export "f") (param i64 i64 i64 i64) (result i64) (i64.const 9)))"#
+            ));
+            ram.view(&mut *store)
+                .get_mut(AT, module.len() as u64)
+                .unwrap()
+                .copy_from_slice(&module);
+            now(compile.call_async(&mut *store, (AT as i64, module.len() as i64, 3))).unwrap()
+        };
+        assert_eq!(try_compile(&mut store, "(memory 0 65536 shared)"), 0);
+        assert_eq!(store.data().0.stats().compiled, 1);
+        // A plain import cannot take the shared memory: a failed compile, logged, no panic.
+        assert!(try_compile(&mut store, "(memory 0)") < 0);
+        assert_eq!(store.data().0.stats().failed, 1);
+        assert!(
+            store
+                .data_mut()
+                .0
+                .take_log()
+                .join("\n")
+                .contains("[host] jit: compile into slot 3 failed")
+        );
     }
 }

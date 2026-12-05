@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::block::{BlockHost, BlockStats, MAX_DISKS};
 use crate::chanloop::{self, ChanApi, ChanHandle, ChanLoop};
 use crate::console::{Control, Exit, Output};
-use crate::cpu::Cpu;
+use crate::cpu::{Cpu, CpuParts, Devices};
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
 use crate::images::Finder;
@@ -535,9 +535,15 @@ fn boot(
             file.display()
         ));
     }
+    let kind = load::kernel_kind(&wasm).map_err(|e| cannot(&e))?;
     drop(wasm);
     let compile = read + t.elapsed();
     let pages = load::memory_pages(&module, opts.mem_mib).map_err(|e| cannot(&e))?;
+    let memory = kind
+        .shared
+        .then(|| wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(pages, pages)))
+        .transpose()
+        .map_err(|e| format!("cannot make {} MiB of guest memory: {e:#}", pages / 16))?;
 
     // An empty initrd is no initrd, as in js/core/kernel.ts.
     let initrd = initrd.filter(|i| !i.is_empty()).map(Arc::<[u8]>::from);
@@ -576,18 +582,21 @@ fn boot(
         ShmShared::new(cfg, driver, shared.control.clone(), thread_log(shared))
     });
     let hook = opts.shm.as_ref().is_some_and(|s| s.clock_hook);
-    let cpu = Cpu::boot(
-        shared.clone(),
-        &engine,
-        &module,
+    let cpu = Cpu::boot(CpuParts {
+        shared: shared.clone(),
+        engine,
+        module,
         pages,
+        memory,
         wasi,
         jit,
-        block,
-        net,
-        vsock,
-        ShmDevice::new(shm.clone(), hook),
-    )?;
+        devices: Devices {
+            block,
+            net,
+            vsock,
+            shm: ShmDevice::new(shm.clone(), hook),
+        },
+    })?;
     Ok(Booted {
         cpu,
         compile,
@@ -1012,10 +1021,103 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_a_shared_memory_kernel_with_the_many_cpu_message() {
-        let e = run_file(r#"(module (import "env" "memory" (memory 151 65536 shared)))"#);
-        assert_eq!(e.code, 1);
-        assert!(e.reason.contains("1-CPU"), "{}", e.reason);
+    fn a_shared_memory_kernel_boots_on_one_cpu() {
+        let k = tiny("", "(call $exit (i32.const 0))")
+            .replace("(memory 1 65536)", "(memory 1 65536 shared)");
+        let r = run_wasm(&wat(&k), |_| {});
+        assert_eq!(r.exit.code, 0, "{r:?}");
+    }
+
+    /// An SMP kernel as `kpatch/fixtures/smp.wat` builds one: a shared memory and the four SMP
+    /// imports. It prints `count=1 start=-38 flag=2048` when the host answers so, else exits 1.
+    fn smp_kernel(flag_export: &str, want_flag: i64) -> String {
+        format!(
+            r#"(module
+              (import "env" "memory" (memory 1 65536 shared))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              (import "unkernel" "wasm_cpu_count" (func $count (result i32)))
+              (import "unkernel" "wasm_cpu_start" (func $start (param i32 i64) (result i32)))
+              (import "unkernel" "wasm_init_flag" (func $flag (result i64)))
+              (import "unkernel" "wasm_stack_drop" (func $drop (param i64)))
+              {flag_export}
+              (table (export "__indirect_function_table") 1 funcref)
+              (global (export "wasm_host_irqs") i32 (i32.const 1024))
+              (global (export "_end") i32 (i32.const 4096))
+              (data (i32.const 100) "count=1 start=-38 flag=2048\0a")
+              (func (export "ret_from_fork") (param i64 i64) unreachable)
+              (func (export "_start")
+                (if (i32.ne (call $count) (i32.const 1)) (then (call $exit (i32.const 1))))
+                (if (i32.ne (call $start (i32.const 1) (i64.const 0)) (i32.const -38))
+                  (then (call $exit (i32.const 1))))
+                (if (i64.ne (call $flag) (i64.const {want_flag})) (then (call $exit (i32.const 1))))
+                (call $drop (i64.const 5))
+                (i32.store (i32.const 0) (i32.const 100))
+                (i32.store (i32.const 4) (i32.const 28))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (call $exit (i32.const 0))))"#
+        )
+    }
+
+    #[test]
+    fn an_smp_kernel_on_one_cpu_counts_1_and_cannot_start_cpu_1() {
+        let with = smp_kernel(
+            r#"(global (export "__wasm_init_memory_flag") i32 (i32.const 2048))"#,
+            2048,
+        );
+        let r = run_wasm(&wat(&with), |_| {});
+        assert_eq!(
+            (r.exit.code, r.out.as_str()),
+            (0, "count=1 start=-38 flag=2048\n"),
+            "{r:?}"
+        );
+        // Without the export the flag's address is 0.
+        let without = smp_kernel("", 0);
+        let r = run_wasm(&wat(&without), |_| {});
+        assert_eq!(r.exit.code, 0, "{r:?}");
+    }
+
+    #[test]
+    fn kwtest_passes_on_the_smp_kernel_on_one_cpu() {
+        let (Some(k), Some(smp)) = (
+            std::env::var_os("UNKERNEL_TEST_KERNEL"),
+            std::env::var_os("UNKERNEL_TEST_SMP_KERNEL"),
+        ) else {
+            eprintln!("skipped: set UNKERNEL_TEST_SMP_KERNEL (and UNKERNEL_TEST_KERNEL)");
+            return;
+        };
+        let initrd = PathBuf::from(k)
+            .parent()
+            .and_then(Path::parent)
+            .map(|b| b.join("initramfs/base-test.cpio"));
+        let Some(initrd) = initrd.filter(|i| i.is_file()) else {
+            eprintln!("skipped: no initramfs/base-test.cpio beside the kernel's bundle");
+            return;
+        };
+        let dir = TempDir::new();
+        let opts = Options {
+            kernel: Some(smp.into()),
+            initrd: Initrd::File(initrd),
+            append: Some("console=hvc0 rdinit=/usr/bin/kwtest".into()),
+            cache_dir: Some(dir.cache()),
+            ..Options::default()
+        };
+        let control = Control::new();
+        let (out, log) = (Sink::default(), Sink::default());
+        let giver = control.clone();
+        let guard = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(900));
+            giver.stop(Exit {
+                code: 124,
+                reason: "the test gave up".into(),
+            });
+        });
+        let exit = run(&opts, control, Box::new(out.clone()), Box::new(log.clone()));
+        drop(guard);
+        let text = out.text();
+        eprintln!("{text}\n[test] log:\n{}[test] exit: {exit:?}", log.text());
+        assert!(text.contains("kwtest: 0 failure(s)"), "{text}");
+        assert_eq!(exit.code, 0, "{exit:?}");
     }
 
     #[test]
