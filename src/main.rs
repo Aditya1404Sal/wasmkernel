@@ -98,7 +98,16 @@ fn main() {
         });
     }
 
-    let opts = cli.opts;
+    let mut opts = cli.opts;
+    // Before the kernel is read, as js/cli.ts does it.
+    match cli::open_mounts(&cli.mounts, &opts.cwd) {
+        Ok(specs) => {
+            if let Some(v) = opts.vsock.as_mut() {
+                v.mounts = specs;
+            }
+        }
+        Err(m) => fail(&m),
+    }
     let exit = panic::catch_unwind(AssertUnwindSafe(|| {
         // Each log line in one write.
         let log = io::LineWriter::new(Fd(2));
@@ -114,6 +123,12 @@ fn main() {
 fn refuse(m: &str) -> ! {
     say(&format!("[host] {m}"));
     process::exit(255)
+}
+
+/// A start the host could not make as asked: one line and code 1, before the kernel is read.
+fn fail(m: &str) -> ! {
+    say(&format!("[host] {m}"));
+    process::exit(1)
 }
 
 /// One line on stderr, in one write.

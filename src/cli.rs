@@ -4,11 +4,13 @@
 //! The command line: the flags, the `--input` script and the usage text.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use unkernel_wasmtime::{
-    DataArg, Distro, ForwardSpec, Initrd, Net, NetBackendKind, Options, Vsock, disk_of, is_name,
+    DataArg, Distro, ForwardSpec, HostDir, Initrd, MountOptions, MountSpec, Net, NetBackendKind,
+    Options, Vsock, disk_of, is_name, normalize_mount_path,
 };
 
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm]
@@ -18,6 +20,7 @@ pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kern
        [--input "text"] [--input-delay seconds] [--size COLSxROWS]
        [--no-net | --net-wisp URL] [--net-mtu N]
        [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
+       [--mount HOSTDIR:GUESTPATH[:ro]]...
        [--no-jit] [--stats] [--jit-budget N] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU,
@@ -73,6 +76,12 @@ with ENODEV). --forward HOSTPORT:GUESTPORT listens on the host's
 the guest: through kwtty over vsock, not the network, so it works with
 --no-net too, and it needs vsock. Half-closes pass through; a refused guest
 port resets the host connection.
+
+--mount HOSTDIR:GUESTPATH[:ro] (repeatable) shares a host folder with the
+guest at GUESTPATH (an absolute path), over 9p on vsock: the guest sees the
+folder's files and symlinks (never followed on the host), and writes to them
+unless :ro is given (:rw is the default). It needs vsock. The folder must
+exist, or the run ends with exit 1 before the kernel is read.
 
 kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
 --jit-budget N lets the host compile N JIT modules; later code runs on the
@@ -136,10 +145,15 @@ Where this host differs from js/cli.ts:
 - A --forward listens with a backlog of 128 (js/cli.ts: 511). An accept
   error (such as EMFILE) is not logged and waits for the next client
   (js/cli.ts: "[host] forward H: ...").
+- A bad --mount value and --mount with --no-vsock exit 255 (js/cli.ts: 1). A
+  guest path given twice exits 255 (js/cli.ts keeps the first and logs
+  "already mounted by this SDK"). A folder that cannot be opened for another
+  reason than not being a folder exits 1 before boot with "[host] --mount:
+  cannot open DIR: ERR" (js/cli.ts finds it at the guest's first request).
 - The host also raises the vsock interrupt when the guest reads the clock;
   UNKERNEL_VSOCK_CLOCK_HOOK=0 turns that off.
 
-The other flags of js/cli.ts (mounts, WASI programs, shared memory,
+The other flags of js/cli.ts (WASI programs, shared memory,
 Tailscale, display, sound, saved snapshots ({save}, --restore), more CPUs,
 ...) are not in this host yet.
 "#;
@@ -154,6 +168,16 @@ pub(crate) struct Cli {
     pub input_delay: f64,
     /// `--size COLSxROWS`.
     pub size: Option<(u16, u16)>,
+    /// The `--mount` flags, in order; `open_mounts` turns them into boot mounts.
+    pub mounts: Vec<MountArg>,
+}
+
+/// One `--mount HOSTDIR:GUESTPATH[:ro|:rw]`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MountArg {
+    pub dir: PathBuf,
+    pub path: String,
+    pub read_only: bool,
 }
 
 pub(crate) enum Parsed {
@@ -175,7 +199,6 @@ pub(crate) enum Step {
 const NOT_YET: &[&str] = &[
     "display",
     "gpu",
-    "mount",
     "profile",
     "profile-hz",
     "profile-insns",
@@ -269,6 +292,82 @@ fn forward_of(v: &str) -> Result<ForwardSpec, String> {
     }
 }
 
+/// `path.resolve`: `p` against `cwd`, with "." and ".." parts and repeated "/" removed.
+fn resolve(p: &str, cwd: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in cwd.join(p).components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `path.relative(cwd, p) || p` (js/cli.ts `rel`), for the lines that name a folder.
+fn rel(p: &Path, cwd: &Path) -> String {
+    let (a, b): (Vec<_>, Vec<_>) = (cwd.components().collect(), p.components().collect());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut parts = vec![".."; a.len() - same];
+    let rest: Vec<_> = b[same..]
+        .iter()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    parts.extend(rest.iter().map(|c| &**c));
+    match parts.join("/") {
+        r if r.is_empty() => p.to_string_lossy().into_owned(),
+        r => r,
+    }
+}
+
+/// `--mount HOSTDIR:GUESTPATH[:ro|:rw]` (js/cli.ts:569-588), matched as
+/// `^(.+?):(\/[^:]*)(?::(ro|rw))?$`: the first ":/" that leaves a valid rest.
+fn mount_of(v: &str, cwd: &Path) -> Result<MountArg, String> {
+    let bad = || format!("--mount HOSTDIR:GUESTPATH[:ro], not {v:?}");
+    let found = v.match_indices(':').find_map(|(i, _)| {
+        let (dir, rest) = (&v[..i], &v[i + 1..]);
+        let (guest, mode) = match rest.rsplit_once(':') {
+            Some((g, m @ ("ro" | "rw"))) => (g, m),
+            _ => (rest, ""),
+        };
+        let line_end = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+        let ok = !dir.is_empty() && !dir.contains(line_end);
+        (ok && guest.starts_with('/') && !guest.contains(':')).then_some((dir, guest, mode))
+    });
+    let (dir, guest, mode) = found.ok_or_else(bad)?;
+    let path = normalize_mount_path(guest).map_err(|e| format!("--mount: {e}"))?;
+    Ok(MountArg {
+        dir: resolve(dir, cwd),
+        path,
+        read_only: mode == "ro",
+    })
+}
+
+/// Opens each `--mount` folder (`HostDir::new`) as a boot mount, in flag order; the error is
+/// the text of `main`'s exit-1 line.
+pub(crate) fn open_mounts(m: &[MountArg], cwd: &Path) -> Result<Vec<MountSpec>, String> {
+    m.iter()
+        .map(|a| {
+            if !a.dir.is_dir() {
+                return Err(format!("--mount: {} is not a directory", rel(&a.dir, cwd)));
+            }
+            let fs = HostDir::new(&a.dir)
+                .map_err(|e| format!("--mount: cannot open {}: {e}", rel(&a.dir, cwd)))?;
+            Ok(MountSpec {
+                path: a.path.clone(),
+                fs: Arc::new(fs),
+                opts: MountOptions {
+                    read_only: a.read_only,
+                    ..MountOptions::default()
+                },
+            })
+        })
+        .collect()
+}
+
 fn size_of(v: &str) -> Option<(u16, u16)> {
     let (c, r) = v.split_once('x')?;
     let (c, r) = (count::<u16>(c)?, count::<u16>(r)?);
@@ -282,7 +381,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut disks, mut data, mut template) = (Vec::new(), None, None);
     let (mut distro, mut snapshot) = (None, false);
     let (mut no_net, mut mtu, mut wisp, mut no_vsock) = (false, None, None, false);
-    let mut forwards = Vec::new();
+    let (mut forwards, mut mounts) = (Vec::new(), Vec::<MountArg>::new());
+    let cwd = std::env::current_dir().unwrap_or_default();
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
         if !a.starts_with('-') {
@@ -361,6 +461,13 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--no-net" => no_net = true,
             "--no-vsock" => no_vsock = true,
             "--forward" => forwards.push(forward_of(value("HOSTPORT:GUESTPORT")?)?),
+            "--mount" => {
+                let m = mount_of(value("HOSTDIR:GUESTPATH[:ro]")?, &cwd)?;
+                if mounts.iter().any(|o| o.path == m.path) {
+                    return Err(format!("--mount: the guest path {} is given twice", m.path));
+                }
+                mounts.push(m);
+            }
             "--net-mtu" => {
                 let v = value("N")?;
                 let m = count::<u16>(v).filter(|&m| m > 0);
@@ -408,6 +515,11 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     if no_vsock && !forwards.is_empty() {
         return Err("--forward needs vsock (kwtty connects in the guest); drop --no-vsock".into());
     }
+    if no_vsock && !mounts.is_empty() {
+        return Err(
+            "--mount needs vsock (the 9p server and kwtty run over it); drop --no-vsock".into(),
+        );
+    }
     // --data-template without --data is ignored, as in js/cli.ts.
     let data = data.map(|file| DataArg { file, template });
     // Alpine, unless the boot is a custom one (js/cli.ts:327-330).
@@ -440,7 +552,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         disks,
         data,
         snapshot,
-        cwd: std::env::current_dir().unwrap_or_default(),
+        cwd,
         // Node's network: direct (10.0.2.2 the host's loopback) or Wisp; --no-net wins over its
         // flags.
         net: (!no_net).then(|| {
@@ -463,6 +575,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         input,
         input_delay: delay.unwrap_or(0.0),
         size,
+        mounts,
     })
 }
 
@@ -874,6 +987,84 @@ mod tests {
     }
 
     #[test]
+    fn mount_flags() {
+        let cwd = std::env::current_dir().unwrap();
+        let mounts = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.mounts,
+            Parsed::Refused(m) => panic!("{a:?} was refused: {m}"),
+            _ => panic!("{a:?}"),
+        };
+        let arg = |d: &str, path: &str, read_only| MountArg {
+            dir: cwd.join(d),
+            path: path.into(),
+            read_only,
+        };
+        assert_eq!(mounts(&["k", "--mount", "d:/t"]), [arg("d", "/t", false)]);
+        assert_eq!(mounts(&["k", "--mount", "d:/t:ro"]), [arg("d", "/t", true)]);
+        assert_eq!(
+            mounts(&["k", "--mount", "d:/t:rw"]),
+            [arg("d", "/t", false)]
+        );
+        assert_eq!(
+            mounts(&["k", "--mount", "a:b:/t"]),
+            [arg("a:b", "/t", false)]
+        );
+        assert_eq!(
+            mounts(&["k", "--mount", "d:/t//x/"]),
+            [arg("d", "/t/x", false)]
+        );
+        assert_eq!(
+            mounts(&["k", "--mount", "d/./e/..:/t", "--mount", "e:/u"]),
+            [arg("d", "/t", false), arg("e", "/u", false)]
+        );
+        let bad = |v: &str| format!("--mount HOSTDIR:GUESTPATH[:ro], not {v:?}");
+        for v in ["d", "d:t", ":/t", "d:/t:rx", ""] {
+            assert_eq!(refused(&["k", "--mount", v]), bad(v));
+        }
+        assert_eq!(
+            refused(&["k", "--mount", "d:/a/../b"]),
+            "--mount: mount path \"/a/../b\": no \"..\" parts"
+        );
+        assert_eq!(
+            refused(&["k", "--mount", "d:/t", "--mount", "e:/t/"]),
+            "--mount: the guest path /t is given twice"
+        );
+        let no_vsock = "--mount needs vsock (the 9p server and kwtty run over it); drop --no-vsock";
+        assert_eq!(refused(&["k", "--no-vsock", "--mount", "d:/t"]), no_vsock);
+        assert_eq!(refused(&["k", "--mount", "d:/t", "--no-vsock"]), no_vsock);
+    }
+
+    #[test]
+    fn open_mounts_checks_the_folders() {
+        let dir = std::env::temp_dir().join(format!("unk-mounts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        let arg = |d: PathBuf| MountArg {
+            dir: d,
+            path: "/t".into(),
+            read_only: true,
+        };
+        let specs = open_mounts(&[arg(dir.join("sub"))], &dir).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].path, "/t");
+        assert!(specs[0].opts.read_only);
+        // Under the current directory the folder is named relative to it; elsewhere as
+        // path.relative does.
+        let err = |d: PathBuf, cwd: &Path| open_mounts(&[arg(d)], cwd).unwrap_err();
+        assert_eq!(err(dir.join("f"), &dir), "--mount: f is not a directory");
+        assert_eq!(
+            err(dir.join("no/such"), &dir),
+            "--mount: no/such is not a directory"
+        );
+        assert_eq!(
+            err(dir.join("no"), &dir.join("sub")),
+            "--mount: ../no is not a directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn forward_flags() {
         let forwards = |a: &[&str]| match p(a) {
             Parsed::Run(c) => c.opts.vsock.expect("the device").forwards,
@@ -904,7 +1095,6 @@ mod tests {
             (&["k", "--sound"], "--sound"),
             (&["k", "--shm"], "--shm"),
             (&["k", "--worker"], "--worker"),
-            (&["k", "--mount", "a:b"], "--mount"),
             (&["k", "--wasi"], "--wasi"),
             (&["k", "--restore", "f"], "--restore"),
             (&["k", "--profile", "f"], "--profile"),
@@ -974,6 +1164,8 @@ mod tests {
             "[--forward HOSTPORT:GUESTPORT]...",
             "--forward HOSTPORT:GUESTPORT listens",
             "--no-vsock leaves it out",
+            "[--mount HOSTDIR:GUESTPATH[:ro]]...",
+            "--mount HOSTDIR:GUESTPATH[:ro] (repeatable)",
             "[host] vsock:",
             "UNKERNEL_VSOCK_CLOCK_HOOK",
         ] {
@@ -981,8 +1173,11 @@ mod tests {
         }
         let lacks = USAGE.split("The other flags of js/cli.ts").nth(1);
         let lacks = lacks.expect("the paragraph of the flags it lacks");
-        assert!(!lacks.contains("forward"), "{lacks}");
-        for s in ["mounts", "WASI programs", "shared memory"] {
+        assert!(
+            !lacks.contains("forward") && !lacks.contains("mount"),
+            "{lacks}"
+        );
+        for s in ["WASI programs", "shared memory"] {
             assert!(lacks.contains(s), "{s}: {lacks}");
         }
     }

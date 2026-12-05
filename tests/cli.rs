@@ -142,12 +142,12 @@ fn help_prints_usage() {
 fn refused_flag_exits_255() {
     let dir = TempDir::new();
     let d = wait(
-        host(&dir, &["k.wasm", "--mount", "a:b"]).spawn().unwrap(),
+        host(&dir, &["k.wasm", "--wasi"]).spawn().unwrap(),
         Duration::from_secs(20),
     );
     assert_eq!(d.status.code(), Some(255), "{d:?}");
     assert!(
-        d.err.contains("[host]") && d.err.contains("--mount"),
+        d.err.contains("[host]") && d.err.contains("--wasi"),
         "{d:?}"
     );
     assert!(d.out.is_empty(), "{d:?}");
@@ -188,6 +188,70 @@ fn forward_flags_are_checked_by_the_binary() {
         assert_eq!(d.err.lines().collect::<Vec<_>>(), [want], "{d:?}");
         assert!(d.out.is_empty(), "{d:?}");
     }
+}
+
+#[test]
+fn mount_flags_are_checked_by_the_binary() {
+    let dir = TempDir::new();
+    let rows: [(&[&str], &str); 2] = [
+        (
+            &["k.wasm", "--mount", "bad"],
+            r#"[host] --mount HOSTDIR:GUESTPATH[:ro], not "bad""#,
+        ),
+        (
+            &["k.wasm", "--no-vsock", "--mount", "d:/t"],
+            "[host] --mount needs vsock (the 9p server and kwtty run over it); drop --no-vsock",
+        ),
+    ];
+    for (args, want) in rows {
+        let d = wait(host(&dir, args).spawn().unwrap(), Duration::from_secs(20));
+        assert_eq!(d.status.code(), Some(255), "{d:?}");
+        assert_eq!(d.err.lines().collect::<Vec<_>>(), [want], "{d:?}");
+        assert!(d.out.is_empty(), "{d:?}");
+    }
+}
+
+#[test]
+fn a_mount_folder_that_is_not_there_exits_1_before_boot() {
+    let dir = TempDir::new();
+    let d = wait(
+        host(
+            &dir,
+            &["--kernel", "/no/such.wasm", "--mount", "no/such:/t"],
+        )
+        .spawn()
+        .unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(1), "{d:?}");
+    assert_eq!(
+        d.err, "[host] --mount: no/such is not a directory\n",
+        "{d:?}"
+    );
+    assert!(d.out.is_empty(), "{d:?}");
+}
+
+#[test]
+fn a_mount_flag_shares_a_folder_with_the_guest() {
+    let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+        eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+        return;
+    };
+    let dir = TempDir::new();
+    let shared = dir.0.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("h.txt"), "from the host\n").unwrap();
+    let input = r"{8}cat /t/h.txt; echo guest > /t/g.txt\n{3}poweroff -f\n";
+    let mount = format!("{}:/t", shared.display());
+    let child = host(&dir, &["--distro", "none", "--no-net", "--timeout", "120"])
+        .args(["--mount", &mount, "--input", input, "--kernel"])
+        .arg(&k)
+        .spawn()
+        .unwrap();
+    let d = wait(child, Duration::from_secs(180));
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(d.out.contains("from the host"), "{d:?}");
+    assert_eq!(fs::read_to_string(shared.join("g.txt")).unwrap(), "guest\n");
 }
 
 #[test]
