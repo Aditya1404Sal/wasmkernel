@@ -18,9 +18,9 @@ use crate::machine::{Options, run_machine};
 use crate::release::Lookup;
 use crate::stream::{Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WrittenCount, oneshot, pipe};
 use crate::tty::{
-    Cmd, End, Ends, Exec, Mode, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output, PIPES_SIZE,
-    SessionCode, SessionError, Sink, TTY_PORT, User, aborted, encode_open, kernel_gone, over_cap,
-    signal_name,
+    Cmd, End, Ends, Exec, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output, PIPES_SIZE,
+    SessionCode, SessionError, Sink, Size, TTY_PORT, User, aborted, kernel_gone, new_session_id,
+    over_cap, signal_name,
 };
 use crate::vsock::ForwardSpec;
 
@@ -131,10 +131,11 @@ impl Machine {
             ));
         }
         let cap = cmd.cap(api);
-        let spec = cmd.spec(Some(Exec {
+        let exec = Exec {
             cap,
             run_timeout: cmd.run_timeout,
-        }))?;
+        };
+        let spec = cmd.spec(None, Some(exec))?;
         let (ends, result, _) = Ends::exec(cmd.stdin.clone().unwrap_or_default(), cap);
         let _hook = open_session(api, spec, ends, cmd.cancel.as_ref())?;
         // Lost: the loop went away with the machine.
@@ -155,7 +156,7 @@ impl Machine {
         if cmd.run_timeout.is_some() {
             return Err(range("kwtty: spawn takes no run timeout: kill the process"));
         }
-        let spec = cmd.spec(None)?;
+        let spec = cmd.spec(None, None)?;
         let pipe_size = api.limits().pipe;
         let (out, stdout) = output_stream(pipe_size, cmd.discard_stdout);
         let (err, stderr) = output_stream(pipe_size, cmd.discard_stderr);
@@ -186,6 +187,32 @@ impl Machine {
             write_timeout: Mutex::new(None),
             port,
         })))
+    }
+
+    /// Starts `cmd` on a new pty once kwtty has opened it (Node's `vm.spawn()`); no program: the
+    /// user's login shell.
+    pub fn spawn_pty(&self, cmd: &Command, opts: &PtyOptions) -> Result<Pty, SessionError> {
+        let api = self.channel("spawn_pty")?;
+        cmd.pty_only()?;
+        let detach = if opts.detachable {
+            let ms = detach_ms(opts.detach_timeout)?;
+            Some((new_session_id().map_err(no_session_id)?, ms))
+        } else {
+            None
+        };
+        let detach = detach.as_ref().map(|(id, ms)| (id.as_str(), *ms));
+        let spec = cmd.spec(Some((opts, detach)), None)?;
+        Pty::open(api, spec, cmd.cancel.as_ref())
+    }
+
+    /// Takes the live detachable session `id` over (Node's `vm.attach()`); the connection that
+    /// had it is closed by the guest, and its `Pty` ends `End::Lost`.
+    pub fn attach(&self, id: &str, opts: &AttachOptions) -> Result<Pty, SessionError> {
+        let api = self.channel("attach")?;
+        let size = opts.size.unwrap_or_default();
+        let (replay, port) = (opts.replay, opts.tty_port);
+        let spec = OpenSpec::attach(id, size, replay, port, opts.timeout).map_err(range)?;
+        Pty::open(api, spec, opts.cancel.as_ref())
     }
 
     /// Forwards TCP connections to `host` (port 0 picks one) to `guest_port` on the guest's
@@ -449,30 +476,44 @@ impl Command {
         self
     }
 
-    /// The session's spec on pipes; a value kwtty would refuse is `Range`.
-    fn spec(&self, exec: Option<Exec>) -> Result<OpenSpec, SessionError> {
-        let payload = encode_open(&OpenOpts {
-            size: PIPES_SIZE,
-            term: None,
+    /// The session's spec on pipes, or on the pty `pty`; a value kwtty would refuse is `Range`.
+    fn spec(&self, pty: Option<PtyOpen>, exec: Option<Exec>) -> Result<OpenSpec, SessionError> {
+        let o = OpenOpts {
+            size: pty.map_or(PIPES_SIZE, |(p, _)| p.size),
+            term: pty.and_then(|(p, _)| p.term.as_deref()),
             env: &self.env,
             file: self.program.as_deref(),
             args: &self.args,
             cwd: self.cwd.as_deref(),
-            pipes: true,
+            pipes: pty.is_none(),
             connect: None,
             user: self.user.as_ref(),
-            detach: None,
-        })
-        .map_err(range)?;
-        Ok(OpenSpec {
-            mode: Mode::Pipes,
-            payload,
-            port: TTY_PORT,
-            timeout: self.open_timeout,
-            size: PIPES_SIZE,
-            detach_id: None,
-            exec,
-        })
+            detach: pty.and_then(|(_, d)| d),
+        };
+        OpenSpec::open(&o, TTY_PORT, self.open_timeout, exec).map_err(range)
+    }
+
+    /// spawn_pty's refusal of what only exec or spawn take.
+    fn pty_only(&self) -> Result<(), SessionError> {
+        let only = [
+            (
+                self.stdin.is_some(),
+                "stdin bytes: write them to Pty.writer",
+            ),
+            (self.run_timeout.is_some(), "run timeout: kill the program"),
+            (
+                self.output_cap.is_some(),
+                "output cap: Pty.reader streams the output",
+            ),
+            (
+                self.discard_stdout || self.discard_stderr,
+                "discard flags: drop Pty.reader to discard the output",
+            ),
+        ];
+        match only.iter().find(|(set, _)| *set) {
+            Some((_, what)) => Err(range(format!("kwtty: spawn_pty takes no {what}"))),
+            None => Ok(()),
+        }
     }
 
     fn cap(&self, api: &ChanApi) -> usize {
@@ -566,6 +607,12 @@ impl SessionHandle {
         let at = self.count.get();
         self.command(Cmd::Signal { at, name });
         Ok(())
+    }
+
+    /// RESIZE after the input written so far; nothing is sent once the session has ended.
+    fn resize(&self, size: Size) {
+        let at = self.count.get();
+        self.command(Cmd::Resize { at, size });
     }
 
     /// SIGNAL KILL after the input written so far; no EXIT within KILL_WAIT hangs the session up.
@@ -769,6 +816,157 @@ impl fmt::Debug for Process {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Process")
             .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The host gave no random bytes for DETACH's session id.
+fn no_session_id(e: io::Error) -> SessionError {
+    let text = format!("kwtty: no random session id for DETACH: {e}");
+    SessionError::new(SessionCode::Enobufs, text)
+}
+
+/// DETACH's timeout in ms, rounded up (0: the guest's 60 s); past 2^32 - 1 ms it is `Range`.
+fn detach_ms(d: Option<Duration>) -> Result<u32, SessionError> {
+    let Some(d) = d else {
+        return Ok(0);
+    };
+    let ms = d.as_nanos().div_ceil(1_000_000);
+    u32::try_from(ms).map_err(|_| range(format!("kwtty: detach_timeout {d:?} is over 2^32 - 1 ms")))
+}
+
+/// A pty's options, and DETACH's id and timeout in ms.
+type PtyOpen<'a> = (&'a PtyOptions, Option<(&'a str, u32)>);
+
+/// How `Machine::spawn_pty` sets the pty up (Node's PtyOptions).
+#[derive(Clone, Debug, Default)]
+pub struct PtyOptions {
+    /// The window size; default 80 by 24.
+    pub size: Size,
+    /// The program's TERM; default "xterm-256color".
+    pub term: Option<String>,
+    /// DETACH: the guest keeps the session when its connection is reset, for `Machine::attach`.
+    pub detachable: bool,
+    /// How long a detached session waits for an attach (whole ms); default the guest's 60 s.
+    pub detach_timeout: Option<Duration>,
+}
+
+/// How `Machine::attach` takes a session over (Node's AttachOptions).
+#[derive(Clone, Debug)]
+pub struct AttachOptions {
+    /// The window size now; default 80 by 24.
+    pub size: Option<Size>,
+    /// The session's recent output (kwtty keeps 64 KiB) comes first; default true.
+    pub replay: bool,
+    /// Reaching kwtty and the handshake; default 30 s.
+    pub timeout: Duration,
+    /// Ends the attach with ABORTED; it does nothing once attached.
+    pub cancel: Option<CancelToken>,
+    /// kwtty's vsock port; default 1022.
+    pub tty_port: u32,
+}
+
+impl Default for AttachOptions {
+    fn default() -> AttachOptions {
+        AttachOptions {
+            size: None,
+            replay: true,
+            timeout: OPEN_TIMEOUT,
+            cancel: None,
+            tty_port: TTY_PORT,
+        }
+    }
+}
+
+/// A program on a pty in the guest; dropped while it runs, its session is hung up.
+pub struct Pty {
+    /// The pty's output.
+    pub reader: Option<StreamReader>,
+    /// The pty's input.
+    pub writer: Option<StreamWriter>,
+    pid: u32,
+    pts: u32,
+    session_id: Option<String>,
+    size: Mutex<Size>,
+    session: SessionHandle,
+}
+
+impl Pty {
+    /// Opens the pty session of `spec`, once kwtty has opened it; `cancel` stays hooked until then.
+    fn open(
+        api: &ChanApi,
+        spec: OpenSpec,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Pty, SessionError> {
+        let size = spec.size;
+        let (out, reader) = output_stream(api.limits().pipe, false);
+        let s = open_streams(api, spec, out, Sink::Discard, cancel)?;
+        Ok(Pty {
+            reader,
+            writer: Some(StreamWriter::new(s.input)),
+            pid: s.opening.pid,
+            pts: s.opening.pts,
+            session_id: s.opening.session_id,
+            size: Mutex::new(size),
+            session: s.session,
+        })
+    }
+
+    /// The program's pid in the guest.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The pty's number: the program's terminal is /dev/pts/<pts>.
+    pub fn pts(&self) -> u32 {
+        self.pts
+    }
+
+    /// The id `Machine::attach` takes: a detachable session the guest keeps.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// The size last set through this handle.
+    pub fn size(&self) -> Size {
+        *lock(&self.size)
+    }
+
+    /// RESIZE after the input written so far; Ok, and nothing sent, once the session has ended.
+    pub fn resize(&self, size: Size) -> Result<(), SessionError> {
+        *lock(&self.size) = size;
+        self.session.resize(size);
+        Ok(())
+    }
+
+    /// Sends `signal` ("HUP" or "SIGHUP", Node's default on a pty) after the input written so
+    /// far; Ok once it ended.
+    pub fn kill(&self, signal: &str) -> Result<(), SessionError> {
+        self.session.signal(signal)
+    }
+
+    /// Waits for the end.
+    pub fn wait(&self) -> Result<End, SessionError> {
+        self.session.wait()
+    }
+
+    /// The end, once it came.
+    pub fn try_wait(&self) -> Option<Result<End, SessionError>> {
+        self.session.try_wait()
+    }
+
+    /// Hangs the session up: it ends `End::Closed`.
+    pub fn close(&self) {
+        self.session.close();
+    }
+}
+
+impl fmt::Debug for Pty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pty")
+            .field("pid", &self.pid)
+            .field("pts", &self.pts)
+            .field("session_id", &self.session_id)
             .finish_non_exhaustive()
     }
 }
@@ -978,10 +1176,10 @@ mod tests {
     };
     use crate::testdir::TempDir;
     use crate::tty::{
-        KILL_WAIT, O_ARG, O_CONNECT, O_CRITICAL, O_CWD, O_ENV, O_PIPES, O_USER, Size, Stage,
-        T_DATA, T_EOF,
+        Detachable, F_CRITICAL, KILL_WAIT, O_ARG, O_ATTACH, O_CONNECT, O_CRITICAL, O_CWD, O_DETACH,
+        O_ENV, O_PIPES, O_REPLAY, O_TERM, O_USER, Size, Stage, T_DATA, T_EOF, T_RESIZE, T_SIGNAL,
     };
-    use crate::ttytest::{ApiRig, OpenSeen, Prog};
+    use crate::ttytest::{ApiRig, OpenSeen, Prog, places};
     use crate::vsock::Vsock;
     use crate::vsockhost::{OP_RST, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND};
 
@@ -1095,6 +1293,10 @@ mod tests {
         shared::<GuestStream>();
         shared::<Forward>();
         check::<ConnectOptions>();
+        // A pty's resize, kill and close take &self: any thread may call them.
+        shared::<Pty>();
+        check::<PtyOptions>();
+        check::<AttachOptions>();
     }
 
     #[test]
@@ -1346,19 +1548,26 @@ mod tests {
         }
     }
 
+    /// A machine without the vsock device, and the completer that keeps its exit unset.
+    fn without_device() -> (Machine, crate::stream::Completer<Exit>) {
+        let (done, exit) = oneshot::<Exit>();
+        (Machine::for_test(Control::new(), None, exit), done)
+    }
+
+    /// The call `what` on a machine without the device.
+    fn no_device(what: &str) -> SessionError {
+        let text = format!(
+            "{what} needs the vsock device, which this machine has not (Options.vsock is None)"
+        );
+        SessionError::new(SessionCode::Enodev, text)
+    }
+
     #[test]
     fn without_the_device_every_call_is_enodev() {
-        let (_done, exit) = oneshot::<Exit>();
-        let m = Machine::for_test(Control::new(), None, exit);
-        for (what, e) in [
-            ("exec", m.exec(&Command::new("true")).unwrap_err()),
-            ("spawn", m.spawn(&Command::new("true")).unwrap_err()),
-        ] {
-            let text = format!(
-                "{what} needs the vsock device, which this machine has not (Options.vsock is None)"
-            );
-            assert_eq!((e.code, e.message), (SessionCode::Enodev, text));
-        }
+        let (m, _done) = without_device();
+        assert_eq!(m.exec(&Command::new("true")), Err(no_device("exec")));
+        let spawn = m.spawn(&Command::new("true")).map(|p| p.pid());
+        assert_eq!(spawn, Err(no_device("spawn")));
     }
 
     #[test]
@@ -1825,12 +2034,393 @@ mod tests {
 
     #[test]
     fn connect_without_the_device_is_enodev() {
-        let (_done, exit) = oneshot::<Exit>();
-        let m = Machine::for_test(Control::new(), None, exit);
+        let (m, _done) = without_device();
         let e = m.connect(80, &ConnectOptions::default()).unwrap_err();
-        let text =
-            "connect needs the vsock device, which this machine has not (Options.vsock is None)";
-        assert_eq!((e.code, e.message.as_str()), (SessionCode::Enodev, text));
+        assert_eq!(e, no_device("connect"));
+    }
+
+    /// A pty of the login shell with `opts` on the rig's fake guest.
+    fn pty(rig: &ApiRig, opts: &PtyOptions) -> Pty {
+        let p = rig.machine.spawn_pty(&Command::shell(), opts);
+        p.expect("the pty opens")
+    }
+
+    fn detachable() -> PtyOptions {
+        PtyOptions {
+            detachable: true,
+            ..PtyOptions::default()
+        }
+    }
+
+    fn size(cols: u16, rows: u16) -> Size {
+        Size {
+            cols,
+            rows,
+            xpixel: 0,
+            ypixel: 0,
+        }
+    }
+
+    /// `bytes` to the pty's program.
+    fn type_in(p: &mut Pty, bytes: &[u8]) {
+        let w = p.writer.as_mut().expect("the writer");
+        w.write_all(bytes).expect("the write");
+    }
+
+    fn output(p: &mut Pty) -> &mut StreamReader {
+        p.reader.as_mut().expect("the reader")
+    }
+
+    /// `bytes` to a pty whose program is the fake's cat: its next output is the same bytes.
+    fn pty_echoes(p: &mut Pty, bytes: &[u8]) {
+        type_in(p, bytes);
+        let r = output(p);
+        r.set_timeout(Some(5 * SEC));
+        let mut got = vec![0; bytes.len()];
+        r.read_exact(&mut got).expect("the echo");
+        assert_eq!(got, bytes);
+    }
+
+    /// Reads `r` until what came holds `want`, for up to `limit`; what came, as text.
+    fn read_until(r: &mut StreamReader, want: &str, limit: Duration) -> String {
+        let t = Instant::now();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4_096];
+        loop {
+            let text = String::from_utf8_lossy(&got).into_owned();
+            if text.contains(want) {
+                return text;
+            }
+            let left = limit.saturating_sub(t.elapsed());
+            assert!(!left.is_zero(), "{want} not within {limit:?}: {text:?}");
+            r.set_timeout(Some(left));
+            match r.read(&mut buf) {
+                Ok(0) => panic!("the output ended before {want}: {text:?}"),
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => panic!("{want}: {e}: {text:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_pty_sends_term_and_the_size_and_gives_pid_and_pts() {
+        let rig = rig_of(|| Prog::Sleep);
+        let big = Size {
+            xpixel: 800,
+            ypixel: 600,
+            ..size(100, 30)
+        };
+        let a = pty(
+            &rig,
+            &PtyOptions {
+                size: big,
+                ..PtyOptions::default()
+            },
+        );
+        let vt100 = PtyOptions {
+            term: Some("vt100".into()),
+            ..PtyOptions::default()
+        };
+        let cmd = Command::new("ls").arg("-l").cwd("/tmp").env("A", "1");
+        let b = rig.machine.spawn_pty(&cmd, &vt100).expect("the pty opens");
+        // The fake's pids count from 101, its pts from 1.
+        assert_eq!((a.pid(), a.pts(), a.size()), (101, 1, big));
+        assert_eq!((b.pid(), b.pts(), b.size()), (102, 2, Size::default()));
+        assert_eq!((a.session_id(), b.session_id()), (None, None));
+        let tlv = |tag: u8, v: &str| (tag, v.as_bytes().to_vec());
+        let shell = OpenSeen {
+            size: big,
+            options: vec![tlv(O_TERM, "xterm-256color"), tlv(O_USER, "")],
+        };
+        let ls = OpenSeen {
+            size: Size::default(),
+            options: vec![
+                tlv(O_TERM, "vt100"),
+                tlv(O_ENV, "A=1"),
+                tlv(O_ARG | O_CRITICAL, "ls"),
+                tlv(O_ARG | O_CRITICAL, "-l"),
+                tlv(O_CWD | O_CRITICAL, "/tmp"),
+                tlv(O_USER, ""),
+            ],
+        };
+        assert_eq!(lock(&rig.kw).opens, [shell, ls], "TERM, and no PIPES");
+    }
+
+    #[test]
+    fn detachable_sends_a_detach_option_with_a_random_id() {
+        let rig = rig_of(|| Prog::Sleep);
+        let five = PtyOptions {
+            detach_timeout: Some(5 * SEC),
+            ..detachable()
+        };
+        let ptys = [
+            pty(&rig, &five),
+            pty(&rig, &detachable()),
+            pty(&rig, &PtyOptions::default()),
+        ];
+        let kw = lock(&rig.kw);
+        let mut ids = Vec::new();
+        for (p, (open, ms)) in ptys.iter().zip(kw.opens.iter().zip([5_000u32, 0])) {
+            // DETACH, not critical, is the last option: the timeout in ms, then the id.
+            let (tag, v) = open.options.last().expect("options");
+            assert_eq!(*tag, O_DETACH);
+            assert_eq!(v[..4], ms.to_le_bytes());
+            let id = std::str::from_utf8(&v[4..]).expect("an id");
+            let hex = id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+            assert!(id.len() == 32 && hex, "{id}");
+            assert_eq!(p.session_id(), Some(id));
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(kw.opens[2].option(O_DETACH), None);
+        assert_eq!(ptys[2].session_id(), None);
+    }
+
+    #[test]
+    fn a_random_source_that_fails_refuses_the_detachable_pty() {
+        let e = no_session_id(io::Error::from_raw_os_error(libc::EIO));
+        assert_eq!(e.code, SessionCode::Enobufs);
+        let want = "kwtty: no random session id for DETACH:";
+        assert!(e.message.starts_with(want), "{e}");
+    }
+
+    #[test]
+    fn the_loop_lists_live_detachable_sessions() {
+        let rig = rig_of(|| Prog::Sleep);
+        let p = pty(&rig, &detachable());
+        let _plain = pty(&rig, &PtyOptions::default());
+        let listed = |size| {
+            let id = p.session_id().expect("an id").to_string();
+            let (pid, pts) = (p.pid(), p.pts());
+            Some(vec![Detachable { id, pid, pts, size }])
+        };
+        assert_eq!(rig.detachables(), listed(Size::default()));
+        let big = size(132, 50);
+        assert_eq!(p.resize(big), Ok(()));
+        assert_eq!(p.size(), big);
+        assert_eq!(rig.detachables(), listed(big));
+        p.close();
+        assert_eq!(rig.detachables(), Some(vec![]));
+    }
+
+    #[test]
+    fn resize_and_kill_keep_their_order_with_the_input() {
+        let rig = rig_of(|| Prog::Sleep);
+        let mut p = pty(&rig, &PtyOptions::default());
+        // The writer apart from the Pty: resize and kill still count what it wrote.
+        let mut w = p.writer.take().expect("the writer");
+        // A guest that takes nothing for now: input past its credit waits in the session.
+        rig.pause_guest(SEC);
+        let filler = vec![b'f'; 300_000];
+        w.write_all(&filler).unwrap();
+        w.write_all(b"a").unwrap();
+        assert_eq!(p.resize(size(132, 50)), Ok(()));
+        w.write_all(b"b").unwrap();
+        assert_eq!(p.kill("INT"), Ok(()));
+        let int = End::Signaled {
+            signal: 2,
+            core_dumped: false,
+        };
+        assert_eq!(p.wait(), Ok(int));
+        let (input, others) = places(&lock(&rig.kw).frames);
+        assert!(input.len() == 300_002, "{} bytes", input.len());
+        assert_eq!(&input[300_000..], b"ab");
+        let want = vec![
+            (300_001, (T_RESIZE, 0, vec![50, 0, 132, 0, 0, 0, 0, 0])),
+            (300_002, (T_SIGNAL, F_CRITICAL, b"INT".to_vec())),
+        ];
+        assert_eq!(others, want);
+        // After the end both are Ok; an unknown name is still refused.
+        assert_eq!(p.resize(Size::default()), Ok(()));
+        assert_eq!(p.kill("KILL"), Ok(()));
+        let e = p.kill("NOPE").unwrap_err();
+        let unknown = "kwtty: unknown signal \"NOPE\"";
+        assert_eq!((e.code, e.message.as_str()), (SessionCode::Range, unknown));
+    }
+
+    #[test]
+    fn attach_takes_a_live_session_over_and_the_first_handle_ends_lost() {
+        let rig = rig_of(|| Prog::Cat);
+        let mut a = pty(&rig, &detachable());
+        let id = a.session_id().expect("an id").to_string();
+        pty_echoes(&mut a, b"hello\n");
+        let b = rig.machine.attach(&id, &AttachOptions::default());
+        let mut b = b.expect("attached");
+        let same = (a.pid(), a.pts(), Some(id.as_str()));
+        assert_eq!((b.pid(), b.pts(), b.session_id()), same);
+        let t = Instant::now();
+        assert_eq!(a.wait(), Ok(End::Lost));
+        assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
+        // With replay the session's recent output comes first.
+        let r = output(&mut b);
+        r.set_timeout(Some(5 * SEC));
+        let mut first = [0u8; 6];
+        r.read_exact(&mut first).expect("the replay");
+        assert_eq!(&first, b"hello\n");
+        pty_echoes(&mut b, b"live\n");
+        let listed = Detachable {
+            id: id.clone(),
+            pid: b.pid(),
+            pts: b.pts(),
+            size: Size::default(),
+        };
+        assert_eq!(rig.detachables(), Some(vec![listed]));
+        // Without it the first output is the program's next.
+        let quiet = AttachOptions {
+            replay: false,
+            ..AttachOptions::default()
+        };
+        let mut c = rig.machine.attach(&id, &quiet).expect("attached again");
+        assert_eq!(b.wait(), Ok(End::Lost));
+        pty_echoes(&mut c, b"new\n");
+        let attach = |replay: bool| {
+            let mut options = vec![(O_ATTACH | O_CRITICAL, id.as_bytes().to_vec())];
+            options.extend(replay.then(|| (O_REPLAY, Vec::new())));
+            OpenSeen {
+                size: Size::default(),
+                options,
+            }
+        };
+        assert_eq!(lock(&rig.kw).opens[1..], [attach(true), attach(false)]);
+    }
+
+    #[test]
+    fn attach_refuses_a_bad_id_and_maps_an_unknown_one() {
+        let rig = rig_of(|| Prog::Sleep);
+        let long = "x".repeat(65);
+        for bad in ["a b", "", long.as_str()] {
+            let e = rig
+                .machine
+                .attach(bad, &AttachOptions::default())
+                .unwrap_err();
+            let text = format!("kwtty: session id {bad:?} is not 1 to 64 of A-Z a-z 0-9 . _ -");
+            assert_eq!((e.code, e.message), (SessionCode::Range, text));
+        }
+        assert_eq!(lock(&rig.kw).requests, 0);
+        let unknown = "0123456789abcdef0123456789abcdef";
+        let e = rig.machine.attach(unknown, &AttachOptions::default());
+        let text = format!("kwtty: ENOENT: no detachable session {unknown}");
+        let enoent = SessionError::new(SessionCode::Enoent, text);
+        assert_eq!(e.unwrap_err(), enoent);
+    }
+
+    #[test]
+    fn closing_a_pty_ends_closed() {
+        let rig = rig_of(|| Prog::Sleep);
+        let mut p = pty(&rig, &detachable());
+        p.close();
+        eventually("the end", SEC, || p.try_wait().is_some());
+        assert_eq!(p.wait(), Ok(End::Closed));
+        assert_eq!(p.try_wait(), Some(Ok(End::Closed)));
+        let r = p.reader.as_mut().expect("the reader");
+        assert_eq!(r.read(&mut [0u8; 8]).unwrap(), 0);
+        eventually("one hangup", SEC, || lock(&rig.kw).hangups == 1);
+        // A dropped Pty is hung up too.
+        drop(pty(&rig, &PtyOptions::default()));
+        eventually("two hangups", SEC, || lock(&rig.kw).hangups == 2);
+    }
+
+    #[test]
+    fn the_open_timeout_port_and_cancel_reach_a_pty_session() {
+        // kwtty is not on port 5555: REQUESTs there are refused until the open timeout.
+        let rig = rig_of(|| Prog::Mute);
+        let cmd = Command::shell().open_timeout(300 * MS);
+        let e = rig
+            .machine
+            .spawn_pty(&cmd, &PtyOptions::default())
+            .unwrap_err();
+        assert_eq!(e.code, SessionCode::Etimedout);
+        assert!(e.message.contains("vsock port 1022 within 300 ms"), "{e}");
+        let other = AttachOptions {
+            timeout: 300 * MS,
+            tty_port: 5555,
+            ..AttachOptions::default()
+        };
+        let e = rig.machine.attach("id", &other).unwrap_err();
+        assert_eq!(e.code, SessionCode::Etimedout);
+        assert!(e.message.contains("vsock port 5555 within 300 ms"), "{e}");
+
+        // A cancel while opening ends the call ABORTED; one that came before sends nothing.
+        let token = CancelToken::new();
+        let canceller = thread::spawn({
+            let token = token.clone();
+            move || {
+                thread::sleep(100 * MS);
+                token.cancel();
+            }
+        });
+        let attach = AttachOptions {
+            cancel: Some(token.clone()),
+            ..other
+        };
+        let t = Instant::now();
+        assert_eq!(
+            code(rig.machine.attach("id", &attach)),
+            SessionCode::Aborted
+        );
+        assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
+        canceller.join().unwrap();
+        let requests = lock(&rig.kw).requests;
+        let cmd = Command::shell().cancel(&token);
+        let spawn = rig.machine.spawn_pty(&cmd, &PtyOptions::default());
+        assert_eq!(code(spawn), SessionCode::Aborted);
+        assert_eq!(
+            code(rig.machine.attach("id", &attach)),
+            SessionCode::Aborted
+        );
+        assert_eq!(lock(&rig.kw).requests, requests);
+    }
+
+    #[test]
+    fn a_pty_command_refuses_what_only_exec_takes() {
+        let rig = rig_of(|| Prog::Sleep);
+        let refused = |cmd: Command, opts: &PtyOptions, text: &str| {
+            let e = rig.machine.spawn_pty(&cmd, opts).unwrap_err();
+            assert_eq!((e.code, e.message.as_str()), (SessionCode::Range, text));
+        };
+        let plain = PtyOptions::default();
+        let sh = || Command::new("sh");
+        let takes_no = |what: &str| format!("kwtty: spawn_pty takes no {what}");
+        refused(
+            sh().stdin("x"),
+            &plain,
+            &takes_no("stdin bytes: write them to Pty.writer"),
+        );
+        refused(
+            sh().run_timeout(SEC),
+            &plain,
+            &takes_no("run timeout: kill the program"),
+        );
+        refused(
+            sh().output_cap(1),
+            &plain,
+            &takes_no("output cap: Pty.reader streams the output"),
+        );
+        let discard = takes_no("discard flags: drop Pty.reader to discard the output");
+        refused(sh().discard_stdout(), &plain, &discard);
+        refused(sh().discard_stderr(), &plain, &discard);
+        let long = PtyOptions {
+            detach_timeout: Some(Duration::from_millis(1 << 32)),
+            ..detachable()
+        };
+        let over = "kwtty: detach_timeout 4294967.296s is over 2^32 - 1 ms";
+        refused(Command::shell(), &long, over);
+        let tab = PtyOptions {
+            term: Some("a\tb".into()),
+            ..PtyOptions::default()
+        };
+        let term = "kwtty: TERM \"a\\tb\" is not 1 to 64 printable ASCII characters";
+        refused(Command::shell(), &tab, term);
+        assert_eq!(lock(&rig.kw).requests, 0);
+    }
+
+    #[test]
+    fn pty_calls_without_the_device_are_enodev() {
+        let (m, _done) = without_device();
+        let e = m.spawn_pty(&Command::shell(), &PtyOptions::default());
+        assert_eq!(e.unwrap_err(), no_device("spawn_pty"));
+        let e = m.attach("id", &AttachOptions::default()).unwrap_err();
+        assert_eq!(e, no_device("attach"));
     }
 
     /// A machine on the kernel that `UNKERNEL_TEST_KERNEL` names, with the base initramfs and
@@ -2123,6 +2713,74 @@ mod tests {
             }
         };
         assert_eq!(got, b"hello\n");
+        assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
+    #[test]
+    fn two_ptys_have_their_own_sizes_on_the_real_kernel() {
+        let Some((m, _dir)) = real_machine() else {
+            return;
+        };
+        let opts = PtyOptions {
+            size: size(100, 30),
+            ..PtyOptions::default()
+        };
+        let a = m.spawn_pty(&Command::shell(), &opts).expect("pty a");
+        let vt100 = PtyOptions {
+            size: size(120, 40),
+            term: Some("vt100".into()),
+            ..PtyOptions::default()
+        };
+        let b = m.spawn_pty(&Command::shell(), &vt100).expect("pty b");
+        assert_ne!(a.pts(), b.pts());
+        let pids = (a.pid(), b.pid());
+        assert!(pids.0 > 1 && pids.1 > 1 && pids.0 != pids.1, "{pids:?}");
+        let mut both = [(a, "30 100", "xterm-256color"), (b, "40 120", "vt100")];
+        for (p, ..) in &mut both {
+            type_in(p, b"tty; stty size; echo $TERM; echo done-$((40+2))\n");
+        }
+        for (p, stty, term) in &mut both {
+            let text = read_until(output(p), "done-42", 30 * SEC);
+            let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+            let tty = format!("/dev/pts/{}", p.pts());
+            for want in [tty.as_str(), stty, term] {
+                assert!(lines.contains(&want), "{want}: {text:?}");
+            }
+            type_in(p, b"exit\n");
+        }
+        for (p, ..) in &both {
+            assert_eq!(p.wait(), Ok(End::Exited(0)));
+        }
+        assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
+    #[test]
+    fn attach_on_the_real_kernel() {
+        let Some((m, _dir)) = real_machine() else {
+            return;
+        };
+        let mut a = m
+            .spawn_pty(&Command::shell(), &detachable())
+            .expect("a pty");
+        let id = a.session_id().expect("the guest has DETACH").to_string();
+        type_in(&mut a, b"echo mark-$((6*7))\n");
+        read_until(output(&mut a), "mark-42", 30 * SEC);
+        let mut b = m.attach(&id, &AttachOptions::default()).expect("attached");
+        assert_eq!((b.pid(), b.pts()), (a.pid(), a.pts()));
+        // The replay, before anything is written.
+        read_until(output(&mut b), "mark-42", 10 * SEC);
+        assert_eq!(a.wait(), Ok(End::Lost));
+        let quiet = AttachOptions {
+            replay: false,
+            ..AttachOptions::default()
+        };
+        let mut c = m.attach(&id, &quiet).expect("attached without replay");
+        assert_eq!(b.wait(), Ok(End::Lost));
+        type_in(&mut c, b"echo new-$((5*5))\n");
+        let text = read_until(output(&mut c), "new-25", 30 * SEC);
+        assert!(!text.contains("mark-42"), "{text:?}");
+        let unknown = m.attach("0123456789abcdef0123456789abcdef", &quiet);
+        assert_eq!(unknown.unwrap_err().code, SessionCode::Enoent);
         assert_eq!(m.stop(test_stop()), test_stop());
     }
 }

@@ -49,8 +49,8 @@ mod vsocktest;
 mod wasi;
 
 pub use api::{
-    CancelToken, Command, ConnectOptions, Forward, GuestStream, Machine, Process, StreamReader,
-    StreamWriter,
+    AttachOptions, CancelToken, Command, ConnectOptions, Forward, GuestStream, Machine, Process,
+    Pty, PtyOptions, StreamReader, StreamWriter,
 };
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};

@@ -24,7 +24,7 @@ use crate::limits::ChannelLimits;
 use crate::loopthread::LoopThread;
 use crate::netloop::lock;
 use crate::stream::{Completer, WakeFn};
-use crate::tty::{Cmd, Ends, OpenSpec, Session};
+use crate::tty::{Cmd, Detachable, Ends, OpenSpec, Session};
 use crate::vsock::{ForwardSpec, VsockShared};
 #[cfg(test)]
 use crate::vsockhost::HostStats;
@@ -60,6 +60,8 @@ pub(crate) enum Request {
     Hold(u32, Completer<Arc<AtomicUsize>>),
     #[cfg(test)]
     Stats(Completer<HostStats>),
+    #[cfg(test)]
+    Detachables(Completer<Vec<Detachable>>),
 }
 
 /// A forward's id and address, or the error of its bind (`io::Error` is not `Clone`).
@@ -291,7 +293,18 @@ impl ChanLoop {
             Request::Hold(port, done) => self.held.listen(&mut self.host, port, done),
             #[cfg(test)]
             Request::Stats(done) => done.complete(self.host.stats()),
+            #[cfg(test)]
+            Request::Detachables(done) => done.complete(self.detachables()),
         }
+    }
+
+    /// The live detachable sessions, in the order they opened: what a snapshot lists.
+    #[allow(dead_code)] // used by item 6 (a snapshot's list)
+    pub(crate) fn detachables(&self) -> Vec<Detachable> {
+        let listed = |(&key, s): (&SessionKey, &Session)| Some((key, s.detachable()?));
+        let mut live: Vec<_> = self.sessions.iter().filter_map(listed).collect();
+        live.sort_by_key(|&(key, _)| key);
+        live.into_iter().map(|(_, d)| d).collect()
     }
 
     /// The to-guest queue's room is the protocol end's budget: what it owes goes out. False, after

@@ -45,9 +45,7 @@ pub(crate) const O_PIPES: u8 = 5;
 pub(crate) const O_CONNECT: u8 = 6;
 pub(crate) const O_USER: u8 = 7;
 pub(crate) const O_DETACH: u8 = 8;
-#[allow(dead_code)] // used by Task 12
 pub(crate) const O_ATTACH: u8 = 9;
-#[allow(dead_code)] // used by Task 12
 pub(crate) const O_REPLAY: u8 = 10;
 pub(crate) const O_CRITICAL: u8 = 0x80;
 
@@ -262,7 +260,6 @@ pub(crate) fn encode_open(o: &OpenOpts) -> Result<Vec<u8>, String> {
 }
 
 /// ATTACH's OPEN payload: the head, ATTACH (critical) and REPLAY.
-#[allow(dead_code)] // used by Task 12
 pub(crate) fn encode_attach(size: Size, id: &str, replay: bool) -> Result<Vec<u8>, String> {
     let mut open = Open::new(size);
     open.opt(O_ATTACH | O_CRITICAL, session_id(id)?);
@@ -285,7 +282,6 @@ pub(crate) fn signal_name(s: &str) -> Option<&'static str> {
 }
 
 /// 128 random bits as 32 hex digits; Err when the system gives no entropy.
-#[allow(dead_code)] // used by Task 12
 pub(crate) fn new_session_id() -> std::io::Result<String> {
     let mut b = [0u8; 16];
     // SAFETY: `b` is valid for writes of its 16 bytes, under getentropy's 256.
@@ -540,17 +536,25 @@ pub(crate) enum Input {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mode {
-    #[allow(dead_code)] // used by Task 12
     Pty,
     Pipes,
     /// A raw byte stream to this TCP port of the guest after OPENED.
     Connect(u16),
-    #[allow(dead_code)] // used by Task 12
     Attach,
 }
 
 #[cfg(test)]
-pub(crate) const FUZZ_MODES: &[Mode] = &[Mode::Pty, Mode::Pipes, Mode::Connect(80)];
+pub(crate) const FUZZ_MODES: &[Mode] = &[Mode::Pty, Mode::Pipes, Mode::Connect(80), Mode::Attach];
+
+/// A live session that has a session id, with the size last set: what a snapshot lists.
+#[allow(dead_code)] // used by item 6 (a snapshot's list)
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Detachable {
+    pub id: String,
+    pub pid: u32,
+    pub pts: u32,
+    pub size: Size,
+}
 
 pub(crate) struct Exec {
     pub cap: usize,
@@ -563,17 +567,42 @@ pub(crate) struct OpenSpec {
     pub payload: Vec<u8>,
     pub port: u32,
     pub timeout: Duration,
-    #[allow(dead_code)] // used by Task 12
+    /// The size last set: OPEN's, then each RESIZE's.
     pub size: Size,
+    /// DETACH's id, or the id ATTACH takes over.
     pub detach_id: Option<String>,
     pub exec: Option<Exec>,
 }
 
 impl OpenSpec {
+    /// A session with OPEN's options `o` (pipes, CONNECT or a pty, DETACH's id kept) through
+    /// kwtty on `tty_port`. Err: the text of a value kwtty would refuse.
+    pub(crate) fn open(
+        o: &OpenOpts,
+        tty_port: u32,
+        timeout: Duration,
+        exec: Option<Exec>,
+    ) -> Result<OpenSpec, String> {
+        let mode = match o.connect {
+            Some(port) => Mode::Connect(port),
+            None if o.pipes => Mode::Pipes,
+            None => Mode::Pty,
+        };
+        Ok(OpenSpec {
+            mode,
+            payload: encode_open(o)?,
+            port: tty_port,
+            timeout,
+            size: o.size,
+            detach_id: o.detach.map(|(id, _)| id.to_string()),
+            exec,
+        })
+    }
+
     /// CONNECT to TCP `port` on the guest's 127.0.0.1 through kwtty on `tty_port`, with Node's
     /// OPEN (size 0x0, no TERM or USER). Err: the text of a port kwtty would refuse.
     pub(crate) fn connect(port: u16, tty_port: u32, timeout: Duration) -> Result<OpenSpec, String> {
-        let payload = encode_open(&OpenOpts {
+        let o = OpenOpts {
             size: PIPES_SIZE,
             term: None,
             env: &[],
@@ -584,14 +613,26 @@ impl OpenSpec {
             connect: Some(port),
             user: None,
             detach: None,
-        })?;
+        };
+        OpenSpec::open(&o, tty_port, timeout, None)
+    }
+
+    /// ATTACH to the detachable session `id` with the window `size`, REPLAY when `replay`,
+    /// through kwtty on `tty_port`. Err: the text of an id kwtty would refuse.
+    pub(crate) fn attach(
+        id: &str,
+        size: Size,
+        replay: bool,
+        tty_port: u32,
+        timeout: Duration,
+    ) -> Result<OpenSpec, String> {
         Ok(OpenSpec {
-            mode: Mode::Connect(port),
-            payload,
+            mode: Mode::Attach,
+            payload: encode_attach(size, id, replay)?,
             port: tty_port,
             timeout,
-            size: PIPES_SIZE,
-            detach_id: None,
+            size,
+            detach_id: Some(id.to_string()),
             exec: None,
         })
     }
@@ -689,7 +730,6 @@ impl Ends {
 }
 
 pub(crate) enum Cmd {
-    #[allow(dead_code)] // used by Task 12
     Resize {
         at: u64,
         size: Size,
@@ -885,6 +925,8 @@ pub(crate) struct Session {
     write_shut: bool,
     /// CONNECT: Close came; the input written so far still goes.
     closing: bool,
+    /// What OPENED said, with the session id kept.
+    opened_as: Option<Opening>,
 }
 
 impl Session {
@@ -923,6 +965,7 @@ impl Session {
             read_eof: false,
             write_shut: false,
             closing: false,
+            opened_as: None,
         };
         s.connect(host, now);
         s
@@ -968,11 +1011,14 @@ impl Session {
     pub(crate) fn command(&mut self, cmd: Cmd, host: &mut VsockHost, now: Instant) {
         let opening = self.opening();
         match cmd {
-            Cmd::Resize { at, size } => self.queue(Control {
-                at,
-                frame: encode_frame(T_RESIZE, 0, &encode_resize(size)),
-                resize: true,
-            }),
+            Cmd::Resize { at, size } => {
+                self.spec.size = size;
+                self.queue(Control {
+                    at,
+                    frame: encode_frame(T_RESIZE, 0, &encode_resize(size)),
+                    resize: true,
+                });
+            }
             Cmd::Signal { at, name } => self.queue(Control {
                 at,
                 frame: encode_frame(T_SIGNAL, F_CRITICAL, name.as_bytes()),
@@ -1063,6 +1109,20 @@ impl Session {
     /// Ended, and its connection released.
     pub(crate) fn is_over(&self) -> bool {
         self.state == State::Ended && self.conn.is_none()
+    }
+
+    /// The session while it is open and has a session id.
+    pub(crate) fn detachable(&self) -> Option<Detachable> {
+        let o = self
+            .opened_as
+            .as_ref()
+            .filter(|_| self.state == State::Open)?;
+        Some(Detachable {
+            id: o.session_id.clone()?,
+            pid: o.pid,
+            pts: o.pts,
+            size: self.spec.size,
+        })
     }
 
     #[cfg(test)]
@@ -1269,10 +1329,7 @@ impl Session {
                 Err(text) => self.fail_open(eproto(&text), host, now),
             },
             T_ERROR => {
-                let mut e = remote_error(&f.payload);
-                if self.is_connect() && e.message.starts_with("kwtty: ECONNREFUSED:") {
-                    e = SessionError::new(SessionCode::Econnrefused, e.message);
-                }
+                let e = self.open_error(remote_error(&f.payload));
                 self.fail_open(e, host, now);
             }
             kind if matches!(kind, T_DATA | T_EXIT) || f.flags & F_CRITICAL != 0 => {
@@ -1286,13 +1343,31 @@ impl Session {
         }
     }
 
+    /// ERROR before OPENED as Node reads it on CONNECT (a refused port) and ATTACH (no session).
+    fn open_error(&self, e: SessionError) -> SessionError {
+        let older = "kwtty: the guest's kwtty cannot reattach sessions (it is older than ATTACH)";
+        let text = e.message.as_str();
+        match self.spec.mode {
+            Mode::Connect(_) if text.starts_with("kwtty: ECONNREFUSED:") => {
+                SessionError::new(SessionCode::Econnrefused, e.message)
+            }
+            Mode::Attach if text.starts_with("kwtty: ENOENT:") => {
+                SessionError::new(SessionCode::Enoent, e.message)
+            }
+            Mode::Attach if text == "kwtty: unknown critical OPEN option" => {
+                SessionError::new(SessionCode::Enoent, older)
+            }
+            _ => e,
+        }
+    }
+
     fn on_opened(&mut self, o: Opened, now: Instant) {
-        // A guest without DETACH ignored the option: an ordinary session.
+        // A guest without DETACH ignored the option: an ordinary session. ATTACH names its own.
         let session_id = self
             .spec
             .detach_id
             .clone()
-            .filter(|_| o.features & FEAT_DETACH != 0);
+            .filter(|_| self.spec.mode == Mode::Attach || o.features & FEAT_DETACH != 0);
         self.state = State::Open;
         self.deadline = None;
         if self.is_connect() {
@@ -1306,13 +1381,15 @@ impl Session {
         {
             self.run_at = now.checked_add(t);
         }
+        let opening = Opening {
+            pid: o.pid,
+            pts: o.pts,
+            features: o.features,
+            session_id,
+        };
+        self.opened_as = Some(opening.clone());
         if let Some(c) = self.opened.take() {
-            c.complete(Ok(Opening {
-                pid: o.pid,
-                pts: o.pts,
-                features: o.features,
-                session_id,
-            }));
+            c.complete(Ok(opening));
         }
     }
 
@@ -2273,7 +2350,7 @@ mod session_tests {
     use crate::limits::ChannelLimits;
     use crate::stream::{PipeEnd, PipeRx, Read, Waiter};
     use crate::ttytest::{
-        ExecHandles, Handles, OpenSeen, Rig, ends, exec_spec, exit, frame, opened, spec,
+        ExecHandles, Handles, OpenSeen, Rig, Sent, ends, exec_spec, exit, frame, opened, spec,
     };
     use crate::vsockhost::{
         CLOSE_WAIT, FIRST_HOST_PORT, OP_RST, OP_RW, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND,
@@ -2298,11 +2375,17 @@ mod session_tests {
 
     /// A session on `mode` that kwtty opened.
     fn open(mode: Mode) -> (Rig, Session, Handles) {
-        let (mut rig, mut s, h) = started(spec(mode), ChannelLimits::open());
+        opened_spec(spec(mode))
+    }
+
+    /// A session of `sp` that kwtty opened; a pty's OPENED has DETACH.
+    fn opened_spec(sp: OpenSpec) -> (Rig, Session, Handles) {
+        let mode = sp.mode;
+        let (mut rig, mut s, h) = started(sp, ChannelLimits::open());
         let features = match mode {
             Mode::Pipes => FEAT_PIPES,
             Mode::Connect(_) => FEAT_CONNECT,
-            _ => 0,
+            _ => FEAT_DETACH,
         };
         rig.guest_sends(&mut s, &opened(features, 42, 1));
         assert!(matches!(result(&h.opened), Some(Ok(_))), "not opened");
@@ -2376,9 +2459,6 @@ mod session_tests {
         bytes.chunks(size).flat_map(|c| frame(kind, 0, c)).collect()
     }
 
-    /// A frame the host sent: type, flags, payload.
-    type Sent = (u8, u8, Vec<u8>);
-
     /// The frames the host sent after OPEN.
     fn after_open(rig: &Rig) -> Vec<Sent> {
         rig.seen[1..]
@@ -2420,17 +2500,109 @@ mod session_tests {
         assert_eq!(result(&h.opened), Some(Ok(want)));
         assert_eq!(h.ended.peek(), None);
         assert_eq!(s.conn().is_some(), !s.is_over());
+    }
 
-        // The session id only with DETACH in OPENED's features.
-        for (features, want) in [(FEAT_DETACH | FEAT_USER, Some("id")), (FEAT_USER, None)] {
-            let sp = OpenSpec {
-                detach_id: Some("id".into()),
-                ..spec(Mode::Pty)
-            };
-            let (mut rig, mut s, h) = started(sp, ChannelLimits::open());
-            rig.guest_sends(&mut s, &opened(features, 1, 1));
-            let id = result(&h.opened).and_then(|r| r.ok()).map(|o| o.session_id);
-            assert_eq!(id, Some(want.map(String::from)));
+    /// `mode`'s spec with the session id "id" (DETACH's, or ATTACH's).
+    fn detach_spec(mode: Mode) -> OpenSpec {
+        OpenSpec {
+            detach_id: Some("id".into()),
+            ..spec(mode)
+        }
+    }
+
+    #[test]
+    fn a_session_id_is_kept_only_when_the_guest_has_detach() {
+        let big = Size {
+            cols: 132,
+            rows: 50,
+            xpixel: 0,
+            ypixel: 0,
+        };
+        // ATTACH names the session itself: its id stays without the feature, as Node's.
+        let cases = [
+            (Mode::Pty, FEAT_DETACH | FEAT_PIPES, true),
+            (Mode::Pty, FEAT_PIPES, false),
+            (Mode::Attach, 0, true),
+        ];
+        for (mode, features, kept) in cases {
+            let (mut rig, mut s, h) = started(detach_spec(mode), ChannelLimits::open());
+            assert_eq!(s.detachable(), None, "{mode:?}: before OPENED");
+            rig.guest_sends(&mut s, &opened(features, 42, 3));
+            let id = kept.then(|| "id".to_string());
+            let got = result(&h.opened).and_then(|r| r.ok()).map(|o| o.session_id);
+            assert_eq!(got, Some(id.clone()), "{mode:?} {features}");
+            let listed = id.map(|id| Detachable {
+                id,
+                pid: 42,
+                pts: 3,
+                size: Size::default(),
+            });
+            assert_eq!(s.detachable(), listed, "{mode:?} {features}");
+            if !kept {
+                continue;
+            }
+            // The size last set, and none once it ended.
+            rig.command(&mut s, Cmd::Resize { at: 0, size: big });
+            assert_eq!(s.detachable().map(|d| d.size), Some(big), "{mode:?}");
+            rig.command(&mut s, Cmd::Close);
+            assert_eq!(s.detachable(), None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn attach_errors_are_enoent() {
+        let older = "kwtty: the guest's kwtty cannot reattach sessions (it is older than ATTACH)";
+        let gone = "ENOENT: no such session";
+        let critical = "unknown critical OPEN option";
+        let cases = [
+            (
+                Mode::Attach,
+                gone,
+                SessionCode::Enoent,
+                "kwtty: ENOENT: no such session",
+            ),
+            (Mode::Attach, critical, SessionCode::Enoent, older),
+            (Mode::Attach, "boom", SessionCode::Eremote, "kwtty: boom"),
+            // Off ATTACH the guest's text stays EREMOTE.
+            (
+                Mode::Pty,
+                gone,
+                SessionCode::Eremote,
+                "kwtty: ENOENT: no such session",
+            ),
+            (
+                Mode::Pty,
+                critical,
+                SessionCode::Eremote,
+                "kwtty: unknown critical OPEN option",
+            ),
+        ];
+        for (mode, text, code, message) in cases {
+            let (mut rig, mut s, h) = started(detach_spec(mode), ChannelLimits::open());
+            rig.guest_sends(&mut s, &frame(T_ERROR, 0, text.as_bytes()));
+            assert_eq!(error(&h.opened), err(code, message), "{mode:?} {text}");
+            assert_eq!(error(&h.ended), err(code, message), "{mode:?} {text}");
+            assert!(
+                kwtty(&rig).was_reset,
+                "{mode:?} {text}: the connection is reset"
+            );
+            assert!(s.is_over());
+        }
+    }
+
+    #[test]
+    fn a_taken_over_session_ends_lost() {
+        for mode in [Mode::Pty, Mode::Attach] {
+            let (mut rig, mut s, h) = opened_spec(detach_spec(mode));
+            assert!(s.detachable().is_some(), "{mode:?}");
+            rig.guest_sends(&mut s, &data(b"before"));
+            // kwtty closes the connection that had the session when an ATTACH takes it over.
+            rig.guest_op(&mut s, OP_SHUTDOWN, SHUT_RCV | SHUT_SEND);
+            assert_eq!(result(&h.ended), Some(Ok(End::Lost)), "{mode:?}");
+            let want = (b"before".to_vec(), Some(PipeEnd::Eof));
+            assert_eq!(drained(&h.out), want, "{mode:?}");
+            assert_eq!(s.detachable(), None, "{mode:?}");
+            assert!(s.is_over(), "{mode:?}");
         }
     }
 
@@ -2680,18 +2852,9 @@ mod session_tests {
         assert_eq!(controls, want);
     }
 
-    /// The input bytes the host sent as DATA, and each other frame with the input offset it came at.
+    /// `ttytest::places` of the frames the host sent after OPEN.
     fn places(rig: &Rig) -> (Vec<u8>, Vec<(u64, Sent)>) {
-        let mut input = Vec::new();
-        let mut others = Vec::new();
-        for (kind, flags, payload) in after_open(rig) {
-            if kind == T_DATA {
-                input.extend(payload);
-            } else {
-                others.push((input.len() as u64, (kind, flags, payload)));
-            }
-        }
-        (input, others)
+        crate::ttytest::places(&rig.seen[1..])
     }
 
     /// An open session whose input filled kwtty's buffer: what comes now waits in the session.
@@ -3025,7 +3188,7 @@ mod session_tests {
         s.kernel_exited(&mut rig.wire.host);
         assert!(s.is_over());
 
-        for mode in [Mode::Pty, Mode::Pipes, Mode::Connect(80)] {
+        for &mode in FUZZ_MODES {
             let (mut rig, mut s, h) = open(mode);
             rig.guest_sends(&mut s, &sent_as(mode, b"z"));
             s.kernel_exited(&mut rig.wire.host);
@@ -3259,7 +3422,7 @@ mod session_tests {
         assert_eq!(error(&h.opened), exited, "the handshake");
         assert!(s.is_over());
 
-        for mode in [Mode::Pty, Mode::Pipes, Mode::Connect(80)] {
+        for &mode in FUZZ_MODES {
             let (mut rig, mut s, h) = open(mode);
             rig.guest_sends(&mut s, &sent_as(mode, b"z"));
             rig.wire.host.shutdown("the kernel exited");
@@ -3624,6 +3787,7 @@ mod session_tests {
             let (e, h) = ends(PIPE);
             let sp = OpenSpec {
                 timeout: Duration::from_millis(50 + rng.below(3_000)),
+                detach_id: matches!(mode, Mode::Pty | Mode::Attach).then(|| "fuzz".into()),
                 ..spec(mode)
             };
             let s = rig.start(sp, e);
@@ -3695,7 +3859,7 @@ mod session_tests {
     fn fuzz(mode: Mode, seed: u64, steps: usize) {
         let mut rng = Rng::new(seed);
         let mut z = Fuzzed::new(mode, &mut rng);
-        let (mut sessions, mut opens, mut ends_ok) = (0, 0, 0);
+        let (mut sessions, mut opens, mut ends_ok, mut listed) = (0, 0, 0, 0);
         let mut most = Peaks::default();
         for step in 0..steps {
             let now = z.rig.wire.now;
@@ -3809,6 +3973,11 @@ mod session_tests {
                 "{}: {controls} control frames wait",
                 ctx()
             );
+            if z.s.detachable().is_some() {
+                let live = matches!(result(&z.opened), Some(Ok(_))) && z.ended.peek().is_none();
+                assert!(live, "{}: listed but not live", ctx());
+                listed += 1;
+            }
             most.parser = most.parser.max(parser);
             most.held = most.held.max(z.s.held());
             most.controls = most.controls.max(controls);
@@ -3826,7 +3995,8 @@ mod session_tests {
         }
         println!(
             "[test] seed {seed} {mode:?}: {sessions} sessions over, {opens} opened, {ends_ok} ended \
-             Ok; at most {} in a pipe, {} in the parser, {} held, {} control frames waiting",
+             Ok, {listed} steps listed; at most {} in a pipe, {} in the parser, {} held, {} control \
+             frames waiting",
             most.pipe, most.parser, most.held, most.controls
         );
     }

@@ -16,9 +16,10 @@ use crate::console::{Control, Exit, Wake};
 use crate::limits::ChannelLimits;
 use crate::stream::{Completer, PipeRx, PipeTx, Waiter, WakeFn, oneshot, pipe};
 use crate::tty::{
-    Cmd, End, Ends, Exec, FEAT_CONNECT, Frame, FrameParser, Input, Mode, O_TERM, OPEN_TIMEOUT,
-    OpenSpec, Opening, Output, Session, SessionError, Sink, Size, T_DATA, T_EOF, T_ERROR, T_OPEN,
-    T_SIGNAL, T_STDERR, TTY_PORT,
+    Cmd, Detachable, End, Ends, Exec, FEAT_CONNECT, FEAT_DETACH, FEAT_PIPES, FEAT_USER, Frame,
+    FrameParser, Input, Mode, O_ATTACH, O_CRITICAL, O_DETACH, O_PIPES, O_REPLAY, O_TERM,
+    OPEN_TIMEOUT, OpenSpec, Opening, Output, Session, SessionError, Sink, Size, T_DATA, T_EOF,
+    T_ERROR, T_OPEN, T_SIGNAL, T_STDERR, TTY_PORT,
 };
 use crate::vsock::VsockShared;
 use crate::vsockhost::{
@@ -36,6 +37,23 @@ pub(crate) fn frame(kind: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
     let mut f = vec![kind, flags, n as u8, (n >> 8) as u8];
     f.extend_from_slice(payload);
     f
+}
+
+/// A frame the host sent: type, flags, payload.
+pub(crate) type Sent = (u8, u8, Vec<u8>);
+
+/// The input bytes of the DATA `frames`, and each other frame with the input offset it came at.
+pub(crate) fn places(frames: &[Frame]) -> (Vec<u8>, Vec<(u64, Sent)>) {
+    let mut input = Vec::new();
+    let mut others = Vec::new();
+    for f in frames {
+        if f.kind == T_DATA {
+            input.extend_from_slice(&f.payload);
+        } else {
+            others.push((input.len() as u64, (f.kind, f.flags, f.payload.clone())));
+        }
+    }
+    (input, others)
 }
 
 /// OPENED of version 1.
@@ -69,6 +87,14 @@ pub(crate) fn open_payload(size: Size, options: &[(u8, &[u8])]) -> Vec<u8> {
 pub(crate) struct OpenSeen {
     pub size: Size,
     pub options: Vec<(u8, Vec<u8>)>,
+}
+
+impl OpenSeen {
+    /// The value of the first option tagged `tag`.
+    pub(crate) fn option(&self, tag: u8) -> Option<&[u8]> {
+        let found = self.options.iter().find(|(t, _)| *t == tag);
+        found.map(|(_, v)| v.as_slice())
+    }
 }
 
 /// An OPEN payload read back: None unless it is version 1 and whole.
@@ -422,6 +448,8 @@ pub(crate) enum Prog {
 
 /// kwtty's largest output frame.
 pub(crate) const KW_FRAME: usize = 16_384;
+/// OPENED's features of today's kwtty: PIPES, CONNECT, USER and DETACH.
+const FEATURES: u32 = FEAT_PIPES | FEAT_CONNECT | FEAT_USER | FEAT_DETACH;
 /// A fake program's output that waits for the host's credit, at most.
 const KW_QUEUE: usize = 65_536;
 
@@ -453,6 +481,8 @@ struct KwConn {
     exited: bool,
     /// Tcp and Say: its SHUTDOWN(SEND) went out.
     shut: bool,
+    /// The detachable session it serves.
+    id: Option<String>,
 }
 
 impl KwConn {
@@ -486,6 +516,17 @@ impl KwConn {
     }
 }
 
+/// The output a kept session holds for REPLAY: one of kwtty's frames (kwtty keeps 64 KiB).
+const RING: usize = KW_FRAME;
+
+/// A detachable session the fake keeps by its id: its connection now, pid, pts and last output.
+struct Kept {
+    port: u32,
+    pid: u32,
+    pts: u32,
+    ring: Vec<u8>,
+}
+
 /// Linux's numbers of the signal names the tests send.
 fn signum(name: &str) -> u8 {
     let known = [("HUP", 1), ("INT", 2), ("KILL", 9), ("TERM", 15)];
@@ -509,9 +550,12 @@ pub(crate) struct FakeKwtty {
     /// Raw bytes that Drain and Say read.
     pub drained: usize,
     socks: HashMap<u32, KwConn>,
+    /// Sessions opened with DETACH, until the host hangs up the connection that has one.
+    kept: HashMap<String, Kept>,
     pick: Box<dyn FnMut(&OpenSeen) -> Prog + Send>,
     refuse: usize,
     pid: u32,
+    pts: u32,
 }
 
 impl FakeKwtty {
@@ -525,9 +569,11 @@ impl FakeKwtty {
             requests: 0,
             drained: 0,
             socks: HashMap::new(),
+            kept: HashMap::new(),
             pick,
             refuse: 0,
             pid: 100,
+            pts: 0,
         }
     }
 
@@ -571,6 +617,7 @@ impl FakeKwtty {
                 to_host: Vec::new(),
                 exited: false,
                 shut: false,
+                id: None,
             };
             self.socks.insert(port, c);
             return out;
@@ -590,6 +637,7 @@ impl FakeKwtty {
                 out.push(c.sock.pkt(OP_RST, 0, &[]));
                 self.hangups += usize::from(c.run.is_some() && !c.exited);
                 self.socks.remove(&port);
+                self.kept.retain(|_, k| k.port != port);
                 return out;
             }
             OP_RST => {
@@ -630,7 +678,7 @@ impl FakeKwtty {
             while !c.raw()
                 && let Some(f) = c.parser.next()
             {
-                self.frame(&mut c, f);
+                self.frame(&mut c, f, out);
             }
             if c.raw() {
                 let rest = c.parser.rest();
@@ -679,12 +727,12 @@ impl FakeKwtty {
         }
     }
 
-    fn frame(&mut self, c: &mut KwConn, f: Frame) {
+    fn frame(&mut self, c: &mut KwConn, f: Frame, out: &mut Vec<Vec<u8>>) {
         let Some(run) = c.run else {
             if f.kind == T_OPEN
                 && let Some(seen) = open_seen(&f.payload)
             {
-                self.open(c, seen);
+                self.open(c, seen, out);
             }
             return;
         };
@@ -695,18 +743,54 @@ impl FakeKwtty {
                 c.end(1, signum(&name));
                 self.signals.push(name);
             }
-            T_DATA if run == Run::Cat => c.pending.push_back(frame(T_DATA, 0, &f.payload)),
+            T_DATA if run == Run::Cat => {
+                self.keep(c, &f.payload);
+                c.pending.push_back(frame(T_DATA, 0, &f.payload));
+            }
             T_EOF if run == Run::Cat => c.end(0, 0),
             _ => {}
         }
     }
 
-    /// OPEN: the program the test picks starts, or the open is refused.
-    fn open(&mut self, c: &mut KwConn, seen: OpenSeen) {
+    /// Output of a kept session goes into its ring too.
+    fn keep(&mut self, c: &KwConn, bytes: &[u8]) {
+        if let Some(k) = c.id.as_ref().and_then(|id| self.kept.get_mut(id)) {
+            k.ring.extend_from_slice(bytes);
+            let over = k.ring.len().saturating_sub(RING);
+            k.ring.drain(..over);
+        }
+    }
+
+    /// OPEN: an ATTACH takes a kept session over; else the program the test picks starts (kept
+    /// with DETACH), or the open is refused.
+    fn open(&mut self, c: &mut KwConn, seen: OpenSeen, out: &mut Vec<Vec<u8>>) {
+        if let Some(id) = seen.option(O_ATTACH | O_CRITICAL) {
+            let id = String::from_utf8_lossy(id).into_owned();
+            let replay = seen.option(O_REPLAY).is_some();
+            self.opens.push(seen);
+            return self.attach(c, id, replay, out);
+        }
         let prog = (self.pick)(&seen);
-        self.opens.push(seen);
+        let pts = if seen.option(O_PIPES | O_CRITICAL).is_some() {
+            u32::MAX
+        } else {
+            self.pts += 1;
+            self.pts
+        };
         self.pid += 1;
-        let opened = opened(7, self.pid, 0);
+        if let Some(id) = seen.option(O_DETACH).and_then(|v| v.get(4..)) {
+            let id = String::from_utf8_lossy(id).into_owned();
+            let k = Kept {
+                port: c.sock.peer,
+                pid: self.pid,
+                pts,
+                ring: Vec::new(),
+            };
+            self.kept.insert(id.clone(), k);
+            c.id = Some(id);
+        }
+        self.opens.push(seen);
+        let opened = opened(FEATURES, self.pid, pts);
         let (run, first) = match prog {
             Prog::Refuse(text) => (Run::Reads, frame(T_ERROR, 0, text.as_bytes())),
             Prog::Mute => (Run::Reads, Vec::new()),
@@ -745,6 +829,29 @@ impl FakeKwtty {
             }
         };
         c.run = Some(run);
+        c.pending.push_front(first);
+    }
+
+    /// ATTACH: kwtty closes the connection that had the session (its host sees it lost) and goes
+    /// on with the program here: OPENED with its pid and pts, then with REPLAY its last output.
+    fn attach(&mut self, c: &mut KwConn, id: String, replay: bool, out: &mut Vec<Vec<u8>>) {
+        let Some(k) = self.kept.get_mut(&id) else {
+            let text = format!("ENOENT: no detachable session {id}");
+            c.run = Some(Run::Reads);
+            c.pending.push_front(frame(T_ERROR, 0, text.as_bytes()));
+            return;
+        };
+        let old = self.socks.remove(&k.port);
+        if let Some(old) = &old {
+            out.push(old.sock.pkt(OP_SHUTDOWN, SHUT_RCV | SHUT_SEND, &[]));
+        }
+        k.port = c.sock.peer;
+        let mut first = opened(FEATURES, k.pid, k.pts);
+        if replay && !k.ring.is_empty() {
+            first.extend(frame(T_DATA, 0, &k.ring));
+        }
+        c.run = old.and_then(|o| o.run).or(Some(Run::Reads));
+        c.id = Some(id);
         c.pending.push_front(first);
     }
 }
@@ -829,9 +936,19 @@ impl ApiRig {
 
     /// The protocol end's counts, through `Request::Stats`; None once the channel has ended.
     pub(crate) fn stats(&self) -> Option<HostStats> {
+        self.ask(Request::Stats)
+    }
+
+    /// The loop's live detachable sessions, through `Request::Detachables`.
+    pub(crate) fn detachables(&self) -> Option<Vec<Detachable>> {
+        self.ask(Request::Detachables)
+    }
+
+    /// The answer to the request `r` makes; None once the channel has ended.
+    fn ask<T: Clone>(&self, r: impl FnOnce(Completer<T>) -> Request) -> Option<T> {
         let (c, w) = oneshot();
         let chan = self.machine.chan().expect("the rig's channel");
-        if !chan.send(Request::Stats(c)) {
+        if !chan.send(r(c)) {
             return None;
         }
         w.wait(Some(Duration::from_secs(5)))?.ok()
