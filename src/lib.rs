@@ -13,6 +13,8 @@ mod disk;
 mod engine;
 mod forward;
 mod fs;
+#[allow(dead_code)] // used by the channel loop (Task 6)
+mod fswork;
 mod http;
 mod images;
 mod jit;
@@ -31,10 +33,10 @@ mod netstack;
 #[cfg(test)]
 mod nettest;
 mod netwisp;
-#[allow(dead_code)] // used by the 9p server (Task 3)
+#[allow(dead_code)] // used by the channel loop (Task 6)
 mod p9;
 #[cfg(test)]
-#[allow(dead_code)] // used by the 9p server tests (Task 3)
+#[allow(dead_code)] // used by the 9p rule tests (Task 4)
 mod p9test;
 mod release;
 mod stream;
