@@ -329,6 +329,25 @@ const MUTATING: [u8; 11] = [
     T_UNLINKAT,
     T_WRITE,
 ];
+/// Requests that resolve a path through the backend (Node's PATH_OPS).
+const PATH_OPS: [u8; 14] = [
+    T_WALK, T_LOPEN, T_LCREATE, T_MKDIR, T_SYMLINK, T_LINK, T_READLINK, T_GETATTR, T_SETATTR,
+    T_READDIR, T_REMOVE, T_UNLINKAT, T_RENAME, T_RENAMEAT,
+];
+/// Path requests that remove or replace a name: they pass the path gate alone (Node's SWAP_OPS).
+const SWAP_OPS: [u8; 4] = [T_REMOVE, T_UNLINKAT, T_RENAME, T_RENAMEAT];
+
+/// What names a directory apart from its path: the backend's (dev, ino); None without one.
+type DirId = Option<(u64, u64)>;
+
+/// Node's dirId: a directory's (dev, ino), an ino of 0 counting as none.
+fn dir_id(a: &FsAttr) -> DirId {
+    if a.kind != FileKind::Dir {
+        return None;
+    }
+    let ino = a.ino.filter(|i| *i != 0)?;
+    Some((a.dev.unwrap_or(0), ino))
+}
 
 /// An export, numbered as its name ("fs1" is 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -416,12 +435,16 @@ enum Work {
         kind: FileKind,
         names: Vec<Result<String, FsError>>,
         n: usize,
+        /// The directories on the fid's path.
+        ids: Vec<DirId>,
     },
     Lopen {
         fid: u32,
         stamp: u64,
         path: String,
         flags: u32,
+        /// The fid was walked as a directory.
+        dir: bool,
     },
     Lcreate {
         fid: u32,
@@ -446,27 +469,33 @@ enum Work {
         path: String,
         dir: bool,
     },
-    /// Tremove: the fid's file goes first, then its path.
+    /// Tremove: the fid's file goes first, then its path (unless the fid is stale).
     Remove {
         file: Option<Arc<dyn FsFile>>,
         path: String,
         dir: bool,
+        gone: bool,
     },
     Rename {
         from: String,
         to: String,
+        /// The directories of the new parent.
+        above: Vec<DirId>,
     },
     Readlink {
         path: String,
     },
+    /// By the file when it has getattr; else by path, unless the fid is stale.
     Getattr {
         path: String,
         file: Option<Arc<dyn FsFile>>,
+        gone: bool,
     },
     Setattr {
         path: String,
         file: Option<Arc<dyn FsFile>>,
         set: SetFields,
+        gone: bool,
     },
     Readdir {
         fid: u32,
@@ -515,6 +544,7 @@ enum Outcome {
     Attach {
         fid: u32,
         qid: Qid,
+        id: DirId,
     },
     Walk {
         newfid: u32,
@@ -522,6 +552,7 @@ enum Outcome {
         kind: FileKind,
         qids: Vec<Qid>,
         whole: bool,
+        ids: Vec<DirId>,
     },
     Open {
         fid: u32,
@@ -548,6 +579,7 @@ enum Outcome {
         to: String,
         was: FsAttr,
         over: Option<FsAttr>,
+        above: Vec<DirId>,
     },
     Listed {
         fid: u32,
@@ -635,6 +667,30 @@ impl Job {
     pub(crate) fn tag(&self) -> u16 {
         self.tag
     }
+
+    pub(crate) fn conn(&self) -> ConnId {
+        self.conn
+    }
+}
+
+/// One connection's sizes, for the bound tests.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Sizes {
+    pub msize: u32,
+    pub fids: usize,
+    /// Fids holding an open file: counted, and the session's own count.
+    pub files: (usize, usize),
+    /// Bytes of the replies waiting for vsock that hold a window slot; how many others wait.
+    pub slot_bytes: usize,
+    pub others: usize,
+    pub window: usize,
+    /// Requests in the session's hands, and those handed out and still live.
+    pub running: usize,
+    pub live_out: usize,
+    /// The path gate: holders sharing it, one alone, requests waiting.
+    pub gate: (usize, bool, usize),
+    pub queued: usize,
 }
 
 impl Work {
@@ -651,6 +707,7 @@ impl Work {
                 Outcome::Attach {
                     fid,
                     qid: qid_of("/", &a),
+                    id: dir_id(&a),
                 }
             }
             Work::Walk {
@@ -659,6 +716,7 @@ impl Work {
                 mut kind,
                 names,
                 n,
+                mut ids,
             } => {
                 let mut qids = Vec::new();
                 for (i, name) in names.into_iter().enumerate() {
@@ -666,17 +724,23 @@ impl Work {
                         if kind != FileKind::Dir {
                             return Err(FsError::of(Errno::Enotdir));
                         }
-                        let next = if name == ".." {
+                        let up = name == "..";
+                        let next = if up {
                             parent(&path).to_string()
                         } else {
                             check_name(&name)?;
                             join(&path, &name)
                         };
                         let a = fs.getattr(&next)?;
-                        Ok((next, a))
+                        Ok((next, a, up))
                     });
                     match step {
-                        Ok((next, a)) => {
+                        Ok((next, a, up)) => {
+                            if !up && a.kind == FileKind::Dir {
+                                ids.push(dir_id(&a));
+                            } else if up && path != "/" {
+                                ids.pop();
+                            }
                             qids.push(qid_of(&next, &a));
                             path = next;
                             kind = a.kind;
@@ -692,6 +756,7 @@ impl Work {
                     kind,
                     qids,
                     whole,
+                    ids,
                 }
             }
             Work::Lopen {
@@ -699,8 +764,19 @@ impl Work {
                 stamp,
                 path,
                 flags,
+                dir,
             } => {
                 let mut a = fs.getattr(&path)?;
+                // A fid is a directory from its walk on, or never: a change between the two was
+                // made on the host, or by the guest under another spelling.
+                if (a.kind == FileKind::Dir) != dir {
+                    let now = if dir {
+                        "no longer a directory"
+                    } else {
+                        "a directory now"
+                    };
+                    return Err(FsError::new(Errno::Estale, format!("{path}: {now}")));
+                }
                 let mut file = None;
                 if a.kind == FileKind::File {
                     let write = flags & O_ACCMODE != 0;
@@ -778,16 +854,24 @@ impl Work {
                 fs.remove(&path, dir)?;
                 Outcome::Removed { path, was }
             }
-            Work::Remove { file, path, dir } => {
+            Work::Remove {
+                file,
+                path,
+                dir,
+                gone,
+            } => {
                 drop(file);
                 if path == "/" {
                     return Err(FsError::of(Errno::Ebusy));
+                }
+                if gone {
+                    return Err(stale(&path));
                 }
                 let was = fs.getattr(&path)?;
                 fs.remove(&path, dir)?;
                 Outcome::Removed { path, was }
             }
-            Work::Rename { from, to } => {
+            Work::Rename { from, to, above } => {
                 let was = fs.getattr(&from)?;
                 let over = fs.getattr(&to).ok();
                 fs.rename(&from, &to)?;
@@ -796,6 +880,7 @@ impl Work {
                     to,
                     was,
                     over,
+                    above,
                 }
             }
             Work::Readlink { path } => {
@@ -803,17 +888,24 @@ impl Work {
                 w.str(&fs.readlink(&path)?);
                 Outcome::Body(w)
             }
-            Work::Getattr { path, file } => {
+            Work::Getattr { path, file, gone } => {
                 let a = match file.filter(|f| f.caps().getattr) {
                     Some(f) => f.getattr()?,
+                    None if gone => return Err(stale(&path)),
                     None => fs.getattr(&path)?,
                 };
                 Outcome::Body(getattr_body(&path, &a))
             }
-            Work::Setattr { path, file, set } => {
+            Work::Setattr {
+                path,
+                file,
+                set,
+                gone,
+            } => {
                 let attr = set.attr()?;
                 match file.filter(|f| f.caps().setattr) {
                     Some(f) => f.setattr(&attr)?,
+                    None if gone => return Err(stale(&path)),
                     None => fs.setattr(&path, &attr)?,
                 }
                 Outcome::Body(Writer::new())
@@ -1039,6 +1131,19 @@ fn under(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// ESTALE for a fid whose path, or a directory above it, the guest removed or replaced.
+fn stale(path: &str) -> FsError {
+    FsError::new(
+        Errno::Estale,
+        format!("{path}: the directory it named is gone"),
+    )
+}
+
+/// Node's #fresh: a fid's path operations answer ESTALE once it is marked.
+fn fresh(f: &Fid) -> Result<(), FsError> {
+    if f.gone { Err(stale(&f.path)) } else { Ok(()) }
+}
+
 fn check_name(name: &str) -> Result<(), FsError> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         return Err(FsError::new(Errno::Einval, format!("bad name {name:?}")));
@@ -1132,14 +1237,101 @@ struct Fid {
     file: Option<Arc<dyn FsFile>>,
     /// The listing a readdir at offset 0 took, with "." and "..".
     dir: Option<Vec<FsDirEntry>>,
+    /// The chain its writes, truncation, fsync, setattr and clunk run on, in order.
+    chain: u64,
+    /// The directories on its path from the root: down to its own, or to its parent's.
+    ids: Vec<DirId>,
+    /// The guest removed or replaced its path or a directory above it (Node's pathGone).
+    gone: bool,
 }
 
-/// A request handed out to a worker.
+/// A request in the session's hands: holding a window slot, or dead and still on a worker.
 struct Running {
-    /// Flushed: its result is dropped.
+    tag: u16,
+    kind: u8,
+    /// Flushed or timed out: its result is dropped.
     dead: bool,
     /// It holds a window slot (until its reply is in vsock, or it is flushed).
     slot: bool,
+    /// When it times out; None with no limit, or once it did.
+    deadline: Option<Instant>,
+    /// It holds the path gate: alone (true) or shared.
+    gate: Option<bool>,
+    /// The fid chain it heads or waits on.
+    chain: Option<u64>,
+    at: Park,
+}
+
+/// Where a request in the session's hands is.
+enum Park {
+    /// At the path gate (alone or shared); planned once it enters.
+    Gate(Vec<u8>, bool),
+    /// Planned, behind its chain's head.
+    Chain(Turn),
+    /// Handed out to a worker.
+    Out,
+}
+
+/// An ordered request's part when its turn comes: a job, or an empty answer.
+enum Turn {
+    Job(Job),
+    Empty,
+}
+
+impl Turn {
+    fn into_files(self) -> Vec<Arc<dyn FsFile>> {
+        match self {
+            Turn::Job(job) => job.into_files(),
+            Turn::Empty => Vec::new(),
+        }
+    }
+}
+
+/// What may go next on a connection.
+enum Next {
+    /// A request enters the gate with its frame.
+    Plan(u64, Vec<u8>),
+    /// A chain's next request.
+    Turn(u64, Turn),
+}
+
+/// Node's PathGate: removes and renames run one at a time and alone, other path requests
+/// together, in arrival order.
+#[derive(Default)]
+struct Gate {
+    shared: usize,
+    alone: bool,
+    waiting: VecDeque<u64>,
+}
+
+impl Gate {
+    fn open_to(&self, alone: bool) -> bool {
+        !self.alone && !(alone && self.shared > 0)
+    }
+
+    fn enter(&mut self, alone: bool) {
+        if alone {
+            self.alone = true;
+        } else {
+            self.shared += 1;
+        }
+    }
+
+    fn leave(&mut self, alone: bool) {
+        if alone {
+            self.alone = false;
+        } else {
+            self.shared = self.shared.saturating_sub(1);
+        }
+    }
+}
+
+/// One fid's ordered requests: only the head is out; a hung head holds the rest back until it
+/// times out.
+#[derive(Default)]
+struct Chain {
+    head: Option<u64>,
+    waiting: VecDeque<u64>,
 }
 
 struct Reply {
@@ -1153,12 +1345,16 @@ struct Conn {
     msize: u32,
     export: Option<ExportId>,
     fids: HashMap<u32, Fid>,
+    /// Fids holding an open file.
+    files: usize,
     /// Parsed requests waiting for a window slot.
     queue: VecDeque<(u16, Vec<u8>)>,
     /// Requests holding a slot.
     window: usize,
     running: HashMap<u64, Running>,
     by_tag: HashMap<u16, u64>,
+    gate: Gate,
+    chains: BTreeMap<u64, Chain>,
     /// Replies not yet wholly in vsock, and how much of the first went.
     out: VecDeque<Reply>,
     out_at: usize,
@@ -1174,10 +1370,13 @@ impl Conn {
             msize: MSIZE,
             export: None,
             fids: HashMap::new(),
+            files: 0,
             queue: VecDeque::new(),
             window: 0,
             running: HashMap::new(),
             by_tag: HashMap::new(),
+            gate: Gate::default(),
+            chains: BTreeMap::new(),
             out: VecDeque::new(),
             out_at: 0,
             broken: false,
@@ -1192,45 +1391,118 @@ impl Conn {
     }
 
     fn take_fid(&mut self, n: u32) -> Result<Fid, FsError> {
-        self.fids
+        let f = self
+            .fids
             .remove(&n)
-            .ok_or_else(|| FsError::new(Errno::Ebadf, format!("unknown fid {n}")))
+            .ok_or_else(|| FsError::new(Errno::Ebadf, format!("unknown fid {n}")))?;
+        self.files = self.files.saturating_sub(usize::from(f.file.is_some()));
+        Ok(f)
     }
 
-    /// A fid that must be a directory (names are made below it).
+    /// Puts a new fid (no file open) at `n`; the file of the fid it replaced.
+    fn put_fid(&mut self, n: u32, f: Fid) -> Option<Arc<dyn FsFile>> {
+        let old = self.fids.insert(n, f)?.file;
+        self.files = self.files.saturating_sub(usize::from(old.is_some()));
+        old
+    }
+
+    /// A fid that must be a directory the guest has not removed since (names are made below it).
     fn dir(&self, n: u32) -> Result<&Fid, FsError> {
         let f = self.fid(n)?;
+        fresh(f)?;
         if f.kind != FileKind::Dir {
             return Err(FsError::of(Errno::Enotdir));
         }
         Ok(f)
     }
 
-    /// Tflush of a running request: its slot is free and its result will be dropped.
-    fn flush(&mut self, tag: u16) {
-        let Some(r) = self
-            .by_tag
-            .remove(&tag)
-            .and_then(|seq| self.running.get_mut(&seq))
-        else {
-            return;
+    /// Tflush of a request in the window: its slot is free and it is never answered; one not yet
+    /// handed out never runs. The files that lets go.
+    fn flush(&mut self, tag: u16) -> Vec<Arc<dyn FsFile>> {
+        let Some(seq) = self.by_tag.remove(&tag) else {
+            return Vec::new();
+        };
+        let Some(r) = self.running.get_mut(&seq) else {
+            return Vec::new();
         };
         r.dead = true;
         if std::mem::take(&mut r.slot) {
             self.window = self.window.saturating_sub(1);
         }
+        if matches!(r.at, Park::Out) {
+            return Vec::new();
+        }
+        self.unpark(seq)
+    }
+
+    /// A request at the gate or on a chain leaves for good; the files its job held.
+    fn unpark(&mut self, seq: u64) -> Vec<Arc<dyn FsFile>> {
+        let Some(r) = self.running.remove(&seq) else {
+            return Vec::new();
+        };
+        self.gate.waiting.retain(|s| *s != seq);
+        if let Some(ch) = r.chain.and_then(|id| self.chains.get_mut(&id)) {
+            ch.waiting.retain(|s| *s != seq);
+        }
+        if let Some(alone) = r.gate {
+            self.gate.leave(alone);
+        }
+        match r.at {
+            Park::Chain(turn) => turn.into_files(),
+            Park::Gate(..) | Park::Out => Vec::new(),
+        }
+    }
+
+    /// The head of chain `id` is done with (answered, or timed out): the next may go.
+    fn end_turn(&mut self, id: u64, seq: u64) {
+        if let Some(ch) = self.chains.get_mut(&id)
+            && ch.head == Some(seq)
+        {
+            ch.head = None;
+            if ch.waiting.is_empty() {
+                self.chains.remove(&id);
+            }
+        }
+    }
+
+    /// The guest removed `path` or put something else there: fids at or below it, and those that
+    /// reached the directory `id` under another name, answer ESTALE for path operations.
+    fn invalidate(&mut self, path: &str, id: DirId) {
+        for f in self.fids.values_mut() {
+            if under(&f.path, path) || (id.is_some() && f.ids.contains(&id)) {
+                f.gone = true;
+            }
+        }
+    }
+
+    /// A rename: fids below `from` follow it, under the new parent's directories (`above`); one
+    /// that reached the renamed directory `id` under another name cannot follow and is marked.
+    fn renamed(&mut self, from: &str, to: &str, id: DirId, above: &[DirId]) {
+        let depth = from.split('/').count() - 1;
+        for f in self.fids.values_mut() {
+            if under(&f.path, from) {
+                f.path = format!("{to}{}", &f.path[from.len()..]);
+                let below = f.ids.get(depth..).unwrap_or_default();
+                f.ids = above.iter().chain(below).copied().collect();
+            } else if id.is_some() && f.ids.contains(&id) {
+                f.gone = true;
+            }
+        }
     }
 
     /// Every fid's open file, the fids gone.
     fn drop_fids(&mut self) -> Vec<Arc<dyn FsFile>> {
+        self.files = 0;
         self.fids.drain().filter_map(|(_, f)| f.file).collect()
     }
 }
 
-/// What a request needs: a reply now, or a job.
+/// What a request needs: a reply now, a job, or its turn on a fid's chain.
 enum Plan {
     Now(Writer),
     Work(Work),
+    /// On the chain `.0`; with no work, an empty answer in its turn.
+    Ordered(u64, Option<Work>),
 }
 
 /// The 9p server of one machine on vsock port 564: pure state on the channel thread. Backend calls
@@ -1365,19 +1637,39 @@ impl P9Server {
             return;
         };
         let reply = self.commit(cid, tag, kind, outcome, !run.dead);
+        // The backend call has returned and its marks are made: only now does the gate open.
+        if let Some(c) = self.conns.get_mut(&cid) {
+            if let Some(alone) = run.gate {
+                c.gate.leave(alone);
+            }
+            if let Some(id) = run.chain {
+                c.end_turn(id, seq);
+            }
+        }
         if !run.dead {
             self.send(cid, reply, run.slot);
         }
         self.drive(cid, host, now);
     }
 
-    /// Runs the timers due at `now`; no request has a deadline yet.
-    pub(crate) fn on_timer(&mut self, _host: &mut VsockHost, now: Instant) {
+    /// Runs the timers due at `now`: requests past their timeout answer ETIMEDOUT.
+    pub(crate) fn on_timer(&mut self, host: &mut VsockHost, now: Instant) {
         self.now = Some(now);
+        let ids: Vec<ConnId> = self.conns.keys().copied().collect();
+        for cid in ids {
+            if self.expire(cid, now) {
+                self.drive(cid, host, now);
+            }
+        }
     }
 
+    /// The earliest request timeout, for the loop's poll.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        None
+        self.conns
+            .values()
+            .filter(|c| !c.ended)
+            .flat_map(|c| c.running.values().filter_map(|r| r.deadline))
+            .min()
     }
 
     pub(crate) fn take_jobs(&mut self) -> Vec<(ExportId, Job)> {
@@ -1415,6 +1707,33 @@ impl P9Server {
         self.conns.values().map(|c| c.queue.len()).sum()
     }
 
+    /// Each live connection's sizes.
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> Vec<(ConnId, Sizes)> {
+        self.conns
+            .iter()
+            .filter(|(_, c)| !c.ended)
+            .map(|(id, c)| {
+                let files = c.fids.values().filter(|f| f.file.is_some()).count();
+                let slot = |slot: bool| c.out.iter().filter(move |r| r.slot == slot);
+                let out = |r: &&Running| !r.dead && matches!(r.at, Park::Out);
+                let s = Sizes {
+                    msize: c.msize,
+                    fids: c.fids.len(),
+                    files: (files, c.files),
+                    slot_bytes: slot(true).map(|r| r.bytes.len()).sum(),
+                    others: slot(false).count(),
+                    window: c.window,
+                    running: c.running.len(),
+                    live_out: c.running.values().filter(out).count(),
+                    gate: (c.gate.shared, c.gate.alone, c.gate.waiting.len()),
+                    queued: c.queue.len(),
+                };
+                (*id, s)
+            })
+            .collect()
+    }
+
     fn drop_export(&mut self, id: ExportId, host: &mut VsockHost) {
         let Some(e) = self.exports.remove(&id) else {
             return;
@@ -1450,7 +1769,7 @@ impl P9Server {
     fn drive(&mut self, cid: ConnId, host: &mut VsockHost, now: Instant) {
         loop {
             let mut moved = self.write_out(cid, host, now);
-            moved |= self.start_queued(cid);
+            moved |= self.start_queued(cid, now);
             moved |= self.read_in(cid, host, now);
             if !moved {
                 break;
@@ -1496,10 +1815,14 @@ impl P9Server {
         moved
     }
 
-    /// Plans waiting requests while the window has room.
-    fn start_queued(&mut self, cid: ConnId) -> bool {
+    /// Lets in what may go, then starts waiting requests while the window has room.
+    fn start_queued(&mut self, cid: ConnId, now: Instant) -> bool {
         let mut moved = false;
-        while let Some(c) = self.conns.get_mut(&cid) {
+        loop {
+            moved |= self.admit(cid);
+            let Some(c) = self.conns.get_mut(&cid) else {
+                break;
+            };
             if c.ended || c.export.is_none() || c.window >= WINDOW || c.running.len() >= MAX_JOBS {
                 break;
             }
@@ -1508,13 +1831,14 @@ impl P9Server {
             };
             c.window += 1;
             moved = true;
-            self.start(cid, tag, &frame);
+            self.start(cid, tag, frame, now);
         }
         moved
     }
 
-    /// Plan: one request that holds a slot, answered now or handed out as a job.
-    fn start(&mut self, cid: ConnId, tag: u16, frame: &[u8]) {
+    /// A request takes its window slot: its timeout starts, and a path request passes the gate or
+    /// waits there in order.
+    fn start(&mut self, cid: ConnId, tag: u16, frame: Vec<u8>, now: Instant) {
         let Some(c) = self.conns.get_mut(&cid) else {
             return;
         };
@@ -1523,42 +1847,246 @@ impl P9Server {
             return;
         };
         let kind = frame[4];
-        let planned = plan(c, e, &mut self.notes, kind, &frame[HDR..]);
-        let reply = match planned {
-            Ok(Plan::Now(w)) => w.finish(kind.wrapping_add(1), tag),
-            Ok(Plan::Work(work)) => {
-                self.last_seq += 1;
-                let seq = self.last_seq;
-                c.running.insert(
-                    seq,
-                    Running {
-                        dead: false,
-                        slot: true,
-                    },
-                );
-                c.by_tag.insert(tag, seq);
-                let id = c.export.unwrap_or(ExportId(0));
-                let job = Job {
-                    export: id,
-                    name: e.name.clone(),
-                    conn: cid,
-                    tag,
-                    seq,
-                    kind,
-                    fs: e.fs.clone(),
-                    work,
-                };
-                self.jobs.push((id, job));
+        let limit = e.opts.timeout;
+        self.last_seq += 1;
+        let seq = self.last_seq;
+        let mut r = Running {
+            tag,
+            kind,
+            dead: false,
+            slot: true,
+            deadline: if limit.is_zero() {
+                None
+            } else {
+                now.checked_add(limit)
+            },
+            gate: None,
+            chain: None,
+            at: Park::Out,
+        };
+        c.by_tag.insert(tag, seq);
+        if PATH_OPS.contains(&kind) {
+            let alone = SWAP_OPS.contains(&kind);
+            if !c.gate.waiting.is_empty() || !c.gate.open_to(alone) {
+                r.at = Park::Gate(frame, alone);
+                c.running.insert(seq, r);
+                c.gate.waiting.push_back(seq);
                 return;
+            }
+            c.gate.enter(alone);
+            r.gate = Some(alone);
+        }
+        c.running.insert(seq, r);
+        self.plan_one(cid, seq, &frame);
+    }
+
+    /// Lets in, in order, the requests the gate now admits and the chains' next turns.
+    fn admit(&mut self, cid: ConnId) -> bool {
+        let mut moved = false;
+        while let Some(next) = self.next_in(cid) {
+            moved = true;
+            match next {
+                Next::Plan(seq, frame) => self.plan_one(cid, seq, &frame),
+                Next::Turn(seq, turn) => self.take_turn(cid, seq, turn),
+            }
+        }
+        moved
+    }
+
+    /// The next request that may go on `cid`: the gate's first waiting one, else a chain's next.
+    fn next_in(&mut self, cid: ConnId) -> Option<Next> {
+        let c = self.conns.get_mut(&cid).filter(|c| !c.ended)?;
+        if let Some(&seq) = c.gate.waiting.front()
+            && let Some(r) = c.running.get_mut(&seq)
+            && let Park::Gate(frame, alone) = &mut r.at
+            && c.gate.open_to(*alone)
+        {
+            let (frame, alone) = (std::mem::take(frame), *alone);
+            r.at = Park::Out;
+            r.gate = Some(alone);
+            c.gate.waiting.pop_front();
+            c.gate.enter(alone);
+            return Some(Next::Plan(seq, frame));
+        }
+        loop {
+            let id = *c.chains.iter().find(|(_, ch)| ch.head.is_none())?.0;
+            let ch = c.chains.get_mut(&id)?;
+            let Some(seq) = ch.waiting.pop_front() else {
+                c.chains.remove(&id);
+                continue;
+            };
+            ch.head = Some(seq);
+            if let Some(r) = c.running.get_mut(&seq)
+                && let Park::Chain(turn) = &mut r.at
+            {
+                let turn = std::mem::replace(turn, Turn::Empty);
+                r.at = Park::Out;
+                return Some(Next::Turn(seq, turn));
+            }
+            // Not a waiting request (unparked ones leave the list): the chain goes on.
+            ch.head = None;
+        }
+    }
+
+    /// Plan of a request past its gate: answered now, handed out, or put on its fid's chain.
+    fn plan_one(&mut self, cid: ConnId, seq: u64, frame: &[u8]) {
+        let Some(c) = self.conns.get_mut(&cid) else {
+            return;
+        };
+        let Some((id, e)) = c.export.and_then(|id| Some((id, self.exports.get(&id)?))) else {
+            return;
+        };
+        let (kind, tag) = (frame[4], u16::from_le_bytes([frame[5], frame[6]]));
+        let job = |work| Job {
+            export: id,
+            name: e.name.clone(),
+            conn: cid,
+            tag,
+            seq,
+            kind,
+            fs: e.fs.clone(),
+            work,
+        };
+        match plan(c, e, &mut self.notes, kind, &frame[HDR..]) {
+            Ok(Plan::Now(w)) => self.answer(cid, seq, w.finish(kind.wrapping_add(1), tag)),
+            Ok(Plan::Work(work)) => {
+                let job = job(work);
+                self.hand_out(cid, seq, job);
+            }
+            Ok(Plan::Ordered(chain, work)) => {
+                let turn = work.map_or(Turn::Empty, |w| Turn::Job(job(w)));
+                self.enqueue(cid, seq, chain, turn);
             }
             Err(err) => {
                 if err.reported() {
                     (self.log)(&format!("[9p] {}: {}: {err}", e.name, msg_name(kind)));
                 }
-                error_reply(tag, err.errno.linux())
+                self.answer(cid, seq, error_reply(tag, err.errno.linux()));
             }
+        }
+    }
+
+    /// An ordered request joins its fid's chain: it goes now if the chain is idle, else waits.
+    fn enqueue(&mut self, cid: ConnId, seq: u64, id: u64, turn: Turn) {
+        let Some(c) = self.conns.get_mut(&cid) else {
+            self.release(turn.into_files());
+            return;
         };
-        self.send(cid, reply, true);
+        let Some(r) = c.running.get_mut(&seq) else {
+            self.release(turn.into_files());
+            return;
+        };
+        r.chain = Some(id);
+        let ch = c.chains.entry(id).or_default();
+        if ch.head.is_none() && ch.waiting.is_empty() {
+            ch.head = Some(seq);
+            self.take_turn(cid, seq, turn);
+        } else {
+            ch.waiting.push_back(seq);
+            r.at = Park::Chain(turn);
+        }
+    }
+
+    /// A chain head's turn: its job is handed out, or it is answered empty.
+    fn take_turn(&mut self, cid: ConnId, seq: u64, turn: Turn) {
+        match turn {
+            Turn::Job(job) => self.hand_out(cid, seq, job),
+            Turn::Empty => {
+                let r = self.conns.get(&cid).and_then(|c| c.running.get(&seq));
+                if let Some((tag, kind)) = r.map(|r| (r.tag, r.kind)) {
+                    let reply = Writer::new().finish(kind.wrapping_add(1), tag);
+                    self.answer(cid, seq, reply);
+                }
+            }
+        }
+    }
+
+    fn hand_out(&mut self, cid: ConnId, seq: u64, job: Job) {
+        if let Some(r) = self
+            .conns
+            .get_mut(&cid)
+            .and_then(|c| c.running.get_mut(&seq))
+        {
+            r.at = Park::Out;
+        }
+        self.jobs.push((job.export, job));
+    }
+
+    /// A request answered on the loop: it leaves the gate and its chain.
+    fn answer(&mut self, cid: ConnId, seq: u64, reply: Vec<u8>) {
+        let Some(c) = self.conns.get_mut(&cid) else {
+            return;
+        };
+        let Some(r) = c.running.remove(&seq) else {
+            return;
+        };
+        if c.by_tag.get(&r.tag) == Some(&seq) {
+            c.by_tag.remove(&r.tag);
+        }
+        if let Some(alone) = r.gate {
+            c.gate.leave(alone);
+        }
+        if let Some(id) = r.chain {
+            c.end_turn(id, seq);
+        }
+        if !r.dead {
+            self.send(cid, reply, r.slot);
+        }
+    }
+
+    /// Requests on `cid` past their timeout answer ETIMEDOUT with a log line; one that had not
+    /// been handed out never runs, and a hung chain head lets the next go.
+    fn expire(&mut self, cid: ConnId, now: Instant) -> bool {
+        let Some(c) = self.conns.get_mut(&cid).filter(|c| !c.ended) else {
+            return false;
+        };
+        let mut due: Vec<u64> = c
+            .running
+            .iter()
+            .filter(|(_, r)| r.deadline.is_some_and(|d| d <= now))
+            .map(|(seq, _)| *seq)
+            .collect();
+        if due.is_empty() {
+            return false;
+        }
+        due.sort_unstable();
+        let Some(e) = c.export.and_then(|id| self.exports.get(&id)) else {
+            return false;
+        };
+        let ms = e.opts.timeout.as_millis();
+        let mut replies = Vec::new();
+        let mut files = Vec::new();
+        for seq in due {
+            let Some(r) = c.running.get_mut(&seq) else {
+                continue;
+            };
+            r.deadline = None;
+            if !r.dead {
+                r.dead = true;
+                let what = msg_name(r.kind);
+                (self.log)(&format!(
+                    "[9p] {}: {what}: the handler did not answer within {ms} ms; the guest gets ETIMEDOUT",
+                    e.name
+                ));
+                replies.push((
+                    error_reply(r.tag, Errno::Etimedout.linux()),
+                    std::mem::take(&mut r.slot),
+                ));
+                if c.by_tag.get(&r.tag) == Some(&seq) {
+                    c.by_tag.remove(&r.tag);
+                }
+            }
+            match (matches!(r.at, Park::Out), r.chain) {
+                (true, Some(id)) => c.end_turn(id, seq),
+                (true, None) => {}
+                (false, _) => files.extend(c.unpark(seq)),
+            }
+        }
+        for (reply, slot) in replies {
+            self.send(cid, reply, slot);
+        }
+        self.release(files);
+        true
     }
 
     /// Bytes from vsock into frames while the session takes them.
@@ -1625,13 +2153,15 @@ impl P9Server {
             e.stats.requests.fetch_add(1, Relaxed);
         }
         if kind == T_FLUSH {
+            let mut freed = Vec::new();
             if let Some(old) = frame.get(HDR..HDR + 2) {
                 let old = u16::from_le_bytes([old[0], old[1]]);
                 match c.queue.iter().position(|(t, _)| *t == old) {
                     Some(i) => drop(c.queue.remove(i)),
-                    None => c.flush(old),
+                    None => freed = c.flush(old),
                 }
             }
+            self.release(freed);
             self.send(cid, Writer::new().finish(R_FLUSH, tag), false);
             return;
         }
@@ -1744,15 +2274,26 @@ impl P9Server {
             self.release(outcome_files(Ok(o)));
             return error_reply(tag, Errno::Ebadf.linux());
         };
+        let (max_fids, max_files) = c
+            .export
+            .and_then(|id| self.exports.get(&id))
+            .map_or((usize::MAX, usize::MAX), |e| {
+                (e.opts.fids, e.opts.open_files)
+            });
+        let enfile = |c: &Conn, n: u32| !c.fids.contains_key(&n) && c.fids.len() >= max_fids;
         let mut gone = Vec::new();
         let mut w = Writer::new();
+        let mut refused = None;
         match o {
             Outcome::Body(body) => w = body,
-            Outcome::Attach { fid, qid } => {
-                if live {
+            Outcome::Attach { fid, qid, id } => {
+                if live && enfile(c, fid) {
+                    refused = Some(Errno::Enfile);
+                } else if live {
                     self.last_stamp += 1;
-                    let root = Fid::new(self.last_stamp, "/".to_string(), FileKind::Dir);
-                    gone.extend(c.fids.insert(fid, root).and_then(|f| f.file));
+                    let s = self.last_stamp;
+                    let root = Fid::new(s, "/".to_string(), FileKind::Dir, s, vec![id]);
+                    gone.extend(c.put_fid(fid, root));
                 }
                 w.qid(&qid);
             }
@@ -1762,12 +2303,17 @@ impl P9Server {
                 kind,
                 qids,
                 whole,
+                ids,
             } => {
-                if live && whole {
-                    // A fid replaced here (newfid in use, or walked in place) lets its file go.
+                if live && whole && enfile(c, newfid) {
+                    refused = Some(Errno::Enfile);
+                } else if live && whole {
+                    // A fid replaced here (newfid in use, or walked in place) lets its file go
+                    // and hands on its chain.
                     self.last_stamp += 1;
-                    let f = Fid::new(self.last_stamp, path, kind);
-                    gone.extend(c.fids.insert(newfid, f).and_then(|f| f.file));
+                    let s = self.last_stamp;
+                    let chain = c.fids.get(&newfid).map_or(s, |f| f.chain);
+                    gone.extend(c.put_fid(newfid, Fid::new(s, path, kind, chain, ids)));
                 }
                 w.u16(qids.len() as u16);
                 for q in &qids {
@@ -1781,10 +2327,18 @@ impl P9Server {
                 file,
                 qid,
             } => {
-                match c.fids.get_mut(&fid).filter(|f| live && f.stamp == stamp) {
+                let Conn { fids, files, .. } = &mut *c;
+                match fids.get_mut(&fid).filter(|f| live && f.stamp == stamp) {
+                    Some(f) if file.is_some() && f.file.is_none() && *files >= max_files => {
+                        gone.extend(file);
+                        refused = Some(Errno::Emfile);
+                    }
                     Some(f) => {
                         if let Some(file) = file {
-                            gone.extend(f.file.replace(file));
+                            match f.file.replace(file) {
+                                Some(old) => gone.push(old),
+                                None => *files += 1,
+                            }
                         }
                         f.kind = kind;
                         f.dir = None;
@@ -1800,9 +2354,17 @@ impl P9Server {
                 file,
                 qid,
             } => {
-                match c.fids.get_mut(&fid).filter(|f| live && f.stamp == stamp) {
+                let Conn { fids, files, .. } = &mut *c;
+                match fids.get_mut(&fid).filter(|f| live && f.stamp == stamp) {
+                    Some(f) if f.file.is_none() && *files >= max_files => {
+                        gone.push(file);
+                        refused = Some(Errno::Emfile);
+                    }
                     Some(f) => {
-                        gone.extend(f.file.replace(file));
+                        match f.file.replace(file) {
+                            Some(old) => gone.push(old),
+                            None => *files += 1,
+                        }
                         f.path = path;
                         f.kind = FileKind::File;
                     }
@@ -1810,14 +2372,25 @@ impl P9Server {
                 }
                 w.qid(&qid).u32(0);
             }
-            Outcome::Removed { .. } => {}
-            Outcome::Renamed { from, to, .. } => {
-                // The backend renamed it: fids follow, even when the request was flushed.
-                for f in c.fids.values_mut() {
-                    if under(&f.path, &from) {
-                        f.path = format!("{to}{}", &f.path[from.len()..]);
-                    }
+            // The marks are made whether or not the request was flushed: the name is gone.
+            Outcome::Removed { path, was } => c.invalidate(&path, dir_id(&was)),
+            Outcome::Renamed {
+                from,
+                to,
+                was,
+                over,
+                above,
+            } => {
+                // Two names of one file or directory (a hard link, another spelling): nothing was
+                // replaced. Fids follow the rename even when the request was flushed.
+                let same = was.ino.is_some()
+                    && over
+                        .as_ref()
+                        .is_some_and(|o| o.ino == was.ino && o.dev == was.dev);
+                if !same {
+                    c.invalidate(&to, over.as_ref().and_then(dir_id));
                 }
+                c.renamed(&from, &to, dir_id(&was), &above);
             }
             Outcome::Listed {
                 fid,
@@ -1842,7 +2415,10 @@ impl P9Server {
             }
         }
         self.release(gone);
-        w.finish(reply, tag)
+        match refused {
+            Some(errno) => error_reply(tag, errno.linux()),
+            None => w.finish(reply, tag),
+        }
     }
 
     /// The session ends: no more reading or replies; running requests lose their results; its
@@ -1860,11 +2436,25 @@ impl P9Server {
         c.out_at = 0;
         c.window = 0;
         c.by_tag.clear();
+        // Requests at the gate or on a chain never run; those on workers lose their results.
+        let parked: Vec<u64> = c
+            .running
+            .iter()
+            .filter(|(_, r)| !matches!(r.at, Park::Out))
+            .map(|(seq, _)| *seq)
+            .collect();
+        let mut files = Vec::new();
+        for seq in parked {
+            files.extend(c.unpark(seq));
+        }
+        c.gate = Gate::default();
+        c.chains.clear();
         for r in c.running.values_mut() {
             r.dead = true;
             r.slot = false;
+            r.deadline = None;
         }
-        let files = c.drop_fids();
+        files.extend(c.drop_fids());
         if let Some(e) = c.export.and_then(|id| self.exports.get_mut(&id))
             && e.conn == Some(cid)
             && std::mem::take(&mut e.connected)
@@ -1891,13 +2481,16 @@ impl P9Server {
 }
 
 impl Fid {
-    fn new(stamp: u64, path: String, kind: FileKind) -> Fid {
+    fn new(stamp: u64, path: String, kind: FileKind, chain: u64, ids: Vec<DirId>) -> Fid {
         Fid {
             stamp,
             path,
             kind,
             file: None,
             dir: None,
+            chain,
+            ids,
+            gone: false,
         }
     }
 }
@@ -1964,6 +2557,7 @@ fn plan(
                     "an attach to another file system on this connection",
                 ));
             }
+            room_for_fid(c, e, fid)?;
             Work::Attach { fid }
         }
         T_WALK => {
@@ -1971,8 +2565,12 @@ fn plan(
             let newfid = r.u32()?;
             let n = r.u16()?;
             let f = c.fid(fid)?;
+            fresh(f)?;
+            room_for_fid(c, e, newfid)?;
+            // A qid per name: names past what one reply of msize holds are not walked.
+            let fit = (c.msize as usize - HDR - 2) / 13;
             let mut names = Vec::new();
-            for _ in 0..n {
+            for _ in 0..usize::from(n).min(fit) {
                 match name(&mut r) {
                     Err(e) if e.errno == Errno::Einval => {
                         names.push(Err(e));
@@ -1987,19 +2585,23 @@ fn plan(
                 kind: f.kind,
                 names,
                 n: usize::from(n),
+                ids: f.ids.clone(),
             }
         }
-        T_CLUNK => match c.take_fid(r.u32()?)?.file {
-            Some(file) => Work::Clunk { file },
-            None => return empty(),
-        },
+        T_CLUNK => {
+            let f = c.take_fid(r.u32()?)?;
+            let work = f.file.map(|file| Work::Clunk { file });
+            return Ok(Plan::Ordered(f.chain, work));
+        }
         T_REMOVE => {
             let f = c.take_fid(r.u32()?)?;
-            Work::Remove {
+            let work = Work::Remove {
                 dir: f.kind == FileKind::Dir,
                 file: f.file,
                 path: f.path,
-            }
+                gone: f.gone,
+            };
+            return Ok(Plan::Ordered(f.chain, Some(work)));
         }
         T_STATFS => {
             c.fid(r.u32()?)?;
@@ -2008,11 +2610,18 @@ fn plan(
         T_LOPEN => {
             let fid = r.u32()?;
             let f = c.fid(fid)?;
+            fresh(f)?;
+            let flags = r.u32()?;
+            let dir = f.kind == FileKind::Dir;
+            if !dir {
+                room_for_file(c, e, f)?;
+            }
             Work::Lopen {
                 fid,
                 stamp: f.stamp,
                 path: f.path.clone(),
-                flags: r.u32()?,
+                flags,
+                dir,
             }
         }
         T_LCREATE => {
@@ -2022,6 +2631,7 @@ fn plan(
             let flags = r.u32()?;
             let mode = r.u32()?;
             check_name(&name)?;
+            room_for_file(c, e, d)?;
             Work::Lcreate {
                 fid,
                 stamp: d.stamp,
@@ -2053,6 +2663,7 @@ fn plan(
             let f = c.fid(r.u32()?)?;
             let name = name(&mut r)?;
             check_name(&name)?;
+            fresh(f)?;
             // Regular files only: a hard link to a symlink is one some hosts' link(2) follows.
             if f.kind != FileKind::File {
                 let what = if f.kind == FileKind::Dir {
@@ -2081,20 +2692,21 @@ fn plan(
             }
         }
         T_RENAMEAT | T_RENAME => {
-            let (from, to) = if kind == T_RENAMEAT {
+            let (from, to, above) = if kind == T_RENAMEAT {
                 let od = c.dir(r.u32()?)?.path.clone();
                 let on = name(&mut r)?;
                 let nd = c.dir(r.u32()?)?;
                 let nn = name(&mut r)?;
                 check_name(&on)?;
                 check_name(&nn)?;
-                (join(&od, &on), join(&nd.path, &nn))
+                (join(&od, &on), join(&nd.path, &nn), nd.ids.clone())
             } else {
-                let f = c.fid(r.u32()?)?.path.clone();
+                let f = c.fid(r.u32()?)?;
                 let d = c.dir(r.u32()?)?;
                 let name = name(&mut r)?;
                 check_name(&name)?;
-                (f, join(&d.path, &name))
+                fresh(f)?;
+                (f.path.clone(), join(&d.path, &name), d.ids.clone())
             };
             if from == "/" {
                 return Err(FsError::of(Errno::Ebusy));
@@ -2105,16 +2717,25 @@ fn plan(
             if from == to {
                 return empty();
             }
-            Work::Rename { from, to }
+            Work::Rename { from, to, above }
         }
-        T_READLINK => Work::Readlink {
-            path: c.fid(r.u32()?)?.path.clone(),
-        },
-        T_GETATTR => {
+        T_READLINK => {
             let f = c.fid(r.u32()?)?;
+            fresh(f)?;
+            Work::Readlink {
+                path: f.path.clone(),
+            }
+        }
+        T_GETATTR => {
+            // An open file with getattr answers by its handle; else the path must still be there.
+            let f = c.fid(r.u32()?)?;
+            if f.file.is_none() {
+                fresh(f)?;
+            }
             Work::Getattr {
                 path: f.path.clone(),
                 file: f.file.clone(),
+                gone: f.gone,
             }
         }
         T_SETATTR => {
@@ -2128,15 +2749,20 @@ fn plan(
                 atime: (r.u64()?, r.u64()?),
                 mtime: (r.u64()?, r.u64()?),
             };
+            if f.file.is_none() {
+                fresh(f)?;
+            }
             // No attribute named: nothing to do.
             if set.valid & 0x3f == 0 {
                 return empty();
             }
-            Work::Setattr {
+            let work = Work::Setattr {
                 path: f.path.clone(),
                 file: f.file.clone(),
                 set,
-            }
+                gone: f.gone,
+            };
+            return Ok(Plan::Ordered(f.chain, Some(work)));
         }
         T_READDIR => {
             let fid = r.u32()?;
@@ -2146,6 +2772,7 @@ fn plan(
             if f.kind != FileKind::Dir {
                 return Err(FsError::of(Errno::Enotdir));
             }
+            fresh(f)?;
             match &f.dir {
                 Some(list) if offset != 0 => {
                     return Ok(Plan::Now(readdir_body(
@@ -2182,18 +2809,20 @@ fn plan(
             let Some(file) = &f.file else {
                 return Err(not_open(f));
             };
-            Work::Write {
+            let work = Work::Write {
                 file: file.clone(),
                 dir: f.kind == FileKind::Dir,
                 offset,
                 data,
-            }
+            };
+            return Ok(Plan::Ordered(f.chain, Some(work)));
         }
-        T_FSYNC => match &c.fid(r.u32()?)?.file {
-            // A directory, or a fid not open: nothing to do on this side.
-            None => return empty(),
-            Some(file) => Work::Fsync { file: file.clone() },
-        },
+        T_FSYNC => {
+            // A directory, or a fid not open: nothing to do on this side, in its turn.
+            let f = c.fid(r.u32()?)?;
+            let work = f.file.clone().map(|file| Work::Fsync { file });
+            return Ok(Plan::Ordered(f.chain, work));
+        }
         T_LOCK => {
             // Locks are the guest's own: its kernel checks conflicts before asking.
             c.fid(r.u32()?)?;
@@ -2224,6 +2853,22 @@ fn plan(
             ));
         }
     }))
+}
+
+/// ENFILE when a new fid `n` would pass the export's cap.
+fn room_for_fid(c: &Conn, e: &Export, n: u32) -> Result<(), FsError> {
+    if c.fids.contains_key(&n) || c.fids.len() < e.opts.fids {
+        return Ok(());
+    }
+    Err(FsError::new(Errno::Enfile, "too many fids"))
+}
+
+/// EMFILE when a file opened on `f` would pass the export's cap.
+fn room_for_file(c: &Conn, e: &Export, f: &Fid) -> Result<(), FsError> {
+    if f.file.is_some() || c.files < e.opts.open_files {
+        return Ok(());
+    }
+    Err(FsError::new(Errno::Emfile, "too many open files"))
 }
 
 /// A read or write through a fid with no open file.
@@ -2362,9 +3007,10 @@ mod tests {
 #[cfg(test)]
 mod server_tests {
     use super::*;
-    use crate::fs::{Fs, FsDirEntry, FsError, FsFile, FsOpenFlags, FsStatFs};
+    use crate::fs::{FileCaps, Fs, FsDirEntry, FsError, FsFile, FsOpenFlags, FsStatFs};
     use crate::memfs::{ChangeKind, MemChange, MemFs};
-    use crate::p9test::{Enc, P9Rig, RunMode, opts, rread};
+    use crate::p9test::{Dec, Enc, Lower, P9Client, P9Rig, RunMode, opts, rread};
+    use crate::vsocktest::Rng;
     use std::collections::BTreeMap;
     use std::io;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -2387,10 +3033,12 @@ mod server_tests {
     }
 
     type ReadFn = Box<dyn Fn(u64, u32) -> Result<Vec<u8>, FsError> + Send + Sync>;
+    type WriteFn = Box<dyn Fn(u64, &[u8]) -> Result<u32, FsError> + Send + Sync>;
 
-    /// A file with only `read` (Node's `filesOnly` files); its drop counts as Node's `close`.
+    /// A file with `read` and maybe `write` (Node's `filesOnly` files); its drop counts as Node's `close`.
     struct TestFile {
         read: ReadFn,
+        write: Option<WriteFn>,
         drops: Option<Arc<AtomicUsize>>,
     }
 
@@ -2405,8 +3053,17 @@ mod server_tests {
         ) -> TestFile {
             TestFile {
                 read: Box::new(f),
+                write: None,
                 drops: None,
             }
+        }
+
+        fn writes(
+            mut self,
+            f: impl Fn(u64, &[u8]) -> Result<u32, FsError> + Send + Sync + 'static,
+        ) -> TestFile {
+            self.write = Some(Box::new(f));
+            self
         }
 
         fn counting(mut self, n: &Arc<AtomicUsize>) -> TestFile {
@@ -2416,8 +3073,22 @@ mod server_tests {
     }
 
     impl FsFile for TestFile {
+        fn caps(&self) -> FileCaps {
+            FileCaps {
+                write: self.write.is_some(),
+                ..FileCaps::default()
+            }
+        }
+
         fn read(&self, offset: u64, len: u32) -> Result<Vec<u8>, FsError> {
             (self.read)(offset, len)
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<u32, FsError> {
+            match &self.write {
+                Some(w) => w(offset, data),
+                None => Err(FsError::of(Errno::Eacces)),
+            }
         }
     }
 
@@ -3206,5 +3877,837 @@ mod server_tests {
                 .any(|l| l == "[9p] fs1: a 9p message of 8193 bytes (at most 8192); resetting"),
             "{logs:?}"
         );
+    }
+
+    // --- The rules of Task 4: order, timeouts, the path gate, stale fids, the caps ---
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Node's options with a 50 ms request timeout.
+    fn fast() -> ExportOpts {
+        ExportOpts {
+            timeout: 50 * MS,
+            ..opts()
+        }
+    }
+
+    fn walk_body(fid: u32, newfid: u32, names: &[&str]) -> Enc {
+        let mut e = Enc::new().u32(fid).u32(newfid).u16(names.len() as u16);
+        for n in names {
+            e = e.str(n);
+        }
+        e
+    }
+
+    fn write_body(fid: u32, offset: u64, data: &[u8]) -> Enc {
+        Enc::new()
+            .u32(fid)
+            .u64(offset)
+            .u32(data.len() as u32)
+            .bytes(data)
+    }
+
+    /// The tags of the jobs handed out and not yet run.
+    fn held_tags(r: &P9Rig) -> Vec<u16> {
+        r.held.iter().map(|(_, j)| j.tag()).collect()
+    }
+
+    /// Runs the held job of `tag`.
+    fn run_tag(r: &mut P9Rig, tag: u16) {
+        let at = r.held.iter().position(|(_, j)| j.tag() == tag);
+        let at = at.unwrap_or_else(|| panic!("no job for tag {tag}: {:?}", held_tags(r)));
+        r.run(at);
+    }
+
+    /// Each reply's tag, and its errno if it is an Rlerror.
+    fn errnos(got: Vec<(u16, Result<Vec<u8>, u32>)>) -> Vec<(u16, Option<u32>)> {
+        got.into_iter().map(|(t, f)| (t, f.err())).collect()
+    }
+
+    /// One reply that must be there: its frame.
+    fn the_reply(r: &mut P9Rig, c: &mut P9Client, tag: u16) -> Vec<u8> {
+        let got = c.replies(r);
+        assert_eq!(got.len(), 1, "one reply: {:?}", errnos(got));
+        assert_eq!(got[0].0, tag);
+        got.into_iter().next().unwrap().1.expect("not an error")
+    }
+
+    #[test]
+    fn writes_through_one_fid_run_in_order() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let store = Arc::new(Mutex::new(vec![0u8; 16]));
+        let (o, s) = (order.clone(), store.clone());
+        let fs = files_only(move |_| {
+            let (o, s) = (o.clone(), s.clone());
+            Ok(TestFile::text("").writes(move |off, data| {
+                o.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(data).into_owned());
+                let at = off as usize;
+                s.lock().unwrap()[at..at + data.len()].copy_from_slice(data);
+                Ok(data.len() as u32)
+            }))
+        });
+        let (_, mut c) = r.mount(Arc::new(fs), opts());
+        let fid = c.open(r, "f", O_RDWR).unwrap();
+        let want: Vec<String> = (b'a'..=b'l')
+            .map(|b| char::from(b).to_string().repeat(4))
+            .collect();
+        r.mode = RunMode::Held;
+        for (i, w) in want.iter().enumerate() {
+            c.send(r, T_WRITE, write_body(fid, 0, w.as_bytes()), 10 + i as u16);
+        }
+        let mut got = Vec::new();
+        while !r.held.is_empty() {
+            assert_eq!(r.held.len(), 1, "only the head of the fid's chain is out");
+            r.run(0);
+            for (tag, f) in c.replies(r) {
+                got.push((tag, f.map(|f| Dec::new(&f).u32())));
+            }
+        }
+        assert_eq!(*order.lock().unwrap(), want);
+        assert_eq!(&store.lock().unwrap()[..4], b"llll");
+        let answered: Vec<(u16, Result<u32, u32>)> = (10..22).map(|t| (t, Ok(4))).collect();
+        assert_eq!(got, answered);
+    }
+
+    #[test]
+    fn a_hung_call_times_out_and_a_late_open_is_closed() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let closed = Arc::new(AtomicUsize::new(0));
+        let n = closed.clone();
+        let fs = files_only(move |_| {
+            Ok(TestFile::text("ok")
+                .writes(|_, d| Ok(d.len() as u32))
+                .counting(&n))
+        });
+        let (_, mut c) = r.mount(Arc::new(fs), fast());
+        let hang = c.open(r, "hang", O_RDONLY).unwrap();
+        r.mode = RunMode::Held;
+        c.send(r, T_READ, read_body(hang, 1), 1);
+        assert_eq!(held_tags(r), [1]);
+        r.advance(49 * MS);
+        assert!(c.replies(r).is_empty(), "not before its time");
+        r.advance(MS);
+        assert_eq!(errnos(c.replies(r)), [(1, Some(110))]);
+        let line = |what| {
+            format!(
+                "[9p] fs1: {what}: the handler did not answer within 50 ms; the guest gets ETIMEDOUT"
+            )
+        };
+        assert_eq!(*r.logs.lock().unwrap(), [line("read")]);
+        // An open that answers after its timeout: the file it opened is let go.
+        r.mode = RunMode::Inline;
+        let slow = c.walk(r, 0, &["slow-open"]).unwrap().1.unwrap();
+        r.mode = RunMode::Held;
+        c.send(r, T_LOPEN, Enc::new().u32(slow).u32(O_RDONLY), 2);
+        r.advance(50 * MS);
+        assert_eq!(errnos(c.replies(r)), [(2, Some(110))]);
+        r.released.clear();
+        run_tag(r, 2);
+        assert!(c.replies(r).is_empty(), "a late answer is dropped");
+        assert_eq!(r.released.len(), 1);
+        assert_eq!(r.released[0].files.len(), 1);
+        assert_eq!(closed.load(SeqCst), 0, "not dropped on the loop");
+        r.released.clear();
+        assert_eq!(
+            closed.load(SeqCst),
+            1,
+            "the file opened after the timeout is closed"
+        );
+        r.mode = RunMode::Inline;
+        assert_eq!(
+            c.read(r, slow, 0, 1).err(),
+            Some(9),
+            "the fid did not keep it"
+        );
+        // A hung write holds the fid's next write back until its own timeout, no longer.
+        let w = c.open(r, "w", O_RDWR).unwrap();
+        r.mode = RunMode::Held;
+        c.send(r, T_WRITE, write_body(w, 0, b"first"), 3);
+        r.advance(10 * MS);
+        c.send(r, T_WRITE, write_body(w, 0, b"second"), 4);
+        assert_eq!(held_tags(r), [1, 3], "the second write waits for the first");
+        r.advance(40 * MS);
+        assert_eq!(errnos(c.replies(r)), [(3, Some(110))]);
+        assert_eq!(held_tags(r), [1, 3, 4], "out once the first timed out");
+        run_tag(r, 4);
+        assert_eq!(Dec::new(&the_reply(r, &mut c, 4)).u32(), 6);
+        r.mode = RunMode::Inline;
+        let ok = c.open(r, "ok", O_RDONLY).unwrap();
+        assert_eq!(c.read(r, ok, 0, 2).unwrap(), b"ok");
+        // The hung calls return at last: nothing reaches the guest.
+        run_tag(r, 1);
+        run_tag(r, 3);
+        r.advance(80 * MS);
+        assert!(c.replies(r).is_empty());
+        assert_eq!(c.stray, [0u16; 0], "a late answer is dropped");
+        assert_eq!(
+            *r.logs.lock().unwrap(),
+            [line("read"), line("lopen"), line("write")]
+        );
+    }
+
+    #[test]
+    fn the_path_gate_with_a_hung_call() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let fs = mem(&[("/f", "data"), ("/g", "x")]);
+        fs.mkdirp("/d").unwrap();
+        let (_, mut c) = r.mount(Arc::new(fs.clone()), fast());
+        let f = c.open(r, "f", O_RDONLY).unwrap();
+        r.mode = RunMode::Held;
+        c.send(r, T_WALK, walk_body(0, 100, &["hang"]), 1);
+        r.advance(50 * MS);
+        assert_eq!(errnos(c.replies(r)), [(1, Some(110))]);
+        // The walk is still in the backend: a remove must not run beside it.
+        c.send(r, T_UNLINKAT, Enc::new().u32(0).str("g").u32(0), 2);
+        assert_eq!(held_tags(r), [1], "the remove waits at the gate");
+        r.advance(10 * MS);
+        c.send(r, T_WALK, walk_body(0, 101, &["d"]), 3);
+        assert_eq!(held_tags(r), [1], "a later path request waits behind it");
+        c.send(r, T_READ, read_body(f, 4), 4);
+        assert_eq!(held_tags(r), [1, 4], "an open file's read goes on");
+        run_tag(r, 4);
+        assert_eq!(rread(&the_reply(r, &mut c, 4)), b"data");
+        r.advance(40 * MS);
+        assert_eq!(errnos(c.replies(r)), [(2, Some(110))]);
+        assert_eq!(
+            held_tags(r),
+            [1, 3],
+            "the walk goes on once the remove gave up"
+        );
+        run_tag(r, 3);
+        assert_eq!(Dec::new(&the_reply(r, &mut c, 3)).u16(), 1);
+        assert_eq!(fs.read_file("/g").unwrap(), b"x");
+        run_tag(r, 1);
+        assert!(c.replies(r).is_empty());
+        assert_eq!(
+            fs.read_file("/g").unwrap(),
+            b"x",
+            "the remove that timed out never ran"
+        );
+        r.mode = RunMode::Inline;
+        c.unlinkat(r, 0, "g", 0).unwrap();
+        assert_eq!(c.walk(r, 0, &["g"]).err(), Some(2));
+        assert_eq!(c.stray, [0u16; 0]);
+    }
+
+    #[test]
+    fn stale_fids_answer_estale_after_their_directory_goes() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let fs = mem(&[("/a/secret", "guest\n")]);
+        let (_, mut c) = r.mount(Arc::new(fs.clone()), opts());
+        // The guest keeps fids on a directory and a file in it, then puts a symlink in its place.
+        let sfid = c.walk(r, 0, &["a", "secret"]).unwrap().1.unwrap();
+        let dfid = c.walk(r, 0, &["a"]).unwrap().1.unwrap();
+        c.unlinkat(r, dfid, "secret", 0).unwrap();
+        c.unlinkat(r, 0, "a", 0x200).unwrap();
+        c.symlink(r, 0, "a", "/outside").unwrap();
+        assert_eq!(c.getattr(r, sfid).err(), Some(116), "getattr, file fid");
+        assert_eq!(
+            c.lopen(r, sfid, O_RDONLY).err(),
+            Some(116),
+            "open, file fid"
+        );
+        assert_eq!(c.lopen(r, dfid, O_RDONLY).err(), Some(116), "open, dir fid");
+        assert_eq!(c.walk(r, dfid, &["secret"]).err(), Some(116), "walk below");
+        assert_eq!(c.readdir(r, dfid, 0, 8192).err(), Some(116), "readdir");
+        assert_eq!(c.lcreate(r, dfid, "planted", O_RDWR).err(), Some(116));
+        assert_eq!(c.mkdir(r, dfid, "planted-dir").err(), Some(116));
+        assert_eq!(c.symlink(r, dfid, "planted-link", "/etc").err(), Some(116));
+        assert_eq!(c.unlinkat(r, dfid, "secret", 0), Err(116));
+        assert_eq!(c.renameat(r, dfid, "secret", 0, "pulled"), Err(116));
+        assert_eq!(fs.list("/"), ["a"], "nothing made or moved");
+        assert_eq!(fs.stat("/a").unwrap().kind, FileKind::Symlink);
+    }
+
+    #[test]
+    fn a_remove_or_rename_runs_alone_among_path_requests() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let fs = mem(&[("/a/secret", "guest\n")]);
+        fs.mkdirp("/b").unwrap();
+        let (_, mut c) = r.mount(Arc::new(fs.clone()), opts());
+        let afid = c.walk(r, 0, &["a"]).unwrap().1.unwrap();
+        let bfid = c.walk(r, 0, &["b"]).unwrap().1.unwrap();
+        r.mode = RunMode::Held;
+        // A walk is in the backend when the guest removes the name it walks to.
+        c.send(r, T_WALK, walk_body(0, 100, &["a", "secret"]), 1);
+        c.send(r, T_UNLINKAT, Enc::new().u32(afid).str("secret").u32(0), 2);
+        assert_eq!(held_tags(r), [1], "the remove waits for the walk");
+        run_tag(r, 1);
+        assert_eq!(Dec::new(&the_reply(r, &mut c, 1)).u16(), 2, "walked");
+        assert_eq!(held_tags(r), [2], "then removed");
+        run_tag(r, 2);
+        the_reply(r, &mut c, 2);
+        r.mode = RunMode::Inline;
+        c.unlinkat(r, 0, "a", 0x200).unwrap();
+        c.symlink(r, 0, "a", "/outside").unwrap();
+        assert_eq!(
+            c.lopen(r, 100, O_RDONLY).err(),
+            Some(116),
+            "the walked fid is stale once its directory is gone"
+        );
+        // A mkdir is on its way to the backend when the guest removes its directory.
+        r.mode = RunMode::Held;
+        let mkdir = Enc::new().u32(bfid).str("planted").u32(0o755).u32(0);
+        c.send(r, T_MKDIR, mkdir, 3);
+        c.send(r, T_UNLINKAT, Enc::new().u32(0).str("b").u32(0x200), 4);
+        assert_eq!(held_tags(r), [3]);
+        run_tag(r, 3);
+        the_reply(r, &mut c, 3);
+        run_tag(r, 4);
+        assert_eq!(
+            errnos(c.replies(r)),
+            [(4, Some(39))],
+            "the rmdir ran after the mkdir, and found its directory"
+        );
+        assert_eq!(fs.stat("/b/planted").unwrap().kind, FileKind::Dir);
+        // A rename is in the backend: path requests wait for it, then see where things went.
+        let rename = Enc::new().u32(0).str("b").u32(0).str("c");
+        c.send(r, T_RENAMEAT, rename, 5);
+        c.send(r, T_WALK, walk_body(bfid, 101, &["planted"]), 6);
+        assert_eq!(held_tags(r), [5]);
+        run_tag(r, 5);
+        the_reply(r, &mut c, 5);
+        assert_eq!(held_tags(r), [6]);
+        run_tag(r, 6);
+        assert_eq!(Dec::new(&the_reply(r, &mut c, 6)).u16(), 1);
+        r.mode = RunMode::Inline;
+        assert_eq!(
+            c.getattr(r, 101).unwrap().mode & 0o170_000,
+            0o040_000,
+            "the walk ran after the rename, below the directory's new name"
+        );
+    }
+
+    #[test]
+    fn a_directory_known_by_several_names_is_stale_under_each() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let fs = mem(&[("/a/secret", "guest\n"), ("/b/secret", "guest\n")]);
+        let lower = Lower(Arc::new(fs.clone()));
+        let (_, mut c) = r.mount(Arc::new(lower), opts());
+        fn to(r: &mut P9Rig, c: &mut P9Client, fid: u32, names: &[&str]) -> u32 {
+            c.walk(r, fid, names).unwrap().1.unwrap()
+        }
+        // Removed under another spelling.
+        let kept = to(r, &mut c, 0, &["a", "secret"]);
+        let kept_dir = to(r, &mut c, 0, &["a"]);
+        let upper = to(r, &mut c, 0, &["A"]);
+        c.unlinkat(r, upper, "secret", 0).unwrap();
+        c.unlinkat(r, 0, "A", 0x200).unwrap();
+        c.symlink(r, 0, "a", "/outside").unwrap();
+        assert_eq!(c.lopen(r, kept, O_RDONLY).err(), Some(116));
+        assert_eq!(c.getattr(r, kept).err(), Some(116));
+        assert_eq!(c.walk(r, kept_dir, &["secret"]).err(), Some(116));
+        assert_eq!(c.mkdir(r, kept_dir, "planted").err(), Some(116));
+        // Renamed under another spelling: that fid cannot follow and is stale; one under the
+        // spelling used follows.
+        let other = to(r, &mut c, 0, &["b", "secret"]);
+        let used = to(r, &mut c, 0, &["B", "secret"]);
+        c.renameat(r, 0, "B", 0, "moved").unwrap();
+        c.symlink(r, 0, "b", "/outside").unwrap();
+        assert_eq!(c.lopen(r, other, O_RDONLY).err(), Some(116));
+        c.lopen(r, used, O_RDONLY).unwrap();
+        assert_eq!(c.read(r, used, 0, 100).unwrap(), b"guest\n");
+        // A rename to another spelling of the same name replaces nothing.
+        let in_moved = to(r, &mut c, 0, &["moved", "secret"]);
+        c.renameat(r, 0, "moved", 0, "MOVED").unwrap();
+        assert_eq!(c.getattr(r, in_moved).unwrap().size, 6);
+        // A fid moved by a rename is found under its new directories, one of them renamed
+        // under another spelling.
+        for (up, name) in [(&[][..], "p"), (&["p"][..], "x"), (&[][..], "q")] {
+            let d = to(r, &mut c, 0, up);
+            c.mkdir(r, d, name).unwrap();
+        }
+        fs.write_file("/p/x/secret", "guest\n").unwrap();
+        let deep = to(r, &mut c, 0, &["p", "x", "secret"]);
+        let deep_dir = to(r, &mut c, 0, &["p", "x"]);
+        let (p, q) = (to(r, &mut c, 0, &["p"]), to(r, &mut c, 0, &["q"]));
+        c.renameat(r, p, "x", q, "x").unwrap();
+        assert_eq!(c.getattr(r, deep).unwrap().size, 6);
+        c.renameat(r, 0, "Q", 0, "r").unwrap();
+        c.symlink(r, 0, "q", "/outside").unwrap();
+        assert_eq!(c.lopen(r, deep, O_RDWR).err(), Some(116));
+        assert_eq!(c.mkdir(r, deep_dir, "planted").err(), Some(116));
+        // A file fid whose name the guest makes a directory under another spelling never
+        // becomes a directory fid.
+        fs.write_file("/f", "file\n").unwrap();
+        let ffid = to(r, &mut c, 0, &["f"]);
+        c.unlinkat(r, 0, "F", 0).unwrap();
+        c.mkdir(r, 0, "F").unwrap();
+        assert_eq!(c.lopen(r, ffid, O_RDONLY).err(), Some(116));
+        c.unlinkat(r, 0, "F", 0x200).unwrap();
+        c.symlink(r, 0, "f", "/outside").unwrap();
+        assert_eq!(c.readdir(r, ffid, 0, 8192).err(), Some(20));
+        assert_eq!(c.walk(r, ffid, &["secret"]).err(), Some(20));
+        let mut top = fs.list("/");
+        top.sort();
+        assert_eq!(top, ["a", "b", "f", "moved", "p", "q", "r"]);
+        assert_eq!(fs.list("/moved"), ["secret"], "nothing planted");
+        assert_eq!(fs.list("/p"), [""; 0]);
+        assert_eq!(fs.list("/r/x"), ["secret"]);
+    }
+
+    #[test]
+    fn fids_moved_out_of_a_directory_stay_good() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let fs = mem(&[("/a/f", "data\n"), ("/c/f", "data\n")]);
+        for d in ["/a/sub", "/b", "/c/sub"] {
+            fs.mkdirp(d).unwrap();
+        }
+        let (_, mut c) = r.mount(Arc::new(fs.clone()), opts());
+        let a = c.walk(r, 0, &["a"]).unwrap().1.unwrap();
+        let b = c.walk(r, 0, &["b"]).unwrap().1.unwrap();
+        let cd = c.walk(r, 0, &["c"]).unwrap().1.unwrap();
+        for (from, how) in [(a, "removed"), (cd, "renamed")] {
+            let f = c.walk(r, from, &["f"]).unwrap().1.unwrap();
+            let sub = c.walk(r, from, &["sub"]).unwrap().1.unwrap();
+            c.renameat(r, from, "f", b, &format!("f-{how}")).unwrap();
+            c.renameat(r, from, "sub", b, &format!("sub-{how}"))
+                .unwrap();
+            if how == "removed" {
+                c.unlinkat(r, 0, "a", 0x200).unwrap();
+            } else {
+                c.renameat(r, 0, "c", 0, "elsewhere").unwrap();
+            }
+            assert_eq!(c.getattr(r, f).unwrap().size, 5, "{how}");
+            c.lopen(r, f, O_RDONLY).unwrap();
+            assert_eq!(c.read(r, f, 0, 10).unwrap(), b"data\n");
+            c.mkdir(r, sub, "x").unwrap();
+            let made = fs.stat(&format!("/b/sub-{how}/x")).unwrap();
+            assert_eq!(made.kind, FileKind::Dir, "{how}");
+        }
+    }
+
+    #[test]
+    fn fids_and_open_files_past_the_caps_answer_enfile_and_emfile() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let fs = mem(&[("/f1", "1"), ("/f2", "2"), ("/f3", "3")]);
+        let four = ExportOpts { fids: 4, ..opts() };
+        let (_, name) = r.add(Arc::new(fs.clone()), four);
+        let mut c = r.client();
+        c.attach(r, &name, 0).unwrap();
+        let f1 = c.walk(r, 0, &["f1"]).unwrap().1.unwrap();
+        let _f2 = c.walk(r, 0, &["f2"]).unwrap().1.unwrap();
+        let f3 = c.walk(r, 0, &["f3"]).unwrap().1.unwrap();
+        assert_eq!(c.walk(r, 0, &["f1"]).err(), Some(23), "a fifth fid");
+        assert_eq!(
+            c.attach(r, &name, 50).err(),
+            Some(23),
+            "an attach to a new fid"
+        );
+        assert_eq!(
+            c.walk_to(r, 0, f1, &["f2"]).map(|q| q.len()),
+            Ok(1),
+            "a walk onto a fid in use holds no more"
+        );
+        c.clunk(r, f3).unwrap();
+        let f3 = c.walk(r, 0, &["f3"]).unwrap().1.unwrap();
+        // Two walks out at once with room for one: the second answers ENFILE as it lands.
+        c.clunk(r, f3).unwrap();
+        r.mode = RunMode::Held;
+        c.send(r, T_WALK, walk_body(0, 90, &["f1"]), 1);
+        c.send(r, T_WALK, walk_body(0, 91, &["f2"]), 2);
+        assert_eq!(held_tags(r), [1, 2]);
+        run_tag(r, 1);
+        run_tag(r, 2);
+        assert_eq!(errnos(c.replies(r)), [(1, None), (2, Some(23))]);
+        r.mode = RunMode::Inline;
+        assert_eq!(c.getattr(r, 91).err(), Some(9), "no fid past the cap");
+        let two = ExportOpts {
+            open_files: 2,
+            ..opts()
+        };
+        let (_, mut c) = r.mount(Arc::new(fs.clone()), two);
+        let o1 = c.open(r, "f1", O_RDONLY).unwrap();
+        let o2 = c.open(r, "f2", O_RDWR).unwrap();
+        assert_eq!(
+            c.open(r, "f3", O_RDONLY).err(),
+            Some(24),
+            "a third open file"
+        );
+        let d = c.walk(r, 0, NONE).unwrap().1.unwrap();
+        assert_eq!(c.lcreate(r, d, "new", O_RDWR).err(), Some(24));
+        assert!(!fs.exists("/new"), "refused before the backend");
+        c.lopen(r, d, O_RDONLY).unwrap();
+        c.lopen(r, o1, O_RDONLY).unwrap();
+        assert_eq!(
+            c.read(r, o1, 0, 9).unwrap(),
+            b"1",
+            "a directory, and a fid opened again, open no more"
+        );
+        c.clunk(r, o2).unwrap();
+        let o3 = c.open(r, "f3", O_RDONLY).unwrap();
+        assert_eq!(c.read(r, o3, 0, 9).unwrap(), b"3", "after a clunk");
+        // Two opens out at once with room for one: the second's file is let go, EMFILE.
+        c.clunk(r, o3).unwrap();
+        let (w1, w2) = (90, 91);
+        c.walk_to(r, 0, w1, &["f2"]).unwrap();
+        c.walk_to(r, 0, w2, &["f3"]).unwrap();
+        r.mode = RunMode::Held;
+        c.send(r, T_LOPEN, Enc::new().u32(w1).u32(O_RDONLY), 3);
+        c.send(r, T_LOPEN, Enc::new().u32(w2).u32(O_RDONLY), 4);
+        r.released.clear();
+        run_tag(r, 3);
+        run_tag(r, 4);
+        assert_eq!(errnos(c.replies(r)), [(3, None), (4, Some(24))]);
+        assert_eq!(r.released.len(), 1, "the late file is let go");
+        r.mode = RunMode::Inline;
+        assert_eq!(c.read(r, w2, 0, 9).err(), Some(9), "w2 is not open");
+        assert_eq!(c.read(r, w1, 0, 9).unwrap(), b"2");
+    }
+
+    /// A reply's fields add up to its size.
+    fn check_reply(f: &[u8]) {
+        let mut d = Dec::new(f);
+        let rest = match d.kind() {
+            R_LERROR | R_WRITE => 4,
+            R_ATTACH | R_MKDIR | R_SYMLINK => 13,
+            R_LOPEN | R_LCREATE => 17,
+            R_GETATTR => 153,
+            R_STATFS => 60,
+            R_LOCK => 1,
+            R_FLUSH | R_CLUNK | R_REMOVE | R_FSYNC | R_SETATTR | R_LINK | R_RENAME | R_RENAMEAT
+            | R_UNLINKAT => 0,
+            R_VERSION => {
+                d.u32();
+                usize::from(d.u16())
+            }
+            R_WALK => 13 * usize::from(d.u16()),
+            R_READ => d.u32() as usize,
+            R_READLINK => usize::from(d.u16()),
+            R_GETLOCK => {
+                d.take(21);
+                usize::from(d.u16())
+            }
+            R_READDIR => {
+                let n = d.u32() as usize;
+                assert_eq!(d.rest(), n, "Rreaddir's count");
+                while d.rest() > 0 {
+                    d.take(13 + 8 + 1);
+                    let k = usize::from(d.u16());
+                    d.take(k);
+                }
+                0
+            }
+            k => panic!("a reply of type {k}"),
+        };
+        assert_eq!(d.rest(), rest, "reply type {}", d.kind());
+    }
+
+    /// Random requests: mostly well formed on fids that may be in use, else of any type, cut
+    /// short, a flush, or a burst of large reads; and the msize asked for by a Tversion.
+    fn random_frames(g: &mut Rng, aname: &str, msize: u32) -> (Vec<Vec<u8>>, Option<u32>) {
+        const NAMES: [&str; 18] = [
+            "a", "a", "b", "c.txt", "x", "d", "d", "big", "big", "l", "count", "new", "new", "..",
+            ".", "", "A", "e",
+        ];
+        const KINDS: [u8; 24] = [
+            T_WALK, T_WALK, T_LOPEN, T_LOPEN, T_LCREATE, T_MKDIR, T_SYMLINK, T_LINK, T_UNLINKAT,
+            T_RENAMEAT, T_RENAME, T_READLINK, T_GETATTR, T_SETATTR, T_READDIR, T_READ, T_READ,
+            T_WRITE, T_WRITE, T_FSYNC, T_CLUNK, T_REMOVE, T_STATFS, T_GETLOCK,
+        ];
+        let tag = g.below(48) as u16;
+        // Half the time one of the first few fids, which are most likely in use.
+        let fid = |g: &mut Rng| {
+            let n = if g.below(2) == 0 { 4 } else { 24 };
+            g.below(n) as u32
+        };
+        let newfid = |g: &mut Rng| 1 + g.below(23) as u32;
+        let name = |g: &mut Rng| NAMES[g.below(NAMES.len() as u64) as usize];
+        let one = |f: Vec<u8>| (vec![f], None);
+        if g.below(1000) < 3 {
+            let m = [MIN_MSIZE, 8192, 1 << 20][g.below(3) as usize];
+            let e = Enc::new().u32(m).str(VERSION);
+            return (vec![e.frame(T_VERSION, NOTAG)], Some(m));
+        }
+        let pick = g.below(100);
+        let kind = match pick {
+            0..8 => return one(Enc::new().u16(g.below(48) as u16).frame(T_FLUSH, tag)),
+            8..14 => {
+                let body: Vec<u8> = (0..g.below(48)).map(|_| g.next() as u8).collect();
+                return one(Enc::new().bytes(&body).frame(g.next() as u8, tag));
+            }
+            14..16 => {
+                // As many ".." as the frame holds: a reply of one qid each would pass msize.
+                let n = ((msize as usize - 40) / 4).min(3_000);
+                let mut e = Enc::new().u32(0).u32(newfid(g)).u16(n as u16);
+                for _ in 0..n {
+                    e = e.str("..");
+                }
+                return one(e.frame(T_WALK, tag));
+            }
+            16..18 => {
+                let aname = if g.below(4) == 0 { "fs999" } else { aname };
+                let fid = if g.below(2) == 0 { 0 } else { fid(g) };
+                let e = Enc::new().u32(fid).u32(NOFID).str("root").str(aname);
+                return one(e.u32(g.below(3) as u32).frame(T_ATTACH, tag));
+            }
+            18..23 => {
+                // A large file opened and read whole: replies of msize each.
+                let k = newfid(g);
+                let mut frames = vec![
+                    walk_body(0, k, &["big"]).frame(T_WALK, tag),
+                    Enc::new().u32(k).u32(0).frame(T_LOPEN, tag.wrapping_add(1)),
+                ];
+                for i in 0..4 {
+                    let read = Enc::new().u32(k).u64(g.below(150_000)).u32(1 << 18);
+                    frames.push(read.frame(T_READ, tag.wrapping_add(2 + i)));
+                }
+                return (frames, None);
+            }
+            _ => KINDS[g.below(KINDS.len() as u64) as usize],
+        };
+        let e = match kind {
+            T_WALK => {
+                let n = g.below(4);
+                let mut e = Enc::new().u32(fid(g)).u32(newfid(g)).u16(n as u16);
+                for _ in 0..n {
+                    e = e.str(name(g));
+                }
+                e
+            }
+            T_LOPEN => {
+                let flags = [0, 1, 2, 2 | O_TRUNC, 1 | 0o2000][g.below(5) as usize];
+                Enc::new().u32(fid(g)).u32(flags)
+            }
+            T_LCREATE => {
+                let flags = [2, 2 | O_EXCL, 2 | O_TRUNC][g.below(3) as usize];
+                Enc::new()
+                    .u32(fid(g))
+                    .str(name(g))
+                    .u32(flags)
+                    .u32(0o644)
+                    .u32(0)
+            }
+            T_MKDIR => Enc::new().u32(fid(g)).str(name(g)).u32(0o755).u32(0),
+            T_SYMLINK => Enc::new().u32(fid(g)).str(name(g)).str(name(g)).u32(0),
+            T_LINK => Enc::new().u32(fid(g)).u32(fid(g)).str(name(g)),
+            T_UNLINKAT => {
+                let flags = if g.below(2) == 0 { 0 } else { 0x200 };
+                Enc::new().u32(fid(g)).str(name(g)).u32(flags)
+            }
+            T_RENAMEAT => Enc::new().u32(fid(g)).str(name(g)).u32(fid(g)).str(name(g)),
+            T_RENAME => Enc::new().u32(fid(g)).u32(fid(g)).str(name(g)),
+            T_GETATTR => Enc::new().u32(fid(g)).u64(0x7ff),
+            T_SETATTR => Enc::new()
+                .u32(fid(g))
+                .u32(g.below(0x200) as u32)
+                .u32(0o644)
+                .u32(1000)
+                .u32(1000)
+                .u64(g.below(300_000))
+                .u64(g.below(1 << 31))
+                .u64(g.below(1_000_000_000))
+                .u64(g.below(1 << 31))
+                .u64(g.below(1_000_000_000)),
+            T_READDIR => Enc::new()
+                .u32(fid(g))
+                .u64(g.below(6))
+                .u32(g.below(1 << 18) as u32),
+            T_READ => Enc::new()
+                .u32(fid(g))
+                .u64(g.below(250_000))
+                .u32(g.below(1 << 18) as u32),
+            T_WRITE => {
+                let n = if g.below(20) == 0 {
+                    g.below(4_000)
+                } else {
+                    g.below(64)
+                };
+                let data = vec![b'w'; n as usize];
+                write_body(fid(g), g.below(4096), &data)
+            }
+            T_FSYNC => Enc::new().u32(fid(g)).u32(0),
+            T_GETLOCK => Enc::new().u32(fid(g)).u8(0).u64(0).u64(9).u32(1).str("c"),
+            // Tclunk and Tremove: the root fid only now and then.
+            T_CLUNK | T_REMOVE => Enc::new().u32(if g.below(50) == 0 { 0 } else { newfid(g) }),
+            _ => Enc::new().u32(fid(g)),
+        };
+        let mut f = e.frame(kind, tag);
+        if pick < 31 {
+            // Cut short: the size field agrees, the fields run out.
+            let keep = HDR + g.below((f.len() - HDR) as u64 + 1) as usize;
+            f.truncate(keep);
+            f[..4].copy_from_slice(&(keep as u32).to_le_bytes());
+        }
+        one(f)
+    }
+
+    /// One connection of the random test: its client, its export's name, and its msize.
+    struct Peer {
+        c: P9Client,
+        name: String,
+        msize: u32,
+        /// The msize at its attach; later Tversions only lower it.
+        top: u32,
+    }
+
+    impl Peer {
+        fn new(r: &mut P9Rig, fs: &MemFs, caps: &ExportOpts, g: &mut Rng) -> Peer {
+            let mode = std::mem::replace(&mut r.mode, RunMode::Inline);
+            let (_, name) = r.add(Arc::new(fs.clone()), caps.clone());
+            let mut c = r.client();
+            let msize = [MIN_MSIZE, 8192, MSIZE][g.below(3) as usize];
+            c.version(r, msize).unwrap();
+            c.attach(r, &name, 0).unwrap();
+            c.frames = Some(Vec::new());
+            r.mode = mode;
+            Peer {
+                c,
+                name,
+                msize,
+                top: msize,
+            }
+        }
+
+        /// Every reply decodes and fits the msize.
+        fn check(&mut self) {
+            for f in self
+                .c
+                .frames
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+            {
+                check_reply(&f);
+                assert!(f.len() <= self.top as usize, "{} bytes", f.len());
+            }
+            self.c.stray.clear();
+        }
+    }
+
+    /// The bounds of each connection, and of the jobs out.
+    fn check_sizes(r: &P9Rig, caps: &ExportOpts, top: &mut BTreeMap<ConnId, u32>) {
+        let mut out: BTreeMap<ConnId, usize> = BTreeMap::new();
+        for (_, j) in &r.held {
+            *out.entry(j.conn()).or_default() += 1;
+        }
+        assert!(out.values().all(|n| *n <= MAX_JOBS), "jobs out: {out:?}");
+        for (id, s) in r.srv.sizes() {
+            let m = *top.entry(id).or_insert(s.msize) as usize;
+            assert!(s.fids <= caps.fids, "{s:?}");
+            assert!(s.files.0 <= caps.open_files, "{s:?}");
+            assert_eq!(s.files.0, s.files.1, "the count of open files: {s:?}");
+            assert!(s.slot_bytes <= WINDOW * m, "{s:?}");
+            assert!(s.others <= MAX_REPLIES, "{s:?}");
+            assert!(s.window <= WINDOW && s.live_out <= WINDOW, "{s:?}");
+            assert!(s.running <= MAX_JOBS && s.queued <= QUEUE, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn random_messages_never_panic_and_stay_bounded() {
+        let mut g = Rng::new(0x9b);
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let fs = MemFs::new();
+        // The host puts its files back now and then, whatever the guests did to them.
+        let refill = |fs: &MemFs| {
+            let _ = fs.write_file("/big", vec![7u8; 200_000]);
+            for (p, d) in [
+                ("/a/b/c.txt", "c"),
+                ("/a/x", "x"),
+                ("/d/e", "e"),
+                ("/new", "n"),
+            ] {
+                let _ = fs.write_file(p, d);
+            }
+            let _ = fs.write_link("/l", "a");
+            let _ = fs.write_computed("/count", || b"counted".to_vec());
+        };
+        refill(&fs);
+        let caps = ExportOpts {
+            timeout: 50 * MS,
+            fids: 12,
+            open_files: 6,
+            ..opts()
+        };
+        let mut peers: Vec<Peer> = (0..4).map(|_| Peer::new(r, &fs, &caps, &mut g)).collect();
+        let mut top = BTreeMap::new();
+        let mut sent = 0;
+        while sent < 20_000 {
+            if g.below(100) == 0 {
+                refill(&fs);
+            }
+            if g.below(500) == 0 {
+                r.mode = match r.mode {
+                    RunMode::Inline => RunMode::Held,
+                    RunMode::Held => RunMode::Inline,
+                };
+            }
+            let p = &mut peers[g.below(4) as usize];
+            if g.below(300) == 0 {
+                // A size under 7 or over msize: the connection resets.
+                let size = match g.below(2) {
+                    0 => g.below(7) as u32,
+                    _ => p.msize + 1 + g.below(1 << 20) as u32,
+                };
+                p.c.send_raw(r, &size.to_le_bytes());
+                sent += 1;
+            } else {
+                let (frames, version) = random_frames(&mut g, &p.name, p.msize);
+                if let Some(m) = version {
+                    p.msize = m.min(p.msize).max(MIN_MSIZE);
+                }
+                for f in frames {
+                    let at = match g.below(8) {
+                        0 => g.below(f.len() as u64) as usize,
+                        _ => f.len(),
+                    };
+                    p.c.send_raw(r, &f[..at]);
+                    p.c.send_raw(r, &f[at..]);
+                    sent += 1;
+                }
+            }
+            if !r.held.is_empty() && g.below(4) == 0 {
+                let i = g.below(r.held.len() as u64) as usize;
+                r.run(i);
+            }
+            if g.below(40) == 0 {
+                r.advance(MS * g.below(70) as u32);
+            }
+            if g.below(60) == 0 {
+                let p = &mut peers[g.below(4) as usize];
+                p.c.reading = !p.c.reading;
+                p.c.sync(r);
+            }
+            for p in &mut peers {
+                p.check();
+                if p.c.g.was_reset {
+                    *p = Peer::new(r, &fs, &caps, &mut g);
+                }
+            }
+            check_sizes(r, &caps, &mut top);
+        }
+        // Everything runs, every deadline passes and every reply is read: nothing is left.
+        for p in &mut peers {
+            p.c.reading = true;
+        }
+        for _ in 0..20 {
+            while !r.held.is_empty() {
+                r.run(0);
+            }
+            r.advance(60 * MS);
+            for p in &mut peers {
+                p.c.sync(r);
+                p.check();
+            }
+        }
+        check_sizes(r, &caps, &mut top);
+        for (_, s) in r.srv.sizes() {
+            let left = (s.window, s.running, s.queued, s.gate, s.slot_bytes);
+            assert_eq!(left, (0, 0, 0, (0, false, 0), 0), "{s:?}");
+        }
+        r.shutdown();
     }
 }

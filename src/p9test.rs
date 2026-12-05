@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::fs::Fs;
+use crate::fs::{Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags};
 use crate::limits::ChannelLimits;
 use crate::p9::{
     Assembler, ExportId, ExportOpts, HDR, Job, NOFID, NOTAG, Note, P9_PORT, P9Server, Qid,
@@ -153,6 +153,39 @@ pub(crate) fn rread(frame: &[u8]) -> Vec<u8> {
     assert_eq!(d.kind(), R_READ, "an Rread");
     let n = d.u32() as usize;
     d.take(n).to_vec()
+}
+
+/// A backend that ignores case, as far as the server can tell: every path is lowercased (Node's case).
+pub(crate) struct Lower(pub Arc<dyn Fs>);
+
+impl Fs for Lower {
+    fn getattr(&self, path: &str) -> Result<FsAttr, FsError> {
+        self.0.getattr(&path.to_lowercase())
+    }
+
+    fn readdir(&self, path: &str) -> Result<Vec<FsDirEntry>, FsError> {
+        self.0.readdir(&path.to_lowercase())
+    }
+
+    fn open(&self, path: &str, flags: FsOpenFlags) -> Result<Box<dyn FsFile>, FsError> {
+        self.0.open(&path.to_lowercase(), flags)
+    }
+
+    fn mkdir(&self, path: &str, mode: u32) -> Result<(), FsError> {
+        self.0.mkdir(&path.to_lowercase(), mode)
+    }
+
+    fn symlink(&self, path: &str, target: &str) -> Result<(), FsError> {
+        self.0.symlink(&path.to_lowercase(), target)
+    }
+
+    fn remove(&self, path: &str, dir: bool) -> Result<(), FsError> {
+        self.0.remove(&path.to_lowercase(), dir)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<(), FsError> {
+        self.0.rename(&from.to_lowercase(), &to.to_lowercase())
+    }
 }
 
 /// Where a test client's packets go: a server on a rig.
@@ -390,6 +423,10 @@ pub(crate) struct P9Client {
     got: VecDeque<(u16, Vec<u8>)>,
     /// Replies to tags nobody waits for.
     pub stray: Vec<u16>,
+    /// False: the guest leaves what the host sent unread, so the host's credit runs out.
+    pub reading: bool,
+    /// Every reply frame, when kept.
+    pub frames: Option<Vec<Vec<u8>>>,
 }
 
 impl P9Client {
@@ -403,6 +440,8 @@ impl P9Client {
             waiting: BTreeSet::new(),
             got: VecDeque::new(),
             stray: Vec::new(),
+            reading: true,
+            frames: None,
         }
     }
 
@@ -414,12 +453,15 @@ impl P9Client {
             for p in &pkts {
                 self.g.take(p);
             }
-            let n = self.g.rx.len();
+            let n = if self.reading { self.g.rx.len() } else { 0 };
             if n > 0 {
                 let b = self.g.app_read(n);
                 self.asm.push(&b);
                 while let Some(f) = self.asm.next() {
                     let f = f.expect("a reply frame");
+                    if let Some(all) = &mut self.frames {
+                        all.push(f.clone());
+                    }
                     let tag = u16::from_le_bytes([f[5], f[6]]);
                     if self.waiting.remove(&tag) {
                         self.got.push_back((tag, f));
@@ -461,6 +503,12 @@ impl P9Client {
         }
         self.waiting.insert(tag);
         self.out.extend(frame);
+        self.sync(net);
+    }
+
+    /// Sends bytes as they are (any frames, or parts of one); their replies count as stray.
+    pub(crate) fn send_raw(&mut self, net: &mut impl P9Net, bytes: &[u8]) {
+        self.out.extend(bytes);
         self.sync(net);
     }
 
