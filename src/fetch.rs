@@ -1584,7 +1584,13 @@ mod tests {
                 unreachable!()
             };
             let sent = sent.clone();
-            let f = Fake::serving(respond(&["HTTP/1.1 204 No Content\r\n\r\n"]));
+            let n = sent.len();
+            // The server answers only once the whole body is in, so the test sees all of it.
+            let f = Fake::serving(move |c| {
+                c.until(|t| t.find("\r\n\r\n").is_some_and(|at| t.len() >= at + 4 + n));
+                c.send("HTTP/1.1 204 No Content\r\n\r\n");
+                c.end();
+            });
             let req = FetchRequest::new("POST", "http://localhost:8000/").body(body);
             fetch_over(f.connect(), &req).unwrap();
             f.join();
