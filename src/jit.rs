@@ -6,14 +6,15 @@
 //! function table, which kwemu then calls with `call_indirect`. A free puts the slot's first
 //! content back.
 //!
-//! wasmtime frees a module only when its Store ends. So a budget limits how many modules one
-//! Store takes; after that kwemu runs new code on its interpreter.
+//! wasmtime frees a module only when its Store ends. So a budget limits how many modules the
+//! machine's Stores take together; after that kwemu runs new code on its interpreter.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -45,8 +46,8 @@ const COST_MIN_COMPILES: u64 = 64;
 const COST_SLOW_US_PER_KIB: f64 = 68.0;
 /// Slow compiles count as normal again only below this, so the answer does not flip on noise.
 const COST_NORMAL_US_PER_KIB: f64 = 54.0;
-/// The budget when `Options::jit_budget` is not set. A module costs about 95 KiB of host
-/// memory (measured 2026-11-25), so this keeps the JIT's memory under 1 GiB.
+/// The budget when `Options::jit_budget` is not set, for the whole machine. A module costs about
+/// 95 KiB of host memory (measured 2026-11-25), so this keeps the JIT's memory under 1 GiB.
 pub(crate) const DEFAULT_JIT_BUDGET: u32 = 1 << 13;
 /// Instances of a Store beside its JIT modules: the kernel, and room to spare.
 const OTHER_INSTANCES: usize = 16;
@@ -207,16 +208,57 @@ fn cost_result(
     (if slow { 2 } else { 1 }, slow)
 }
 
+/// What every CPU's JIT is set up with: the same on each.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JitConfig {
+    pub enabled: bool,
+    pub tuning: JitTuning,
+    /// The FMA probe passed (`fma_fused`).
+    pub fma: bool,
+}
+
+/// The modules the machine's Stores may keep, together: one count for every CPU.
+pub(crate) struct JitBudget {
+    limit: usize,
+    kept: AtomicUsize,
+    /// The budget line was logged: once per machine.
+    logged: AtomicBool,
+}
+
+impl JitBudget {
+    pub(crate) fn new(limit: usize) -> Arc<JitBudget> {
+        Arc::new(JitBudget {
+            limit,
+            kept: AtomicUsize::new(0),
+            logged: AtomicBool::new(false),
+        })
+    }
+
+    /// Takes one module of the budget; false when it is used up.
+    fn take(&self) -> bool {
+        self.kept
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |k| {
+                (k < self.limit).then_some(k + 1)
+            })
+            .is_ok()
+    }
+
+    /// Gives back a module that `take` counted and no Store kept.
+    fn give(&self) {
+        self.kept.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The JIT state of one CPU, kept in the data of its Store.
 pub(crate) struct JitHost {
     enabled: bool,
-    budget: u32,
+    budget: Arc<JitBudget>,
     tuning: JitTuning,
     /// The FMA probe passed (`fma_fused`).
     fma: bool,
     /// The compiles were judged slow (`cost_result`).
     slow: bool,
-    /// Modules given to the Store. It keeps each one until it ends, also after a free.
+    /// Modules given to this Store. It keeps each one until it ends, also after a free.
     kept: u32,
     attached: Option<(Ram, Table)>,
     /// Slot -> the function it held before the first compile into it (kwemu's stub).
@@ -228,13 +270,13 @@ pub(crate) struct JitHost {
 }
 
 impl JitHost {
-    pub(crate) fn new(enabled: bool, budget: u32, tuning: JitTuning, fma: bool) -> Self {
-        let instances = (budget as usize).saturating_add(OTHER_INSTANCES);
+    pub(crate) fn new(cfg: JitConfig, budget: Arc<JitBudget>) -> Self {
+        let instances = budget.limit.saturating_add(OTHER_INSTANCES);
         Self {
-            enabled,
+            enabled: cfg.enabled,
             budget,
-            tuning,
-            fma,
+            tuning: cfg.tuning,
+            fma: cfg.fma,
             slow: false,
             kept: 0,
             attached: None,
@@ -299,8 +341,8 @@ pub(crate) trait HasJit: Send {
     fn jit(&mut self) -> &mut JitHost;
 }
 
-/// Sets the Store's instance limit to the budget plus 16. The limits on memories and tables
-/// stay wasmtime's: they count what a module defines, and a JIT module imports both.
+/// Sets the Store's instance limit to the machine's budget plus 16. The limits on memories and
+/// tables stay wasmtime's: they count what a module defines, and a JIT module imports both.
 pub(crate) fn limit_instances<T: HasJit + 'static>(store: &mut Store<T>) {
     store.limiter(|data| &mut data.jit().limits);
 }
@@ -335,20 +377,25 @@ fn compile_import<T: HasJit + 'static>(
     slot: i32,
 ) -> i32 {
     let j = c.data_mut().jit();
-    if j.kept >= j.budget {
-        if j.stats.refused == 0 {
+    if !j.budget.take() {
+        if !j.budget.logged.swap(true, Ordering::SeqCst) {
             j.log.push(format!(
                 "[host] JIT budget used up ({} modules): new code runs on the interpreter",
-                j.budget
+                j.budget.limit
             ));
         }
         j.stats.refused += 1;
         return -1;
     }
+    let kept = j.kept;
     let t = Instant::now();
     let done = compile(c, ptr, len, slot);
     let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let j = c.data_mut().jit();
+    // A module turned down before the Store saw it uses no budget.
+    if j.kept == kept {
+        j.budget.give();
+    }
     j.stats.compile_ns = j.stats.compile_ns.saturating_add(ns);
     j.stats.max_compile_ns = j.stats.max_compile_ns.max(ns);
     j.count_live();
@@ -480,6 +527,7 @@ mod tests {
     use super::*;
     use std::future::{Future, poll_fn};
     use std::pin::pin;
+    use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
 
     use wasmtime::{Caller, Engine, Instance, Linker, Memory, Module, Ref, Store, Table};
@@ -532,6 +580,11 @@ mod tests {
     }
 
     fn k_with(enabled: bool, budget: u32, tuning: JitTuning) -> K {
+        k_on(enabled, JitBudget::new(budget as usize), tuning)
+    }
+
+    /// A `K` whose JIT takes from `budget`, which other `K`s may share.
+    fn k_on(enabled: bool, budget: Arc<JitBudget>, tuning: JitTuning) -> K {
         let engine = Engine::new(&crate::engine::config()).unwrap();
         let module = Module::new(&engine, KERNEL).unwrap();
         let mut linker = Linker::new(&engine);
@@ -550,7 +603,12 @@ mod tests {
             })
             .unwrap();
         let fma = fma_fused(&engine);
-        let mut store = Store::new(&engine, Data(JitHost::new(enabled, budget, tuning, fma)));
+        let cfg = JitConfig {
+            enabled,
+            tuning,
+            fma,
+        };
+        let mut store = Store::new(&engine, Data(JitHost::new(cfg, budget)));
         limit_instances(&mut store);
         let inst = now(linker.instantiate_async(&mut store, &module)).unwrap();
         let memory = inst.get_memory(&mut store, "memory").unwrap();
@@ -684,7 +742,17 @@ mod tests {
             assert_eq!(k_env(vars).caps(), caps, "{vars:?}");
         }
         assert_eq!(k(false).caps(), 0);
-        assert_eq!(JitHost::new(true, 8, JitTuning::default(), true).caps(), 0);
+        assert_eq!(unattached().caps(), 0);
+    }
+
+    /// A JIT on with a budget of 8, attached to no kernel.
+    fn unattached() -> JitHost {
+        let cfg = JitConfig {
+            enabled: true,
+            tuning: JitTuning::default(),
+            fma: true,
+        };
+        JitHost::new(cfg, JitBudget::new(8))
     }
 
     #[test]
@@ -856,6 +924,25 @@ mod tests {
         assert_eq!(t.stats().refused, 1);
         assert_eq!(t.call(3, 10), -1);
         assert_eq!(t.log().matches("JIT budget used up").count(), 1);
+    }
+
+    #[test]
+    fn the_jit_budget_is_one_per_machine() {
+        // Two CPUs' JITs on one budget of 3.
+        let budget = JitBudget::new(3);
+        let mut a = k_on(true, budget.clone(), JitTuning::default());
+        let mut b = k_on(true, budget, JitTuning::default());
+        assert_eq!(a.compile(&good(1), 1), 0);
+        assert_eq!(b.compile(&good(2), 1), 0);
+        assert_eq!(a.compile(&good(3), 2), 0);
+        assert!(b.compile(&good(4), 2) < 0);
+        assert!(a.compile(&good(5), 3) < 0);
+        assert_eq!((a.stats().refused, b.stats().refused), (1, 1));
+        assert_eq!((a.stats().compiled, b.stats().compiled), (2, 1));
+        let logs = format!("{}\n{}", a.log(), b.log());
+        let line = "[host] JIT budget used up (3 modules): new code runs on the interpreter";
+        assert_eq!(logs.matches(line).count(), 1, "{logs}");
+        assert_eq!(b.call(1, 10), 12);
     }
 
     #[test]
@@ -1094,7 +1181,7 @@ mod tests {
         assert!(t.compile(&good(1), 3) < 0);
         assert_eq!(t.call(3, 10), -1);
         assert_eq!((t.stats().failed, t.stats().compiled), (1, 0));
-        assert_eq!(JitHost::new(true, 8, JitTuning::default(), true).caps(), 0);
+        assert_eq!(unattached().caps(), 0);
     }
 
     /// A `K` over a shared memory the kernel defines, instead of a plain one.
@@ -1111,10 +1198,12 @@ mod tests {
             .func_wrap("test", "suspend", |_: Caller<'_, Data>| {})
             .unwrap();
         let fma = fma_fused(&engine);
-        let mut store = Store::new(
-            &engine,
-            Data(JitHost::new(true, 1000, JitTuning::default(), fma)),
-        );
+        let cfg = JitConfig {
+            enabled: true,
+            tuning: JitTuning::default(),
+            fma,
+        };
+        let mut store = Store::new(&engine, Data(JitHost::new(cfg, JitBudget::new(1000))));
         limit_instances(&mut store);
         let inst = now(linker.instantiate_async(&mut store, &module)).unwrap();
         let ram = Ram::Shared(inst.get_shared_memory(&mut store, "memory").unwrap());

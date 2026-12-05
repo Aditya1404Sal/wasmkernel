@@ -113,7 +113,6 @@ pub(crate) enum Entry {
     /// CPU 0's boot task: `_start`.
     Start(TypedFunc<(), ()>),
     /// A secondary CPU's first task: `kw_secondary_entry(idle)`.
-    #[allow(dead_code)] // used by the secondary CPUs
     Secondary(TypedFunc<i64, ()>, i64),
 }
 

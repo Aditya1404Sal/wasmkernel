@@ -2,12 +2,14 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The "not present" answers for the device imports this host does not serve (`.agents/kernel.md`,
-//! Host interface), and traps for imports this host does not know.
+//! Host interface), traps for imports this host does not know, and the fatal stubs of the imports
+//! that only CPU 0 serves.
 
 use std::io::Write;
 
-use wasmtime::{Caller, Linker, UnknownImportError};
+use wasmtime::{Caller, Linker, Module, UnknownImportError};
 
+use crate::cpu::{ExitNow, HostState};
 use crate::mem::Ram;
 
 // Linux errno values (the kernel's drivers read them), not WASI's.
@@ -114,9 +116,16 @@ pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
         "wasm_snapshot_point",
         |_: i32, _: i64, _: i64, _: i64| -EOPNOTSUPP,
     )?;
-    // An empty string: one 0 byte, and nothing when the buffer is outside memory.
+    Ok(())
+}
+
+/// `wasm_dump_stacktrace`, which every CPU serves: an empty string, one 0 byte, and nothing when
+/// the buffer is outside memory.
+pub(crate) fn add_dump_stacktrace<T: HasMemory + 'static>(
+    linker: &mut Linker<T>,
+) -> wasmtime::Result<()> {
     linker.func_wrap(
-        U,
+        "unkernel",
         "wasm_dump_stacktrace",
         |mut c: Caller<'_, T>, buf: i64, max: i64| {
             let Some(ram) = c.data().memory().cloned() else {
@@ -163,6 +172,34 @@ pub(crate) fn stub_unknown_imports<T: 'static>(
     Ok(stubbed)
 }
 
+/// Gives every function import of `module` that `linker` lacks a stub that ends the machine with
+/// 255, as `js/core/cpu.ts` does for an import that only CPU 0's host serves.
+pub(crate) fn stub_cpu0_only(
+    linker: &mut Linker<HostState>,
+    module: &Module,
+    cpu: u32,
+) -> wasmtime::Result<()> {
+    // Each round defines the first missing import, so this ends after at most one round per import.
+    for _ in 0..=module.imports().len() {
+        let Err(e) = linker.instantiate_pre(module) else {
+            break;
+        };
+        let Some(missing) = e.downcast_ref::<UnknownImportError>() else {
+            break;
+        };
+        let Some(ty) = missing.ty().func().cloned() else {
+            break;
+        };
+        let (m, n) = (missing.module(), missing.name());
+        let why = format!("CPU {cpu}: the kernel called {m}.{n}, which only CPU 0's host serves");
+        linker.func_new(m, n, ty, move |mut c, _, _| {
+            c.data_mut().fatal(why.clone());
+            Err(ExitNow.into())
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +238,7 @@ mod tests {
         let module = Module::new(&engine, WAT).unwrap();
         let mut linker = Linker::new(&engine);
         add_device_stubs(&mut linker).unwrap();
+        add_dump_stacktrace(&mut linker).unwrap();
         let mut log = Vec::new();
         assert_eq!(
             stub_unknown_imports(&mut linker, &module, &mut log).unwrap(),

@@ -125,7 +125,6 @@ pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
     })
 }
 
-#[allow(dead_code)] // `smp` is read by the boot of Task 6
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KernelKind {
     pub smp: bool,

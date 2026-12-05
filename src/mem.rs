@@ -72,7 +72,6 @@ impl<'a> GuestMem<'a> {
         // only with atomics.
         Ok(unsafe { AtomicU32::from_ptr(p) })
     }
-    #[allow(dead_code)] // used by CPU 0's idle check for IPIs (Task 7)
     pub(crate) fn load_u32(&self, addr: u64) -> Result<u32, Fault> {
         Ok(u32::from_le(self.word(addr)?.load(Ordering::SeqCst)))
     }

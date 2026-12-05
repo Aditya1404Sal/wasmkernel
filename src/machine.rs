@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! What all CPUs share, and `run`: load the kernel, boot CPU 0, run it to its exit.
+//! What all CPUs share, and `run`: load the kernel, boot CPU 0, run it to its exit, then end
+//! the other CPUs.
 
 use std::fmt::Display;
 use std::io::Write;
@@ -16,10 +17,11 @@ use crate::cpu::{Cpu, CpuParts, Devices};
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
 use crate::images::Finder;
-use crate::jit::{self, DEFAULT_JIT_BUDGET, JitHost, JitStats, JitTuning};
+use crate::jit::{self, DEFAULT_JIT_BUDGET, JitBudget, JitConfig, JitHost, JitStats, JitTuning};
 use crate::net::{Net, NetDevice, NetStats};
 use crate::release::Lookup;
 use crate::shm::{Shm, ShmDevice, ShmShared};
+use crate::smp::{self, Smp, SmpParts};
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
@@ -111,6 +113,9 @@ pub struct Options {
     pub vsock: Option<Vsock>,
     /// The kwshm device; None: no device, as Node's default.
     pub shm: Option<Shm>,
+    /// The CPUs to run the kernel on: an SMP kernel takes up to 16, another kernel runs on one
+    /// (`Machine::cpus` tells what it got). 0 is 1.
+    pub cpus: u32,
 }
 
 impl Options {
@@ -150,6 +155,7 @@ impl Default for Options {
             net: None,
             vsock: Some(Vsock::closed().with_env(|k| std::env::var(k).ok())),
             shm: None,
+            cpus: 1,
         }
     }
 }
@@ -233,11 +239,12 @@ pub(crate) fn run_in(
 }
 
 /// What a started machine hands its embedder: the channel's API and the shm device's shared part
-/// (each None without the device).
+/// (each None without the device), and the CPUs the kernel runs on.
 #[derive(Clone)]
 pub(crate) struct Boot {
     pub chan: Option<ChanApi>,
     pub shm: Option<Arc<ShmShared>>,
+    pub cpus: u32,
 }
 
 /// Starts the channel, boots, runs and ends one machine on the calling thread. `on_boot` is called once: with the `Boot`
@@ -260,14 +267,18 @@ pub(crate) fn run_machine(
             let vsock = VsockDevice::new(chan.as_ref().map(|c| c.shared.clone()), hook);
             let api = chan.as_ref().map(|c| c.api.clone());
             let mut shm = None;
-            let booted = |s: Option<Arc<ShmShared>>| {
+            let booted = |s: Option<Arc<ShmShared>>, cpus: u32| {
                 shm = s.clone();
                 if let Some(f) = on_boot.take() {
-                    f(Ok(Boot { chan: api, shm: s }));
+                    f(Ok(Boot {
+                        chan: api,
+                        shm: s,
+                        cpus,
+                    }));
                 }
             };
             let ran = boot_and_run(opts, l, &shared, vsock, booted);
-            // After the CPU has returned and its counts are read, and when the boot failed.
+            // After the CPUs have ended and their counts are read, and when the boot failed.
             if let Some(c) = &mut chan {
                 c.handle.stop();
             }
@@ -290,30 +301,34 @@ pub(crate) fn run_machine(
     exit
 }
 
-/// Boots CPU 0 with `vsock` and runs it to its exit: the exit, and the `--stats` lines when asked.
-/// `booted` is called before the first task runs.
+/// Boots CPU 0 with `vsock` and runs it to its exit, then ends the other CPUs: the exit, and the
+/// `--stats` lines when asked. `booted` is called before the first task runs, with the CPU count.
 fn boot_and_run(
     opts: &Options,
     l: &Lookup,
     shared: &Arc<Shared>,
     vsock: VsockDevice,
-    booted: impl FnOnce(Option<Arc<ShmShared>>),
+    booted: impl FnOnce(Option<Arc<ShmShared>>, u32),
 ) -> (Exit, Option<Vec<String>>) {
     let Booted {
         mut cpu,
+        smp,
         compile,
         kernel,
         shm,
+        cpus,
     } = match boot(opts, l, shared, vsock) {
         Ok(booted) => booted,
         Err(reason) => return (Exit { code: 1, reason }, None),
     };
     // The CLI's --timeout and --input clocks start here, as in js/cli.ts.
     shared.control.mark_started();
-    booted(shm);
+    booted(shm, cpus);
     let ran = Instant::now();
     let exit = cpu.run();
     let ran = ran.elapsed();
+    // The other CPUs' counts, which `--stats` does not print yet.
+    let _ends = smp.as_ref().map(|s| s.end());
     let c = cpu.counts();
     let name = kernel.file_name().unwrap_or(kernel.as_os_str());
     let stats = format!(
@@ -456,12 +471,15 @@ fn vsock_line(v: &VsockStats) -> String {
     )
 }
 
-/// A machine ready to run, with the compile time, the kernel file and the shm device's shared part.
+/// A machine ready to run, with its other CPUs, the compile time, the kernel file, the shm
+/// device's shared part and the CPU count.
 struct Booted {
     cpu: Cpu,
+    smp: Option<Arc<Smp>>,
     compile: Duration,
     kernel: PathBuf,
     shm: Option<Arc<ShmShared>>,
+    cpus: u32,
 }
 
 /// Everything before the first task runs; an error is the reason of exit code 1.
@@ -515,6 +533,8 @@ fn boot(
     };
     // Before the compile, so a bad disk fails at once.
     let block = open_disks(opts, &mut find, &wasm, datadisk, shared)?;
+    let kind = load::kernel_kind(&wasm).map_err(|e| cannot(&e))?;
+    let cpus = smp::cpu_count(opts.cpus, kind, &log);
     let t = Instant::now();
     let engine = wasmtime::Engine::new(&engine::config())
         .map_err(|e| format!("cannot set up wasmtime: {e:#}"))?;
@@ -535,7 +555,6 @@ fn boot(
             file.display()
         ));
     }
-    let kind = load::kernel_kind(&wasm).map_err(|e| cannot(&e))?;
     drop(wasm);
     let compile = read + t.elapsed();
     let pages = load::memory_pages(&module, opts.mem_mib).map_err(|e| cannot(&e))?;
@@ -571,8 +590,14 @@ fn boot(
     let wasi = WasiState::new(&cmdline, initrd, shared.t0);
     // Before the kernel starts: the probe is a Store of its own, never run inside an import.
     let fma = opts.jit && jit::fma_fused(&engine);
-    let budget = opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET);
-    let jit = JitHost::new(opts.jit, budget, opts.jit_tuning, fma);
+    let jit_cfg = JitConfig {
+        enabled: opts.jit,
+        tuning: opts.jit_tuning,
+        fma,
+    };
+    // One budget for every CPU of the machine.
+    let budget = JitBudget::new(opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET) as usize);
+    let jit = JitHost::new(jit_cfg, budget.clone());
     let net = NetDevice::new(opts.net.clone(), shared.control.clone(), thread_log(shared));
     // The kernel asks for kwshm by importing its init; without that import every request is ENODEV.
     let shm = opts.shm.as_ref().map(|cfg| {
@@ -582,12 +607,12 @@ fn boot(
         ShmShared::new(cfg, driver, shared.control.clone(), thread_log(shared))
     });
     let hook = opts.shm.as_ref().is_some_and(|s| s.clock_hook);
-    let cpu = Cpu::boot(CpuParts {
+    let mut cpu = Cpu::boot(CpuParts {
         shared: shared.clone(),
-        engine,
-        module,
+        engine: engine.clone(),
+        module: module.clone(),
         pages,
-        memory,
+        memory: memory.clone(),
         wasi,
         jit,
         devices: Devices {
@@ -597,11 +622,35 @@ fn boot(
             shm: ShmDevice::new(shm.clone(), hook),
         },
     })?;
+    // `cpu_count` gives more than one only to a kernel with a shared memory.
+    let smp = match memory.filter(|_| cpus > 1) {
+        Some(memory) => {
+            let (word0, init_flag, prof) = cpu.smp_addresses();
+            let smp = Smp::new(SmpParts {
+                shared: shared.clone(),
+                engine,
+                module,
+                memory,
+                cpus,
+                t0: shared.t0,
+                jit: jit_cfg,
+                budget,
+                word0,
+                init_flag,
+                prof,
+            });
+            cpu.attach_smp(smp.clone());
+            Some(smp)
+        }
+        None => None,
+    };
     Ok(Booted {
         cpu,
+        smp,
         compile,
         kernel,
         shm,
+        cpus,
     })
 }
 
@@ -906,6 +955,7 @@ pub(crate) mod tests {
             // Tests that want the devices set them.
             vsock: None,
             shm: None,
+            cpus: 1,
         }
     }
 
@@ -1030,7 +1080,7 @@ pub(crate) mod tests {
 
     /// An SMP kernel as `kpatch/fixtures/smp.wat` builds one: a shared memory and the four SMP
     /// imports. It prints `count=1 start=-38 flag=2048` when the host answers so, else exits 1.
-    fn smp_kernel(flag_export: &str, want_flag: i64) -> String {
+    fn smp_one_cpu_kernel(flag_export: &str, want_flag: i64) -> String {
         format!(
             r#"(module
               (import "env" "memory" (memory 1 65536 shared))
@@ -1061,7 +1111,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_smp_kernel_on_one_cpu_counts_1_and_cannot_start_cpu_1() {
-        let with = smp_kernel(
+        let with = smp_one_cpu_kernel(
             r#"(global (export "__wasm_init_memory_flag") i32 (i32.const 2048))"#,
             2048,
         );
@@ -1072,7 +1122,7 @@ pub(crate) mod tests {
             "{r:?}"
         );
         // Without the export the flag's address is 0.
-        let without = smp_kernel("", 0);
+        let without = smp_one_cpu_kernel("", 0);
         let r = run_wasm(&wat(&without), |_| {});
         assert_eq!(r.exit.code, 0, "{r:?}");
     }
@@ -1118,6 +1168,328 @@ pub(crate) mod tests {
         eprintln!("{text}\n[test] log:\n{}[test] exit: {exit:?}", log.text());
         assert!(text.contains("kwtest: 0 failure(s)"), "{text}");
         assert_eq!(exit.code, 0, "{exit:?}");
+    }
+
+    /// The store that marks the data as initialised, first in `smp_kernel`'s `_start`.
+    const INIT_FLAG_2: &str = "(i32.atomic.store (i32.const 2048) (i32.const 2))";
+    /// Starts CPU 1 with the idle argument 0, else exit 10.
+    const START_1: &str = r#"
+        (if (i32.ne (call $start (i32.const 1) (i64.const 0)) (i32.const 0))
+          (then (call $exit (i32.const 10))))"#;
+    /// The bit the test kernels' CPUs raise in CPU 0's word to say they are done.
+    const DONE: u32 = 1 << 16;
+
+    /// A many-CPU kernel: a shared memory, the SMP imports, `__wasm_init_memory_flag` at 2048
+    /// (set to 2 first in `_start`), `kw_prof` at 3072 (version 2, CPU N's word at 1024 + 64 N,
+    /// so CPU 0's is `wasm_host_irqs`). `_start` runs `cpu0`; `kw_secondary_entry(idle)` runs
+    /// `secondary`, then waits on CPU 1's word and yields, until the machine ends.
+    /// `ret_from_fork` switches back to its parent and dies. Text: "idle=" at 256, "\n" at 261,
+    /// "line from cpu 0\n" at 262, "line from cpu 1\n" at 278.
+    fn smp_kernel(cpu0: &str, secondary: &str) -> String {
+        format!(
+            r#"(module
+              (import "env" "memory" (memory 1 65536 shared))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+              (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+              (import "unkernel" "wasm_switch_to" (func $switch (param i64 i64 i32 i32) (result i64)))
+              (import "unkernel" "wasm_cpu_count" (func $count (result i32)))
+              (import "unkernel" "wasm_cpu_start" (func $start (param i32 i64) (result i32)))
+              (import "unkernel" "wasm_init_flag" (func $flag (result i64)))
+              (import "unkernel" "wasm_stack_drop" (func $drop (param i64)))
+              (table (export "__indirect_function_table") 1 funcref)
+              (global (export "wasm_host_irqs") i32 (i32.const 1024))
+              (global (export "__wasm_init_memory_flag") i32 (i32.const 2048))
+              (global (export "kw_prof") i32 (i32.const 3072))
+              (global (export "_end") i32 (i32.const 8192))
+              (data (i32.const 256) "idle=\0aline from cpu 0\0aline from cpu 1\0a")
+              (func $print (param $iov i32) (param $p i32) (param $n i32)
+                (i32.store (local.get $iov) (local.get $p))
+                (i32.store offset=4 (local.get $iov) (local.get $n))
+                (drop (call $write (i32.const 1) (local.get $iov) (i32.const 1)
+                  (i32.add (local.get $iov) (i32.const 8)))))
+              ;; v in decimal, through the iovec at iov; the 20 bytes below iov are its buffer.
+              (func $num (param $iov i32) (param $v i64) (local $p i32)
+                (local.set $p (local.get $iov))
+                (loop $digit
+                  (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+                  (i32.store8 (local.get $p)
+                    (i32.wrap_i64 (i64.add (i64.const 48) (i64.rem_u (local.get $v) (i64.const 10)))))
+                  (local.set $v (i64.div_u (local.get $v) (i64.const 10)))
+                  (br_if $digit (i64.ne (local.get $v) (i64.const 0))))
+                (call $print (local.get $iov) (local.get $p) (i32.sub (local.get $iov) (local.get $p))))
+              ;; CPU 0 idles until the machine stops it: ten waits of 1 s at most, then exit 3.
+              (func $idle0 (local $n i32)
+                (i32.store (i32.const 16) (i32.const 1))
+                (i64.store (i32.const 24) (i64.const 1000000000))
+                (loop $wait
+                  (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))
+                  (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                  (br_if $wait (i32.lt_u (local.get $n) (i32.const 10))))
+                (call $exit (i32.const 3)))
+              ;; Waits in wasm until `bit` is up in CPU 0's word; 5 s without a wake is exit 4.
+              (func $wait0 (param $bit i32)
+                (block $up
+                  (loop $wait
+                    (br_if $up (i32.and (i32.atomic.load (i32.const 1024)) (local.get $bit)))
+                    (br_if $wait (i32.ne (memory.atomic.wait32 (i32.const 1024) (i32.const 0)
+                      (i64.const 5000000000)) (i32.const 2)))
+                    (call $exit (i32.const 4)))))
+              (func $raise0 (param $bit i32)
+                (drop (i32.atomic.rmw.or (i32.const 1024) (local.get $bit)))
+                (drop (memory.atomic.notify (i32.const 1024) (i32.const 1))))
+              (func (export "ret_from_fork") (param i64 i64)
+                (drop (call $switch (local.get 1) (local.get 0) (i32.const 0) (i32.const 1)))
+                unreachable)
+              (func (export "_start")
+                {INIT_FLAG_2}
+                (i32.store (i32.const 3072) (i32.const 2))
+                (i32.store (i32.const 3128) (i32.const 1024))
+                (i32.store (i32.const 3132) (i32.const 1088))
+                (i32.store (i32.const 3136) (i32.const 1152))
+                (i32.store (i32.const 3140) (i32.const 1216))
+                {cpu0})
+              (func (export "kw_secondary_entry") (param $idle i64)
+                {secondary}
+                (loop $idle
+                  (drop (memory.atomic.wait32 (i32.const 1088) (i32.const 0) (i64.const -1)))
+                  (drop (call $yield))
+                  (br $idle))))"#
+        )
+    }
+
+    /// `run_wasm` of `smp_kernel(cpu0, secondary)` on `cpus` CPUs.
+    fn run_smp(cpus: u32, cpu0: &str, secondary: &str) -> Run {
+        run_wasm(&wat(&smp_kernel(cpu0, secondary)), |o| o.cpus = cpus)
+    }
+
+    /// Boots `wasm` on `cpus` CPUs without running it.
+    fn boot_smp(wasm: &[u8], cpus: u32) -> (Booted, Sink, TempDir) {
+        let dir = TempDir::new();
+        let mut opts = kernel_options(&dir, wasm);
+        opts.cpus = cpus;
+        let log = Sink::default();
+        let shared = Arc::new(Shared::new(
+            Control::new(),
+            Box::new(io::sink()),
+            Box::new(log.clone()),
+        ));
+        let vsock = VsockDevice::new(None, false);
+        let booted = boot(&opts, &lookup(&opts), &shared, vsock).unwrap();
+        (booted, log, dir)
+    }
+
+    fn assert_every_cpu_stopped(r: &Run) {
+        assert!(!r.log.contains("did not stop"), "{r:?}");
+    }
+
+    #[test]
+    fn cpu_1_starts_and_gets_its_idle_argument() {
+        let cpu0 = format!(
+            r#"
+            (if (i32.ne (call $start (i32.const 1) (i64.const 1234)) (i32.const 0))
+              (then (call $exit (i32.const 10))))
+            (call $wait0 (i32.const {DONE}))
+            (call $print (i32.const 512) (i32.const 256) (i32.const 5))
+            (call $num (i32.const 600) (i64.load (i32.const 1280)))
+            (call $print (i32.const 512) (i32.const 261) (i32.const 1))
+            (call $exit (i32.const 0))"#
+        );
+        let cpu1 = format!(
+            "(i64.store (i32.const 1280) (local.get $idle)) (call $raise0 (i32.const {DONE}))"
+        );
+        let r = run_smp(2, &cpu0, &cpu1);
+        assert_eq!((r.exit.code, r.out.as_str()), (0, "idle=1234\n"), "{r:?}");
+        assert_every_cpu_stopped(&r);
+    }
+
+    #[test]
+    fn cpu_start_is_enosys_out_of_range_twice_or_while_ending() {
+        let start = |cpu: i32, want: i32, code: i32| {
+            format!(
+                "(if (i32.ne (call $start (i32.const {cpu}) (i64.const 0)) (i32.const {want}))
+                   (then (call $exit (i32.const {code}))))"
+            )
+        };
+        let cpu0 = [
+            start(0, -38, 11),
+            start(2, -38, 12),
+            start(-1, -38, 13),
+            start(1, 0, 14),
+            start(1, -38, 15),
+            "(call $exit (i32.const 0))".into(),
+        ]
+        .concat();
+        let r = run_smp(2, &cpu0, "");
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let again = "[host] cannot start CPU 1: it was started before";
+        assert_eq!(r.log.matches(again).count(), 1, "{r:?}");
+        assert_eq!(r.log.matches("[host]").count(), 1, "{r:?}");
+        // A machine that is ending starts no CPU.
+        let k = smp_kernel(
+            &[start(1, -38, 16), "(call $exit (i32.const 0))".into()].concat(),
+            "",
+        );
+        let (mut b, log, _dir) = boot_smp(&wat(&k), 2);
+        assert!(b.smp.as_ref().unwrap().end().is_empty());
+        let exit = b.cpu.run();
+        assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
+    }
+
+    /// The reason and the log line of a fatal on CPU 1, as `js/core/cpu.ts` and
+    /// `js/core/kernel.ts` make them.
+    fn assert_fatal_on_cpu_1(r: &Run, why: &str) {
+        let reason = format!("CPU 1: {why}");
+        assert_eq!(
+            (r.exit.code, r.exit.reason.as_str()),
+            (255, reason.as_str()),
+            "{r:?}"
+        );
+        let line = format!("[host] fatal: {reason}\n");
+        assert_eq!(r.log.matches(&line).count(), 1, "{r:?}");
+        assert_every_cpu_stopped(r);
+    }
+
+    #[test]
+    fn a_device_import_on_cpu_1_ends_the_machine_255() {
+        let poll =
+            "(drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))";
+        let r = run_smp(2, &format!("{START_1} (call $idle0)"), poll);
+        let why =
+            "the kernel called wasi_snapshot_preview1.poll_oneoff, which only CPU 0's host serves";
+        assert_fatal_on_cpu_1(&r, why);
+    }
+
+    #[test]
+    fn a_secondary_without_kw_secondary_entry_ends_the_machine_255() {
+        let k = smp_kernel(&format!("{START_1} (call $idle0)"), "")
+            .replace(r#"(export "kw_secondary_entry")"#, "");
+        let r = run_wasm(&wat(&k), |o| o.cpus = 2);
+        assert_fatal_on_cpu_1(&r, "this kernel has no kw_secondary_entry export");
+    }
+
+    #[test]
+    fn cpu_start_before_the_init_flag_is_2_ends_the_machine_255() {
+        let k = smp_kernel(&format!("{START_1} (call $idle0)"), "").replace(INIT_FLAG_2, "");
+        let r = run_wasm(&wat(&k), |o| o.cpus = 2);
+        let why = "the data-segment flag at 2048 is not 2: a new instance would initialise the memory again";
+        assert_fatal_on_cpu_1(&r, why);
+    }
+
+    #[test]
+    fn a_kernel_without_smp_imports_runs_on_one_with_nodes_line() {
+        let dir = TempDir::new();
+        let mut opts = kernel_options(&dir, &wat(&tiny("", "(call $exit (i32.const 0))")));
+        opts.cpus = 4;
+        let log = Sink::default();
+        let (out, l) = (Box::new(io::sink()), Box::new(log.clone()));
+        let m = crate::api::Machine::start_in(opts.clone(), lookup(&opts), Control::new(), out, l)
+            .unwrap();
+        assert_eq!(m.cpus(), 1);
+        assert_eq!(m.wait().code, 0);
+        assert_eq!(
+            log.text(),
+            "[host] this kernel is not SMP: 4 CPUs asked, it runs on one\n"
+        );
+    }
+
+    /// Prints `wasm_cpu_count` and exits 0.
+    const PRINT_COUNT: &str = r#"
+        (call $num (i32.const 600) (i64.extend_i32_u (call $count)))
+        (call $print (i32.const 512) (i32.const 261) (i32.const 1))
+        (call $exit (i32.const 0))"#;
+
+    #[test]
+    fn more_than_16_cpus_count_16_with_nodes_line() {
+        let r = run_smp(17, PRINT_COUNT, "");
+        assert_eq!((r.exit.code, r.out.as_str()), (0, "16\n"), "{r:?}");
+        assert_eq!(
+            r.log,
+            "[host] 17 CPUs asked: the SMP kernel runs on at most 16\n"
+        );
+        let r = run_smp(4, PRINT_COUNT, "");
+        assert_eq!((r.out.as_str(), r.log.as_str()), ("4\n", ""), "{r:?}");
+    }
+
+    #[test]
+    fn cpus_0_is_taken_as_1() {
+        let r = run_smp(0, PRINT_COUNT, "");
+        assert_eq!(
+            (r.exit.code, r.out.as_str(), r.log.as_str()),
+            (0, "1\n", ""),
+            "{r:?}"
+        );
+        let up = run_wasm(&wat(&tiny("", "(call $exit (i32.const 0))")), |o| {
+            o.cpus = 0
+        });
+        assert_eq!((up.exit.code, up.log.as_str()), (0, ""), "{up:?}");
+    }
+
+    #[test]
+    fn a_kernel_without_kw_prof_words_starts_its_cpus_with_one_line() {
+        let cpu0 = format!("{START_1} (call $wait0 (i32.const {DONE})) (call $exit (i32.const 0))");
+        let cpu1 = format!("(call $raise0 (i32.const {DONE}))");
+        // CPU 1 then yields until the end, which cannot wake a word it does not know.
+        let k = smp_kernel(&cpu0, &cpu1).replace(
+            "(memory.atomic.wait32 (i32.const 1088) (i32.const 0) (i64.const -1))",
+            "(i32.const 0)",
+        );
+        let line =
+            "[host] this kernel's kw_prof has no interrupt words: the end may wait for CPU 1\n";
+        for k in [
+            k.replace(r#"(export "kw_prof")"#, ""),
+            k.replace("(i32.store (i32.const 3072) (i32.const 2))", ""),
+        ] {
+            let r = run_wasm(&wat(&k), |o| o.cpus = 2);
+            assert_eq!((r.exit.code, r.log.as_str()), (0, line), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_trap_on_cpu_1_exits_254_with_the_cpu_in_the_reason() {
+        let r = run_smp(2, &format!("{START_1} (call $idle0)"), "unreachable");
+        assert_eq!(r.exit.code, 254, "{r:?}");
+        assert!(r.exit.reason.starts_with("CPU 1: "), "{r:?}");
+        assert!(r.exit.reason.contains("unreachable"), "{r:?}");
+        let line = format!("[host] wasm trap: {}\n", r.exit.reason);
+        assert_eq!(r.log.matches(&line).count(), 1, "{r:?}");
+        assert_every_cpu_stopped(&r);
+    }
+
+    #[test]
+    fn both_cpus_write_to_the_one_console() {
+        let cpu0 = format!(
+            r#"{START_1}
+            (call $print (i32.const 512) (i32.const 262) (i32.const 16))
+            (call $wait0 (i32.const {DONE}))
+            (call $exit (i32.const 0))"#
+        );
+        let cpu1 = format!(
+            "(call $print (i32.const 544) (i32.const 278) (i32.const 16)) (call $raise0 (i32.const {DONE}))"
+        );
+        let r = run_smp(2, &cpu0, &cpu1);
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let mut lines: Vec<&str> = r.out.lines().collect();
+        lines.sort();
+        assert_eq!(lines, ["line from cpu 0", "line from cpu 1"], "{r:?}");
+    }
+
+    #[test]
+    fn cpu_1_counts_reach_the_stats() {
+        let cpu0 = format!("{START_1} (call $wait0 (i32.const {DONE})) (call $exit (i32.const 0))");
+        // The entry (task id 10) starts id 11 on a fresh stack, whose ret_from_fork switches back.
+        let cpu1 = format!(
+            r#"(drop (call $switch (i64.const 10) (i64.const 11) (i32.const 1) (i32.const 0)))
+               (call $raise0 (i32.const {DONE}))"#
+        );
+        let (mut b, log, _dir) = boot_smp(&wat(&smp_kernel(&cpu0, &cpu1)), 2);
+        let exit = b.cpu.run();
+        assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
+        let ends = b.smp.as_ref().unwrap().end();
+        assert_eq!(ends.len(), 1, "{}", log.text());
+        assert_eq!((ends[0].cpu, ends[0].counts.switches), (1, 2));
+        assert!(!log.text().contains("did not stop"), "{}", log.text());
     }
 
     #[test]

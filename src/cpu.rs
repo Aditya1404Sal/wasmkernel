@@ -2,7 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! What one CPU owns: its Store with the kernel instance and the task stacks, and its imports.
-//! The imports come in two sets: those of every CPU, and those of CPU 0 only.
+//! The imports come in three sets: those of every CPU, the SMP ones, and those of CPU 0 only,
+//! which another CPU gets as fatal stubs.
 
 use std::cell::UnsafeCell;
 use std::fmt;
@@ -26,6 +27,7 @@ use crate::machine::Shared;
 use crate::mem::{GuestMem, Ram};
 use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::shm::{IRQ_SHM, ShmDevice};
+use crate::smp::Smp;
 use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks};
 use crate::vsock::{IRQ_VSOCK, VsockDevice, VsockStats};
 use crate::wasi::{self, WasiState};
@@ -66,10 +68,13 @@ pub(crate) struct HostState {
     pub vsock: VsockDevice,
     pub shm: ShmDevice,
     /// This CPU's number; 0 is the CPU that owns the devices.
-    #[allow(dead_code)] // read by the secondary CPUs (Task 6)
     pub cpu: u32,
     /// The address of `__wasm_init_memory_flag`, 0 without that export.
     pub init_flag: u64,
+    /// The other CPUs, on a machine of more than one.
+    pub smp: Option<Arc<Smp>>,
+    /// The machine's exit, when this CPU recorded it.
+    pub recorded: Option<Exit>,
 }
 
 impl HasSwitch for HostState {
@@ -103,24 +108,42 @@ impl HostState {
     }
 
     /// A stop point (`.agents/rust.md`, Loading, imports, exit): ends the machine when a stop
-    /// was requested.
+    /// was requested, and this CPU once the machine is ending.
     fn check_stop(&self) -> wasmtime::Result<()> {
-        match self.shared.control.stop_requested() {
-            Some(stop) => {
-                self.shared.exit_once(stop);
-                Err(ExitNow.into())
-            }
-            None => Ok(()),
+        if let Some(stop) = self.shared.control.stop_requested() {
+            self.shared.exit_once(stop);
+            return Err(ExitNow.into());
         }
+        if self.smp.as_ref().is_some_and(|s| s.ending()) {
+            return Err(ExitNow.into());
+        }
+        Ok(())
+    }
+
+    /// Records `exit` as the machine's exit (`record`), and remembers it when it is.
+    fn end_with(&mut self, exit: Exit) {
+        if record(&self.shared, exit.clone()) {
+            self.recorded = Some(exit);
+        }
+    }
+
+    /// Ends the machine with 255 and `why`, with Node's `[host] fatal:` line.
+    pub(crate) fn fatal(&mut self, why: String) {
+        self.shared.log_line(&format!("[host] fatal: {why}"));
+        self.end_with(Exit {
+            code: 255,
+            reason: why,
+        });
     }
 }
 
-/// Records `exit` as the machine's exit, unless an exit or a stop request came before it.
-fn record(shared: &Shared, exit: Exit) {
+/// Records `exit` as the machine's exit, unless an exit or a stop request came before it; true
+/// when `exit` is the machine's exit.
+pub(crate) fn record(shared: &Shared, exit: Exit) -> bool {
     if let Some(stop) = shared.control.stop_requested() {
         shared.exit_once(stop);
     }
-    shared.exit_once(exit);
+    shared.exit_once(exit)
 }
 
 /// The guest memory and the Store data. Before the memory exists every access is a fault.
@@ -145,7 +168,11 @@ fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostSta
 /// Raises the console interrupt when input waits or the window was resized, the block
 /// interrupt when a pending request can be reaped, the network, vsock and shm interrupts once per
 /// new batch (the shm copy jobs run here), and raises or clears the sync bit as a sync asks; only from an import.
+/// Only CPU 0 has devices.
 fn device_irqs(c: &mut Caller<'_, HostState>) {
+    if c.data().cpu != 0 {
+        return;
+    }
     let (mut m, h) = guest(c);
     let ctl = &h.shared.control;
     let (mut bits, mut clear) = (0, 0);
@@ -184,19 +211,30 @@ fn set_irqs(m: &GuestMem, at: Option<u64>, bits: u32, clear: u32) {
     }
 }
 
-/// The SMP imports of a kernel built with CONFIG_SMP. On one CPU: the init flag's address, one
-/// CPU, no CPU to start.
+/// The SMP imports of a kernel built with CONFIG_SMP, on every CPU: the init flag's address, the
+/// CPU count, and CPU 0's start of another CPU (-ENOSYS on the others, as in `js/core/cpu.ts`).
 fn add_smp_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.func_wrap(U, "wasm_init_flag", |c: Caller<'_, HostState>| {
         c.data().init_flag as i64
     })?;
-    linker.func_wrap(U, "wasm_cpu_count", || 1_i32)?;
-    // -ENOSYS: there is no other CPU to start.
-    linker.func_wrap(U, "wasm_cpu_start", |_cpu: i32, _idle: i64| -38_i32)?;
+    linker.func_wrap(U, "wasm_cpu_count", |c: Caller<'_, HostState>| {
+        c.data().smp.as_ref().map_or(1, |s| s.cpus() as i32)
+    })?;
+    linker.func_wrap(
+        U,
+        "wasm_cpu_start",
+        |mut c: Caller<'_, HostState>, cpu: i32, idle: i64| {
+            let (m, h) = guest(&mut c);
+            match &h.smp {
+                Some(smp) if h.cpu == 0 => smp.start(&m, cpu, idle),
+                _ => -38,
+            }
+        },
+    )?;
     tasks::add_stack_drop_import(linker)
 }
 
-/// Clocks, random, console output, yield, exit, the task switch and the JIT.
+/// Clocks, random, console output, yield, exit, the task switch, the JIT and the stack dump.
 fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.func_wrap(
         W,
@@ -204,6 +242,9 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
         |mut c: Caller<'_, HostState>, id: i32, _precision: i64, out: i32| {
             let (mut m, h) = guest(&mut c);
             let r = wasi::clock_time_get(&mut m, &h.wasi, id as u32, out as u32);
+            if h.cpu != 0 {
+                return r;
+            }
             // The kernel reads the clock at every slice end, before it looks at its bits (M4).
             if h.vsock.hook_pending() && h.vsock.take_irq() {
                 set_irqs(&m, h.irqs, IRQ_VSOCK, 0);
@@ -259,7 +300,7 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
     linker.func_wrap(
         W,
         "proc_exit",
-        |c: Caller<'_, HostState>, code: i32| -> wasmtime::Result<()> {
+        |mut c: Caller<'_, HostState>, code: i32| -> wasmtime::Result<()> {
             let shared = &c.data().shared;
             let exit = if code == EXIT_PANIC {
                 let text = shared.output.panic_text();
@@ -274,11 +315,12 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
                     reason: "halt".into(),
                 }
             };
-            record(shared, exit);
+            c.data_mut().end_with(exit);
             Err(ExitNow.into())
         },
     )?;
     tasks::add_switch_import(linker)?;
+    devices::add_dump_stacktrace(linker)?;
     jit::add_jit_imports(linker)
 }
 
@@ -589,31 +631,45 @@ fn instantiate(
     }
 }
 
-/// The exit that a stop of the tasks makes, with its log line; None when an import recorded one.
-fn exit_of(shared: &Shared, stop: Stop) -> Option<Exit> {
-    let fatal = |why: &str| {
+/// The exit that a stop of CPU `cpu`'s tasks makes, with its log line; None when an import
+/// recorded one. Another CPU's reasons start with `CPU N: `, and its trap line is Node's.
+fn exit_of(shared: &Shared, cpu: u32, stop: Stop) -> Option<Exit> {
+    let on_cpu = |why: &str| match cpu {
+        0 => why.to_string(),
+        n => format!("CPU {n}: {why}"),
+    };
+    let fatal = |why: String| {
         shared.log_line(&format!("[host] fatal: {why}"));
         Exit {
             code: 255,
-            reason: why.into(),
+            reason: why,
         }
     };
     match stop {
         Stop::Error(e) if e.is::<ExitNow>() => None,
         Stop::Error(e) => match e.downcast_ref::<HostError>() {
-            Some(host) => Some(fatal(host.0)),
+            Some(host) => Some(fatal(on_cpu(host.0))),
             None => {
-                let reason = one_line(&e);
-                shared.log_line(&format!("[host] kernel error: {reason}\n{e:?}"));
+                let reason = on_cpu(&one_line(&e));
+                let kind = if cpu == 0 {
+                    "kernel error"
+                } else {
+                    "wasm trap"
+                };
+                shared.log_line(&format!("[host] {kind}: {reason}\n{e:?}"));
                 Some(Exit { code: 254, reason })
             }
         },
-        Stop::Returned => Some(fatal("_start or ret_from_fork returned")),
-        Stop::Protocol(why) => Some(fatal(why)),
+        Stop::Returned if cpu == 0 => Some(fatal(on_cpu("_start or ret_from_fork returned"))),
+        Stop::Returned => Some(fatal(on_cpu(
+            "kw_secondary_entry or ret_from_fork returned",
+        ))),
+        Stop::Protocol(why) => Some(fatal(on_cpu(why))),
     }
 }
 
 /// The counters of `--stats`.
+#[derive(Default)]
 pub(crate) struct Counts {
     pub switches: u64,
     pub idles: u64,
@@ -637,7 +693,6 @@ pub(crate) struct Devices {
 
 impl Devices {
     /// No disks, no network, no vsock and no shm: what a CPU without devices holds.
-    #[allow(dead_code)] // used by the secondary CPUs
     pub(crate) fn absent() -> Devices {
         let control = Control::new();
         Devices {
@@ -667,6 +722,37 @@ pub(crate) struct CpuParts {
 pub(crate) struct Cpu {
     tasks: Tasks<HostState>,
     shared: Arc<Shared>,
+    /// The address of `kw_prof` (CPU 0 only), None without that export.
+    prof: Option<u64>,
+}
+
+/// The imports of a CPU: every CPU's, the SMP ones when the kernel imports them, CPU 0's or the
+/// fatal stubs of them, and the memory.
+fn link(
+    linker: &mut Linker<HostState>,
+    store: &Store<HostState>,
+    module: &Module,
+    ram: &Ram,
+    cpu: u32,
+) -> wasmtime::Result<()> {
+    let smp = module
+        .imports()
+        .any(|i| i.module() == U && i.name() == "wasm_cpu_start");
+    add_every_cpu_imports(linker)?;
+    if cpu == 0 {
+        add_cpu0_imports(linker)?;
+    }
+    if smp {
+        add_smp_imports(linker)?;
+    }
+    linker.define(store, "env", "memory", ram.to_extern())?;
+    if cpu == 0 {
+        let shared = &store.data().shared;
+        devices::stub_unknown_imports(linker, module, &mut *shared.log())?;
+    } else {
+        devices::stub_cpu0_only(linker, module, cpu)?;
+    }
+    Ok(())
 }
 
 impl Cpu {
@@ -704,6 +790,8 @@ impl Cpu {
             shm,
             cpu: 0,
             init_flag: 0,
+            smp: None,
+            recorded: None,
         };
         let mut store = Store::new(engine, state);
         jit::limit_instances(&mut store);
@@ -717,21 +805,9 @@ impl Cpu {
         };
         store.data_mut().memory = Some(ram.clone());
 
-        let smp = module
-            .imports()
-            .any(|i| i.module() == U && i.name() == "wasm_cpu_start");
         let mut linker = Linker::new(engine);
-        let mut link = || -> wasmtime::Result<()> {
-            add_every_cpu_imports(&mut linker)?;
-            add_cpu0_imports(&mut linker)?;
-            if smp {
-                add_smp_imports(&mut linker)?;
-            }
-            linker.define(&store, "env", "memory", ram.to_extern())?;
-            devices::stub_unknown_imports(&mut linker, module, &mut *shared.log())?;
-            Ok(())
-        };
-        link().map_err(|e| format!("cannot link the kernel: {e:#}"))?;
+        link(&mut linker, &store, module, &ram, 0)
+            .map_err(|e| format!("cannot link the kernel: {e:#}"))?;
         let instance = instantiate(&linker, &mut store, module)?;
 
         let start = instance
@@ -753,6 +829,7 @@ impl Cpu {
         }
         let irqs = address(&instance, &mut store, "wasm_host_irqs")?;
         let end = address(&instance, &mut store, "_end")?;
+        let prof = address(&instance, &mut store, "kw_prof").ok();
         let mem_bytes = u64::from(pages) * 65536;
         if initrd_len > 0 {
             load::check_initrd_fits(mem_bytes, initrd_len, end).map_err(|e| e.to_string())?;
@@ -761,20 +838,113 @@ impl Cpu {
         Ok(Cpu {
             tasks: Tasks::new(store, tasks::Entry::Start(start), ret_from_fork),
             shared,
+            prof,
         })
+    }
+
+    /// Makes CPU `cpu` of `smp`, on that CPU's thread (rule T1): no devices, the instance on the
+    /// shared memory, and `kw_secondary_entry(idle)` as its first task. An error is the text of
+    /// the CPU's fatal, without the `CPU N: `.
+    pub(crate) fn secondary(smp: &Arc<Smp>, cpu: u32, idle: i64) -> Result<Cpu, String> {
+        let p = &smp.parts;
+        let ram = Ram::Shared(p.memory.clone());
+        let Devices {
+            block,
+            net,
+            vsock,
+            shm,
+        } = Devices::absent();
+        // CPU 0's clock and nothing else: the other WASI calls are CPU 0's.
+        let mut wasi = WasiState::new("", None, p.t0);
+        wasi.args.clear();
+        let state = HostState {
+            switch: SwitchState::default(),
+            wasi,
+            shared: p.shared.clone(),
+            memory: Some(ram.clone()),
+            jit: JitHost::new(p.jit, p.budget.clone()),
+            yields: 0,
+            irqs: None,
+            block,
+            net,
+            vsock,
+            shm,
+            cpu,
+            init_flag: p.init_flag,
+            smp: Some(smp.clone()),
+            recorded: None,
+        };
+        let mut store = Store::new(&p.engine, state);
+        jit::limit_instances(&mut store);
+        // A new instance initialises the data while the flag reads 0 (`js/core/cpu.ts`).
+        let flag = ram.view(&mut store).load_u32(p.init_flag);
+        if p.init_flag == 0 || flag != Ok(2) {
+            return Err(format!(
+                "the data-segment flag at {} is not 2: a new instance would initialise the memory again",
+                p.init_flag
+            ));
+        }
+        let mut linker = Linker::new(&p.engine);
+        link(&mut linker, &store, &p.module, &ram, cpu)
+            .map_err(|e| format!("cannot link the kernel: {e:#}"))?;
+        let instance = instantiate(&linker, &mut store, &p.module)?;
+        let entry = instance
+            .get_typed_func::<i64, ()>(&mut store, "kw_secondary_entry")
+            .map_err(|_| "this kernel has no kw_secondary_entry export".to_string())?;
+        let ret_from_fork = instance
+            .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
+            .map_err(|_| no_export("ret_from_fork", "a function (i64, i64) -> ()"))?;
+        let table = instance
+            .get_table(&mut store, "__indirect_function_table")
+            .ok_or_else(|| no_export("__indirect_function_table", "a table"))?;
+        store.data_mut().jit.attach(ram, table);
+        Ok(Cpu {
+            tasks: Tasks::new(store, tasks::Entry::Secondary(entry, idle), ret_from_fork),
+            shared: p.shared.clone(),
+            prof: None,
+        })
+    }
+
+    /// CPU 0's interrupt word, the init flag's address and `kw_prof`'s: what the other CPUs need.
+    pub(crate) fn smp_addresses(&mut self) -> (u64, u64, Option<u64>) {
+        let cx = self.tasks.store();
+        let h = cx.data();
+        (h.irqs.unwrap_or(0), h.init_flag, self.prof)
+    }
+
+    /// Gives CPU 0 the other CPUs: its `wasm_cpu_count` and `wasm_cpu_start` answer for them.
+    pub(crate) fn attach_smp(&mut self, smp: Arc<Smp>) {
+        self.tasks.store().data_mut().smp = Some(smp);
     }
 
     /// Runs the kernel's tasks until the machine ends, and returns the first exit.
     pub(crate) fn run(&mut self) -> Exit {
         let stop = self.tasks.run();
         self.tasks.store().data_mut().write_jit_log();
-        if let Some(exit) = exit_of(&self.shared, stop) {
+        if let Some(exit) = exit_of(&self.shared, 0, stop) {
             record(&self.shared, exit);
         }
         self.shared.exited().unwrap_or_else(|| Exit {
             code: 255,
             reason: "the kernel ended without an exit".into(),
         })
+    }
+
+    /// Runs another CPU's tasks until it ends. When its end is the machine's exit, it stops the
+    /// machine and returns that exit.
+    pub(crate) fn run_secondary(&mut self) -> Option<Exit> {
+        let stop = self.tasks.run();
+        let mut cx = self.tasks.store();
+        let h = cx.data_mut();
+        h.write_jit_log();
+        if let Some(exit) = exit_of(&self.shared, h.cpu, stop) {
+            h.end_with(exit);
+        }
+        let recorded = h.recorded.take();
+        if let Some(exit) = &recorded {
+            self.shared.control.stop(exit.clone());
+        }
+        recorded
     }
 
     pub(crate) fn counts(&mut self) -> Counts {
@@ -808,10 +978,10 @@ mod tests {
             wasmtime::Error::new(HostError(why)),
             wasmtime::Error::new(HostError(why)).context("a wasm backtrace"),
         ] {
-            let exit = exit_of(&shared, Stop::Error(e));
+            let exit = exit_of(&shared, 0, Stop::Error(e));
             assert_eq!(exit.map(|e| (e.code, e.reason)), Some((255, why.into())));
         }
-        let trap = exit_of(&shared, Stop::Error(wasmtime::Error::msg("boom")));
+        let trap = exit_of(&shared, 0, Stop::Error(wasmtime::Error::msg("boom")));
         assert_eq!(trap.map(|e| e.code), Some(254));
     }
 

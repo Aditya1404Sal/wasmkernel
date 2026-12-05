@@ -52,6 +52,7 @@ struct Inner {
     control: Arc<Control>,
     chan: Option<ChanApi>,
     shm: Option<Arc<ShmShared>>,
+    cpus: u32,
     exit: Waiter<Exit>,
 }
 
@@ -113,6 +114,7 @@ impl Machine {
                 control,
                 chan: boot.chan,
                 shm: boot.shm,
+                cpus: boot.cpus,
                 exit,
             }))),
             Some(Ok(Err(e))) => Err(e),
@@ -129,6 +131,12 @@ impl Machine {
     /// `wait` for at most `d`: None while the machine runs.
     pub fn wait_timeout(&self, d: Duration) -> Option<Exit> {
         self.0.exit.wait(Some(d)).map(ended)
+    }
+
+    /// The CPUs the kernel runs on: `Options::cpus` within what the kernel takes (one without SMP,
+    /// at most 16), as the log's line about it says.
+    pub fn cpus(&self) -> u32 {
+        self.0.cpus
     }
 
     /// Stops the machine with `exit` unless it has ended or another stop came first; its exit.
@@ -560,6 +568,7 @@ impl Machine {
             control,
             chan: None,
             shm,
+            cpus: 1,
             exit,
         }))
     }
@@ -579,6 +588,7 @@ impl Machine {
             control,
             chan,
             shm: None,
+            cpus: 1,
             exit,
         }))
     }

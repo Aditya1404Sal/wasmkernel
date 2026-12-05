@@ -50,6 +50,7 @@ mod release;
 mod shm;
 #[cfg(test)]
 mod shmtest;
+mod smp;
 mod stream;
 mod tasks;
 #[cfg(test)]
