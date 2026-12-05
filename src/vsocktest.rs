@@ -4,8 +4,8 @@
 //! A guest end of vsock for tests: the host driven by packets on a clock of the test's own, a
 //! guest socket that keeps the counters Linux's virtio transport keeps, and the channel loop.
 
-use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,6 +14,8 @@ use crate::chanloop::{ChanApi, ChanLoop};
 use crate::console::Control;
 use crate::disk::Log;
 use crate::limits::ChannelLimits;
+use crate::p9::P9_PORT;
+use crate::p9test::{P9Client, P9Net};
 use crate::ttytest::FakeKwtty;
 use crate::vsock::VsockShared;
 use crate::vsockhost::{
@@ -72,9 +74,14 @@ pub(crate) struct LoopRig {
     pub api: ChanApi,
     pub control: Arc<Control>,
     pub lines: Arc<Mutex<Vec<String>>>,
+    /// How long `P9Net::guest_packet` waits for the 9p jobs handed out to come back.
+    pub p9_wait: Duration,
     /// `with_guest`'s guest, and its packets that the from-guest queue refused.
     kw: Option<FakeKwtty>,
     held: VecDeque<Vec<u8>>,
+    /// The host's packets by guest port, until `P9Net::host_packets` takes them.
+    inbox: HashMap<u32, Vec<Pkt>>,
+    next_port: u32,
 }
 
 impl LoopRig {
@@ -88,8 +95,11 @@ impl LoopRig {
             api,
             control,
             lines,
+            p9_wait: Duration::from_secs(5),
             kw: None,
             held: VecDeque::new(),
+            inbox: HashMap::new(),
+            next_port: 1000,
         }
     }
 
@@ -163,6 +173,58 @@ impl LoopRig {
             assert!(now < end, "not done within {limit:?}: {got:?}");
             self.lp.turn(Some(end - now));
         }
+    }
+}
+
+impl LoopRig {
+    /// A guest connection to 564 through the loop, accepted, with Tversion done.
+    pub(crate) fn p9_client(&mut self) -> P9Client {
+        let mut g = GuestSock::new(self.next_port, P9_PORT);
+        self.next_port += 1;
+        self.guest_packet(&g.request());
+        for p in self.host_packets(g.local) {
+            g.take(&p);
+        }
+        assert!(g.established, "a connection to 564");
+        let mut c = P9Client::new(g);
+        c.version(self, 1 << 20).expect("Tversion");
+        c
+    }
+
+    /// Turns the loop, keeping the host's packets, until the 9p jobs handed out have come back
+    /// and a turn moves nothing, or `p9_wait` passes.
+    pub(crate) fn p9_settle(&mut self) {
+        let end = Instant::now() + self.p9_wait;
+        loop {
+            self.lp.turn(Some(TURN));
+            let moved = self.keep_packets();
+            if (!moved && self.lp.p9_in_flight() == 0) || Instant::now() >= end {
+                return;
+            }
+        }
+    }
+
+    /// The host's packets into the inbox; whether there were any.
+    fn keep_packets(&mut self) -> bool {
+        let mut any = false;
+        while let Some(p) = self.shared.take_to_guest() {
+            let p = Pkt::parse(&p);
+            self.inbox.entry(p.h.dst_port).or_default().push(p);
+            any = true;
+        }
+        any
+    }
+}
+
+impl P9Net for LoopRig {
+    fn guest_packet(&mut self, pkt: &[u8]) {
+        assert!(self.guest(pkt.to_vec()), "the from-guest queue took it");
+        self.p9_settle();
+    }
+
+    fn host_packets(&mut self, port: u32) -> Vec<Pkt> {
+        self.keep_packets();
+        self.inbox.remove(&port).unwrap_or_default()
     }
 }
 

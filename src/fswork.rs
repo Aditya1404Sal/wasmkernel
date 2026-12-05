@@ -133,6 +133,7 @@ impl Pool {
     }
 
     /// Workers alive.
+    #[cfg(test)]
     pub(crate) fn workers(&self) -> usize {
         lock(&self.shared.state).workers
     }
@@ -503,7 +504,9 @@ mod tests {
         assert!(results.take().len() <= 4);
     }
 
-    struct NamedFile(Dropped);
+    struct NamedFile {
+        _drop: Dropped,
+    }
 
     impl FsFile for NamedFile {
         fn read(&self, _: u64, _: u32) -> Result<Vec<u8>, FsError> {
@@ -529,7 +532,9 @@ mod tests {
         }
 
         fn open(&self, _: &str, _: FsOpenFlags) -> Result<Box<dyn FsFile>, FsError> {
-            Ok(Box::new(NamedFile(Dropped(self.on.clone(), "file"))))
+            Ok(Box::new(NamedFile {
+                _drop: Dropped(self.on.clone(), "file"),
+            }))
         }
 
         fn close(&self) {
@@ -544,8 +549,12 @@ mod tests {
         let closer = Closer::new(log);
         let on = Arc::new(Mutex::new(Vec::new()));
         let files: Vec<Arc<dyn FsFile>> = vec![
-            Arc::new(NamedFile(Dropped(on.clone(), "file"))),
-            Arc::new(NamedFile(Dropped(on.clone(), "file"))),
+            Arc::new(NamedFile {
+                _drop: Dropped(on.clone(), "file"),
+            }),
+            Arc::new(NamedFile {
+                _drop: Dropped(on.clone(), "file"),
+            }),
         ];
         let fs: Arc<dyn Fs> = Arc::new(NamedFs {
             on: on.clone(),

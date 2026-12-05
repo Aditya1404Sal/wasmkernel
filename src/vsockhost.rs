@@ -503,7 +503,6 @@ impl VsockHost {
         self.timers.first().map(|&(at, ..)| at)
     }
 
-    #[allow(dead_code)] // used by 4c (vsock_listen); tests' Hold until then
     pub(crate) fn listen(&mut self, port: u32) -> Result<(), VsockError> {
         check_port(port)?;
         self.check_up()?;
@@ -518,7 +517,6 @@ impl VsockHost {
     }
 
     /// Stops listening on `port`; the connections that wait for `accept` there are reset.
-    #[allow(dead_code)] // used by 4c (vsock_listen)
     pub(crate) fn unlisten(&mut self, port: u32) {
         for id in self.listeners.remove(&port).unwrap_or_default() {
             self.reset_conn(id);
@@ -526,7 +524,6 @@ impl VsockHost {
     }
 
     /// The oldest connection that waits on `port`.
-    #[allow(dead_code)] // used by 4c (vsock_listen); tests' Hold until then
     pub(crate) fn accept(&mut self, port: u32) -> Option<ConnId> {
         self.listeners.get_mut(&port)?.pop_front()
     }

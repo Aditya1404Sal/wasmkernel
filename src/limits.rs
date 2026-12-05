@@ -28,6 +28,12 @@ pub struct ChannelLimits {
     pub exec_output: usize,
     /// TCP connections per forward.
     pub forward_conns: usize,
+    /// Host file systems exported to the guest at once.
+    pub mounts: usize,
+    /// Fids per mount (its one 9p session); past them ENFILE.
+    pub p9_fids: usize,
+    /// Files open at once per mount; past them EMFILE.
+    pub p9_open_files: usize,
 }
 
 /// Four of the kernel's largest packets.
@@ -48,6 +54,9 @@ impl ChannelLimits {
             pipe: 262_144,
             exec_output: 64 * MIB,
             forward_conns: 256,
+            mounts: usize::MAX,
+            p9_fids: usize::MAX,
+            p9_open_files: usize::MAX,
         }
     }
 
@@ -63,6 +72,9 @@ impl ChannelLimits {
             pipe: 262_144,
             exec_output: MIB,
             forward_conns: 64,
+            mounts: 16,
+            p9_fids: 1_048_576,
+            p9_open_files: 1_024,
         }
     }
 
@@ -102,6 +114,9 @@ mod tests {
                 pipe: 262_144,
                 exec_output: 64 * MIB,
                 forward_conns: 256,
+                mounts: usize::MAX,
+                p9_fids: usize::MAX,
+                p9_open_files: usize::MAX,
             }
         );
         assert_eq!(
@@ -116,6 +131,9 @@ mod tests {
                 pipe: 262_144,
                 exec_output: MIB,
                 forward_conns: 64,
+                mounts: 16,
+                p9_fids: 1_048_576,
+                p9_open_files: 1_024,
             }
         );
         assert_eq!(ChannelLimits::default(), ChannelLimits::closed());
@@ -133,6 +151,9 @@ mod tests {
             pipe: 1,
             exec_output: 0,
             forward_conns: 0,
+            mounts: 0,
+            p9_fids: 0,
+            p9_open_files: 0,
         };
         assert_eq!(
             small.clamped(),

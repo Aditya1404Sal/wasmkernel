@@ -2,9 +2,10 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The channel thread: a `mio` loop that owns, without locks, the vsock end, its connections, the
-//! forwards' sockets and the timers; packets come from `VsockShared`, requests from `ChanApi`.
+//! forwards' sockets, the 9p server and the timers; packets come from `VsockShared`, requests from
+//! `ChanApi`, the 9p workers' results from `Results`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{
@@ -20,15 +21,18 @@ use mio::{Events, Poll, Token, Waker};
 use crate::console::Control;
 use crate::disk::Log;
 use crate::forward::{ForwardId, Forwards};
+use crate::fs::Fs;
+use crate::fswork::{Closer, Pool, Results};
 use crate::limits::ChannelLimits;
 use crate::loopthread::LoopThread;
 use crate::netloop::lock;
+use crate::p9::{self, ExportId, ExportOpts, Note, P9Server, StatCounters};
 use crate::stream::{Completer, WakeFn};
 use crate::tty::{Cmd, Detachable, Ends, OpenSpec, Session};
 use crate::vsock::{ForwardSpec, VsockShared};
 #[cfg(test)]
 use crate::vsockhost::HostStats;
-use crate::vsockhost::{ConnId, Event, VsockHost};
+use crate::vsockhost::{ConnId, Event, VsockError, VsockHost};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 
@@ -36,6 +40,10 @@ use std::sync::atomic::AtomicUsize;
 pub(crate) const WAKE: Token = Token(0);
 /// API requests that wait for the loop; a sender past them waits for room.
 pub(crate) const REQUESTS: usize = 1_024;
+/// A removed export's backend call still running this long after gets one log line.
+const STUCK_AFTER: Duration = Duration::from_secs(2);
+/// How long the machine's end waits for the backends' `close` and the files' drops.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// A session's name on the loop, given by `ChanApi::next_key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -163,6 +171,17 @@ pub(crate) struct ChanLoop {
     /// The session of each connection that a session holds.
     by_conn: HashMap<ConnId, SessionKey>,
     forwards: Forwards,
+    /// The 9p server on port 564, which listens from the first export on.
+    p9: P9Server,
+    /// Each export's name and workers.
+    pools: BTreeMap<ExportId, (String, Pool)>,
+    /// The workers' results; a batch's first wakes the loop.
+    results: Arc<Results>,
+    /// Lets go of files and backends off the loop; started by the first export.
+    closer: Option<Closer>,
+    /// Jobs handed to workers, and results taken back.
+    #[cfg(test)]
+    p9_jobs: (usize, usize),
     #[cfg(test)]
     held: Held,
 }
@@ -181,6 +200,10 @@ impl ChanLoop {
         let wake = Box::new(move || {
             let _ = w.wake();
         });
+        let w = waker.clone();
+        let results = Results::new(Arc::new(move || {
+            let _ = w.wake();
+        }));
         let shared = VsockShared::new(control, &limits, wake);
         let api = ChanApi(Arc::new(ApiShared {
             queue: Mutex::new(VecDeque::new()),
@@ -194,6 +217,7 @@ impl ChanLoop {
         let a = api.clone();
         let mark = Arc::new(move |key| a.mark(key));
         let forwards = Forwards::new(poll.registry().try_clone()?, &limits, log.clone(), mark);
+        let p9 = P9Server::new(log.clone());
         let lp = ChanLoop {
             host: VsockHost::new(&limits, log.clone()),
             poll,
@@ -205,6 +229,12 @@ impl ChanLoop {
             sessions: HashMap::new(),
             by_conn: HashMap::new(),
             forwards,
+            p9,
+            pools: BTreeMap::new(),
+            results,
+            closer: None,
+            #[cfg(test)]
+            p9_jobs: (0, 0),
             #[cfg(test)]
             held: Held::default(),
         };
@@ -232,6 +262,7 @@ impl ChanLoop {
         self.requests(now);
         self.pump_marked(now);
         self.pump_forwards(now);
+        self.p9_results(now);
         // One guest packet at a time, while the to-guest queue has room: a packet may need an
         // answer, and its events reach their users before the next packet is read.
         while self.pay(now) {
@@ -244,20 +275,24 @@ impl ChanLoop {
         // A room wake is served by the pay above.
         self.shared.take_room();
         self.host.on_timer(now);
+        if self.p9.next_deadline().is_some_and(|d| d <= now) {
+            self.p9.on_timer(&mut self.host, now);
+        }
         self.session_timers(now);
         self.flush(now);
         self.pay(now);
         self.shared.publish(&self.host.stats());
     }
 
-    /// The poll's timeout: until the earliest of `limit` and the deadlines of the protocol end
-    /// and the sessions.
+    /// The poll's timeout: until the earliest of `limit` and the deadlines of the protocol end,
+    /// the 9p server and the sessions.
     fn timeout(&self, limit: Option<Duration>) -> Option<Duration> {
         let start = Instant::now();
         let sessions = self.sessions.values().filter_map(Session::next_deadline);
         let deadline = [
             limit.and_then(|l| start.checked_add(l)),
             self.host.next_deadline(),
+            self.p9.next_deadline(),
             sessions.min(),
         ]
         .into_iter()
@@ -319,8 +354,9 @@ impl ChanLoop {
         false
     }
 
-    /// The protocol end's events to their users until none is left, then its packets to the
-    /// guest's queue: none waits there, so the room read next counts them.
+    /// The protocol end's events to their users until none is left, the 9p server's jobs and
+    /// releases to their threads, then the packets to the guest's queue: none waits there, so the
+    /// room read next counts them.
     fn flush(&mut self, now: Instant) {
         loop {
             let events = self.host.take_events();
@@ -333,23 +369,26 @@ impl ChanLoop {
                 self.dispatch(ev, now);
             }
         }
+        self.p9_hand_off();
         for p in self.host.take_packets() {
             self.shared.push_to_guest(p);
         }
     }
 
-    /// An event to the session of its connection.
+    /// An event to the session of its connection; the others go to the 9p server, which takes
+    /// `Incoming(564)` and its own connections' events and ignores the rest.
     fn dispatch(&mut self, ev: &Event, now: Instant) {
-        let (Event::Established(id)
-        | Event::ConnectFailed(id, _)
-        | Event::Readable(id)
-        | Event::Writable(id)
-        | Event::Closed(id)) = ev
-        else {
-            return;
+        let owner = match ev {
+            Event::Incoming(_) => None,
+            Event::Established(id)
+            | Event::ConnectFailed(id, _)
+            | Event::Readable(id)
+            | Event::Writable(id)
+            | Event::Closed(id) => self.by_conn.get(id).copied(),
         };
-        if let Some(&key) = self.by_conn.get(id) {
-            self.with_session(key, |s, h| s.on_event(ev, h, now));
+        match owner {
+            Some(key) => self.with_session(key, |s, h| s.on_event(ev, h, now)),
+            None => self.p9.on_event(ev, &mut self.host, now),
         }
     }
 
@@ -445,8 +484,104 @@ impl ChanLoop {
         }
     }
 
+    /// Serves `fs` under the next name ("fs1", "fs2", ...) with workers of its own; the first
+    /// export listens on 564. The fid and open-file caps are the limits'.
+    #[allow(dead_code)] // used by the mount table (mounts.rs)
+    pub(crate) fn add_export(
+        &mut self,
+        fs: Arc<dyn Fs>,
+        opts: ExportOpts,
+        stats: Arc<StatCounters>,
+    ) -> Result<(ExportId, String), VsockError> {
+        let limits = self.api.limits();
+        let opts = ExportOpts {
+            fids: limits.p9_fids,
+            open_files: limits.p9_open_files,
+            ..opts
+        };
+        let (id, name) = match self.p9.add(&mut self.host, fs.clone(), opts, stats) {
+            Ok(added) => added,
+            Err(e) => {
+                // `fs` may be the caller's last clone.
+                self.let_go(p9::Release {
+                    files: Vec::new(),
+                    fs: Some(fs),
+                    close: false,
+                });
+                return Err(e);
+            }
+        };
+        let log = &self.log;
+        self.closer.get_or_insert_with(|| Closer::new(log.clone()));
+        let pool = Pool::new(&name, self.results.clone());
+        self.pools.insert(id, (name.clone(), pool));
+        Ok((id, name))
+    }
+
+    /// Stops serving `id`: its connection is reset, its workers end after their calls (one still
+    /// in a call 2 s later is logged), and what it held is let go on the Closer.
+    pub(crate) fn remove_export(&mut self, id: ExportId) {
+        let now = Instant::now();
+        self.p9.remove(id, &mut self.host, now);
+        if let Some((name, pool)) = self.pools.remove(&id) {
+            let busy = pool.busy();
+            pool.close();
+            if let Some(c) = &self.closer {
+                c.watch(name, busy, STUCK_AFTER);
+            }
+        }
+        self.flush(now);
+    }
+
+    /// The server's jobs to their export's workers; what it lets go to the Closer.
+    fn p9_hand_off(&mut self) {
+        for (id, job) in self.p9.take_jobs() {
+            #[cfg(test)]
+            {
+                self.p9_jobs.0 += 1;
+            }
+            // Every export has its pool, and `P9Server::remove` takes the jobs not handed out yet.
+            let results = &self.results;
+            let (_, pool) = self.pools.entry(id).or_insert_with(|| {
+                let name = format!("fs{}", id.0);
+                let pool = Pool::new(&name, results.clone());
+                (name, pool)
+            });
+            pool.push(job);
+        }
+        for note in self.p9.take_notes() {
+            match note {
+                Note::Release(r) => self.let_go(r),
+                // The mount table reads the same flag through `P9Server::connected`.
+                Note::Connected(..) => {}
+            }
+        }
+    }
+
+    /// Files and backends are dropped (and closed) on the Closer's thread, never here.
+    fn let_go(&mut self, r: p9::Release) {
+        let log = &self.log;
+        self.closer
+            .get_or_insert_with(|| Closer::new(log.clone()))
+            .send(r);
+    }
+
+    /// The workers' results, each committed by the server; a Done may hold an opened file, so
+    /// every one goes to `done`.
+    fn p9_results(&mut self, now: Instant) {
+        for d in self.results.take() {
+            #[cfg(test)]
+            {
+                self.p9_jobs.1 += 1;
+            }
+            self.p9.done(d, &mut self.host, now);
+            self.flush(now);
+        }
+    }
+
     /// The machine ended: sessions end as the kernel's exit says, before the host's own events,
-    /// then forwards reset their sockets; connections end ECONNABORTED, requests `Lost` or refused.
+    /// then forwards reset their sockets and every export is removed; connections end
+    /// ECONNABORTED, requests `Lost` or refused. Last, up to 1 s for the backends' `close`.
     pub(crate) fn shut(&mut self, reason: &str) {
         for s in self.sessions.values_mut() {
             s.kernel_exited(&mut self.host);
@@ -454,10 +589,24 @@ impl ChanLoop {
         self.sessions.clear();
         self.by_conn.clear();
         self.forwards.shut();
+        let exports: Vec<ExportId> = self.pools.keys().copied().collect();
+        for id in exports {
+            self.remove_export(id);
+        }
+        self.p9.shutdown(&mut self.host);
         self.host.shutdown(reason);
-        self.flush(Instant::now());
+        let now = Instant::now();
+        self.flush(now);
+        // Later results are dropped on their workers; the queued ones let go of their files.
+        self.results.close();
+        self.p9_results(now);
         self.api.close();
         self.shared.close();
+        // Inside the 2 s the stop gives this thread, so a backend's `close` has run when the
+        // machine's exit is told.
+        if let Some(c) = &self.closer {
+            c.drain(CLOSE_WAIT);
+        }
     }
 }
 
@@ -477,6 +626,20 @@ impl ChanLoop {
 
     pub(crate) fn forwards(&self) -> &Forwards {
         &self.forwards
+    }
+
+    pub(crate) fn p9(&self) -> &P9Server {
+        &self.p9
+    }
+
+    /// Jobs handed to workers so far.
+    pub(crate) fn p9_handed(&self) -> usize {
+        self.p9_jobs.0
+    }
+
+    /// Jobs handed out whose results have not been taken back.
+    pub(crate) fn p9_in_flight(&self) -> usize {
+        self.p9_jobs.0.saturating_sub(self.p9_jobs.1)
     }
 }
 
@@ -549,13 +712,17 @@ mod tests {
 
     use super::*;
     use crate::console::Wake;
+    use crate::fs::{Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags};
     use crate::limits::MIN_QUEUE;
+    use crate::memfs::MemFs;
+    use crate::p9::{ExportId, P9_PORT, QUEUE, StatCounters, T_READ, WINDOW};
+    use crate::p9test::{Enc, P9Client, P9Net, opts, rread};
     use crate::stream::{Lost, PipeEnd, Read, oneshot};
     use crate::tty::{
         Cmd, End, FEAT_PIPES, Mode, SessionCode, SessionError, T_DATA, T_STDERR, TTY_PORT,
     };
     use crate::ttytest::{Handles, ends, frame, opened, spec};
-    use crate::vsockhost::{HEADER, OP_REQUEST, OP_RESPONSE, OP_RST, OP_RW};
+    use crate::vsockhost::{HEADER, MAX_PAYLOAD, OP_REQUEST, OP_RESPONSE, OP_RST, OP_RW};
     use crate::vsocktest::{GuestSock, LoopRig, Pkt, ops};
 
     const SEC: Duration = Duration::from_secs(1);
@@ -806,5 +973,357 @@ mod tests {
         for w in &waiters {
             assert!(matches!(w.wait(Some(SEC)), Some(Ok(_))));
         }
+    }
+
+    /// A rig whose guest's device is up, as after the kernel's `init`.
+    fn p9_rig(limits: ChannelLimits) -> LoopRig {
+        let r = LoopRig::new(limits);
+        r.shared.init(3, (HEADER + MAX_PAYLOAD) as i32);
+        r
+    }
+
+    fn export(r: &mut LoopRig, fs: Arc<dyn Fs>) -> (ExportId, String, Arc<StatCounters>) {
+        let stats = Arc::new(StatCounters::default());
+        let (id, name) = r.lp.add_export(fs, opts(), stats.clone()).unwrap();
+        (id, name, stats)
+    }
+
+    fn until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + limit;
+        while !done() {
+            assert!(Instant::now() < end, "not within {limit:?}: {what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A gate the test opens; reads wait at it.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        cv: Condvar,
+        entered: AtomicUsize,
+        /// A thread that read through the gate has ended.
+        exited: AtomicBool,
+    }
+
+    impl Gate {
+        fn wait(&self) {
+            self.entered.fetch_add(1, SeqCst);
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.cv.wait(open).unwrap();
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+    }
+
+    thread_local! {
+        static ON_EXIT: std::cell::RefCell<Option<Exited>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Marks its gate's `exited` when the thread that holds it ends.
+    struct Exited(Arc<Gate>);
+
+    impl Drop for Exited {
+        fn drop(&mut self) {
+            self.0.exited.store(true, SeqCst);
+        }
+    }
+
+    struct GatedFile(Arc<Gate>);
+
+    impl FsFile for GatedFile {
+        fn read(&self, _: u64, _: u32) -> Result<Vec<u8>, FsError> {
+            self.0.wait();
+            ON_EXIT.with(|e| *e.borrow_mut() = Some(Exited(self.0.clone())));
+            Ok(b"late".to_vec())
+        }
+    }
+
+    /// A `MemFs` whose `close` and drop are recorded with their thread's name; with a gate, the
+    /// files it opens read only once the gate is open.
+    struct Backend {
+        inner: MemFs,
+        gate: Option<Arc<Gate>>,
+        on: Arc<Mutex<Vec<String>>>,
+        /// How long `close` takes.
+        close_time: Duration,
+    }
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    impl Backend {
+        fn new(files: &[(&str, &str)], gate: Option<Arc<Gate>>) -> (Backend, Seen) {
+            let inner = MemFs::new();
+            for (path, text) in files {
+                inner.write_file(path, *text).unwrap();
+            }
+            let on = Arc::new(Mutex::new(Vec::new()));
+            let fs = Backend {
+                inner,
+                gate,
+                on: on.clone(),
+                close_time: Duration::ZERO,
+            };
+            (fs, on)
+        }
+    }
+
+    fn on_thread(what: &str) -> String {
+        format!("{what} on {}", thread::current().name().unwrap_or(""))
+    }
+
+    impl Fs for Backend {
+        fn getattr(&self, path: &str) -> Result<FsAttr, FsError> {
+            Fs::getattr(&self.inner, path)
+        }
+
+        fn readdir(&self, path: &str) -> Result<Vec<FsDirEntry>, FsError> {
+            Fs::readdir(&self.inner, path)
+        }
+
+        fn open(&self, path: &str, flags: FsOpenFlags) -> Result<Box<dyn FsFile>, FsError> {
+            match &self.gate {
+                Some(g) => Ok(Box::new(GatedFile(g.clone()))),
+                None => Fs::open(&self.inner, path, flags),
+            }
+        }
+
+        fn close(&self) {
+            thread::sleep(self.close_time);
+            self.on.lock().unwrap().push(on_thread("close"));
+        }
+    }
+
+    impl Drop for Backend {
+        fn drop(&mut self) {
+            self.on.lock().unwrap().push(on_thread("drop"));
+        }
+    }
+
+    /// The host's id of the 9p connection from guest port `local`.
+    fn p9_conn(r: &LoopRig, local: u32) -> ConnId {
+        (1..=64)
+            .map(ConnId)
+            .find(|&id| r.lp.host.ports(id) == Some((P9_PORT, local)))
+            .expect("the connection")
+    }
+
+    #[test]
+    fn nothing_listens_on_564_before_the_first_export() {
+        let mut r = p9_rig(ChannelLimits::closed());
+        assert!(r.guest(GuestSock::new(1000, P9_PORT).request()));
+        let got = r.until(|p| !p.is_empty(), SEC);
+        assert_eq!(ops(&got), [OP_RST]);
+        let (_, name, _) = export(&mut r, Arc::new(MemFs::new()));
+        let mut c = r.p9_client();
+        assert!(c.g.established, "accepted once something is exported");
+        assert_eq!(c.attach(&mut r, &name, 0).unwrap().kind, 0x80);
+    }
+
+    #[test]
+    fn a_guest_reaches_an_export_through_the_loop() {
+        let mut r = p9_rig(ChannelLimits::closed());
+        let fs = MemFs::new();
+        fs.write_file("/hello.txt", "hello\n").unwrap();
+        let (_, name, stats) = export(&mut r, Arc::new(fs));
+        assert_eq!(name, "fs1");
+        let mut c = r.p9_client();
+        assert_eq!(c.attach(&mut r, &name, 0).unwrap().kind, 0x80);
+        let fid = c.open(&mut r, "hello.txt", 0).unwrap();
+        assert_eq!(c.read(&mut r, fid, 0, 100).unwrap(), b"hello\n");
+        assert!(stats.requests.load(SeqCst) >= 3);
+        assert_eq!(stats.bytes_read.load(SeqCst), 6);
+    }
+
+    #[test]
+    fn worker_results_wake_the_loop() {
+        let mut r = p9_rig(ChannelLimits::closed());
+        let gate = Arc::new(Gate::default());
+        let (fs, _) = Backend::new(&[("/f", "x")], Some(gate.clone()));
+        let (_, name, _) = export(&mut r, Arc::new(fs));
+        let mut c = r.p9_client();
+        c.attach(&mut r, &name, 0).unwrap();
+        let fid = c.open(&mut r, "f", 0).unwrap();
+        // The Tread goes to a worker, which waits at the gate.
+        let frame = Enc::new().u32(fid).u64(0).u32(64).frame(T_READ, 9);
+        assert!(r.guest(c.g.data(&frame)));
+        r.lp.turn(Some(Duration::ZERO));
+        until("the read on a worker", SEC, || {
+            gate.entered.load(SeqCst) == 1
+        });
+        assert_eq!(r.lp.p9_in_flight(), 1);
+        // Only a wake ends a poll without a deadline; past 3 s the watchdog's does, and fails it.
+        let (stop, stopped) = mpsc::channel::<()>();
+        let api = r.api.clone();
+        let watchdog = thread::spawn(move || {
+            if stopped.recv_timeout(3 * SEC).is_err() {
+                api.wake();
+            }
+        });
+        let g = gate.clone();
+        let opener = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let at = Instant::now();
+            g.open();
+            at
+        });
+        let mut reply = None;
+        while reply.is_none() {
+            r.lp.turn(None);
+            while let Some(p) = r.shared.take_to_guest() {
+                let p = Pkt::parse(&p);
+                if p.h.op == OP_RW && reply.is_none() {
+                    reply = Some((Instant::now(), p));
+                }
+            }
+        }
+        let opened = opener.join().unwrap();
+        let _ = stop.send(());
+        watchdog.join().unwrap();
+        let (at, p) = reply.unwrap();
+        let gap = at - opened;
+        assert!(gap < Duration::from_millis(100), "{gap:?}");
+        c.g.take(&p);
+        assert_eq!(rread(&c.g.rx), b"late");
+    }
+
+    #[test]
+    fn a_guest_that_sends_without_reading_stalls_within_the_window() {
+        const N: u16 = 200;
+        const COUNT: u32 = 32_768;
+        let limits = ChannelLimits {
+            vsock_buffer: 4_096,
+            ..ChannelLimits::closed()
+        };
+        let mut r = p9_rig(limits);
+        let fs = MemFs::new();
+        fs.write_file("/big", vec![7u8; COUNT as usize]).unwrap();
+        let (_, name, stats) = export(&mut r, Arc::new(fs));
+        let mut c = r.p9_client();
+        c.attach(&mut r, &name, 0).unwrap();
+        let fid = c.open(&mut r, "big", 0).unwrap();
+        let before = r.lp.p9_handed();
+        let mut out: VecDeque<u8> = (0..N)
+            .flat_map(|i| Enc::new().u32(fid).u64(0).u32(COUNT).frame(T_READ, 100 + i))
+            .collect();
+        // Sends as the host's credit allows; the guest's kernel takes the host's packets, but its
+        // reader takes none of their bytes, so its fwd_cnt stays.
+        let send = |r: &mut LoopRig, c: &mut P9Client, out: &mut VecDeque<u8>| {
+            let mut sent = false;
+            loop {
+                let k = (c.g.credit() as usize).min(out.len()).min(MAX_PAYLOAD);
+                if k == 0 {
+                    return sent;
+                }
+                let bytes: Vec<u8> = out.drain(..k).collect();
+                let pkt = c.g.data(&bytes);
+                r.guest_packet(&pkt);
+                sent = true;
+            }
+        };
+        let end = Instant::now() + 2 * SEC;
+        loop {
+            let mut moved = send(&mut r, &mut c, &mut out);
+            for p in r.host_packets(c.g.local) {
+                c.g.take(&p);
+                moved = true;
+            }
+            if !moved {
+                break;
+            }
+            assert!(Instant::now() < end, "the guest still moves after 2 s");
+        }
+        let whole = c.g.rx.len() / (COUNT as usize + 11);
+        let held = r.lp.p9_handed() - before - whole;
+        assert!(
+            held <= WINDOW,
+            "{held} handed-out requests without a whole reply"
+        );
+        assert_eq!(r.lp.p9().waiting(), QUEUE, "parsed and waiting");
+        let unread = r.lp.host.readable(p9_conn(&r, c.g.local));
+        assert!(unread <= 4_096, "{unread} bytes unread in vsock");
+        // Once the guest reads, every reply comes.
+        let end = Instant::now() + 20 * SEC;
+        while c.stray.len() < usize::from(N) {
+            assert!(Instant::now() < end, "{} of {N} replies", c.stray.len());
+            send(&mut r, &mut c, &mut out);
+            c.sync(&mut r);
+        }
+        let mut tags = c.stray.clone();
+        tags.sort_unstable();
+        assert_eq!(tags, (100..100 + N).collect::<Vec<_>>());
+        assert_eq!(
+            stats.bytes_read.load(SeqCst),
+            u64::from(N) * u64::from(COUNT)
+        );
+        assert_eq!(stats.errors.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn the_machine_end_with_a_hung_worker_completes_and_closes_once() {
+        let mut r = p9_rig(ChannelLimits::closed());
+        let gate = Arc::new(Gate::default());
+        let (hung, _) = Backend::new(&[("/f", "x")], Some(gate.clone()));
+        let (mut counting, on) = Backend::new(&[("/a", "1")], None);
+        counting.close_time = Duration::from_millis(100);
+        let counting: Arc<dyn Fs> = Arc::new(counting);
+        let (_, n1, _) = export(&mut r, Arc::new(hung));
+        export(&mut r, counting.clone());
+        export(&mut r, counting);
+        let mut c = r.p9_client();
+        c.attach(&mut r, &n1, 0).unwrap();
+        let fid = c.open(&mut r, "f", 0).unwrap();
+        r.p9_wait = Duration::ZERO;
+        c.send(&mut r, T_READ, Enc::new().u32(fid).u64(0).u32(64), 9);
+        until("the read on a worker", SEC, || {
+            gate.entered.load(SeqCst) == 1
+        });
+        let t = Instant::now();
+        r.lp.shut("the kernel exited");
+        assert!(
+            t.elapsed() < Duration::from_millis(1_500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(
+            *on.lock().unwrap(),
+            ["close on fs-close", "drop on fs-close"],
+            "the backend at two exports closed once, before shut returned"
+        );
+        let line =
+            "[9p] fs1: a backend call has not returned 2 s after its export ended; left running";
+        let logged = || r.lines.lock().unwrap().iter().any(|l| l == line);
+        until("the stuck line", 3 * SEC, logged);
+        assert!(t.elapsed() < 3 * SEC, "{:?}", t.elapsed());
+        gate.open();
+        until("the hung worker's end", 2 * SEC, || {
+            gate.exited.load(SeqCst)
+        });
+        let lines = r.lines.lock().unwrap().clone();
+        assert_eq!(lines.iter().filter(|l| *l == line).count(), 1, "{lines:?}");
+    }
+
+    #[test]
+    fn remove_export_resets_its_connection_and_releases_once() {
+        let mut r = p9_rig(ChannelLimits::closed());
+        let (fs, on) = Backend::new(&[("/a", "1")], None);
+        let (id, name, _) = export(&mut r, Arc::new(fs));
+        let mut c = r.p9_client();
+        c.attach(&mut r, &name, 0).unwrap();
+        r.lp.remove_export(id);
+        c.sync(&mut r);
+        assert!(c.g.was_reset, "the guest's connection got an RST");
+        until("the release", 2 * SEC, || on.lock().unwrap().len() == 2);
+        r.lp.remove_export(id);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            *on.lock().unwrap(),
+            ["close on fs-close", "drop on fs-close"]
+        );
     }
 }
