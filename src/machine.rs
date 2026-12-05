@@ -339,6 +339,7 @@ pub(crate) fn start_channel(
             "[host] forwarding {addr} to the guest's 127.0.0.1:{g}"
         ));
     }
+    lp.boot_mounts(v.mounts.clone());
     let handle = chanloop::start(lp).map_err(cannot)?;
     Ok(Some(Channel {
         shared,

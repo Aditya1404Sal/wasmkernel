@@ -8,6 +8,7 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
 
+use crate::mounts::MountCode;
 use crate::stream::{Completer, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, oneshot, pipe};
 use crate::vsockhost::{
     CLOSE_WAIT, ConnId, ConnState, Event, Got, VsockCode, VsockError, VsockHost,
@@ -454,6 +455,8 @@ pub enum SessionCode {
     Enoent,
     Enobufs,
     Range,
+    /// A mount that the call waited for failed.
+    Mount(MountCode),
 }
 
 impl SessionCode {
@@ -471,6 +474,7 @@ impl SessionCode {
             SessionCode::Enoent => "ENOENT",
             SessionCode::Enobufs => "ENOBUFS",
             SessionCode::Range => "RangeError",
+            SessionCode::Mount(c) => c.name(),
         }
     }
 }
@@ -714,6 +718,15 @@ impl Ends {
             input,
         };
         (ends, side)
+    }
+
+    /// Ends the session before it starts: its two results and the exec's get `e`.
+    pub(crate) fn fail(self, e: SessionError) {
+        self.opened.complete(Err(e.clone()));
+        self.ended.complete(Err(e.clone()));
+        if let Some(c) = self.collected {
+            c.complete(Err(e));
+        }
     }
 
     /// `hook` runs when the input has bytes or an output pipe has room again.

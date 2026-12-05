@@ -25,6 +25,7 @@ mod loopthread;
 mod machine;
 mod mem;
 mod memfs;
+mod mounts;
 mod net;
 mod netdirect;
 mod netloop;
@@ -33,7 +34,7 @@ mod netstack;
 #[cfg(test)]
 mod nettest;
 mod netwisp;
-#[allow(dead_code)] // reply codes read by tests; the rest by the 9p rules and the mount table
+#[allow(dead_code)] // the reply codes, NOTAG and NOFID are read by tests only
 mod p9;
 #[cfg(test)]
 #[allow(dead_code)] // used by the 9p rule tests (Task 4)
@@ -73,6 +74,9 @@ pub use jit::JitTuning;
 pub use limits::ChannelLimits;
 pub use machine::{DataArg, DiskArg, Distro, Initrd, Options, disk_of, run};
 pub use memfs::{ChangeKind, ListenerId, MemChange, MemFs, RmOptions};
+pub use mounts::{
+    Mount, MountCode, MountError, MountOptions, MountSpec, MountStats, normalize_mount_path,
+};
 pub use net::{Net, NetBackendKind};
 pub use netpolicy::{Kind, Policy, Range};
 pub use tty::{End, Output, SessionCode, SessionError, Size, Stage, User};

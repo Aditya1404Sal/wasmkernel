@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::console::Control;
 use crate::limits::ChannelLimits;
 use crate::mem::GuestMem;
+use crate::mounts::MountSpec;
 use crate::vsockhost::{HEADER, HostStats, MAX_PAYLOAD};
 
 /// The kernel's IRQ bit for kwvsock.
@@ -37,6 +38,9 @@ pub struct ForwardSpec {
 pub struct Vsock {
     pub limits: ChannelLimits,
     pub forwards: Vec<ForwardSpec>,
+    /// The machine's own mounts: made before the kernel runs; exec, spawn and connect wait for
+    /// them.
+    pub mounts: Vec<MountSpec>,
     /// `clock_time_get` raises bit 6 when a raise waits (design M4).
     pub clock_hook: bool,
 }
@@ -47,6 +51,7 @@ impl Vsock {
         Vsock {
             limits: ChannelLimits::open(),
             forwards: Vec::new(),
+            mounts: Vec::new(),
             clock_hook: true,
         }
     }

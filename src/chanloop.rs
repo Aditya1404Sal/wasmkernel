@@ -25,10 +25,13 @@ use crate::fs::Fs;
 use crate::fswork::{Closer, Pool, Results};
 use crate::limits::ChannelLimits;
 use crate::loopthread::LoopThread;
+use crate::mounts::{Gate, MountError, MountId, MountInfo, MountSpec, MountTable, Op};
 use crate::netloop::lock;
 use crate::p9::{self, ExportId, ExportOpts, Note, P9Server, StatCounters};
 use crate::stream::{Completer, WakeFn};
-use crate::tty::{Cmd, Detachable, Ends, OpenSpec, Session};
+use crate::tty::{
+    Cmd, Detachable, Ends, Mode, OpenSpec, Session, SessionCode, SessionError, aborted, kernel_gone,
+};
 use crate::vsock::{ForwardSpec, VsockShared};
 #[cfg(test)]
 use crate::vsockhost::HostStats;
@@ -63,6 +66,18 @@ pub(crate) enum Request {
     Forward(ForwardSpec, Completer<ForwardResult>),
     /// Stops accepting on a forward; its connections go on.
     Unforward(ForwardId),
+    /// Serves a file system and mounts it in the guest.
+    Mount {
+        spec: MountSpec,
+        done: Completer<Result<MountInfo, MountError>>,
+    },
+    /// Unmounts in the guest and stops serving; a mount that is gone is Ok.
+    Unmount {
+        id: MountId,
+        timeout: Duration,
+        done: Completer<Result<(), MountError>>,
+    },
+    Mounts(Completer<Vec<MountInfo>>),
     /// Listens on a host port, accepts and holds; the count of connections held.
     #[cfg(test)]
     Hold(u32, Completer<Arc<AtomicUsize>>),
@@ -70,6 +85,9 @@ pub(crate) enum Request {
     Stats(Completer<HostStats>),
     #[cfg(test)]
     Detachables(Completer<Vec<Detachable>>),
+    /// The opens that wait at the gate.
+    #[cfg(test)]
+    Gated(Completer<usize>),
 }
 
 /// A forward's id and address, or the error of its bind (`io::Error` is not `Clone`).
@@ -157,6 +175,74 @@ impl ChanApi {
     }
 }
 
+/// What the mount table borrows from the loop for one call: the 9p server, the vsock end and the
+/// exports' workers, and the Closer that every `Fs` goes to when it is let go.
+pub(crate) struct LoopParts<'a> {
+    pub(crate) p9: &'a mut P9Server,
+    pub(crate) host: &'a mut VsockHost,
+    pools: &'a mut BTreeMap<ExportId, (String, Pool)>,
+    results: &'a Arc<Results>,
+    closer: &'a mut Option<Closer>,
+    log: &'a Log,
+    limits: &'a ChannelLimits,
+}
+
+impl LoopParts<'_> {
+    /// Serves `fs` under the next name ("fs1", "fs2", ...) with workers of its own; the first
+    /// export listens on 564. The fid and open-file caps are the limits'.
+    pub(crate) fn add_export(
+        &mut self,
+        fs: Arc<dyn Fs>,
+        opts: ExportOpts,
+        stats: Arc<StatCounters>,
+    ) -> Result<(ExportId, String), VsockError> {
+        let opts = ExportOpts {
+            fids: self.limits.p9_fids,
+            open_files: self.limits.p9_open_files,
+            ..opts
+        };
+        let (id, name) = match self.p9.add(self.host, fs.clone(), opts, stats) {
+            Ok(added) => added,
+            Err(e) => {
+                // `fs` may be the caller's last clone.
+                self.let_go(p9::Release {
+                    files: Vec::new(),
+                    fs: Some(fs),
+                    close: false,
+                });
+                return Err(e);
+            }
+        };
+        let log = self.log;
+        self.closer.get_or_insert_with(|| Closer::new(log.clone()));
+        let pool = Pool::new(&name, self.results.clone());
+        self.pools.insert(id, (name.clone(), pool));
+        Ok((id, name))
+    }
+
+    /// Stops serving `id`: its connection is reset, its workers end after their calls (one still
+    /// in a call 2 s later is logged), and what it held is let go on the Closer. The caller
+    /// flushes.
+    pub(crate) fn remove_export(&mut self, id: ExportId) {
+        self.p9.remove(id, self.host, Instant::now());
+        if let Some((name, pool)) = self.pools.remove(&id) {
+            let busy = pool.busy();
+            pool.close();
+            if let Some(c) = &*self.closer {
+                c.watch(name, busy, STUCK_AFTER);
+            }
+        }
+    }
+
+    /// Files and backends are dropped (and closed) on the Closer's thread, never here.
+    pub(crate) fn let_go(&mut self, r: p9::Release) {
+        let log = self.log;
+        self.closer
+            .get_or_insert_with(|| Closer::new(log.clone()))
+            .send(r);
+    }
+}
+
 /// One channel loop: its Poll, waker, protocol end, sessions, forwards and queues. `start` runs
 /// it on the thread `chan`; tests turn it by hand.
 pub(crate) struct ChanLoop {
@@ -179,6 +265,10 @@ pub(crate) struct ChanLoop {
     results: Arc<Results>,
     /// Lets go of files and backends off the loop; started by the first export.
     closer: Option<Closer>,
+    /// The host file systems mounted in the guest.
+    mounts: MountTable,
+    /// Opens held until the machine's own mounts have finished.
+    gated: Vec<(SessionKey, OpenSpec, Ends)>,
     /// Jobs handed to workers, and results taken back.
     #[cfg(test)]
     p9_jobs: (usize, usize),
@@ -218,6 +308,7 @@ impl ChanLoop {
         let mark = Arc::new(move |key| a.mark(key));
         let forwards = Forwards::new(poll.registry().try_clone()?, &limits, log.clone(), mark);
         let p9 = P9Server::new(log.clone());
+        let mounts = MountTable::new(&limits, log.clone(), api.clone());
         let lp = ChanLoop {
             host: VsockHost::new(&limits, log.clone()),
             poll,
@@ -233,6 +324,8 @@ impl ChanLoop {
             pools: BTreeMap::new(),
             results,
             closer: None,
+            mounts,
+            gated: Vec::new(),
             #[cfg(test)]
             p9_jobs: (0, 0),
             #[cfg(test)]
@@ -279,6 +372,7 @@ impl ChanLoop {
             self.p9.on_timer(&mut self.host, now);
         }
         self.session_timers(now);
+        self.mounts_run(now);
         self.flush(now);
         self.pay(now);
         self.shared.publish(&self.host.stats());
@@ -293,6 +387,7 @@ impl ChanLoop {
             limit.and_then(|l| start.checked_add(l)),
             self.host.next_deadline(),
             self.p9.next_deadline(),
+            self.mounts.next_deadline(),
             sessions.min(),
         ]
         .into_iter()
@@ -319,17 +414,25 @@ impl ChanLoop {
     fn handle(&mut self, r: Request, now: Instant) {
         match r {
             Request::Open { key, spec, ends } => self.open(key, spec, *ends, now),
-            Request::Cmd(key, cmd) => self.with_session(key, |s, h| s.command(cmd, h, now)),
+            Request::Cmd(key, cmd) => self.command(key, cmd, now),
             Request::Forward(spec, done) => {
                 done.complete(self.forward(&spec).map_err(|e| (e.kind(), e.to_string())));
             }
             Request::Unforward(id) => self.forwards.unlisten(id),
+            Request::Mount { spec, done } => self.mount(spec, false, Some(done), now),
+            Request::Unmount { id, timeout, done } => {
+                self.mounts.unmount(id, timeout, done, now);
+                self.mounts_run(now);
+            }
+            Request::Mounts(done) => done.complete(self.mounts.list()),
             #[cfg(test)]
             Request::Hold(port, done) => self.held.listen(&mut self.host, port, done),
             #[cfg(test)]
             Request::Stats(done) => done.complete(self.host.stats()),
             #[cfg(test)]
             Request::Detachables(done) => done.complete(self.detachables()),
+            #[cfg(test)]
+            Request::Gated(done) => done.complete(self.gated.len()),
         }
     }
 
@@ -392,8 +495,42 @@ impl ChanLoop {
         }
     }
 
-    /// Starts a session whose pipes mark it when they move.
+    /// Starts a session, unless it is exec, spawn or connect while the machine's own mounts run:
+    /// then it waits. ATTACH never does.
     fn open(&mut self, key: SessionKey, spec: OpenSpec, ends: Ends, now: Instant) {
+        if spec.mode == Mode::Attach {
+            return self.open_now(key, spec, ends, now);
+        }
+        match self.mounts.gate() {
+            Gate::Open => self.open_now(key, spec, ends, now),
+            Gate::Waiting => self.gated.push((key, spec, ends)),
+            Gate::Failed(e) => self.fail_open(key, ends, &e),
+        }
+    }
+
+    /// The open that waited at the gate failed with the mount's own error.
+    fn fail_open(&mut self, key: SessionKey, ends: Ends, e: &MountError) {
+        let code = SessionCode::Mount(e.code);
+        ends.fail(SessionError::new(code, e.message.clone()));
+        // A forward's connection hears of it at its next pump.
+        self.api.mark(key);
+    }
+
+    /// A command to a session, or to an open that waits at the gate: it fails there on a cancel,
+    /// close or reset.
+    fn command(&mut self, key: SessionKey, cmd: Cmd, now: Instant) {
+        let Some(at) = self.gated.iter().position(|g| g.0 == key) else {
+            return self.with_session(key, |s, h| s.command(cmd, h, now));
+        };
+        if matches!(cmd, Cmd::Cancel | Cmd::Close | Cmd::Reset) {
+            let (key, _, ends) = self.gated.remove(at);
+            ends.fail(aborted());
+            self.api.mark(key);
+        }
+    }
+
+    /// Starts a session whose pipes mark it when they move.
+    fn open_now(&mut self, key: SessionKey, spec: OpenSpec, ends: Ends, now: Instant) {
         let api = self.api.clone();
         let hook: WakeFn = Arc::new(move || api.mark(key));
         ends.on_move(&hook);
@@ -465,7 +602,7 @@ impl ChanLoop {
         let mut cmds = Vec::new();
         self.forwards.pump(&mut |key, cmd| cmds.push((key, cmd)));
         for (key, cmd) in cmds {
-            self.with_session(key, |s, h| s.command(cmd, h, now));
+            self.command(key, cmd, now);
             self.flush(now);
         }
     }
@@ -484,86 +621,133 @@ impl ChanLoop {
         }
     }
 
+    /// The parts of the loop that the mount table works with, and the table.
+    fn parts(&mut self) -> (&mut MountTable, LoopParts<'_>) {
+        let parts = LoopParts {
+            p9: &mut self.p9,
+            host: &mut self.host,
+            pools: &mut self.pools,
+            results: &self.results,
+            closer: &mut self.closer,
+            log: &self.log,
+            limits: &self.api.0.limits,
+        };
+        (&mut self.mounts, parts)
+    }
+
+    /// Serves `fs` as a mount in the guest; its result goes to `done`.
+    fn mount(
+        &mut self,
+        spec: MountSpec,
+        boot: bool,
+        done: Option<Completer<Result<MountInfo, MountError>>>,
+        now: Instant,
+    ) {
+        let (table, mut lp) = self.parts();
+        table.mount(spec, boot, done, &mut lp, now);
+        self.mounts_run(now);
+    }
+
+    /// The machine's own mounts: started before the kernel runs, all at once. Exec, spawn and
+    /// connect wait until they have all finished.
+    pub(crate) fn boot_mounts(&mut self, specs: Vec<MountSpec>) {
+        let now = Instant::now();
+        for spec in specs {
+            let (table, mut lp) = self.parts();
+            table.mount(spec, true, None, &mut lp, now);
+        }
+        self.mounts_run(now);
+    }
+
+    /// The table's turn, until it has nothing more to start; then the gate.
+    fn mounts_run(&mut self, now: Instant) {
+        loop {
+            let (table, mut lp) = self.parts();
+            let ops = table.turn(&mut lp, now);
+            if ops.is_empty() {
+                break;
+            }
+            for op in ops {
+                match op {
+                    Op::Open(key, spec, ends) => self.open_now(key, spec, *ends, now),
+                    Op::Cmd(key, cmd) => self.with_session(key, |s, h| s.command(cmd, h, now)),
+                }
+                self.flush(now);
+            }
+        }
+        self.flush(now);
+        self.release_gate(now);
+    }
+
+    /// When the boot mounts have finished, the opens that waited run, or fail with the first
+    /// failure; later opens run.
+    fn release_gate(&mut self, now: Instant) {
+        let verdict = match self.mounts.gate() {
+            Gate::Waiting => return,
+            Gate::Open => None,
+            Gate::Failed(e) => Some(e),
+        };
+        for (key, spec, ends) in std::mem::take(&mut self.gated) {
+            match &verdict {
+                None => self.open_now(key, spec, ends, now),
+                Some(e) => self.fail_open(key, ends, e),
+            }
+            self.flush(now);
+        }
+    }
+
     /// Serves `fs` under the next name ("fs1", "fs2", ...) with workers of its own; the first
     /// export listens on 564. The fid and open-file caps are the limits'.
-    #[allow(dead_code)] // used by the mount table (mounts.rs)
+    #[cfg(test)]
     pub(crate) fn add_export(
         &mut self,
         fs: Arc<dyn Fs>,
         opts: ExportOpts,
         stats: Arc<StatCounters>,
     ) -> Result<(ExportId, String), VsockError> {
-        let limits = self.api.limits();
-        let opts = ExportOpts {
-            fids: limits.p9_fids,
-            open_files: limits.p9_open_files,
-            ..opts
-        };
-        let (id, name) = match self.p9.add(&mut self.host, fs.clone(), opts, stats) {
-            Ok(added) => added,
-            Err(e) => {
-                // `fs` may be the caller's last clone.
-                self.let_go(p9::Release {
-                    files: Vec::new(),
-                    fs: Some(fs),
-                    close: false,
-                });
-                return Err(e);
-            }
-        };
-        let log = &self.log;
-        self.closer.get_or_insert_with(|| Closer::new(log.clone()));
-        let pool = Pool::new(&name, self.results.clone());
-        self.pools.insert(id, (name.clone(), pool));
-        Ok((id, name))
+        self.parts().1.add_export(fs, opts, stats)
     }
 
     /// Stops serving `id`: its connection is reset, its workers end after their calls (one still
     /// in a call 2 s later is logged), and what it held is let go on the Closer.
+    #[cfg(test)]
     pub(crate) fn remove_export(&mut self, id: ExportId) {
-        let now = Instant::now();
-        self.p9.remove(id, &mut self.host, now);
-        if let Some((name, pool)) = self.pools.remove(&id) {
-            let busy = pool.busy();
-            pool.close();
-            if let Some(c) = &self.closer {
-                c.watch(name, busy, STUCK_AFTER);
-            }
-        }
-        self.flush(now);
+        self.parts().1.remove_export(id);
+        self.flush(Instant::now());
     }
 
-    /// The server's jobs to their export's workers; what it lets go to the Closer.
+    /// The server's jobs to their export's workers; what it lets go to the Closer; a connection
+    /// that came or went to the mount table.
     fn p9_hand_off(&mut self) {
-        for (id, job) in self.p9.take_jobs() {
-            #[cfg(test)]
-            {
-                self.p9_jobs.0 += 1;
+        loop {
+            let jobs = self.p9.take_jobs();
+            let notes = self.p9.take_notes();
+            if jobs.is_empty() && notes.is_empty() {
+                return;
             }
-            // Every export has its pool, and `P9Server::remove` takes the jobs not handed out yet.
-            let results = &self.results;
-            let (_, pool) = self.pools.entry(id).or_insert_with(|| {
-                let name = format!("fs{}", id.0);
-                let pool = Pool::new(&name, results.clone());
-                (name, pool)
-            });
-            pool.push(job);
-        }
-        for note in self.p9.take_notes() {
-            match note {
-                Note::Release(r) => self.let_go(r),
-                // The mount table reads the same flag through `P9Server::connected`.
-                Note::Connected(..) => {}
+            for (id, job) in jobs {
+                #[cfg(test)]
+                {
+                    self.p9_jobs.0 += 1;
+                }
+                // Every export has its pool, and `P9Server::remove` takes the jobs not handed out
+                // yet.
+                let results = &self.results;
+                let (_, pool) = self.pools.entry(id).or_insert_with(|| {
+                    let name = format!("fs{}", id.0);
+                    let pool = Pool::new(&name, results.clone());
+                    (name, pool)
+                });
+                pool.push(job);
+            }
+            for note in notes {
+                let (table, mut lp) = self.parts();
+                match note {
+                    Note::Release(r) => lp.let_go(r),
+                    Note::Connected(id, up) => table.connected(id, up, &mut lp),
+                }
             }
         }
-    }
-
-    /// Files and backends are dropped (and closed) on the Closer's thread, never here.
-    fn let_go(&mut self, r: p9::Release) {
-        let log = &self.log;
-        self.closer
-            .get_or_insert_with(|| Closer::new(log.clone()))
-            .send(r);
     }
 
     /// The workers' results, each committed by the server; a Done may hold an opened file, so
@@ -583,15 +767,22 @@ impl ChanLoop {
     /// then forwards reset their sockets and every export is removed; connections end
     /// ECONNABORTED, requests `Lost` or refused. Last, up to 1 s for the backends' `close`.
     pub(crate) fn shut(&mut self, reason: &str) {
+        for (key, _, ends) in std::mem::take(&mut self.gated) {
+            ends.fail(kernel_gone());
+            self.api.mark(key);
+        }
         for s in self.sessions.values_mut() {
             s.kernel_exited(&mut self.host);
         }
         self.sessions.clear();
         self.by_conn.clear();
         self.forwards.shut();
+        let (table, mut lp) = self.parts();
+        table.shutdown(&mut lp);
         let exports: Vec<ExportId> = self.pools.keys().copied().collect();
         for id in exports {
-            self.remove_export(id);
+            self.parts().1.remove_export(id);
+            self.flush(Instant::now());
         }
         self.p9.shutdown(&mut self.host);
         self.host.shutdown(reason);

@@ -14,10 +14,15 @@ use crate::api::Machine;
 use crate::chanloop::{self, ChanHandle, ChanLoop, Request};
 use crate::console::{Control, Exit, Wake};
 use crate::limits::ChannelLimits;
+use crate::mounts::MountSpec;
+use crate::p9::{
+    NOFID, NOTAG, P9_PORT, R_ATTACH, R_GETATTR, R_VERSION, T_ATTACH, T_GETATTR, T_VERSION, VERSION,
+};
+use crate::p9test::Enc;
 use crate::stream::{Completer, PipeRx, PipeTx, Waiter, WakeFn, oneshot, pipe};
 use crate::tty::{
     Cmd, Detachable, End, Ends, Exec, FEAT_CONNECT, FEAT_DETACH, FEAT_PIPES, FEAT_USER, Frame,
-    FrameParser, Input, Mode, O_ATTACH, O_CRITICAL, O_DETACH, O_PIPES, O_REPLAY, O_TERM,
+    FrameParser, Input, Mode, O_ARG, O_ATTACH, O_CRITICAL, O_DETACH, O_PIPES, O_REPLAY, O_TERM,
     OPEN_TIMEOUT, OpenSpec, Opening, Output, Session, SessionError, Sink, Size, T_DATA, T_EOF,
     T_ERROR, T_OPEN, T_SIGNAL, T_STDERR, TTY_PORT,
 };
@@ -444,6 +449,11 @@ pub(crate) enum Prog {
     Say(Vec<u8>),
     /// No OPENED.
     Mute,
+    /// kw9p: after `delay` a guest connection to port 564 does Tversion and Tattach of the NAME
+    /// in its arguments and stays open; then EXIT 0.
+    Kw9p { delay: Duration },
+    /// umount: closes the 9p connection of the path in its arguments, then EXIT 0.
+    Umount,
 }
 
 /// kwtty's largest output frame.
@@ -516,6 +526,46 @@ impl KwConn {
     }
 }
 
+/// A 9p connection of the guest to the host's port 564, as kw9p's mount makes it.
+struct P9Link {
+    path: String,
+    name: String,
+    sock: GuestSock,
+    /// The host's port of the kwtty connection of the kw9p that owns it.
+    kw_port: u32,
+    /// When it connects.
+    due: Option<Instant>,
+    /// Whole R frames the host sent.
+    replies: Vec<Vec<u8>>,
+    buf: Vec<u8>,
+    to_host: Vec<u8>,
+    attached: bool,
+}
+
+impl P9Link {
+    /// The next whole frame of what the host sent.
+    fn next_frame(&mut self) -> Option<Vec<u8>> {
+        let size = u32::from_le_bytes(self.buf.get(..4)?.try_into().ok()?) as usize;
+        if size < 7 || self.buf.len() < size {
+            return None;
+        }
+        Some(self.buf.drain(..size).collect())
+    }
+
+    /// What the host's credit lets go.
+    fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
+        while !self.to_host.is_empty() && self.sock.established && self.sock.credit() > 0 {
+            let n = self
+                .to_host
+                .len()
+                .min(self.sock.credit() as usize)
+                .min(MAX_PAYLOAD);
+            out.push(self.sock.data(&self.to_host[..n]));
+            self.to_host.drain(..n);
+        }
+    }
+}
+
 /// The output a kept session holds for REPLAY: one of kwtty's frames (kwtty keeps 64 KiB).
 const RING: usize = KW_FRAME;
 
@@ -550,6 +600,11 @@ pub(crate) struct FakeKwtty {
     /// Raw bytes that Drain and Say read.
     pub drained: usize,
     socks: HashMap<u32, KwConn>,
+    /// The 9p connections of the guest's kw9p runs.
+    links: Vec<P9Link>,
+    /// Packets the guest sends unasked, with the next tick.
+    queued: Vec<Vec<u8>>,
+    next_local: u32,
     /// Sessions opened with DETACH, until the host hangs up the connection that has one.
     kept: HashMap<String, Kept>,
     pick: Box<dyn FnMut(&OpenSeen) -> Prog + Send>,
@@ -569,6 +624,9 @@ impl FakeKwtty {
             requests: 0,
             drained: 0,
             socks: HashMap::new(),
+            links: Vec::new(),
+            queued: Vec::new(),
+            next_local: 6_000,
             kept: HashMap::new(),
             pick,
             refuse: 0,
@@ -591,9 +649,89 @@ impl FakeKwtty {
             .collect()
     }
 
+    /// The guest drops the 9p connection of the mount at `path` without the host asking.
+    pub(crate) fn unmount_9p(&mut self, path: &str) {
+        if let Some(i) = self.links.iter().position(|l| l.path == path) {
+            let l = self.links.remove(i);
+            self.queued.push(l.sock.pkt(OP_RST, 0, &[]));
+        }
+    }
+
+    /// The whole R frames the host sent on the 9p connection of `path`, so far.
+    pub(crate) fn p9_replies(&self, path: &str) -> Vec<Vec<u8>> {
+        let found = self.links.iter().find(|l| l.path == path);
+        found.map(|l| l.replies.clone()).unwrap_or_default()
+    }
+
+    /// Sends `frame` (a whole 9p T message) on the 9p connection of `path`.
+    pub(crate) fn p9_send(&mut self, path: &str, frame: &[u8]) {
+        if let Some(l) = self.links.iter_mut().find(|l| l.path == path) {
+            l.to_host.extend_from_slice(frame);
+        }
+    }
+
+    /// One packet of a 9p connection: its counters and bytes; Tversion, then Tattach, then the
+    /// kw9p run that owns it ends with EXIT 0.
+    fn link_packet(&mut self, i: usize, p: &Pkt, out: &mut Vec<Vec<u8>>) {
+        let l = &mut self.links[i];
+        l.sock.take(p);
+        let mut attached = false;
+        match p.h.op {
+            OP_RESPONSE => {
+                let v = Enc::new().u32(65_536).str(VERSION).frame(T_VERSION, NOTAG);
+                l.to_host.extend(v);
+            }
+            OP_CREDIT_REQUEST => out.push(l.sock.pkt(OP_CREDIT_UPDATE, 0, &[])),
+            OP_RST => {
+                self.links.remove(i);
+                return;
+            }
+            OP_SHUTDOWN if l.sock.peer_shut == SHUT_RCV | SHUT_SEND => {
+                out.push(l.sock.pkt(OP_RST, 0, &[]));
+                self.links.remove(i);
+                return;
+            }
+            OP_RW => {
+                let n = l.sock.rx.len();
+                let bytes = l.sock.app_read(n);
+                l.buf.extend(bytes);
+                out.push(l.sock.pkt(OP_CREDIT_UPDATE, 0, &[]));
+                while let Some(f) = l.next_frame() {
+                    match f[4] {
+                        R_VERSION => {
+                            let body = Enc::new().u32(0).u32(NOFID).str("root").str(&l.name).u32(0);
+                            l.to_host.extend(body.frame(T_ATTACH, 1));
+                        }
+                        // Then the kernel's first look at the root, as a real mount has.
+                        R_ATTACH => {
+                            let body = Enc::new().u32(0).u64(0x7ff);
+                            l.to_host.extend(body.frame(T_GETATTR, 2));
+                        }
+                        R_GETATTR => attached = !std::mem::replace(&mut l.attached, true),
+                        _ => {}
+                    }
+                    l.replies.push(f);
+                }
+            }
+            _ => {}
+        }
+        l.flush(out);
+        let kw_port = l.kw_port;
+        if attached && let Some(c) = self.socks.get_mut(&kw_port) {
+            c.pending.push_back(exit(0, 0, 0));
+            self.serve(kw_port, out);
+        }
+    }
+
     /// One packet from the host; the guest's packets in answer.
     pub(crate) fn packet(&mut self, p: &Pkt) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        if p.h.src_port == P9_PORT {
+            if let Some(i) = self.links.iter().position(|l| l.sock.local == p.h.dst_port) {
+                self.link_packet(i, p, &mut out);
+            }
+            return out;
+        }
         let port = p.h.src_port;
         if p.h.dst_port == TTY_PORT && matches!(p.h.op, OP_SHUTDOWN | OP_RST) {
             self.closes.push((p.h.op, p.h.flags));
@@ -652,7 +790,14 @@ impl FakeKwtty {
 
     /// What its programs send unasked, within credit.
     pub(crate) fn tick(&mut self) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.queued);
+        for l in &mut self.links {
+            if l.due.is_some_and(|d| Instant::now() >= d) {
+                l.due = None;
+                out.push(l.sock.request());
+            }
+            l.flush(&mut out);
+        }
         let ports: Vec<u32> = self.socks.keys().copied().collect();
         for port in ports {
             self.serve(port, &mut out);
@@ -789,11 +934,43 @@ impl FakeKwtty {
             self.kept.insert(id.clone(), k);
             c.id = Some(id);
         }
+        let args: Vec<String> = seen
+            .options
+            .iter()
+            .filter(|(t, _)| *t == O_ARG | O_CRITICAL)
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .collect();
         self.opens.push(seen);
         let opened = opened(FEATURES, self.pid, pts);
         let (run, first) = match prog {
             Prog::Refuse(text) => (Run::Reads, frame(T_ERROR, 0, text.as_bytes())),
             Prog::Mute => (Run::Reads, Vec::new()),
+            Prog::Kw9p { delay } => {
+                let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
+                let (name, path) = (arg(2), arg(3));
+                self.next_local += 1;
+                self.links.push(P9Link {
+                    path,
+                    name,
+                    sock: GuestSock::new(self.next_local, P9_PORT),
+                    kw_port: c.sock.peer,
+                    due: Some(Instant::now() + delay),
+                    replies: Vec::new(),
+                    buf: Vec::new(),
+                    to_host: Vec::new(),
+                    attached: false,
+                });
+                (Run::Reads, opened)
+            }
+            Prog::Umount => {
+                let path = args.get(1);
+                if let Some(i) = self.links.iter().position(|l| Some(&l.path) == path) {
+                    let l = self.links.remove(i);
+                    out.push(l.sock.pkt(OP_RST, 0, &[]));
+                }
+                c.pending.push_back(exit(0, 0, 0));
+                (Run::Reads, opened)
+            }
             Prog::Cat => (Run::Cat, opened),
             Prog::Flood => (Run::Flood, opened),
             Prog::Sleep => (Run::Reads, opened),
@@ -880,7 +1057,16 @@ impl ApiRig {
         limits: ChannelLimits,
         pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
     ) -> ApiRig {
-        let (mut rig, control) = ApiRig::build(limits);
+        ApiRig::with_boot(limits, Vec::new(), pick)
+    }
+
+    /// `new`, with the machine's own `mounts` started before the guest takes a packet.
+    pub(crate) fn with_boot(
+        limits: ChannelLimits,
+        mounts: Vec<MountSpec>,
+        pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
+    ) -> ApiRig {
+        let (mut rig, control) = ApiRig::build(limits, mounts);
         *lock(&rig.kw) = FakeKwtty::new(Box::new(pick));
         let done = Arc::new(AtomicBool::new(false));
         let (shared, kw, paused) = (rig.shared.clone(), rig.kw.clone(), rig.paused_until.clone());
@@ -892,14 +1078,15 @@ impl ApiRig {
 
     /// A guest that takes no packet at all.
     pub(crate) fn deaf_guest(limits: ChannelLimits) -> ApiRig {
-        ApiRig::build(limits).0
+        ApiRig::build(limits, Vec::new()).0
     }
 
     /// The channel thread and the machine, with the device's driver up; no guest yet.
-    fn build(limits: ChannelLimits) -> (ApiRig, Arc<Control>) {
+    fn build(limits: ChannelLimits, mounts: Vec<MountSpec>) -> (ApiRig, Arc<Control>) {
         let control = Control::new();
         let (log, lines) = kept_log();
-        let (lp, shared, api) = ChanLoop::new(&limits, control.clone(), log).unwrap();
+        let (mut lp, shared, api) = ChanLoop::new(&limits, control.clone(), log).unwrap();
+        lp.boot_mounts(mounts);
         shared.init(3, (HEADER + MAX_PAYLOAD) as i32);
         let handle = chanloop::start(lp).unwrap();
         let (done, exit) = oneshot();
@@ -942,6 +1129,11 @@ impl ApiRig {
     /// The loop's live detachable sessions, through `Request::Detachables`.
     pub(crate) fn detachables(&self) -> Option<Vec<Detachable>> {
         self.ask(Request::Detachables)
+    }
+
+    /// How many opens wait at the gate, through `Request::Gated`.
+    pub(crate) fn gated(&self) -> Option<usize> {
+        self.ask(Request::Gated)
     }
 
     /// The answer to the request `r` makes; None once the channel has ended.

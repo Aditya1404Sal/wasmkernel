@@ -14,7 +14,9 @@ use std::time::Duration;
 use crate::chanloop::{ChanApi, Request, SessionKey};
 use crate::console::{Control, Exit};
 use crate::forward::{ForwardId, connect_spec};
+use crate::fs::Fs;
 use crate::machine::{Options, run_machine};
+use crate::mounts::{Mount, MountCode, MountError, MountOptions, MountSpec, normalize_mount_path};
 use crate::release::Lookup;
 use crate::stream::{Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WrittenCount, oneshot, pipe};
 use crate::tty::{
@@ -240,6 +242,58 @@ impl Machine {
             Some(Ok(Err((kind, message)))) => Err(io::Error::new(kind, message)),
             _ => Err(ended()),
         }
+    }
+
+    /// Serves `fs` and mounts it at `path` in the guest, through the guest's own kw9p; the
+    /// guest has mounted it once this returns. A dropped `Mount` stays mounted.
+    pub fn mount(
+        &self,
+        path: &str,
+        fs: Arc<dyn Fs>,
+        opts: &MountOptions,
+    ) -> Result<Mount, MountError> {
+        let path = normalize_mount_path(path)?;
+        let Some(api) = &self.0.chan else {
+            let text =
+                "mount needs the vsock device, which this machine has not (Options.vsock is None)";
+            return Err(MountError::new(MountCode::Enodev, text));
+        };
+        let ended = || MountError::new(MountCode::Econnaborted, "the kernel exited");
+        // Kept until this returns, so a request that the loop drops at its end never drops the
+        // last clone on the loop.
+        let kept = fs.clone();
+        let (done, result) = oneshot();
+        let spec = MountSpec {
+            path,
+            fs,
+            opts: opts.clone(),
+        };
+        if api.is_down() || !api.send(Request::Mount { spec, done }) {
+            return Err(ended());
+        }
+        // Lost: the loop went away with the machine.
+        let r = result.wait(None);
+        drop(kept);
+        match r {
+            Some(Ok(Ok(info))) => Ok(Mount::new(info, api.clone())),
+            Some(Ok(Err(e))) => Err(e),
+            _ => Err(ended()),
+        }
+    }
+
+    /// The mounts in the order they were made, those still mounting too.
+    pub fn mounts(&self) -> Vec<Mount> {
+        let Some(api) = &self.0.chan else {
+            return Vec::new();
+        };
+        let (done, result) = oneshot();
+        if api.is_down() || !api.send(Request::Mounts(done)) {
+            return Vec::new();
+        }
+        let list = result.wait(None).and_then(Result::ok).unwrap_or_default();
+        list.into_iter()
+            .map(|i| Mount::new(i, api.clone()))
+            .collect()
     }
 
     /// The channel for the call `what`; ENODEV without the device.
@@ -2792,5 +2846,462 @@ mod tests {
         let unknown = m.attach("0123456789abcdef0123456789abcdef", &quiet);
         assert_eq!(unknown.unwrap_err().code, SessionCode::Enoent);
         assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
+    // The mounts, through the rig's fake kwtty (Prog::Kw9p and Prog::Umount).
+
+    use crate::fs::{FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags};
+    use crate::memfs::MemFs;
+    use crate::mounts::{MountCode, MountError, MountOptions, MountSpec};
+    use crate::p9::{T_LOPEN, T_READ, T_WALK};
+    use crate::p9test::Enc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+
+    const KWBOX: &str = "/usr/bin/kwbox";
+
+    /// The arguments of an OPEN, program first.
+    fn argv(o: &OpenSeen) -> Vec<String> {
+        let args = o.options.iter().filter(|(t, _)| *t == O_ARG | O_CRITICAL);
+        args.map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .collect()
+    }
+
+    /// The guest of the mount tests: kwbox mounts at once, umount unmounts, anything else exits 0.
+    fn mounting(o: &OpenSeen) -> Prog {
+        match argv(o).first().map(String::as_str) {
+            Some(KWBOX) => Prog::Kw9p {
+                delay: Duration::ZERO,
+            },
+            Some("umount") => Prog::Umount,
+            _ => print(b"", b"", 0, 0),
+        }
+    }
+
+    fn mount_rig() -> ApiRig {
+        ApiRig::new(ChannelLimits::closed(), mounting)
+    }
+
+    fn memfs() -> Arc<dyn Fs> {
+        Arc::new(MemFs::new())
+    }
+
+    fn mounted(m: &Machine, path: &str) -> Mount {
+        m.mount(path, memfs(), &MountOptions::default())
+            .expect("a mount")
+    }
+
+    fn err_of<T: std::fmt::Debug>(r: Result<T, MountError>) -> (MountCode, String) {
+        let e = r.expect_err("an error");
+        (e.code, e.message)
+    }
+
+    fn logged(rig: &ApiRig, line: &str) -> bool {
+        lock(&rig.lines).iter().any(|l| l == line)
+    }
+
+    #[test]
+    fn mount_runs_kw9p_as_root_and_serves_the_export() {
+        let rig = mount_rig();
+        let m = mounted(&rig.machine, "/m");
+        assert!(m.mounted());
+        assert_eq!(m.path(), "/m");
+        let paths: Vec<String> = rig
+            .machine
+            .mounts()
+            .iter()
+            .map(|m| m.path().to_string())
+            .collect();
+        assert_eq!(paths, ["/m"]);
+        assert!(m.stats().requests >= 2, "{:?}", m.stats());
+        let ro = MountOptions {
+            read_only: true,
+            ..MountOptions::default()
+        };
+        rig.machine.mount("/n", memfs(), &ro).expect("read-only");
+        let kw = lock(&rig.kw);
+        assert_eq!(argv(&kw.opens[0]), [KWBOX, "9p", "fs1", "/m"]);
+        assert_eq!(argv(&kw.opens[1]), [KWBOX, "9p", "fs2", "/n", "ro"]);
+        let user = (
+            kw.opens[0].option(O_USER),
+            kw.opens[0].option(O_PIPES | O_CRITICAL),
+        );
+        assert_eq!(user, (Some(&b"root"[..]), Some(&b""[..])));
+    }
+
+    /// A guest whose kw9p prints `err` and exits 1 for `path`, and mounts the others.
+    fn failing_at(path: &'static str, err: &'static str) -> impl FnMut(&OpenSeen) -> Prog {
+        move |o| {
+            let a = argv(o);
+            if a.get(3).map(String::as_str) == Some(path) {
+                return print(b"", err.as_bytes(), 1, 1);
+            }
+            mounting(o)
+        }
+    }
+
+    #[test]
+    fn mount_errors_are_nodes() {
+        let enotdir = "kw9p: mount /etc/passwd: Not a directory (errno 20)\n";
+        let limits = ChannelLimits {
+            mounts: 2,
+            ..ChannelLimits::closed()
+        };
+        let rig = ApiRig::new(limits, failing_at("/etc/passwd", enotdir));
+        let m = &rig.machine;
+        mounted(m, "/m");
+        let busy = (
+            MountCode::Ebusy,
+            "/m: already mounted by this host".to_string(),
+        );
+        assert_eq!(
+            err_of(m.mount("/m", memfs(), &MountOptions::default())),
+            busy
+        );
+        let e = err_of(m.mount("rel", memfs(), &MountOptions::default()));
+        assert_eq!(e.0, MountCode::Einval);
+        let enotdir = m.mount("/etc/passwd", memfs(), &MountOptions::default());
+        assert_eq!(err_of(enotdir).0, MountCode::Enotdir);
+        assert_eq!(m.mounts().len(), 1, "a failed mount is not listed");
+        mounted(m, "/n");
+        let third = err_of(m.mount("/o", memfs(), &MountOptions::default()));
+        assert_eq!(
+            third,
+            (MountCode::Ebusy, "the limit of 2 mounts is reached".into())
+        );
+        let (bare, _done) = without_device();
+        let text =
+            "mount needs the vsock device, which this machine has not (Options.vsock is None)";
+        let e = err_of(bare.mount("/m", memfs(), &MountOptions::default()));
+        assert_eq!(e, (MountCode::Enodev, text.to_string()));
+        rig.stop();
+        let e = err_of(rig.machine.mount("/z", memfs(), &MountOptions::default()));
+        assert_eq!(e.0, MountCode::Econnaborted);
+    }
+
+    #[test]
+    fn the_whole_run_deadline_kills_a_mount_that_hangs() {
+        let hang = |o: &OpenSeen| match argv(o).first().map(String::as_str) {
+            Some(KWBOX) => Prog::Sleep,
+            _ => mounting(o),
+        };
+        let rig = ApiRig::new(ChannelLimits::closed(), hang);
+        let opts = MountOptions {
+            timeout: Some(300 * MS),
+            ..MountOptions::default()
+        };
+        let t = Instant::now();
+        let e = err_of(rig.machine.mount("/m", memfs(), &opts));
+        let text = "mount /m: /usr/bin/kwbox did not finish within 300 ms (it was killed)";
+        assert_eq!(e, (MountCode::Etimedout, text.to_string()));
+        assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
+        eventually("the kill", SEC, || lock(&rig.kw).signals == ["KILL"]);
+        assert!(rig.machine.mounts().is_empty(), "the export is gone");
+        // The path is free again.
+        let again = rig.machine.mount("/m", memfs(), &opts);
+        assert_eq!(err_of(again).0, MountCode::Etimedout);
+    }
+
+    /// A file system that counts its `close` and whose files can hang in `read`.
+    struct Counting {
+        inner: MemFs,
+        closes: Arc<AtomicUsize>,
+        gate: Option<Arc<HungRead>>,
+    }
+
+    #[derive(Default)]
+    struct HungRead {
+        open: Mutex<bool>,
+        cv: Condvar,
+        entered: AtomicUsize,
+    }
+
+    impl HungRead {
+        fn wait(&self) {
+            self.entered.fetch_add(1, SeqCst);
+            let mut open = lock(&self.open);
+            while !*open {
+                open = self.cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        fn release(&self) {
+            *lock(&self.open) = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct HungFile(Arc<HungRead>);
+
+    impl FsFile for HungFile {
+        fn read(&self, _: u64, _: u32) -> Result<Vec<u8>, FsError> {
+            self.0.wait();
+            Ok(Vec::new())
+        }
+    }
+
+    impl Fs for Counting {
+        fn getattr(&self, path: &str) -> Result<FsAttr, FsError> {
+            Fs::getattr(&self.inner, path)
+        }
+
+        fn readdir(&self, path: &str) -> Result<Vec<FsDirEntry>, FsError> {
+            Fs::readdir(&self.inner, path)
+        }
+
+        fn open(&self, path: &str, flags: FsOpenFlags) -> Result<Box<dyn FsFile>, FsError> {
+            match &self.gate {
+                Some(g) => Ok(Box::new(HungFile(g.clone()))),
+                None => Fs::open(&self.inner, path, flags),
+            }
+        }
+
+        fn close(&self) {
+            self.closes.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn counting(gate: Option<Arc<HungRead>>) -> (Arc<dyn Fs>, Arc<AtomicUsize>) {
+        let inner = MemFs::new();
+        inner.write_file("/f", "x").unwrap();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let fs = Counting {
+            inner,
+            closes: closes.clone(),
+            gate,
+        };
+        (Arc::new(fs), closes)
+    }
+
+    #[test]
+    fn unmount_runs_umount_and_waits_for_the_connection_to_close() {
+        let busy = |o: &OpenSeen| match argv(o).as_slice() {
+            [u, p] if u == "umount" && p == "/b" => {
+                print(b"", b"umount: can't unmount /b: Resource busy\n", 1, 1)
+            }
+            _ => mounting(o),
+        };
+        let rig = ApiRig::new(ChannelLimits::closed(), busy);
+        let (fs, closes) = counting(None);
+        let opts = MountOptions::default();
+        let m = rig.machine.mount("/m", fs, &opts).expect("a mount");
+        assert_eq!(m.unmount(None), Ok(()));
+        assert!(!m.mounted());
+        assert!(rig.machine.mounts().is_empty());
+        {
+            let kw = lock(&rig.kw);
+            let seen = &kw.opens[1];
+            assert_eq!(argv(seen), ["umount", "/m"]);
+            assert_eq!(seen.option(O_USER), Some(&b"root"[..]));
+        }
+        eventually("the close", SEC, || closes.load(SeqCst) == 1);
+        thread::sleep(50 * MS);
+        assert_eq!(closes.load(SeqCst), 1, "closed once");
+        let b = mounted(&rig.machine, "/b");
+        let e = err_of(b.unmount(None));
+        assert_eq!(e.0, MountCode::Ebusy);
+        assert_eq!(e.1, "unmount /b: umount: can't unmount /b: Resource busy");
+        assert!(b.mounted());
+        assert_eq!(rig.machine.mounts().len(), 1);
+    }
+
+    #[test]
+    fn unmount_with_a_hung_backend_call_returns() {
+        let rig = mount_rig();
+        let gate = Arc::new(HungRead::default());
+        let (fs, _) = counting(Some(gate.clone()));
+        let m = rig
+            .machine
+            .mount("/m", fs, &MountOptions::default())
+            .expect("a mount");
+        // As the guest's kernel does: one request after the other's answer.
+        let send = |frame: Vec<u8>, replies: usize| {
+            lock(&rig.kw).p9_send("/m", &frame);
+            eventually("the answer", 2 * SEC, || {
+                lock(&rig.kw).p9_replies("/m").len() >= replies
+            });
+        };
+        send(
+            Enc::new().u32(0).u32(1).u16(1).str("f").frame(T_WALK, 10),
+            4,
+        );
+        send(Enc::new().u32(1).u32(0).frame(T_LOPEN, 11), 5);
+        lock(&rig.kw).p9_send("/m", &Enc::new().u32(1).u64(0).u32(10).frame(T_READ, 12));
+        eventually("the read in the backend", 2 * SEC, || {
+            gate.entered.load(SeqCst) == 1
+        });
+        let t = Instant::now();
+        assert_eq!(m.unmount(None), Ok(()));
+        assert!(
+            t.elapsed() < Duration::from_millis(2_500),
+            "{:?}",
+            t.elapsed()
+        );
+        let stuck =
+            "[9p] fs1: a backend call has not returned 2 s after its export ended; left running";
+        eventually("the stuck-worker line", 4 * SEC, || logged(&rig, stuck));
+        gate.release();
+    }
+
+    #[test]
+    fn a_guest_side_umount_ends_the_handle_and_the_path_can_be_mounted_again() {
+        let rig = mount_rig();
+        let m = mounted(&rig.machine, "/m");
+        lock(&rig.kw).unmount_9p("/m");
+        eventually("the handle ends", SEC, || !m.mounted());
+        assert!(logged(&rig, "[host] /m was unmounted in the guest"));
+        let t = Instant::now();
+        assert_eq!(m.unmount(None), Ok(()));
+        assert!(t.elapsed() < 500 * MS, "{:?}", t.elapsed());
+        assert_eq!(lock(&rig.kw).opens.len(), 1, "no umount ran");
+        let again = mounted(&rig.machine, "/m");
+        assert!(again.mounted());
+        assert_eq!(rig.machine.mounts().len(), 1);
+    }
+
+    fn boot_spec(path: &str) -> MountSpec {
+        MountSpec {
+            path: path.into(),
+            fs: memfs(),
+            opts: MountOptions::default(),
+        }
+    }
+
+    #[test]
+    fn calls_wait_for_boot_mounts() {
+        let slow = |o: &OpenSeen| match argv(o).first().map(String::as_str) {
+            Some(KWBOX) => Prog::Kw9p { delay: 300 * MS },
+            _ => print(b"", b"", 0, 0),
+        };
+        let rig = ApiRig::with_boot(ChannelLimits::closed(), vec![boot_spec("/a")], slow);
+        let t = Instant::now();
+        let m = rig.machine.clone();
+        let exec = thread::spawn(move || (m.exec(&Command::new("true")), t.elapsed()));
+        eventually("the mount's OPEN", SEC, || lock(&rig.kw).opens.len() == 1);
+        let unknown = "0123456789abcdef0123456789abcdef";
+        let e = rig.machine.attach(unknown, &AttachOptions::default());
+        assert_eq!(e.unwrap_err().code, SessionCode::Enoent);
+        assert!(
+            t.elapsed() < 250 * MS,
+            "the attach was held: {:?}",
+            t.elapsed()
+        );
+        assert!(
+            !rig.machine.mounts()[0].mounted(),
+            "the mount is still running"
+        );
+        let (got, took) = exec.join().unwrap();
+        assert_eq!(got.map(|o| o.status), Ok(End::Exited(0)));
+        assert!(took >= 250 * MS, "the exec did not wait: {took:?}");
+        let kw = lock(&rig.kw);
+        let first: Vec<String> = kw.opens.iter().map(|o| argv(o).concat()).collect();
+        assert!(first[0].contains("kwbox"), "{first:?}");
+        assert!(
+            kw.opens[1].option(O_ATTACH | O_CRITICAL).is_some(),
+            "{first:?}"
+        );
+        assert_eq!(argv(&kw.opens[2]), ["true"]);
+        assert!(rig.machine.mounts()[0].mounted());
+    }
+
+    #[test]
+    fn a_failed_boot_mount_fails_the_calls_that_waited_and_later_ones_run() {
+        let enotdir = "kw9p: mount /etc/passwd: Not a directory (errno 20)\n";
+        let pick = move |o: &OpenSeen| match argv(o).as_slice() {
+            [k, _, _, p, ..] if k == KWBOX && p == "/good" => Prog::Kw9p { delay: 400 * MS },
+            [k, _, _, p, ..] if k == KWBOX && p == "/etc/passwd" => {
+                print(b"", enotdir.as_bytes(), 1, 1)
+            }
+            _ => print(b"", b"", 0, 0),
+        };
+        let boot = vec![boot_spec("/etc/passwd"), boot_spec("/good")];
+        let rig = ApiRig::with_boot(ChannelLimits::closed(), boot, pick);
+        let f = rig.machine.forward(local(0), 80).expect("a forward");
+        let mut c = tcp(f.local_addr());
+        let m = rig.machine.clone();
+        let waited = thread::spawn(move || m.exec(&Command::new("true")));
+        let e = waited
+            .join()
+            .unwrap()
+            .expect_err("the call that waited fails");
+        assert_eq!(e.code, SessionCode::Mount(MountCode::Enotdir));
+        assert_eq!(e.code.name(), "ENOTDIR");
+        assert!(e.message.starts_with("mount /etc/passwd: "), "{e:?}");
+        let log = lock(&rig.lines).clone();
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("[host] mount /etc/passwd: ")),
+            "{log:?}"
+        );
+        let ok = rig.machine.exec(&Command::new("true"));
+        assert_eq!(
+            ok.map(|o| o.status),
+            Ok(End::Exited(0)),
+            "a later call runs"
+        );
+        let mut buf = [0u8; 1];
+        let r = c.read(&mut buf);
+        assert!(
+            matches!(&r, Err(e) if e.kind() == ErrorKind::ConnectionReset),
+            "{r:?}"
+        );
+        let want = "[host] forward to guest port 80: mount /etc/passwd: ";
+        eventually("the forward's line", SEC, || {
+            lock(&rig.lines).iter().any(|l| l.starts_with(want))
+        });
+    }
+
+    #[test]
+    fn a_stop_during_the_gate_ends_the_waiting_calls() {
+        let mute = |o: &OpenSeen| match argv(o).first().map(String::as_str) {
+            Some(KWBOX) => Prog::Mute,
+            _ => print(b"", b"", 0, 0),
+        };
+        let rig = ApiRig::with_boot(ChannelLimits::closed(), vec![boot_spec("/a")], mute);
+        let m = rig.machine.clone();
+        let exec = thread::spawn(move || m.exec(&Command::new("true")));
+        eventually("the call waits", SEC, || rig.gated() == Some(1));
+        let t = Instant::now();
+        rig.stop();
+        let e = exec.join().unwrap().expect_err("an error");
+        assert_eq!(e.code, SessionCode::Econnaborted);
+        assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_cancel_reaches_a_call_at_the_gate() {
+        let mute = |o: &OpenSeen| match argv(o).first().map(String::as_str) {
+            Some(KWBOX) => Prog::Mute,
+            _ => print(b"", b"", 0, 0),
+        };
+        let rig = ApiRig::with_boot(ChannelLimits::closed(), vec![boot_spec("/a")], mute);
+        let token = CancelToken::new();
+        let (m, t2) = (rig.machine.clone(), token.clone());
+        let exec = thread::spawn(move || m.exec(&Command::new("true").cancel(&t2)));
+        eventually("the call waits", SEC, || rig.gated() == Some(1));
+        let t = Instant::now();
+        token.cancel();
+        let e = exec.join().unwrap().expect_err("an error");
+        assert_eq!(e.code, SessionCode::Aborted);
+        assert!(t.elapsed() < 100 * MS, "{:?}", t.elapsed());
+        assert_eq!(rig.gated(), Some(0));
+    }
+
+    #[test]
+    fn unmounting_a_boot_mount_that_is_still_mounting_opens_the_gate() {
+        let mute = |o: &OpenSeen| match argv(o).first().map(String::as_str) {
+            Some(KWBOX) => Prog::Mute,
+            _ => print(b"", b"", 0, 0),
+        };
+        let rig = ApiRig::with_boot(ChannelLimits::closed(), vec![boot_spec("/a")], mute);
+        let m = rig.machine.clone();
+        let exec = thread::spawn(move || m.exec(&Command::new("true")));
+        eventually("the call waits", SEC, || rig.gated() == Some(1));
+        let mounting = rig.machine.mounts().remove(0);
+        assert!(!mounting.mounted());
+        assert_eq!(mounting.unmount(None), Ok(()));
+        let got = exec.join().unwrap().expect("the call runs");
+        assert_eq!(got.status, End::Exited(0));
+        assert!(rig.machine.mounts().is_empty());
     }
 }
