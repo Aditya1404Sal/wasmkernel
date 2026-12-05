@@ -23,6 +23,14 @@ macro_rules! errnos {
                 match self { $(Errno::$v => $name),* }
             }
 
+            /// The errno with Linux value `n`, if the table has it.
+            pub fn from_linux(n: u32) -> Option<Errno> {
+                match n {
+                    $($linux => Some(Errno::$v),)*
+                    _ => None,
+                }
+            }
+
             /// The errno of a name, including the aliases EWOULDBLOCK and ENOTSUP.
             pub fn from_name(name: &str) -> Option<Errno> {
                 match name {
@@ -253,6 +261,19 @@ pub trait Fs: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_linux_inverts_linux() {
+        assert_eq!(Errno::from_linux(2), Some(Errno::Enoent));
+        assert_eq!(Errno::from_linux(125), Some(Errno::Ecanceled));
+        assert_eq!(Errno::from_linux(0), None);
+        assert_eq!(Errno::from_linux(4_000), None);
+        for n in 0..200 {
+            if let Some(e) = Errno::from_linux(n) {
+                assert_eq!(e.linux(), n);
+            }
+        }
+    }
 
     #[test]
     fn the_errno_table_is_nodes() {

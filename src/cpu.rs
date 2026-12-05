@@ -22,6 +22,7 @@ use crate::load;
 use crate::machine::Shared;
 use crate::mem::GuestMem;
 use crate::net::{IRQ_NET, NetDevice, NetStats};
+use crate::shm::{IRQ_SHM, ShmDevice};
 use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks};
 use crate::vsock::{IRQ_VSOCK, VsockDevice, VsockStats};
 use crate::wasi::{self, WasiState};
@@ -60,6 +61,7 @@ pub(crate) struct HostState {
     pub block: BlockHost,
     pub net: NetDevice,
     pub vsock: VsockDevice,
+    pub shm: ShmDevice,
 }
 
 impl HasSwitch for HostState {
@@ -126,8 +128,8 @@ fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostSta
 }
 
 /// Raises the console interrupt when input waits or the window was resized, the block
-/// interrupt when a pending request can be reaped, the network and vsock interrupts once per
-/// new batch, and raises or clears the sync bit as a sync asks; only from an import.
+/// interrupt when a pending request can be reaped, the network, vsock and shm interrupts once per
+/// new batch (the shm copy jobs run here), and raises or clears the sync bit as a sync asks; only from an import.
 fn device_irqs(c: &mut Caller<'_, HostState>) {
     let (mut m, h) = guest(c);
     let ctl = &h.shared.control;
@@ -143,6 +145,9 @@ fn device_irqs(c: &mut Caller<'_, HostState>) {
     }
     if h.vsock.take_irq() {
         bits |= IRQ_VSOCK;
+    }
+    if h.shm.serve(&mut m) {
+        bits |= IRQ_SHM;
     }
     match ctl.take_sync_irq() {
         Some(true) => bits |= IRQ_SYNC,
@@ -173,6 +178,9 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
             // The kernel reads the clock at every slice end, before it looks at its bits (M4).
             if h.vsock.hook_pending() && h.vsock.take_irq() {
                 set_irqs(&mut m, h.irqs, IRQ_VSOCK, 0);
+            }
+            if h.shm.hook_pending() && h.shm.serve(&mut m) {
+                set_irqs(&mut m, h.irqs, IRQ_SHM, 0);
             }
             r
         },
@@ -395,6 +403,7 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     )?;
     add_net_imports(linker)?;
     add_vsock_imports(linker)?;
+    add_shm_imports(linker)?;
     devices::add_device_stubs(linker)
 }
 
@@ -432,6 +441,48 @@ fn add_vsock_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
         |c: Caller<'_, HostState>, guest_port: i32, host_port: i32| {
             c.data().vsock.keep(guest_port, host_port)
         },
+    )?;
+    Ok(())
+}
+
+/// The kwshm device (`shm.rs`): the kernel's end of the shared-memory exports.
+fn add_shm_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        U,
+        "wasm_driver_shm_init",
+        |mut c: Caller<'_, HostState>, req_size: i32| c.data_mut().shm.init(req_size),
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_shm_request",
+        |mut c: Caller<'_, HostState>, buf: i64, max: i32| {
+            let (mut m, h) = guest(&mut c);
+            h.shm.request(&mut m, buf as u64, max)
+        },
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_shm_attach",
+        |mut c: Caller<'_, HostState>,
+         id: i32,
+         flags: i32,
+         generation: i32,
+         size: i64,
+         pages: i64,
+         npages: i32| {
+            let (m, h) = guest(&mut c);
+            h.shm.attach(&m, id, flags, generation, size, pages, npages);
+        },
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_shm_detach",
+        |mut c: Caller<'_, HostState>, id: i32| c.data_mut().shm.detach(id),
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_driver_shm_reply",
+        |mut c: Caller<'_, HostState>, tag: i32, result: i32| c.data_mut().shm.reply(tag, result),
     )?;
     Ok(())
 }
@@ -566,6 +617,7 @@ impl Cpu {
         block: BlockHost,
         net: NetDevice,
         vsock: VsockDevice,
+        shm: ShmDevice,
     ) -> Result<Cpu, String> {
         let initrd_len = wasi.initrd.as_ref().map_or(0, |i| i.len() as u64);
         let state = HostState {
@@ -579,6 +631,7 @@ impl Cpu {
             block,
             net,
             vsock,
+            shm,
         };
         let mut store = Store::new(engine, state);
         jit::limit_instances(&mut store);

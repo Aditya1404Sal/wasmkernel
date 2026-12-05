@@ -1,0 +1,1934 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! The kwshm device (design 5.12, `js/core/shm.ts`): the requests the host sends the kernel, and
+//! the copies in and out of the pages the kernel exports. The pages are kernel memory, which only
+//! the CPU thread touches, so a copy is a job that thread runs at its interrupt points.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{AcqRel, Acquire, Release},
+};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::console::Control;
+use crate::disk::Log;
+use crate::fs::Errno;
+use crate::mem::GuestMem;
+use crate::stream::{Completer, oneshot};
+
+/// The kernel's IRQ bit for kwshm.
+pub(crate) const IRQ_SHM: u32 = 1 << 7;
+/// `sizeof(struct kwshm_req)`: op, tag, id, flags (u32), size (u64), name[256].
+pub(crate) const REQ_SIZE: usize = 280;
+const NAME_AT: usize = 24;
+const NAME_MAX: usize = 255;
+pub(crate) const PAGE: usize = 4_096;
+/// The kernel's own cap on exports.
+pub(crate) const MAX_EXPORTS: usize = 4_096;
+pub(crate) const OP_OPEN: u32 = 1;
+pub(crate) const OP_CREATE: u32 = 2;
+pub(crate) const OP_REFRESH: u32 = 3;
+pub(crate) const OP_CHECK: u32 = 4;
+pub(crate) const OP_CLOSE: u32 = 5;
+pub(crate) const REFRESH_FORCE: u32 = 1;
+/// `wasm_driver_shm_attach` flags.
+pub(crate) const FLAG_WRITABLE: u32 = 1;
+pub(crate) const FLAG_GUEST: u32 = 2;
+
+/// The kwshm device's bounds and its clock hook's switch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shm {
+    /// Requests and copy jobs that wait for the CPU thread, together.
+    pub requests: usize,
+    /// How long a call waits for room and then for the kernel's answer.
+    pub timeout: Duration,
+    /// `clock_time_get` runs the device's jobs and raises bit 7 (design M4).
+    pub clock_hook: bool,
+}
+
+impl Shm {
+    /// The CLI's: 1,024 requests, 10 s, the hook on.
+    pub fn cli() -> Shm {
+        Shm {
+            requests: 1_024,
+            timeout: Duration::from_secs(10),
+            clock_hook: true,
+        }
+    }
+
+    /// The library's default: 64 requests, 10 s, the hook on.
+    pub fn closed() -> Shm {
+        Shm {
+            requests: 64,
+            ..Shm::cli()
+        }
+    }
+
+    /// `UNKERNEL_VSOCK_CLOCK_HOOK=0`, read through `read`, turns the hook off, as for vsock.
+    pub fn with_env(self, read: impl Fn(&str) -> Option<String>) -> Shm {
+        let off = read("UNKERNEL_VSOCK_CLOCK_HOOK").as_deref() == Some("0");
+        Shm {
+            clock_hook: self.clock_hook && !off,
+            ..self
+        }
+    }
+}
+
+impl Default for Shm {
+    fn default() -> Shm {
+        Shm::closed()
+    }
+}
+
+/// Why a shm call failed: an errno of the table, or the number of one it lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShmCode {
+    Errno(Errno),
+    Other(i32),
+}
+
+impl ShmCode {
+    /// "ENOENT", or "E<n>" for an errno the table lacks.
+    pub fn name(&self) -> String {
+        match self {
+            ShmCode::Errno(e) => e.name().to_string(),
+            ShmCode::Other(n) => format!("E{n}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShmError {
+    pub code: ShmCode,
+    pub message: String,
+}
+
+impl ShmError {
+    fn new(errno: Errno, message: impl Into<String>) -> ShmError {
+        ShmError {
+            code: ShmCode::Errno(errno),
+            message: message.into(),
+        }
+    }
+
+    /// The kernel's answer `-n`: the text is `WHAT: CODE`.
+    fn from_answer(n: u32, what: &str) -> ShmError {
+        let code = Errno::from_linux(n).map_or_else(
+            || ShmCode::Other(i32::try_from(n).unwrap_or(i32::MAX)),
+            ShmCode::Errno,
+        );
+        ShmError {
+            message: format!("{what}: {}", code.name()),
+            code,
+        }
+    }
+}
+
+impl fmt::Display for ShmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ShmError {}
+
+fn exited() -> ShmError {
+    ShmError::new(Errno::Econnaborted, "the kernel exited")
+}
+
+fn exited_for(what: &str) -> ShmError {
+    ShmError::new(Errno::Econnaborted, format!("{what}: the kernel exited"))
+}
+
+fn no_export(what: &str, id: u32) -> ShmError {
+    ShmError::new(Errno::Enoent, format!("{what}: no export {id}"))
+}
+
+/// An export as the kernel last described it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExportInfo {
+    pub id: u32,
+    pub size: u64,
+    pub pages: u32,
+    pub generation: u32,
+    pub writable: bool,
+    pub guest: bool,
+}
+
+/// A request to the kernel.
+pub(crate) enum ShmOp {
+    Open { name: Vec<u8> },
+    Create { name: Vec<u8>, size: u64, mode: u32 },
+    Refresh { id: u32, force: bool },
+    Check { id: u32 },
+    Close { id: u32 },
+}
+
+impl ShmOp {
+    fn name(&self) -> Option<&[u8]> {
+        match self {
+            ShmOp::Open { name } | ShmOp::Create { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// An OPEN or CREATE: its answer is an export the host holds.
+    fn takes_an_export(&self) -> bool {
+        self.name().is_some()
+    }
+
+    /// The kernel's layout: op, tag, id, flags, size, then the name; the name fits (checked).
+    fn encode(&self, tag: u32) -> [u8; REQ_SIZE] {
+        let (op, id, flags, size, name) = match self {
+            ShmOp::Open { name } => (OP_OPEN, 0, 0, 0, &name[..]),
+            ShmOp::Create { name, size, mode } => (OP_CREATE, 0, mode & 0o777, *size, &name[..]),
+            ShmOp::Refresh { id, force } => (
+                OP_REFRESH,
+                *id,
+                if *force { REFRESH_FORCE } else { 0 },
+                0,
+                &[][..],
+            ),
+            ShmOp::Check { id } => (OP_CHECK, *id, 0, 0, &[][..]),
+            ShmOp::Close { id } => (OP_CLOSE, *id, 0, 0, &[][..]),
+        };
+        let mut b = [0u8; REQ_SIZE];
+        for (i, v) in [op, tag, id, flags].into_iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b[16..24].copy_from_slice(&size.to_le_bytes());
+        b[NAME_AT..NAME_AT + name.len()].copy_from_slice(name);
+        b
+    }
+}
+
+struct Queued {
+    tag: u32,
+    bytes: [u8; REQ_SIZE],
+}
+
+struct Pending {
+    what: String,
+    takes_an_export: bool,
+    done: Completer<Result<i32, ShmError>>,
+}
+
+enum Xfer {
+    Read { len: u64 },
+    Write(Vec<u8>),
+}
+
+/// A copy the CPU thread runs; `serial` names the export it was made for.
+struct Job {
+    seq: u64,
+    what: &'static str,
+    id: u32,
+    serial: u64,
+    offset: u64,
+    xfer: Xfer,
+    done: Completer<Result<Vec<u8>, ShmError>>,
+}
+
+struct State {
+    reqs: VecDeque<Queued>,
+    jobs: VecDeque<Job>,
+    pending: HashMap<u32, Pending>,
+    /// Tags of OPENs and CREATEs that timed out after the kernel took them (at most `cap`).
+    lost: VecDeque<u32>,
+    /// Exports whose late answer needs a CLOSE (at most `cap`).
+    owed_closes: VecDeque<u32>,
+    exports: HashMap<u32, (u64, ExportInfo)>,
+    next_tag: u32,
+    next_seq: u64,
+    closed: bool,
+}
+
+impl State {
+    fn queued(&self) -> usize {
+        self.reqs.len() + self.jobs.len()
+    }
+
+    /// The next tag: from 1, past `u32::MAX` back to 1, none that is still in use.
+    fn alloc_tag(&mut self) -> u32 {
+        loop {
+            let t = self.next_tag;
+            self.next_tag = if t == u32::MAX { 1 } else { t + 1 };
+            if !self.pending.contains_key(&t) && !self.lost.contains(&t) {
+                return t;
+            }
+        }
+    }
+}
+
+enum Gone {
+    Closed,
+    TimedOut,
+}
+
+/// What the CPU thread and the callers of other threads share: the one bounded queue of requests
+/// and copy jobs, the answers they wait for, and the exports' latest descriptions.
+pub(crate) struct ShmShared {
+    cap: usize,
+    timeout: Duration,
+    driver: bool,
+    control: Arc<Control>,
+    log: Log,
+    state: Mutex<State>,
+    /// Room in the queue, or the end.
+    room: Condvar,
+    /// A job or a raise waits for the CPU thread.
+    attn: AtomicBool,
+    /// Bit 7 is owed: a request waits for the kernel.
+    owed: AtomicBool,
+}
+
+fn wait_until<'a, T>(
+    cond: &Condvar,
+    g: MutexGuard<'a, T>,
+    deadline: Option<Instant>,
+) -> Option<MutexGuard<'a, T>> {
+    let Some(d) = deadline else {
+        return Some(cond.wait(g).unwrap_or_else(PoisonError::into_inner));
+    };
+    let left = d.checked_duration_since(Instant::now())?;
+    if left.is_zero() {
+        return None;
+    }
+    let (g, _) = cond
+        .wait_timeout(g, left)
+        .unwrap_or_else(PoisonError::into_inner);
+    Some(g)
+}
+
+fn remaining(deadline: Option<Instant>) -> Option<Duration> {
+    deadline.map(|d| d.saturating_duration_since(Instant::now()))
+}
+
+impl ShmShared {
+    /// `driver`: the kernel imports `wasm_driver_shm_init`; without it every request is ENODEV.
+    pub(crate) fn new(cfg: &Shm, driver: bool, control: Arc<Control>, log: Log) -> Arc<ShmShared> {
+        Arc::new(ShmShared {
+            cap: cfg.requests.max(1),
+            timeout: cfg.timeout,
+            driver,
+            control,
+            log,
+            state: Mutex::new(State {
+                reqs: VecDeque::new(),
+                jobs: VecDeque::new(),
+                pending: HashMap::new(),
+                lost: VecDeque::new(),
+                owed_closes: VecDeque::new(),
+                exports: HashMap::new(),
+                next_tag: 1,
+                next_seq: 0,
+                closed: false,
+            }),
+            room: Condvar::new(),
+            attn: AtomicBool::new(false),
+            owed: AtomicBool::new(false),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn control(&self) -> &Arc<Control> {
+        &self.control
+    }
+
+    pub(crate) fn driver(&self) -> bool {
+        self.driver
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    fn log(&self, line: &str) {
+        (self.log)(line);
+    }
+
+    fn timed_out(&self, what: &str) -> ShmError {
+        let ms = self.timeout.as_millis();
+        ShmError::new(
+            Errno::Etimedout,
+            format!("{what}: no answer from the kernel within {ms} ms"),
+        )
+    }
+
+    /// Waits until the queue has room (a cap delays and never drops), the deadline or the end.
+    fn wait_for_room<'a>(
+        &self,
+        mut st: MutexGuard<'a, State>,
+        deadline: Option<Instant>,
+    ) -> Result<MutexGuard<'a, State>, Gone> {
+        while st.queued() >= self.cap && !st.closed {
+            st = wait_until(&self.room, st, deadline).ok_or(Gone::TimedOut)?;
+        }
+        if st.closed { Err(Gone::Closed) } else { Ok(st) }
+    }
+
+    /// The CPU thread has work (and for a request, a bit to raise): wakes its idle wait.
+    fn submitted(&self, raise: bool) {
+        self.attn.store(true, Release);
+        if raise {
+            self.owed.store(true, Release);
+        }
+        self.control.wake_shm();
+    }
+
+    /// Queues `op`, wakes the kernel and waits for its answer (>= 0) within the timeout.
+    pub(crate) fn request(&self, op: ShmOp, what: &str) -> Result<i32, ShmError> {
+        let deadline = Instant::now().checked_add(self.timeout);
+        let (done, waiter) = oneshot();
+        let tag = {
+            let st = self.lock();
+            if st.closed {
+                return Err(exited());
+            }
+            if !self.driver {
+                let text = format!("{what}: the kernel has no kwshm");
+                return Err(ShmError::new(Errno::Enodev, text));
+            }
+            if let Some(name) = op.name() {
+                if name.len() > NAME_MAX {
+                    let text = format!("{what}: name longer than {NAME_MAX} bytes");
+                    return Err(ShmError::new(Errno::Enametoolong, text));
+                }
+                if name.contains(&0) {
+                    return Err(ShmError::new(
+                        Errno::Einval,
+                        format!("{what}: name contains NUL"),
+                    ));
+                }
+            }
+            let mut st = match self.wait_for_room(st, deadline) {
+                Ok(st) => st,
+                Err(Gone::Closed) => return Err(exited_for(what)),
+                Err(Gone::TimedOut) => return Err(self.timed_out(what)),
+            };
+            let tag = st.alloc_tag();
+            let bytes = op.encode(tag);
+            st.pending.insert(
+                tag,
+                Pending {
+                    what: what.to_string(),
+                    takes_an_export: op.takes_an_export(),
+                    done,
+                },
+            );
+            st.reqs.push_back(Queued { tag, bytes });
+            tag
+        };
+        self.submitted(true);
+        match waiter.wait(remaining(deadline)) {
+            Some(Ok(r)) => r,
+            Some(Err(_)) => Err(exited_for(what)),
+            None => self.give_up(tag, what, &waiter),
+        }
+    }
+
+    /// The wait for `tag` ran out: the request is removed; a late answer to an OPEN or CREATE
+    /// that the kernel had taken will ask for a CLOSE.
+    fn give_up(
+        &self,
+        tag: u32,
+        what: &str,
+        waiter: &crate::stream::Waiter<Result<i32, ShmError>>,
+    ) -> Result<i32, ShmError> {
+        let mut st = self.lock();
+        let Some(p) = st.pending.remove(&tag) else {
+            // The answer came between the wait and the lock.
+            drop(st);
+            return match waiter.peek() {
+                Some(Ok(r)) => r,
+                _ => Err(self.timed_out(what)),
+            };
+        };
+        if let Some(i) = st.reqs.iter().position(|q| q.tag == tag) {
+            st.reqs.remove(i);
+        } else if p.takes_an_export {
+            if st.lost.len() >= self.cap {
+                st.lost.pop_front();
+            }
+            st.lost.push_back(tag);
+        }
+        drop(st);
+        self.room.notify_all();
+        Err(self.timed_out(what))
+    }
+
+    /// Reads `len` bytes of export `id` (the one `serial` names) on the CPU thread.
+    pub(crate) fn read(
+        &self,
+        id: u32,
+        serial: u64,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, ShmError> {
+        self.job("read", id, serial, offset, Xfer::Read { len })
+    }
+
+    pub(crate) fn write(
+        &self,
+        id: u32,
+        serial: u64,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<(), ShmError> {
+        self.job("write", id, serial, offset, Xfer::Write(data))
+            .map(drop)
+    }
+
+    fn job(
+        &self,
+        what: &'static str,
+        id: u32,
+        serial: u64,
+        offset: u64,
+        xfer: Xfer,
+    ) -> Result<Vec<u8>, ShmError> {
+        let deadline = Instant::now().checked_add(self.timeout);
+        let (done, waiter) = oneshot();
+        let seq = {
+            let st = self.lock();
+            if st.closed {
+                return Err(exited());
+            }
+            if st.exports.get(&id).is_none_or(|(s, _)| *s != serial) {
+                return Err(no_export(what, id));
+            }
+            let mut st = match self.wait_for_room(st, deadline) {
+                Ok(st) => st,
+                Err(Gone::Closed) => return Err(exited_for(what)),
+                Err(Gone::TimedOut) => return Err(self.timed_out(what)),
+            };
+            let seq = st.next_seq;
+            st.next_seq += 1;
+            st.jobs.push_back(Job {
+                seq,
+                what,
+                id,
+                serial,
+                offset,
+                xfer,
+                done,
+            });
+            seq
+        };
+        self.submitted(false);
+        match waiter.wait(remaining(deadline)) {
+            Some(Ok(r)) => r,
+            Some(Err(_)) => Err(exited_for(what)),
+            None => {
+                let mut st = self.lock();
+                if let Some(i) = st.jobs.iter().position(|j| j.seq == seq) {
+                    st.jobs.remove(i);
+                    drop(st);
+                    self.room.notify_all();
+                    return Err(self.timed_out(what));
+                }
+                drop(st);
+                // The CPU thread took it and is copying: its answer is a moment away.
+                match waiter.wait(None) {
+                    Some(Ok(r)) => r,
+                    _ => Err(exited_for(what)),
+                }
+            }
+        }
+    }
+
+    /// The serial and the latest description of export `id`.
+    pub(crate) fn export(&self, id: u32) -> Option<(u64, ExportInfo)> {
+        self.lock().exports.get(&id).cloned()
+    }
+
+    /// The kernel exited: what waits fails ECONNABORTED and every export is forgotten.
+    pub(crate) fn close(&self) {
+        let (pending, jobs) = {
+            let mut st = self.lock();
+            if st.closed {
+                return;
+            }
+            st.closed = true;
+            st.reqs.clear();
+            st.lost.clear();
+            st.owed_closes.clear();
+            st.exports.clear();
+            (
+                std::mem::take(&mut st.pending),
+                std::mem::take(&mut st.jobs),
+            )
+        };
+        self.attn.store(false, Release);
+        self.owed.store(false, Release);
+        self.room.notify_all();
+        for p in pending.into_values() {
+            p.done.complete(Err(exited_for(&p.what)));
+        }
+        for j in jobs {
+            j.done.complete(Err(exited_for(j.what)));
+        }
+    }
+
+    /// The kernel took the next request: its bytes. Late CLOSEs follow the queued requests.
+    fn next_request(&self) -> Option<[u8; REQ_SIZE]> {
+        let mut st = self.lock();
+        if let Some(q) = st.reqs.pop_front() {
+            drop(st);
+            self.room.notify_all();
+            return Some(q.bytes);
+        }
+        let id = st.owed_closes.pop_front()?;
+        let tag = st.alloc_tag();
+        // Nobody waits for its answer, so the kernel's reply to this tag is ignored.
+        Some(ShmOp::Close { id }.encode(tag))
+    }
+
+    fn take_job(&self) -> Option<Job> {
+        let job = self.lock().jobs.pop_front();
+        if job.is_some() {
+            self.room.notify_all();
+        }
+        job
+    }
+
+    /// The kernel's answer to `tag`; one for a request the host gave up on closes its export.
+    fn answer(&self, tag: u32, result: i32) {
+        let mut st = self.lock();
+        if let Some(p) = st.pending.remove(&tag) {
+            drop(st);
+            let r = if result < 0 {
+                Err(ShmError::from_answer(result.unsigned_abs(), &p.what))
+            } else {
+                Ok(result)
+            };
+            p.done.complete(r);
+            return;
+        }
+        let Some(i) = st.lost.iter().position(|&t| t == tag) else {
+            return;
+        };
+        st.lost.remove(i);
+        if result < 0 {
+            return;
+        }
+        if st.owed_closes.len() >= self.cap {
+            st.owed_closes.pop_front();
+            self.log("[host] shm: too many late exports to close: the oldest stays pinned");
+        }
+        st.owed_closes.push_back(result as u32);
+        drop(st);
+        self.submitted(true);
+    }
+
+    fn set_export(&self, id: u32, serial: u64, info: ExportInfo) {
+        let mut st = self.lock();
+        if !st.closed {
+            st.exports.insert(id, (serial, info));
+        }
+    }
+
+    fn remove_export(&self, id: u32) {
+        self.lock().exports.remove(&id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.lock().queued()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_tag(&self, tag: u32) {
+        self.lock().next_tag = tag;
+    }
+}
+
+/// A run of consecutive pages of an export: its offset in the export, its address, its length.
+struct Run {
+    off: u64,
+    addr: u64,
+    len: u64,
+}
+
+/// What the CPU thread keeps of an export: its page runs, or why the host refused its list.
+struct Export {
+    serial: u64,
+    size: u64,
+    writable: bool,
+    runs: Vec<Run>,
+    refused: bool,
+}
+
+/// The runs of the page list at `at` (`n` u32 addresses) for an export of `size` bytes, or why
+/// it is refused. Nothing in it is trusted.
+fn page_runs(m: &GuestMem, at: u64, size: u64, n: u32) -> Result<Vec<Run>, String> {
+    let page = PAGE as u64;
+    if u64::from(n) > m.len() / page {
+        return Err(format!("{n} pages are more than the memory holds"));
+    }
+    if size.div_ceil(page) > u64::from(n) {
+        return Err(format!("{n} pages are short for {size} bytes"));
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let list = m
+        .get(at, u64::from(n) * 4)
+        .map_err(|_| format!("the list at {at:#x} lies outside memory"))?;
+    let mut runs: Vec<Run> = Vec::new();
+    for (i, c) in list.as_chunks::<4>().0.iter().enumerate() {
+        let p = u64::from(u32::from_le_bytes(*c));
+        if !p.is_multiple_of(page) {
+            return Err(format!("page {i} at {p:#x} is not aligned"));
+        }
+        if p + page > m.len() {
+            return Err(format!("page {i} at {p:#x} lies outside memory"));
+        }
+        match runs.last_mut() {
+            Some(r) if r.addr + r.len == p => r.len += page,
+            _ => runs.push(Run {
+                off: i as u64 * page,
+                addr: p,
+                len: page,
+            }),
+        }
+    }
+    Ok(runs)
+}
+
+/// Calls `f(address, position, length)` for each piece of `[offset, offset + len)` in `runs`.
+/// The range is inside the export (checked); Err: the runs do not hold it, or `f` failed.
+fn walk(
+    runs: &[Run],
+    offset: u64,
+    len: u64,
+    mut f: impl FnMut(u64, usize, usize) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let mut i = runs.partition_point(|r| r.off <= offset).saturating_sub(1);
+    let mut pos = 0u64;
+    while pos < len {
+        let r = runs.get(i).ok_or(())?;
+        let in_run = (offset + pos).checked_sub(r.off).ok_or(())?;
+        if in_run >= r.len {
+            return Err(());
+        }
+        let n = (r.len - in_run).min(len - pos);
+        f(r.addr + in_run, pos as usize, n as usize)?;
+        pos += n;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The device the CPU thread serves, or none (no `--shm`).
+pub(crate) struct ShmDevice {
+    shared: Option<Arc<ShmShared>>,
+    hook: bool,
+    exports: HashMap<u32, Export>,
+    next_serial: u64,
+    bad_buffer_logged: bool,
+    over_cap_logged: bool,
+}
+
+impl ShmDevice {
+    pub(crate) fn new(shared: Option<Arc<ShmShared>>, clock_hook: bool) -> ShmDevice {
+        ShmDevice {
+            shared,
+            hook: clock_hook,
+            exports: HashMap::new(),
+            next_serial: 1,
+            bad_buffer_logged: false,
+            over_cap_logged: false,
+        }
+    }
+
+    /// -ENODEV without the device, -EINVAL for another request size, else 0.
+    pub(crate) fn init(&mut self, req_size: i32) -> i32 {
+        if self.shared.is_none() {
+            -19
+        } else if req_size as u32 as usize != REQ_SIZE {
+            -22
+        } else {
+            0
+        }
+    }
+
+    /// Copies the next request, cut to `max`, to `buf`: its size, or 0 for none. A `buf` outside
+    /// memory drops the request (its caller times out).
+    pub(crate) fn request(&mut self, m: &mut GuestMem, buf: u64, max: i32) -> i32 {
+        let Some(sh) = &self.shared else {
+            return 0;
+        };
+        let Some(req) = sh.next_request() else {
+            return 0;
+        };
+        let n = (max as u32 as usize).min(REQ_SIZE);
+        match m.get_mut(buf, n as u64) {
+            Ok(dst) => {
+                dst.copy_from_slice(&req[..n]);
+                n as i32
+            }
+            Err(_) => {
+                if !std::mem::replace(&mut self.bad_buffer_logged, true) {
+                    sh.log(
+                        "[host] shm: a request buffer lies outside memory: the request is dropped",
+                    );
+                }
+                0
+            }
+        }
+    }
+
+    /// Takes the page list during the call. A list the host refuses leaves a broken export.
+    #[allow(clippy::too_many_arguments)] // the import's own
+    pub(crate) fn attach(
+        &mut self,
+        m: &GuestMem,
+        id: i32,
+        flags: i32,
+        generation: i32,
+        size: i64,
+        pages: i64,
+        npages: i32,
+    ) {
+        let Some(sh) = self.shared.clone() else {
+            return;
+        };
+        let id = id as u32;
+        if !self.exports.contains_key(&id) && self.exports.len() >= MAX_EXPORTS {
+            if !std::mem::replace(&mut self.over_cap_logged, true) {
+                sh.log(&format!(
+                    "[host] shm: export {id} is past the {MAX_EXPORTS} the host keeps: ignored"
+                ));
+            }
+            return;
+        }
+        let (size, n) = (size as u64, npages as u32);
+        let (runs, refused) = match page_runs(m, pages as u64, size, n) {
+            Ok(runs) => (runs, false),
+            Err(why) => {
+                sh.log(&format!("[host] shm: export {id}: a bad page list ({why})"));
+                (Vec::new(), true)
+            }
+        };
+        // A re-attach of a live id (a refresh) keeps its serial; a new export gets a new one.
+        let serial = self.exports.get(&id).map_or_else(
+            || {
+                self.next_serial += 1;
+                self.next_serial - 1
+            },
+            |e| e.serial,
+        );
+        let writable = flags as u32 & FLAG_WRITABLE != 0;
+        self.exports.insert(
+            id,
+            Export {
+                serial,
+                size,
+                writable,
+                runs,
+                refused,
+            },
+        );
+        let info = ExportInfo {
+            id,
+            size,
+            pages: n,
+            generation: generation as u32,
+            writable,
+            guest: flags as u32 & FLAG_GUEST != 0,
+        };
+        sh.set_export(id, serial, info);
+    }
+
+    /// Forgets the runs before it returns; the kernel frees the pages after.
+    pub(crate) fn detach(&mut self, id: i32) {
+        let id = id as u32;
+        if self.exports.remove(&id).is_some()
+            && let Some(sh) = &self.shared
+        {
+            sh.remove_export(id);
+        }
+    }
+
+    pub(crate) fn reply(&mut self, tag: i32, result: i32) {
+        if let Some(sh) = &self.shared {
+            sh.answer(tag as u32, result);
+        }
+    }
+
+    /// Runs the queued copy jobs; true when bit 7 is owed.
+    pub(crate) fn serve(&mut self, m: &mut GuestMem) -> bool {
+        if !self.shared.as_ref().is_some_and(|s| s.attn.load(Acquire)) {
+            return false;
+        }
+        let Some(sh) = self.shared.clone() else {
+            return false;
+        };
+        sh.attn.store(false, Release);
+        while let Some(job) = sh.take_job() {
+            let r = self.copy(m, &job);
+            job.done.complete(r);
+        }
+        sh.owed.swap(false, AcqRel)
+    }
+
+    /// The hook is on and a job or a raise waits: one atomic load.
+    pub(crate) fn hook_pending(&self) -> bool {
+        self.hook && self.shared.as_ref().is_some_and(|s| s.attn.load(Acquire))
+    }
+
+    fn copy(&self, m: &mut GuestMem, job: &Job) -> Result<Vec<u8>, ShmError> {
+        let what = job.what;
+        let Some(e) = self.exports.get(&job.id).filter(|e| e.serial == job.serial) else {
+            return Err(no_export(what, job.id));
+        };
+        if e.refused {
+            let text = format!(
+                "{what}: export {} has a page list this host refused",
+                job.id
+            );
+            return Err(ShmError::new(Errno::Eio, text));
+        }
+        let len = match &job.xfer {
+            Xfer::Read { len } => *len,
+            Xfer::Write(data) => {
+                if !e.writable {
+                    let text = format!("write: export {} is read-only for the host", job.id);
+                    return Err(ShmError::new(Errno::Eacces, text));
+                }
+                data.len() as u64
+            }
+        };
+        if job.offset.checked_add(len).is_none_or(|end| end > e.size) {
+            let text = format!(
+                "{what}: {}+{len} is outside export {} ({} bytes)",
+                job.offset, job.id, e.size
+            );
+            return Err(ShmError::new(Errno::Einval, text));
+        }
+        let unreadable = || {
+            ShmError::new(
+                Errno::Eio,
+                format!("{what}: export {}'s pages are not in memory", job.id),
+            )
+        };
+        match &job.xfer {
+            Xfer::Read { .. } => {
+                let mut out = vec![0; len as usize];
+                walk(&e.runs, job.offset, len, |addr, pos, n| {
+                    let src = m.get(addr, n as u64).map_err(drop)?;
+                    out[pos..pos + n].copy_from_slice(src);
+                    Ok(())
+                })
+                .map_err(|()| unreadable())?;
+                Ok(out)
+            }
+            Xfer::Write(data) => {
+                walk(&e.runs, job.offset, len, |addr, pos, n| {
+                    let dst = m.get_mut(addr, n as u64).map_err(drop)?;
+                    dst.copy_from_slice(&data[pos..pos + n]);
+                    Ok(())
+                })
+                .map_err(|()| unreadable())?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn export_count(&self) -> usize {
+        self.exports.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::Wake;
+    use crate::shmtest::FakeKwshm;
+    use crate::vsocktest::{Rng, kept_log};
+    use std::sync::Mutex;
+    use std::thread::{self, JoinHandle};
+
+    const MS: Duration = Duration::from_millis(1);
+    const BUF: u64 = 0x100;
+    const MEM: usize = 1 << 20;
+
+    type Lines = Arc<Mutex<Vec<String>>>;
+
+    struct Rig {
+        ctl: Arc<Control>,
+        sh: Arc<ShmShared>,
+        lines: Lines,
+    }
+
+    fn rig_with(cfg: &Shm, driver: bool) -> Rig {
+        let ctl = Control::new();
+        let (log, lines) = kept_log();
+        let sh = ShmShared::new(cfg, driver, ctl.clone(), log);
+        Rig { ctl, sh, lines }
+    }
+
+    fn cfg(requests: usize, timeout: Duration) -> Shm {
+        Shm {
+            requests,
+            timeout,
+            clock_hook: true,
+        }
+    }
+
+    fn rig(timeout: Duration) -> Rig {
+        rig_with(&cfg(64, timeout), true)
+    }
+
+    /// The device on a 1 MiB memory.
+    struct Dev {
+        rig: Rig,
+        dev: ShmDevice,
+        mem: Vec<u8>,
+    }
+
+    fn dev(timeout: Duration) -> Dev {
+        let rig = rig(timeout);
+        let dev = ShmDevice::new(Some(rig.sh.clone()), true);
+        Dev {
+            rig,
+            dev,
+            mem: vec![0; MEM],
+        }
+    }
+
+    impl Dev {
+        fn attach(&mut self, id: i32, flags: i32, gen_: i32, size: i64, pages: i64, npages: i32) {
+            let m = GuestMem::new(&mut self.mem);
+            self.dev.attach(&m, id, flags, gen_, size, pages, npages);
+        }
+
+        fn put_pages(&mut self, at: usize, pages: &[u32]) {
+            for (i, p) in pages.iter().enumerate() {
+                self.mem[at + 4 * i..at + 4 * i + 4].copy_from_slice(&p.to_le_bytes());
+            }
+        }
+
+        fn request(&mut self, buf: u64, max: i32) -> i32 {
+            self.dev
+                .request(&mut GuestMem::new(&mut self.mem), buf, max)
+        }
+
+        fn serve(&mut self) -> bool {
+            self.dev.serve(&mut GuestMem::new(&mut self.mem))
+        }
+
+        /// Serves until `h` ends.
+        fn drive<T>(&mut self, h: JoinHandle<T>) -> T {
+            let t = Instant::now();
+            while !h.is_finished() {
+                self.serve();
+                assert!(t.elapsed() < Duration::from_secs(10), "the job never ended");
+                thread::sleep(MS);
+            }
+            h.join().unwrap()
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.rig.lines.lock().unwrap().clone()
+        }
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(10), "never: {what}");
+            thread::sleep(MS);
+        }
+    }
+
+    fn open(sh: &Arc<ShmShared>, name: &str) -> JoinHandle<Result<i32, ShmError>> {
+        let (sh, name) = (sh.clone(), name.to_string());
+        thread::spawn(move || {
+            let op = ShmOp::Open {
+                name: name.clone().into_bytes(),
+            };
+            sh.request(op, &format!("open {name:?}"))
+        })
+    }
+
+    fn read(
+        sh: &Arc<ShmShared>,
+        id: u32,
+        serial: u64,
+        at: u64,
+        len: u64,
+    ) -> JoinHandle<Result<Vec<u8>, ShmError>> {
+        let sh = sh.clone();
+        thread::spawn(move || sh.read(id, serial, at, len))
+    }
+
+    fn write(
+        sh: &Arc<ShmShared>,
+        id: u32,
+        serial: u64,
+        at: u64,
+        data: &[u8],
+    ) -> JoinHandle<Result<(), ShmError>> {
+        let (sh, data) = (sh.clone(), data.to_vec());
+        thread::spawn(move || sh.write(id, serial, at, data))
+    }
+
+    fn u32_le(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    fn errno(r: Result<impl std::fmt::Debug, ShmError>, code: Errno, text: &str) {
+        let e = r.expect_err("an error");
+        assert_eq!((e.code, e.message.as_str()), (ShmCode::Errno(code), text));
+    }
+
+    #[test]
+    fn the_presets_hold_the_designs_values() {
+        let want = |requests| Shm {
+            requests,
+            timeout: Duration::from_secs(10),
+            clock_hook: true,
+        };
+        assert_eq!(Shm::cli(), want(1_024));
+        assert_eq!(Shm::closed(), want(64));
+        assert_eq!(Shm::default(), Shm::closed());
+        let env = |v: &'static str| {
+            move |k: &str| (k == "UNKERNEL_VSOCK_CLOCK_HOOK").then(|| v.to_string())
+        };
+        assert!(!Shm::cli().with_env(env("0")).clock_hook);
+        assert!(!Shm::closed().with_env(env("0")).clock_hook);
+        assert!(Shm::cli().with_env(env("1")).clock_hook);
+        assert!(Shm::cli().with_env(|_| None).clock_hook);
+        let off = Shm {
+            clock_hook: false,
+            ..Shm::cli()
+        };
+        assert!(!off.with_env(|_| None).clock_hook);
+    }
+
+    #[test]
+    fn init_answers_as_nodes() {
+        assert_eq!(ShmDevice::new(None, true).init(280), -19);
+        let mut d = dev(MS * 100);
+        assert_eq!(d.dev.init(279), -22);
+        assert_eq!(d.dev.init(281), -22);
+        assert_eq!(d.dev.init(280), 0);
+    }
+
+    #[test]
+    fn a_request_is_copied_in_nodes_layout() {
+        let mut d = dev(Duration::from_secs(10));
+        let sh = d.rig.sh.clone();
+        let a = open(&sh, "big");
+        until("queued", || sh.queued() == 1);
+        assert_eq!(d.request(BUF, 280), 280);
+        let b = BUF as usize;
+        let req = d.mem[b..b + 280].to_vec();
+        assert_eq!(
+            [
+                u32_le(&req, 0),
+                u32_le(&req, 4),
+                u32_le(&req, 8),
+                u32_le(&req, 12)
+            ],
+            [1, 1, 0, 0]
+        );
+        assert_eq!(&req[16..24], &[0; 8]);
+        let mut name = [0u8; 256];
+        name[..3].copy_from_slice(b"big");
+        assert_eq!(&req[24..], &name);
+        assert_eq!(d.request(BUF, 280), 0);
+
+        let c = {
+            let sh = sh.clone();
+            thread::spawn(move || {
+                let op = ShmOp::Create {
+                    name: b"c".to_vec(),
+                    size: 5000,
+                    mode: 0o644,
+                };
+                sh.request(op, "create \"c\"")
+            })
+        };
+        until("queued", || sh.queued() == 1);
+        d.mem[b..b + 280].fill(0xee);
+        assert_eq!(d.request(BUF, 100), 100);
+        let req = &d.mem[b..b + 280];
+        assert_eq!(
+            [
+                u32_le(req, 0),
+                u32_le(req, 4),
+                u32_le(req, 8),
+                u32_le(req, 12)
+            ],
+            [2, 2, 0, 0o644]
+        );
+        assert_eq!(u64::from_le_bytes(req[16..24].try_into().unwrap()), 5000);
+        assert_eq!(&req[24..26], b"c\0");
+        assert!(
+            req[100..].iter().all(|&x| x == 0xee),
+            "a cut request writes no more"
+        );
+
+        sh.close();
+        assert_eq!(
+            a.join().unwrap().unwrap_err().code,
+            ShmCode::Errno(Errno::Econnaborted)
+        );
+        assert_eq!(
+            c.join().unwrap().unwrap_err().code,
+            ShmCode::Errno(Errno::Econnaborted)
+        );
+    }
+
+    #[test]
+    fn the_other_ops_use_the_id_and_flags_fields() {
+        let mut d = dev(Duration::from_secs(10));
+        let sh = d.rig.sh.clone();
+        let ops = [
+            (ShmOp::Refresh { id: 7, force: true }, [3, 7, 1]),
+            (
+                ShmOp::Refresh {
+                    id: 8,
+                    force: false,
+                },
+                [3, 8, 0],
+            ),
+            (ShmOp::Check { id: 9 }, [4, 9, 0]),
+            (ShmOp::Close { id: 10 }, [5, 10, 0]),
+        ];
+        for (op, [code, id, flags]) in ops {
+            let s = sh.clone();
+            let h = thread::spawn(move || s.request(op, "x"));
+            until("queued", || sh.queued() == 1);
+            assert_eq!(d.request(BUF, 280), 280);
+            let req = &d.mem[BUF as usize..BUF as usize + 280];
+            assert_eq!(
+                [u32_le(req, 0), u32_le(req, 8), u32_le(req, 12)],
+                [code, id, flags]
+            );
+            let tag = u32_le(req, 4) as i32;
+            d.dev.reply(tag, 0);
+            assert_eq!(h.join().unwrap().unwrap(), 0);
+        }
+        // Tags count from 1 and go on past 4: unique.
+        let h = open(&sh, "t");
+        until("queued", || sh.queued() == 1);
+        d.request(BUF, 280);
+        assert_eq!(u32_le(&d.mem, BUF as usize + 4), 5);
+        sh.close();
+        h.join().unwrap().unwrap_err();
+    }
+
+    #[test]
+    fn a_name_too_long_or_with_a_nul_is_refused_before_it_is_queued() {
+        let d = dev(Duration::from_secs(10));
+        let sh = &d.rig.sh;
+        let r = sh.request(
+            ShmOp::Open {
+                name: vec![b'a'; 256],
+            },
+            "open",
+        );
+        errno(r, Errno::Enametoolong, "open: name longer than 255 bytes");
+        let r = sh.request(
+            ShmOp::Open {
+                name: b"a\0b".to_vec(),
+            },
+            "open",
+        );
+        errno(r, Errno::Einval, "open: name contains NUL");
+        assert_eq!(sh.queued(), 0);
+    }
+
+    #[test]
+    fn a_reply_completes_its_request_and_an_unknown_tag_is_ignored() {
+        let mut d = dev(Duration::from_secs(10));
+        let sh = d.rig.sh.clone();
+        let a = open(&sh, "x");
+        until("queued", || sh.queued() == 1);
+        d.request(BUF, 280);
+        d.dev.reply(1, 7);
+        assert_eq!(a.join().unwrap().unwrap(), 7);
+
+        let b = open(&sh, "x");
+        until("queued", || sh.queued() == 1);
+        d.request(BUF, 280);
+        d.dev.reply(2, -2);
+        errno(b.join().unwrap(), Errno::Enoent, "open \"x\": ENOENT");
+
+        let c = open(&sh, "x");
+        until("queued", || sh.queued() == 1);
+        d.request(BUF, 280);
+        d.dev.reply(99, 0);
+        thread::sleep(MS * 30);
+        assert!(!c.is_finished(), "an unknown tag completes nothing");
+        // An errno the table lacks is Node's "E<n>".
+        d.dev.reply(3, -4_000);
+        let e = c.join().unwrap().unwrap_err();
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (ShmCode::Other(4_000), "open \"x\": E4000")
+        );
+        assert_eq!(e.to_string(), "open \"x\": E4000");
+    }
+
+    #[test]
+    fn tags_wrap_past_u32_max_to_1() {
+        let d = dev(Duration::from_secs(10));
+        d.rig.sh.set_next_tag(u32::MAX);
+        let sh = d.rig.sh.clone();
+        let mut d = d;
+        let a = open(&sh, "a");
+        until("queued", || sh.queued() == 1);
+        d.request(BUF, 280);
+        assert_eq!(u32_le(&d.mem, BUF as usize + 4), u32::MAX);
+        let b = open(&sh, "b");
+        until("queued", || sh.queued() == 1);
+        d.request(BUF, 280);
+        assert_eq!(u32_le(&d.mem, BUF as usize + 4), 1);
+        sh.close();
+        a.join().unwrap().unwrap_err();
+        b.join().unwrap().unwrap_err();
+    }
+
+    /// 0x10000, 0x11000 and 0x20000 filled with a pattern.
+    fn three_pages(d: &mut Dev) -> Vec<u8> {
+        let pages = [0x10000u32, 0x11000, 0x20000];
+        for (i, p) in pages.iter().enumerate() {
+            for b in 0..4096 {
+                d.mem[*p as usize + b] = (i * 40 + b % 37) as u8;
+            }
+        }
+        d.put_pages(0x1000, &pages);
+        d.attach(5, FLAG_WRITABLE as i32, 1, 10_000, 0x1000, 3);
+        let mut want = d.mem[0x10000..0x12000].to_vec();
+        want.extend_from_slice(&d.mem[0x20000..0x20000 + 1808]);
+        want
+    }
+
+    #[test]
+    fn attach_keeps_runs_and_copies_across_them() {
+        let mut d = dev(Duration::from_secs(10));
+        let want = three_pages(&mut d);
+        let (serial, info) = d.rig.sh.export(5).unwrap();
+        let expected = ExportInfo {
+            id: 5,
+            size: 10_000,
+            pages: 3,
+            generation: 1,
+            writable: true,
+            guest: false,
+        };
+        assert_eq!(info, expected);
+        let sh = d.rig.sh.clone();
+        let h = read(&sh, 5, serial, 0, 10_000);
+        assert_eq!(d.drive(h).unwrap(), want);
+        // Inside a run, then across the gap between two runs.
+        let h = read(&sh, 5, serial, 4_095, 10);
+        assert_eq!(d.drive(h).unwrap(), want[4_095..4_105]);
+        let h = read(&sh, 5, serial, 8_190, 10);
+        assert_eq!(d.drive(h).unwrap(), want[8_190..8_200]);
+        let h = read(&sh, 5, serial, 10_000, 0);
+        assert_eq!(d.drive(h).unwrap(), Vec::<u8>::new());
+
+        let h = write(&sh, 5, serial, 8_190, &[1, 2, 3, 4]);
+        d.drive(h).unwrap();
+        assert_eq!(&d.mem[0x11ffe..0x12000], &[1, 2]);
+        assert_eq!(&d.mem[0x20000..0x20002], &[3, 4]);
+        assert_eq!(
+            d.mem[0x20002], want[8_194],
+            "the bytes after are not touched"
+        );
+    }
+
+    #[test]
+    fn host_copies_are_checked_against_the_export() {
+        let mut d = dev(Duration::from_secs(10));
+        three_pages(&mut d);
+        let sh = d.rig.sh.clone();
+        let (serial, _) = sh.export(5).unwrap();
+        let h = read(&sh, 5, serial, 9_999, 2);
+        errno(
+            d.drive(h),
+            Errno::Einval,
+            "read: 9999+2 is outside export 5 (10000 bytes)",
+        );
+        let h = read(&sh, 5, serial, u64::MAX, 2);
+        errno(
+            d.drive(h),
+            Errno::Einval,
+            &format!("read: {}+2 is outside export 5 (10000 bytes)", u64::MAX),
+        );
+        let h = write(&sh, 5, serial, 9_999, &[0, 0]);
+        errno(
+            d.drive(h),
+            Errno::Einval,
+            "write: 9999+2 is outside export 5 (10000 bytes)",
+        );
+        // A read-only export, and ids and serials that are not there.
+        d.put_pages(0x1000, &[0x10000]);
+        d.attach(6, 0, 1, 100, 0x1000, 1);
+        let (s6, info) = sh.export(6).unwrap();
+        assert!(!info.writable);
+        let h = write(&sh, 6, s6, 0, &[9]);
+        errno(
+            d.drive(h),
+            Errno::Eacces,
+            "write: export 6 is read-only for the host",
+        );
+        errno(sh.read(77, 1, 0, 1), Errno::Enoent, "read: no export 77");
+        errno(
+            sh.read(5, serial + 1000, 0, 1),
+            Errno::Enoent,
+            "read: no export 5",
+        );
+    }
+
+    #[test]
+    fn a_bad_page_list_makes_a_broken_export() {
+        let mut d = dev(Duration::from_secs(10));
+        let sh = d.rig.sh.clone();
+        // (id, size, list pointer, npages, the page list's contents)
+        let cases: [(i32, i64, i64, i32, &[u32]); 6] = [
+            (1, 4096, 0xffff_fff0, 1, &[]),
+            (2, 4096, 0x1000, 1, &[0x10001]),
+            (3, 4096, 0x1000, 1, &[0x20_0000]),
+            (4, 9_000, 0x1000, 2, &[0x10000, 0x11000]),
+            (5, 4096, 0x1000, i32::MIN, &[0x10000]),
+            (6, 4096, 0x1000, 1, &[0xffff_f000]),
+        ];
+        for (id, size, at, npages, list) in cases {
+            d.put_pages(0x1000, list);
+            d.attach(id, FLAG_WRITABLE as i32, 1, size, at, npages);
+            let (serial, info) = sh
+                .export(id as u32)
+                .unwrap_or_else(|| panic!("export {id}"));
+            assert_eq!(
+                (info.size, info.pages),
+                (size as u64, npages as u32),
+                "case {id}"
+            );
+            let want = format!("export {id} has a page list this host refused");
+            let h = read(&sh, id as u32, serial, 0, 1);
+            errno(d.drive(h), Errno::Eio, &format!("read: {want}"));
+            let h = write(&sh, id as u32, serial, 0, &[1]);
+            errno(d.drive(h), Errno::Eio, &format!("write: {want}"));
+        }
+        let lines = d.lines();
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        for (i, l) in lines.iter().enumerate() {
+            let head = format!("[host] shm: export {}: a bad page list (", i + 1);
+            assert!(l.starts_with(&head) && l.ends_with(')'), "{l}");
+        }
+        // A refused page list changed no memory.
+        assert!(d.mem[0x10000..0x12000].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_read_queued_before_a_detach_fails_and_reads_nothing() {
+        let mut d = dev(Duration::from_secs(10));
+        three_pages(&mut d);
+        let sh = d.rig.sh.clone();
+        let (serial, _) = sh.export(5).unwrap();
+        let h = read(&sh, 5, serial, 0, 100);
+        let w = write(&sh, 5, serial, 0, &[0xaa; 8]);
+        until("queued", || sh.queued() == 2);
+        d.dev.detach(5);
+        assert!(sh.export(5).is_none());
+        let before = d.mem.clone();
+        d.serve();
+        errno(h.join().unwrap(), Errno::Enoent, "read: no export 5");
+        errno(w.join().unwrap(), Errno::Enoent, "write: no export 5");
+        assert_eq!(d.mem, before, "no page was read or written");
+    }
+
+    #[test]
+    fn a_reattach_keeps_the_serial_and_a_new_export_gets_a_new_one() {
+        let mut d = dev(Duration::from_secs(10));
+        let sh = d.rig.sh.clone();
+        d.put_pages(0x1000, &[0x10000]);
+        d.attach(5, 1, 1, 100, 0x1000, 1);
+        let (s1, i1) = sh.export(5).unwrap();
+        d.attach(5, 1, 2, 100, 0x1000, 1);
+        let (s2, i2) = sh.export(5).unwrap();
+        assert_eq!((s2, i1.generation, i2.generation), (s1, 1, 2));
+        d.dev.detach(5);
+        d.attach(5, 1, 1, 100, 0x1000, 1);
+        let (s3, _) = sh.export(5).unwrap();
+        assert_ne!(s3, s1);
+        errno(sh.read(5, s1, 0, 1), Errno::Enoent, "read: no export 5");
+        let h = read(&sh, 5, s3, 0, 1);
+        d.drive(h).unwrap();
+    }
+
+    #[test]
+    fn the_export_cap_ignores_a_4097th_id() {
+        let mut d = dev(Duration::from_secs(10));
+        for id in 0..4_096 {
+            d.attach(id, 1, 1, 0, 0, 0);
+        }
+        assert_eq!(d.dev.export_count(), 4_096);
+        d.attach(5_000, 1, 1, 0, 0, 0);
+        d.attach(5_001, 1, 1, 0, 0, 0);
+        assert_eq!(d.dev.export_count(), 4_096);
+        assert!(d.rig.sh.export(5_000).is_none());
+        assert_eq!(d.lines().len(), 1, "{:?}", d.lines());
+        // A live id still re-attaches, and a freed one makes room.
+        d.attach(7, 1, 2, 0, 0, 0);
+        assert_eq!(d.rig.sh.export(7).unwrap().1.generation, 2);
+        d.dev.detach(7);
+        d.attach(5_000, 1, 1, 0, 0, 0);
+        assert!(d.rig.sh.export(5_000).is_some());
+    }
+
+    #[test]
+    fn a_request_buffer_outside_memory_drops_the_request_and_logs_once() {
+        let mut d = dev(MS * 200);
+        let sh = d.rig.sh.clone();
+        for _ in 0..2 {
+            let h = open(&sh, "x");
+            until("queued", || sh.queued() == 1);
+            assert_eq!(d.request(MEM as u64 - 100, 280), 0);
+            assert_eq!(sh.queued(), 0, "the request is gone");
+            errno(
+                h.join().unwrap(),
+                Errno::Etimedout,
+                "open \"x\": no answer from the kernel within 200 ms",
+            );
+        }
+        assert_eq!(d.lines().len(), 1, "{:?}", d.lines());
+    }
+
+    #[test]
+    fn requests_time_out_and_are_removed() {
+        let r = rig(MS * 50);
+        let fake = FakeKwshm::start(r.sh.clone());
+        fake.put("x", b"abc");
+        fake.mute(true);
+        let t = Instant::now();
+        let e = r.sh.request(
+            ShmOp::Open {
+                name: b"x".to_vec(),
+            },
+            "open \"x\"",
+        );
+        errno(
+            e,
+            Errno::Etimedout,
+            "open \"x\": no answer from the kernel within 50 ms",
+        );
+        assert!(t.elapsed() >= MS * 50);
+        assert_eq!(r.sh.queued(), 0);
+        fake.mute(false);
+        thread::sleep(MS * 60);
+        assert_eq!(
+            fake.seen(),
+            Vec::<(u32, u32)>::new(),
+            "the removed request never reaches the kernel"
+        );
+    }
+
+    #[test]
+    fn a_late_answer_to_a_timed_out_open_closes_the_export() {
+        let r = rig(MS * 50);
+        let fake = FakeKwshm::start(r.sh.clone());
+        fake.put("x", b"abc");
+        fake.delay(MS * 80);
+        let e = r.sh.request(
+            ShmOp::Open {
+                name: b"x".to_vec(),
+            },
+            "open \"x\"",
+        );
+        assert_eq!(e.unwrap_err().code, ShmCode::Errno(Errno::Etimedout));
+        until("the CLOSE", || fake.seen().len() == 2);
+        assert_eq!(fake.seen(), vec![(1, 0), (5, 1)]);
+        until("detached", || r.sh.export(1).is_none());
+        // A late answer to a request that is no OPEN or CREATE asks for nothing.
+        let e = r.sh.request(ShmOp::Check { id: 99 }, "check");
+        assert_eq!(e.unwrap_err().code, ShmCode::Errno(Errno::Etimedout));
+        thread::sleep(MS * 300);
+        assert_eq!(fake.seen().len(), 3);
+    }
+
+    #[test]
+    fn the_queue_cap_delays_and_never_drops() {
+        let r = rig_with(&cfg(2, Duration::from_secs(10)), true);
+        let fake = FakeKwshm::start(r.sh.clone());
+        for n in ["a", "b", "c"] {
+            fake.put(n, n.as_bytes());
+        }
+        fake.mute(true);
+        let hs: Vec<_> = ["a", "b", "c"].iter().map(|n| open(&r.sh, n)).collect();
+        until("two queued", || r.sh.queued() == 2);
+        thread::sleep(MS * 50);
+        assert_eq!(r.sh.queued(), 2, "a third waits for room");
+        assert!(hs.iter().all(|h| !h.is_finished()));
+        fake.mute(false);
+        let mut ids: Vec<i32> = hs.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(fake.seen().len(), 3);
+
+        // With no room for the whole timeout a caller gets ETIMEDOUT, and the queue holds.
+        let r = rig_with(&cfg(1, MS * 50), true);
+        let fake = FakeKwshm::start(r.sh.clone());
+        fake.mute(true);
+        let first = open(&r.sh, "a");
+        until("queued", || r.sh.queued() == 1);
+        let e = r.sh.request(
+            ShmOp::Open {
+                name: b"b".to_vec(),
+            },
+            "open \"b\"",
+        );
+        errno(
+            e,
+            Errno::Etimedout,
+            "open \"b\": no answer from the kernel within 50 ms",
+        );
+        assert_eq!(
+            first.join().unwrap().unwrap_err().code,
+            ShmCode::Errno(Errno::Etimedout)
+        );
+    }
+
+    #[test]
+    fn a_job_waits_for_the_cpu_thread_within_its_timeout() {
+        let mut d = dev(MS * 50);
+        three_pages(&mut d);
+        let sh = d.rig.sh.clone();
+        let (serial, _) = sh.export(5).unwrap();
+        errno(
+            sh.read(5, serial, 0, 4),
+            Errno::Etimedout,
+            "read: no answer from the kernel within 50 ms",
+        );
+        assert_eq!(sh.queued(), 0, "the timed out job was removed");
+        d.serve();
+        assert_eq!(d.mem[0x10000], 0, "and the CPU thread has nothing to run");
+    }
+
+    #[test]
+    fn close_fails_what_is_pending_with_econnaborted() {
+        let r = rig(Duration::from_secs(10));
+        let fake = FakeKwshm::start(r.sh.clone());
+        fake.put("x", b"abc");
+        let id =
+            r.sh.request(
+                ShmOp::Open {
+                    name: b"x".to_vec(),
+                },
+                "open \"x\"",
+            )
+            .unwrap() as u32;
+        let (serial, _) = r.sh.export(id).unwrap();
+        fake.mute(true);
+        let h = open(&r.sh, "x");
+        until("queued", || r.sh.queued() == 1);
+        r.sh.close();
+        assert!(r.sh.is_closed());
+        errno(
+            h.join().unwrap(),
+            Errno::Econnaborted,
+            "open \"x\": the kernel exited",
+        );
+        errno(
+            r.sh.request(
+                ShmOp::Open {
+                    name: b"x".to_vec(),
+                },
+                "open \"x\"",
+            ),
+            Errno::Econnaborted,
+            "the kernel exited",
+        );
+        assert!(r.sh.export(id).is_none(), "every export is forgotten");
+        errno(
+            r.sh.read(id, serial, 0, 1),
+            Errno::Econnaborted,
+            "the kernel exited",
+        );
+        r.sh.close();
+    }
+
+    #[test]
+    fn close_fails_a_queued_job_and_a_request_waiting_for_room() {
+        let mut d = dev(Duration::from_secs(10));
+        three_pages(&mut d);
+        let sh = d.rig.sh.clone();
+        let (serial, _) = sh.export(5).unwrap();
+        let h = read(&sh, 5, serial, 0, 4);
+        until("queued", || sh.queued() == 1);
+        sh.close();
+        errno(
+            h.join().unwrap(),
+            Errno::Econnaborted,
+            "read: the kernel exited",
+        );
+
+        let r = rig_with(&cfg(1, Duration::from_secs(10)), true);
+        let first = open(&r.sh, "a");
+        until("queued", || r.sh.queued() == 1);
+        let waiting = open(&r.sh, "b");
+        thread::sleep(MS * 30);
+        r.sh.close();
+        errno(
+            first.join().unwrap(),
+            Errno::Econnaborted,
+            "open \"a\": the kernel exited",
+        );
+        errno(
+            waiting.join().unwrap(),
+            Errno::Econnaborted,
+            "open \"b\": the kernel exited",
+        );
+    }
+
+    #[test]
+    fn without_the_driver_a_request_fails_with_enodev_at_once() {
+        let r = rig_with(&Shm::closed(), false);
+        assert!(!r.sh.driver());
+        let t = Instant::now();
+        let e = r.sh.request(
+            ShmOp::Open {
+                name: b"x".to_vec(),
+            },
+            "open \"x\"",
+        );
+        errno(e, Errno::Enodev, "open \"x\": the kernel has no kwshm");
+        assert!(t.elapsed() < MS * 10, "{:?}", t.elapsed());
+        assert_eq!(r.sh.queued(), 0);
+    }
+
+    #[test]
+    fn the_calls_run_against_a_kernel_end_to_end() {
+        let r = rig(Duration::from_secs(10));
+        let sh = &r.sh;
+        let fake = FakeKwshm::start(sh.clone());
+        let call = |op: ShmOp, what: &str| sh.request(op, what);
+        let named = |name: &str| name.as_bytes().to_vec();
+        let content: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        fake.put("f", &content);
+        let id = call(ShmOp::Open { name: named("f") }, "open").unwrap() as u32;
+        let (serial, info) = sh.export(id).unwrap();
+        assert_eq!((info.size, info.pages, info.generation), (10_000, 3, 1));
+        assert!(info.writable && !info.guest);
+        assert_eq!(sh.read(id, serial, 0, 10_000).unwrap(), content);
+        sh.write(id, serial, 5_000, b"hello".to_vec()).unwrap();
+        assert_eq!(&fake.content("f")[5_000..5_005], b"hello");
+
+        let c = call(
+            ShmOp::Create {
+                name: named("n"),
+                size: 5_000,
+                mode: 0o644,
+            },
+            "create",
+        )
+        .unwrap() as u32;
+        let (cs, ci) = sh.export(c).unwrap();
+        assert_eq!(ci.size, 5_000);
+        assert_eq!(sh.read(c, cs, 0, 5_000).unwrap(), vec![0; 5_000]);
+        let create = |name: &str| {
+            call(
+                ShmOp::Create {
+                    name: named(name),
+                    size: 1,
+                    mode: 0o600,
+                },
+                "create",
+            )
+        };
+        errno(create("n"), Errno::Eexist, "create: EEXIST");
+        errno(create("a/b"), Errno::Einval, "create: EINVAL");
+        errno(create("a..b"), Errno::Einval, "create: EINVAL");
+        errno(create(""), Errno::Einval, "create: EINVAL");
+        errno(create("dir"), Errno::Eisdir, "create: EISDIR");
+        errno(
+            call(ShmOp::Open { name: named("zzz") }, "open"),
+            Errno::Enoent,
+            "open: ENOENT",
+        );
+
+        assert_eq!(call(ShmOp::Check { id }, "check").unwrap(), 0);
+        fake.truncate("f", 4_000);
+        assert_eq!(call(ShmOp::Check { id }, "check").unwrap(), 1);
+        assert_eq!(
+            call(ShmOp::Refresh { id, force: false }, "refresh").unwrap(),
+            0
+        );
+        let (s2, i2) = sh.export(id).unwrap();
+        assert_eq!(
+            (s2, i2.generation, i2.size, i2.pages),
+            (serial, 2, 4_000, 1)
+        );
+        assert_eq!(sh.read(id, serial, 0, 4_000).unwrap(), content[..4_000]);
+        assert_eq!(
+            sh.read(id, serial, 0, 4_001).unwrap_err().code,
+            ShmCode::Errno(Errno::Einval)
+        );
+        assert_eq!(call(ShmOp::Check { id }, "check").unwrap(), 0);
+        assert_eq!(call(ShmOp::Close { id }, "close").unwrap(), 0);
+        assert!(sh.export(id).is_none());
+        errno(
+            sh.read(id, serial, 0, 1),
+            Errno::Enoent,
+            &format!("read: no export {id}"),
+        );
+
+        let g = fake.guest_export(b"guest data", false);
+        let (gs, gi) = sh.export(g).unwrap();
+        assert!(gi.guest && !gi.writable);
+        assert_eq!(sh.read(g, gs, 6, 4).unwrap(), b"data");
+        errno(
+            sh.write(g, gs, 0, vec![1]),
+            Errno::Eacces,
+            &format!("write: export {g} is read-only for the host"),
+        );
+        fake.guest_release(g);
+        assert!(sh.export(g).is_none());
+        errno(
+            sh.read(g, gs, 0, 1),
+            Errno::Enoent,
+            &format!("read: no export {g}"),
+        );
+    }
+
+    #[test]
+    fn a_submit_wakes_the_cpu_thread_and_the_hook_follows_the_queue() {
+        let mut d = dev(Duration::from_secs(10));
+        let sh = d.rig.sh.clone();
+        assert!(!d.dev.hook_pending());
+        let h = open(&sh, "x");
+        assert_eq!(d.rig.ctl.wait_idle(Some(Duration::from_secs(5))), Wake::Shm);
+        assert!(d.dev.hook_pending());
+        assert!(d.serve(), "bit 7 is owed for the request");
+        assert!(!d.dev.hook_pending());
+        assert!(!d.serve(), "and once");
+        assert_eq!(d.request(BUF, 280), 280);
+        d.dev.reply(1, 3);
+        assert_eq!(h.join().unwrap().unwrap(), 3);
+        // A job alone makes the hook pending but owes no bit.
+        three_pages(&mut d);
+        let (serial, _) = sh.export(5).unwrap();
+        let r = read(&sh, 5, serial, 0, 1);
+        until("the hook", || d.dev.hook_pending());
+        assert!(!d.serve());
+        r.join().unwrap().unwrap();
+        // The hook off: never pending.
+        let off = ShmDevice::new(Some(sh.clone()), false);
+        let h = open(&sh, "y");
+        until("queued", || sh.queued() == 1);
+        assert!(!off.hook_pending());
+        assert!(!ShmDevice::new(None, true).hook_pending());
+        sh.close();
+        h.join().unwrap().unwrap_err();
+    }
+
+    #[test]
+    fn a_device_without_a_shared_part_answers_not_present() {
+        let mut mem = vec![0u8; 4096];
+        let mut d = ShmDevice::new(None, true);
+        let m = GuestMem::new(&mut mem);
+        d.attach(&m, 1, 1, 1, 1, 0, 0);
+        d.detach(1);
+        d.reply(1, 0);
+        assert_eq!(d.request(&mut GuestMem::new(&mut mem), 0, 280), 0);
+        assert!(!d.serve(&mut GuestMem::new(&mut mem)));
+    }
+
+    #[test]
+    fn random_page_lists_and_requests_never_panic() {
+        let r = rig_with(&cfg(64, MS * 20), true);
+        let sh = r.sh.clone();
+        let mut dev = ShmDevice::new(Some(sh.clone()), true);
+        let mut mem = vec![0u8; MEM];
+        let mut rng = Rng::new(0x5f3);
+        // The low part holds page addresses, half of them good.
+        for i in 0..4096 {
+            let p = if rng.below(2) == 0 {
+                (rng.below(240) as u32 + 16) * 4096
+            } else {
+                rng.next() as u32
+            };
+            mem[4 * i..4 * i + 4].copy_from_slice(&p.to_le_bytes());
+        }
+        let mut threads: Vec<JoinHandle<()>> = Vec::new();
+        for round in 0..10_000u32 {
+            let mut m = GuestMem::new(&mut mem);
+            match rng.below(6) {
+                0 | 1 => {
+                    let id = rng.below(6_000) as i32;
+                    let size =
+                        [rng.below(1 << 20) as i64, rng.next() as i64, 0][rng.below(3) as usize];
+                    let at = [
+                        rng.below(0x4000) as i64 & !3,
+                        rng.below(1 << 21) as i64,
+                        rng.next() as i64,
+                    ][rng.below(3) as usize];
+                    let n = [rng.below(300) as i32, rng.next() as i32, 0][rng.below(3) as usize];
+                    dev.attach(&m, id, rng.next() as i32, rng.next() as i32, size, at, n);
+                }
+                2 => dev.detach(rng.below(6_000) as i32),
+                3 => dev.reply(rng.below(70) as i32, rng.next() as i32),
+                4 => {
+                    let buf = [rng.below(1 << 21), rng.next(), 0x100][rng.below(3) as usize];
+                    dev.request(&mut m, buf, rng.next() as i32);
+                }
+                _ => {
+                    dev.serve(&mut m);
+                }
+            }
+            if round % 97 == 0 {
+                let s = sh.clone();
+                threads.push(thread::spawn(move || {
+                    drop(s.request(
+                        ShmOp::Open {
+                            name: b"x".to_vec(),
+                        },
+                        "open",
+                    ));
+                }));
+            }
+            if round % 89 == 0 {
+                let id = rng.below(6_000) as u32;
+                let serial = sh.export(id).map_or(1, |(s, _)| s);
+                let (off, len) = (rng.below(1 << 14), rng.below(1 << 14));
+                let s = sh.clone();
+                if rng.below(2) == 0 {
+                    threads.push(thread::spawn(move || drop(s.read(id, serial, off, len))));
+                } else {
+                    threads.push(thread::spawn(move || {
+                        drop(s.write(id, serial, off, vec![7; len as usize]))
+                    }));
+                }
+            }
+            assert!(dev.export_count() <= 4_096);
+        }
+        let t = Instant::now();
+        while !threads.iter().all(|h| h.is_finished()) {
+            dev.serve(&mut GuestMem::new(&mut mem));
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "a caller never ended"
+            );
+            thread::sleep(MS);
+        }
+        for h in threads {
+            h.join().unwrap();
+        }
+        sh.close();
+    }
+}

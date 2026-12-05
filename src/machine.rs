@@ -19,6 +19,7 @@ use crate::images::Finder;
 use crate::jit::{self, DEFAULT_JIT_BUDGET, JitHost, JitStats, JitTuning};
 use crate::net::{Net, NetDevice, NetStats};
 use crate::release::Lookup;
+use crate::shm::{Shm, ShmDevice, ShmShared};
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::{engine, images, kwsparse, load};
@@ -107,6 +108,8 @@ pub struct Options {
     /// The guest channel; None: no device (`--no-vsock`). `Options::default()` has it with the
     /// closed limits and nothing listening, as Node's SDK, and reads its clock hook's switch.
     pub vsock: Option<Vsock>,
+    /// The kwshm device; None: no device, as Node's default.
+    pub shm: Option<Shm>,
 }
 
 impl Options {
@@ -145,6 +148,7 @@ impl Default for Options {
             cwd: PathBuf::new(),
             net: None,
             vsock: Some(Vsock::closed().with_env(|k| std::env::var(k).ok())),
+            shm: None,
         }
     }
 }
@@ -227,15 +231,23 @@ pub(crate) fn run_in(
     run_machine(opts, l, control, out, log, |_| {})
 }
 
-/// Starts the channel, boots, runs and ends one machine on the calling thread. `on_boot` is called once: with the channel's API
-/// (None without the device) when the kernel is loaded, compiled and instantiated, or with the exit when the start failed.
+/// What a started machine hands its embedder: the channel's API and the shm device's shared part
+/// (each None without the device).
+#[derive(Clone)]
+pub(crate) struct Boot {
+    pub chan: Option<ChanApi>,
+    pub shm: Option<Arc<ShmShared>>,
+}
+
+/// Starts the channel, boots, runs and ends one machine on the calling thread. `on_boot` is called once: with the `Boot`
+/// when the kernel is loaded, compiled and instantiated, or with the exit when the start failed.
 pub(crate) fn run_machine(
     opts: &Options,
     l: &Lookup,
     control: Arc<Control>,
     out: Box<dyn Write + Send>,
     log: Box<dyn Write + Send>,
-    on_boot: impl FnOnce(Result<Option<ChanApi>, &Exit>),
+    on_boot: impl FnOnce(Result<Boot, &Exit>),
 ) -> Exit {
     let mut on_boot = Some(on_boot);
     let shared = Arc::new(Shared::new(control.clone(), out, log));
@@ -246,15 +258,21 @@ pub(crate) fn run_machine(
             let hook = opts.vsock.as_ref().is_some_and(|v| v.clock_hook);
             let vsock = VsockDevice::new(chan.as_ref().map(|c| c.shared.clone()), hook);
             let api = chan.as_ref().map(|c| c.api.clone());
-            let booted = || {
+            let mut shm = None;
+            let booted = |s: Option<Arc<ShmShared>>| {
+                shm = s.clone();
                 if let Some(f) = on_boot.take() {
-                    f(Ok(api));
+                    f(Ok(Boot { chan: api, shm: s }));
                 }
             };
             let ran = boot_and_run(opts, l, &shared, vsock, booted);
             // After the CPU has returned and its counts are read, and when the boot failed.
             if let Some(c) = &mut chan {
                 c.handle.stop();
+            }
+            // After the channel thread has stopped (Node's end order: vsock, then shm).
+            if let Some(s) = &shm {
+                s.close();
             }
             ran
         }
@@ -278,15 +296,20 @@ fn boot_and_run(
     l: &Lookup,
     shared: &Arc<Shared>,
     vsock: VsockDevice,
-    booted: impl FnOnce(),
+    booted: impl FnOnce(Option<Arc<ShmShared>>),
 ) -> (Exit, Option<Vec<String>>) {
-    let (mut cpu, compile, kernel) = match boot(opts, l, shared, vsock) {
+    let Booted {
+        mut cpu,
+        compile,
+        kernel,
+        shm,
+    } = match boot(opts, l, shared, vsock) {
         Ok(booted) => booted,
         Err(reason) => return (Exit { code: 1, reason }, None),
     };
     // The CLI's --timeout and --input clocks start here, as in js/cli.ts.
     shared.control.mark_started();
-    booted();
+    booted(shm);
     let ran = Instant::now();
     let exit = cpu.run();
     let ran = ran.elapsed();
@@ -421,14 +444,21 @@ fn vsock_line(v: &VsockStats) -> String {
     )
 }
 
-/// Everything before the first task runs; an error is the reason of exit code 1. Also returns
-/// the compile time and the kernel file.
+/// A machine ready to run, with the compile time, the kernel file and the shm device's shared part.
+struct Booted {
+    cpu: Cpu,
+    compile: Duration,
+    kernel: PathBuf,
+    shm: Option<Arc<ShmShared>>,
+}
+
+/// Everything before the first task runs; an error is the reason of exit code 1.
 fn boot(
     opts: &Options,
     l: &Lookup,
     shared: &Arc<Shared>,
     vsock: VsockDevice,
-) -> Result<(Cpu, Duration, PathBuf), String> {
+) -> Result<Booted, String> {
     opts.check_disk_count()?;
     let log = |line: &str| shared.log_line(line);
     let mut find = Finder::new(l);
@@ -526,6 +556,14 @@ fn boot(
     let budget = opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET);
     let jit = JitHost::new(opts.jit, budget, opts.jit_tuning, fma);
     let net = NetDevice::new(opts.net.clone(), shared.control.clone(), thread_log(shared));
+    // The kernel asks for kwshm by importing its init; without that import every request is ENODEV.
+    let shm = opts.shm.as_ref().map(|cfg| {
+        let driver = module
+            .imports()
+            .any(|i| i.module() == "unkernel" && i.name() == "wasm_driver_shm_init");
+        ShmShared::new(cfg, driver, shared.control.clone(), thread_log(shared))
+    });
+    let hook = opts.shm.as_ref().is_some_and(|s| s.clock_hook);
     let cpu = Cpu::boot(
         shared.clone(),
         &engine,
@@ -536,8 +574,14 @@ fn boot(
         block,
         net,
         vsock,
+        ShmDevice::new(shm.clone(), hook),
     )?;
-    Ok((cpu, compile, kernel))
+    Ok(Booted {
+        cpu,
+        compile,
+        kernel,
+        shm,
+    })
 }
 
 /// The disks in order, /dev/wda first: the distro, the `--disk` disks, then the data disk.
@@ -838,8 +882,9 @@ pub(crate) mod tests {
             snapshot: false,
             cwd: cache.parent().unwrap().to_path_buf(),
             net: None,
-            // Tests that want the device set it.
+            // Tests that want the devices set them.
             vsock: None,
+            shm: None,
         }
     }
 
@@ -2102,6 +2147,236 @@ pub(crate) mod tests {
         );
         let r = run_wasm(&k, |o| o.vsock = None);
         assert_eq!((r.exit.code, r.exit.reason.as_str()), (19, "halt"), "{r:?}");
+    }
+
+    const SHM: &str = r#"(import "unkernel" "wasm_driver_shm_init" (func $s_init (param i32) (result i32)))
+        (import "unkernel" "wasm_driver_shm_request" (func $s_req (param i64 i32) (result i32)))
+        (import "unkernel" "wasm_driver_shm_attach" (func $s_attach (param i32 i32 i32 i64 i64 i32)))
+        (import "unkernel" "wasm_driver_shm_detach" (func $s_detach (param i32)))
+        (import "unkernel" "wasm_driver_shm_reply" (func $s_reply (param i32 i32)))"#;
+
+    /// A tiny kernel with kwshm: it takes the host's OPEN "x" (else exit 10 to 12), exports the
+    /// page at 0x10000 as id 3 and answers 3, then waits with `wait` until the host's job has
+    /// written an "h" at 0x10000 and exits 0.
+    fn shm_kernel(wait: &str) -> Vec<u8> {
+        wat(&tiny(
+            &format!("{SHM} {POLL} {CLOCK}"),
+            &format!(
+                r#"(if (call $s_init (i32.const 280)) (then (call $exit (i32.const 9))))
+                {up}
+                (if (i32.ne (call $s_req (i64.const 0x3000) (i32.const 280)) (i32.const 280))
+                  (then (call $exit (i32.const 10))))
+                (if (i32.ne (i32.load (i32.const 0x3000)) (i32.const 1)) (then (call $exit (i32.const 11))))
+                (if (i32.ne (i32.load8_u (i32.const 0x3018)) (i32.const 120)) (then (call $exit (i32.const 12))))
+                (i32.store (i32.const 0x4000) (i32.const 0x10000))
+                (call $s_attach (i32.const 3) (i32.const 1) (i32.const 1) (i64.const 100) (i64.const 0x4000) (i32.const 1))
+                (call $s_reply (i32.load (i32.const 0x3004)) (i32.const 3))
+                (block $done
+                  (loop $wait
+                    (br_if $done (i32.eq (i32.load8_u (i32.const 0x10000)) (i32.const 104)))
+                    {wait}
+                    (br $wait)))
+                (call $exit (i32.const 0))"#,
+                up = idle_until(1 << 7),
+            ),
+        ))
+    }
+
+    const WAIT_POLL: &str =
+        "(drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))";
+    const WAIT_CLOCK: &str = "(drop (call $clock (i32.const 1) (i64.const 0) (i32.const 0x5000)))";
+    /// Clock calls only (no stop point) for 1.5 s, then polls, so the machine can be stopped.
+    const WAIT_CLOCK_THEN_POLL: &str = r#"
+        (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 0x5000)))
+        (if (i64.eqz (i64.load (i32.const 0x5010)))
+          (then (i64.store (i32.const 0x5010) (i64.load (i32.const 0x5000)))))
+        (if (i64.gt_u (i64.sub (i64.load (i32.const 0x5000)) (i64.load (i32.const 0x5010)))
+                      (i64.const 1500000000))
+          (then (drop (call $poll (i32.const 0) (i32.const 100) (i32.const 1) (i32.const 200)))))"#;
+
+    /// Runs `k` with the device `shm` on a thread: the device's shared part once the kernel is up.
+    fn run_shm_kernel(
+        k: Vec<u8>,
+        shm: Shm,
+        control: Arc<Control>,
+    ) -> (Arc<ShmShared>, thread::JoinHandle<Exit>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = thread::spawn(move || {
+            let dir = TempDir::new();
+            let mut opts = kernel_options(&dir, &k);
+            opts.shm = Some(shm);
+            let l = Lookup {
+                cwd: opts.cwd.clone(),
+                ..Lookup::from_env()
+            };
+            let on_boot = move |b: Result<Boot, &Exit>| {
+                let _ = tx.send(b.ok().and_then(|b| b.shm));
+            };
+            run_machine(
+                &opts,
+                &l,
+                control,
+                Box::new(io::sink()),
+                Box::new(io::sink()),
+                on_boot,
+            )
+        });
+        let shm = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        (shm.expect("a boot with the device"), h)
+    }
+
+    fn open_x(shm: &ShmShared) -> Result<i32, crate::shm::ShmError> {
+        shm.request(
+            crate::shm::ShmOp::Open {
+                name: b"x".to_vec(),
+            },
+            "open \"x\"",
+        )
+    }
+
+    #[test]
+    fn the_shm_imports_reach_the_device_and_the_cpu_thread_runs_its_jobs() {
+        for wait in [WAIT_POLL, WAIT_CLOCK] {
+            let (shm, h) = run_shm_kernel(shm_kernel(wait), Shm::closed(), Control::new());
+            assert_eq!(open_x(&shm).unwrap(), 3);
+            let (serial, info) = shm.export(3).unwrap();
+            assert_eq!((info.size, info.pages, info.writable), (100, 1, true));
+            // The kernel runs only a clock call or a poll between these: the hook or the idle wait.
+            assert_eq!(shm.read(3, serial, 0, 2).unwrap(), [0, 0]);
+            shm.write(3, serial, 0, b"hi".to_vec()).unwrap();
+            let exit = h.join().unwrap();
+            assert_eq!((exit.code, exit.reason.as_str()), (0, "halt"));
+            // The machine's end closes the device.
+            assert!(shm.is_closed());
+            assert!(
+                open_x(&shm)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("the kernel exited")
+            );
+        }
+    }
+
+    #[test]
+    fn with_the_clock_hook_off_only_a_poll_runs_the_jobs() {
+        let control = Control::new();
+        let shm = Shm {
+            timeout: Duration::from_millis(400),
+            clock_hook: false,
+            ..Shm::closed()
+        };
+        let (dev, h) = run_shm_kernel(shm_kernel(WAIT_CLOCK_THEN_POLL), shm, control.clone());
+        assert_eq!(open_x(&dev).unwrap(), 3);
+        let (serial, _) = dev.export(3).unwrap();
+        let e = dev.write(3, serial, 0, b"hi".to_vec()).unwrap_err();
+        assert_eq!(
+            e.code,
+            crate::shm::ShmCode::Errno(crate::fs::Errno::Etimedout),
+            "{e}"
+        );
+        control.stop(Exit {
+            code: 124,
+            reason: "done".into(),
+        });
+        assert_eq!(h.join().unwrap().code, 124);
+    }
+
+    #[test]
+    fn without_the_device_shm_init_is_enodev() {
+        let k = wat(&tiny(
+            SHM,
+            r#"(if (i32.ne (call $s_req (i64.const 0x3000) (i32.const 280)) (i32.const 0))
+                 (then (call $exit (i32.const 10))))
+               (call $s_attach (i32.const 3) (i32.const 1) (i32.const 1) (i64.const 100) (i64.const 0x4000) (i32.const 1))
+               (call $s_detach (i32.const 3))
+               (call $s_reply (i32.const 1) (i32.const 0))
+               (call $exit (i32.sub (i32.const 0) (call $s_init (i32.const 280))))"#,
+        ));
+        let r = run_wasm(&k, |o| o.shm = None);
+        assert_eq!((r.exit.code, r.exit.reason.as_str()), (19, "halt"), "{r:?}");
+        // With the device a size other than 280 is EINVAL.
+        let k = wat(&tiny(
+            SHM,
+            "(call $exit (i32.sub (i32.const 0) (call $s_init (i32.const 281))))",
+        ));
+        let r = run_wasm(&k, |o| o.shm = Some(Shm::closed()));
+        assert_eq!(r.exit.code, 22, "{r:?}");
+    }
+
+    #[test]
+    fn a_kernel_without_the_init_import_has_no_driver() {
+        let k = wat(&tiny("", "(call $exit (i32.const 0))"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = TempDir::new();
+        let mut opts = kernel_options(&dir, &k);
+        opts.shm = Some(Shm::closed());
+        let l = Lookup {
+            cwd: opts.cwd.clone(),
+            ..Lookup::from_env()
+        };
+        let on_boot = move |b: Result<Boot, &Exit>| {
+            let _ = tx.send(b.ok().and_then(|b| b.shm));
+        };
+        run_machine(
+            &opts,
+            &l,
+            Control::new(),
+            Box::new(io::sink()),
+            Box::new(io::sink()),
+            on_boot,
+        );
+        let shm = rx.recv().unwrap().expect("the device");
+        assert!(!shm.driver());
+        let e = open_x(&shm).unwrap_err();
+        assert_eq!(e.to_string(), "the kernel exited");
+    }
+
+    #[test]
+    fn kwtest_checks_kwshm_with_the_device_and_skips_without() {
+        let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return;
+        };
+        let kernel = PathBuf::from(k);
+        let initrd = kernel
+            .parent()
+            .and_then(Path::parent)
+            .map(|b| b.join("initramfs/base-test.cpio"));
+        let Some(initrd) = initrd.filter(|i| i.is_file()) else {
+            eprintln!("skipped: no initramfs/base-test.cpio beside the kernel's bundle");
+            return;
+        };
+        for (shm, want) in [
+            (Some(Shm::closed()), "ok   kwshm: export id"),
+            (None, "kwshm: no host device (skipped; CLI --shm adds one)"),
+        ] {
+            let dir = TempDir::new();
+            let opts = Options {
+                kernel: Some(kernel.clone()),
+                initrd: Initrd::File(initrd.clone()),
+                append: Some("console=hvc0 rdinit=/usr/bin/kwtest".into()),
+                cache_dir: Some(dir.cache()),
+                shm: shm.clone(),
+                ..Options::default()
+            };
+            let control = Control::new();
+            let (out, log) = (Sink::default(), Sink::default());
+            let giver = control.clone();
+            let guard = thread::spawn(move || {
+                thread::sleep(Duration::from_secs(300));
+                giver.stop(Exit {
+                    code: 124,
+                    reason: "the test gave up".into(),
+                });
+            });
+            let exit = run(&opts, control, Box::new(out.clone()), Box::new(log.clone()));
+            drop(guard);
+            let text = out.text();
+            eprintln!("{text}\n[test] log:\n{}[test] exit: {exit:?}", log.text());
+            assert!(text.contains(want), "{shm:?}: {text}");
+            assert!(text.contains("kwtest: 0 failure(s)"), "{shm:?}: {text}");
+            assert_eq!(exit.code, 0, "{exit:?}");
+        }
     }
 
     #[test]

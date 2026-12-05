@@ -20,7 +20,7 @@ pub(crate) trait HasMemory {
     fn memory(&self) -> Option<Memory>;
 }
 
-/// Every device import but the disks, the network and vsock (kwvirtio's too), each with its
+/// Every device import but the disks, the network, vsock and shm (kwvirtio's too), each with its
 /// "not present" answer.
 pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
     linker: &mut Linker<T>,
@@ -44,15 +44,6 @@ pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
         |_: i32, _: i32, _: i32, _: i32| {},
     )?;
     linker.func_wrap(U, "wasm_driver_sound_write", |_: i64, len: i64| len)?;
-    linker.func_wrap(U, "wasm_driver_shm_init", |_: i32| -ENODEV)?;
-    linker.func_wrap(U, "wasm_driver_shm_request", |_: i64, _: i32| 0i32)?;
-    linker.func_wrap(
-        U,
-        "wasm_driver_shm_attach",
-        |_: i32, _: i32, _: i32, _: i64, _: i64, _: i32| {},
-    )?;
-    linker.func_wrap(U, "wasm_driver_shm_detach", |_: i32| {})?;
-    linker.func_wrap(U, "wasm_driver_shm_reply", |_: i32, _: i32| {})?;
     // js/core/serial.ts with no port.
     linker.func_wrap(U, "wasm_driver_serial_init", move || -ENODEV)?;
     linker.func_wrap(U, "wasm_driver_serial_open", |_: i32| -ENODEV)?;

@@ -18,6 +18,7 @@ use crate::fs::Fs;
 use crate::machine::{Options, run_machine};
 use crate::mounts::{Mount, MountCode, MountError, MountOptions, MountSpec, normalize_mount_path};
 use crate::release::Lookup;
+use crate::shm::ShmShared;
 use crate::stream::{Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WrittenCount, oneshot, pipe};
 use crate::tty::{
     Cmd, End, Ends, Exec, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output, PIPES_SIZE,
@@ -38,6 +39,8 @@ pub struct Machine(Arc<Inner>);
 struct Inner {
     control: Arc<Control>,
     chan: Option<ChanApi>,
+    #[allow(dead_code)] // used by the shm API (Task 2)
+    shm: Option<Arc<ShmShared>>,
     exit: Waiter<Exit>,
 }
 
@@ -95,9 +98,10 @@ impl Machine {
             return Err(exit);
         }
         match boot.wait(None) {
-            Some(Ok(Ok(chan))) => Ok(Machine(Arc::new(Inner {
+            Some(Ok(Ok(boot))) => Ok(Machine(Arc::new(Inner {
                 control,
-                chan,
+                chan: boot.chan,
+                shm: boot.shm,
                 exit,
             }))),
             Some(Ok(Err(e))) => Err(e),
@@ -320,6 +324,7 @@ impl Machine {
         Machine(Arc::new(Inner {
             control,
             chan,
+            shm: None,
             exit,
         }))
     }

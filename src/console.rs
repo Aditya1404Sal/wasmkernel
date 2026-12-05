@@ -31,6 +31,7 @@ pub(crate) enum Wake {
     Sync,
     Net,
     Vsock,
+    Shm,
 }
 
 /// Why `Control::sync` ended without the flushes.
@@ -53,6 +54,7 @@ struct State {
     block_wake: bool,
     net_wake: bool,
     vsock_wake: bool,
+    shm_wake: bool,
     sync_wake: bool,
     /// Each persistent disk, and the raise of bit 4 that its last flush came after (0: none).
     persistent: Vec<(usize, u64)>,
@@ -90,6 +92,7 @@ impl Control {
                 block_wake: false,
                 net_wake: false,
                 vsock_wake: false,
+                shm_wake: false,
                 sync_wake: false,
                 persistent: Vec::new(),
                 raised: 0,
@@ -223,6 +226,12 @@ impl Control {
         self.idle.notify_all();
     }
 
+    /// A kwshm request or copy job is waiting for the CPU thread.
+    pub(crate) fn wake_shm(&self) {
+        self.lock().shm_wake = true;
+        self.idle.notify_all();
+    }
+
     /// The first stop that was asked for.
     pub fn stop_requested(&self) -> Option<Exit> {
         self.lock().stop.clone()
@@ -324,6 +333,9 @@ impl Control {
             }
             if std::mem::take(&mut s.vsock_wake) {
                 return Wake::Vsock;
+            }
+            if std::mem::take(&mut s.shm_wake) {
+                return Wake::Shm;
             }
             if std::mem::take(&mut s.sync_wake) {
                 return Wake::Sync;
@@ -560,6 +572,11 @@ mod tests {
     #[test]
     fn a_vsock_wake_ends_the_idle_wait() {
         a_wake_ends_the_idle_wait(Control::wake_vsock, Wake::Vsock);
+    }
+
+    #[test]
+    fn a_shm_wake_ends_the_idle_wait() {
+        a_wake_ends_the_idle_wait(Control::wake_shm, Wake::Shm);
     }
 
     /// A sync on another thread, and the CPU thread's wake for it.
