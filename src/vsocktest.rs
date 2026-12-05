@@ -4,6 +4,7 @@
 //! A guest end of vsock for tests: the host driven by packets on a clock of the test's own, a
 //! guest socket that keeps the counters Linux's virtio transport keeps, and the channel loop.
 
+use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex};
@@ -13,10 +14,11 @@ use crate::chanloop::{ChanApi, ChanLoop};
 use crate::console::Control;
 use crate::disk::Log;
 use crate::limits::ChannelLimits;
+use crate::ttytest::FakeKwtty;
 use crate::vsock::VsockShared;
 use crate::vsockhost::{
-    ConnId, Event, GUEST_CID, Got, HEADER, HOST_CID, Header, OP_REQUEST, OP_RESPONSE, OP_RST,
-    OP_RW, OP_SHUTDOWN, TYPE_STREAM, VsockCode, VsockHost, decode_header, encode_packet,
+    ConnId, Event, GUEST_CID, Got, HEADER, HOST_CID, Header, MAX_PAYLOAD, OP_REQUEST, OP_RESPONSE,
+    OP_RST, OP_RW, OP_SHUTDOWN, TYPE_STREAM, VsockCode, VsockHost, decode_header, encode_packet,
 };
 
 /// A packet the host sent, decoded.
@@ -60,6 +62,9 @@ pub(crate) fn kept_log() -> (Log, Arc<Mutex<Vec<String>>>) {
     (log, lines)
 }
 
+/// The longest a turn of `turn_until` waits for a wake.
+const TURN: Duration = Duration::from_millis(2);
+
 /// The channel loop on the test thread, its queues and API, and its log lines.
 pub(crate) struct LoopRig {
     pub lp: ChanLoop,
@@ -67,6 +72,9 @@ pub(crate) struct LoopRig {
     pub api: ChanApi,
     pub control: Arc<Control>,
     pub lines: Arc<Mutex<Vec<String>>>,
+    /// `with_guest`'s guest, and its packets that the from-guest queue refused.
+    kw: Option<FakeKwtty>,
+    held: VecDeque<Vec<u8>>,
 }
 
 impl LoopRig {
@@ -80,6 +88,53 @@ impl LoopRig {
             api,
             control,
             lines,
+            kw: None,
+            held: VecDeque::new(),
+        }
+    }
+
+    /// A rig whose guest is `kw`, with the device's driver up; `turn_until` plays it.
+    pub(crate) fn with_guest(limits: ChannelLimits, kw: FakeKwtty) -> LoopRig {
+        let mut r = LoopRig::new(limits);
+        r.shared.init(3, (HEADER + MAX_PAYLOAD) as i32);
+        r.kw = Some(kw);
+        r
+    }
+
+    /// The guest of `with_guest`.
+    pub(crate) fn kw(&mut self) -> &mut FakeKwtty {
+        self.kw.as_mut().expect("a rig made by with_guest")
+    }
+
+    /// Turns the loop until `done` holds, and after each turn hands the host's packets to the
+    /// guest and queues its answers. Panics past `limit`.
+    pub(crate) fn turn_until(
+        &mut self,
+        mut done: impl FnMut(&mut LoopRig) -> bool,
+        limit: Duration,
+    ) {
+        let end = Instant::now() + limit;
+        while !done(self) {
+            assert!(Instant::now() < end, "not done within {limit:?}");
+            self.lp.turn(Some(TURN));
+            self.guest_turn();
+        }
+    }
+
+    /// As the kernel's `send`: what the from-guest queue refuses waits, in order.
+    fn guest_turn(&mut self) {
+        let Some(kw) = &mut self.kw else {
+            return;
+        };
+        while let Some(p) = self.shared.take_to_guest() {
+            self.held.extend(kw.packet(&Pkt::parse(&p)));
+        }
+        self.held.extend(kw.tick());
+        while let Some(p) = self.held.front() {
+            if !self.shared.queue_from_guest(p.clone()) {
+                break;
+            }
+            self.held.pop_front();
         }
     }
 

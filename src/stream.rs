@@ -274,6 +274,11 @@ impl PipeTx {
         self.0.lock().room()
     }
 
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().buf.len()
+    }
+
     /// Bytes ever taken in, discarded ones too.
     #[cfg(test)]
     pub(crate) fn written(&self) -> u64 {

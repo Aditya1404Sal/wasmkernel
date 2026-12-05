@@ -3,11 +3,12 @@
 
 //! The command line: the flags, the `--input` script and the usage text.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use unkernel_wasmtime::{
-    DataArg, Distro, Initrd, Net, NetBackendKind, Options, Vsock, disk_of, is_name,
+    DataArg, Distro, ForwardSpec, Initrd, Net, NetBackendKind, Options, Vsock, disk_of, is_name,
 };
 
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm]
@@ -145,7 +146,6 @@ pub(crate) enum Step {
 /// Flags of js/cli.ts that this host does not have yet.
 const NOT_YET: &[&str] = &[
     "display",
-    "forward",
     "gpu",
     "mount",
     "profile",
@@ -226,6 +226,21 @@ fn distro_of(v: &str, exists: impl Fn(&str) -> bool) -> Distro {
     }
 }
 
+/// `--forward HOSTPORT:GUESTPORT` (js/cli.ts:590-600), on the host's 127.0.0.1.
+fn forward_of(v: &str) -> Result<ForwardSpec, String> {
+    let port = |p: &str| count::<u16>(p).filter(|&p| p > 0);
+    let (h, g) = v.split_once(':').unwrap_or_default();
+    match (port(h), port(g)) {
+        (Some(h), Some(guest_port)) => Ok(ForwardSpec {
+            host: SocketAddr::from(([127, 0, 0, 1], h)),
+            guest_port,
+        }),
+        _ => Err(format!(
+            "--forward HOSTPORT:GUESTPORT (ports 1 to 65535), not {v:?}"
+        )),
+    }
+}
+
 fn size_of(v: &str) -> Option<(u16, u16)> {
     let (c, r) = v.split_once('x')?;
     let (c, r) = (count::<u16>(c)?, count::<u16>(r)?);
@@ -239,6 +254,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut disks, mut data, mut template) = (Vec::new(), None, None);
     let (mut distro, mut snapshot) = (None, false);
     let (mut no_net, mut mtu, mut wisp, mut no_vsock) = (false, None, None, false);
+    let mut forwards = Vec::new();
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
         if !a.starts_with('-') {
@@ -316,6 +332,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--stats" => stats = true,
             "--no-net" => no_net = true,
             "--no-vsock" => no_vsock = true,
+            "--forward" => forwards.push(forward_of(value("HOSTPORT:GUESTPORT")?)?),
             "--net-mtu" => {
                 let v = value("N")?;
                 let m = count::<u16>(v).filter(|&m| m > 0);
@@ -360,6 +377,9 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     if delay.is_some() && input.is_none() {
         return Err("--input-delay needs --input".into());
     }
+    if no_vsock && !forwards.is_empty() {
+        return Err("--forward needs vsock (kwtty connects in the guest); drop --no-vsock".into());
+    }
     // --data-template without --data is ignored, as in js/cli.ts.
     let data = data.map(|file| DataArg { file, template });
     // Alpine, unless the boot is a custom one (js/cli.ts:327-330).
@@ -402,7 +422,10 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             )
         }),
         // Node's device, with the open limits.
-        vsock: (!no_vsock).then(|| Vsock::cli().with_env(|k| std::env::var(k).ok())),
+        vsock: (!no_vsock).then(|| Vsock {
+            forwards,
+            ..Vsock::cli().with_env(|k| std::env::var(k).ok())
+        }),
         ..defaults
     };
     opts.check_disk_count()?;
@@ -470,7 +493,10 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unkernel_wasmtime::{ChannelLimits, DataArg, DiskArg, Distro, Initrd, Net, NetBackendKind};
+    use std::net::SocketAddr;
+    use unkernel_wasmtime::{
+        ChannelLimits, DataArg, DiskArg, Distro, ForwardSpec, Initrd, Net, NetBackendKind,
+    };
 
     fn p(a: &[&str]) -> Parsed {
         parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -817,7 +843,28 @@ mod tests {
             let m = refused(&["k", f, "x"]);
             assert!(m.starts_with(&format!("{f}: ")), "{m}");
         }
-        assert!(refused(&["k", "--forward", "1:2"]).starts_with("--forward: "));
+    }
+
+    #[test]
+    fn forward_flags() {
+        let forwards = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts.vsock.expect("the device").forwards,
+            _ => panic!("{a:?} was refused"),
+        };
+        let spec = |host: u16, guest_port| ForwardSpec {
+            host: SocketAddr::from(([127, 0, 0, 1], host)),
+            guest_port,
+        };
+        assert_eq!(forwards(&["k", "--forward", "8080:80"]), [spec(8080, 80)]);
+        let two = forwards(&["k", "--forward", "8080:80", "--forward", "1:65535"]);
+        assert_eq!(two, [spec(8080, 80), spec(1, 65535)]);
+        for v in ["0:80", "80:0", "80", "a:b", "65536:1", "1:2:3", "", " 1:2"] {
+            let want = format!("--forward HOSTPORT:GUESTPORT (ports 1 to 65535), not {v:?}");
+            assert_eq!(refused(&["k", "--forward", v]), want);
+        }
+        let needs = "--forward needs vsock (kwtty connects in the guest); drop --no-vsock";
+        assert_eq!(refused(&["k", "--no-vsock", "--forward", "1:2"]), needs);
+        assert_eq!(refused(&["k", "--forward", "1:2", "--no-vsock"]), needs);
     }
 
     #[test]
@@ -830,7 +877,6 @@ mod tests {
             (&["k", "--shm"], "--shm"),
             (&["k", "--worker"], "--worker"),
             (&["k", "--mount", "a:b"], "--mount"),
-            (&["k", "--forward", "1:2"], "--forward"),
             (&["k", "--wasi"], "--wasi"),
             (&["k", "--restore", "f"], "--restore"),
             (&["k", "--profile", "f"], "--profile"),

@@ -11,6 +11,7 @@ mod cpu;
 mod devices;
 mod disk;
 mod engine;
+mod forward;
 mod http;
 mod images;
 mod jit;
@@ -48,7 +49,8 @@ mod vsocktest;
 mod wasi;
 
 pub use api::{
-    CancelToken, Command, ConnectOptions, GuestStream, Machine, Process, StreamReader, StreamWriter,
+    CancelToken, Command, ConnectOptions, Forward, GuestStream, Machine, Process, StreamReader,
+    StreamWriter,
 };
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};

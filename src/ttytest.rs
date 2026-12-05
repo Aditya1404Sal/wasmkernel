@@ -412,6 +412,10 @@ pub(crate) enum Prog {
     Tcp(Vec<u8>),
     /// CONNECT: Tcp's echo, without a greeting, that never half-closes: only a close ends it.
     Echo,
+    /// CONNECT: reads the raw bytes and counts them in `drained`; it sends nothing.
+    Drain,
+    /// CONNECT: OPENED and these bytes, then a half-close; it reads on as Drain.
+    Say(Vec<u8>),
     /// No OPENED.
     Mute,
 }
@@ -432,6 +436,8 @@ enum Run {
     DeafFlood,
     /// Raw bytes after OPEN, echoed; true: it half-closes after the host.
     Tcp(bool),
+    /// Raw bytes after OPEN, counted; true: it half-closes once its greeting is out.
+    Drain(bool),
 }
 
 /// One connection of the fake kwtty and its program.
@@ -445,13 +451,18 @@ struct KwConn {
     to_host: Vec<u8>,
     /// The program ended: its EXIT is queued.
     exited: bool,
-    /// Tcp: its SHUTDOWN(SEND) went out.
+    /// Tcp and Say: its SHUTDOWN(SEND) went out.
     shut: bool,
 }
 
 impl KwConn {
     fn queued(&self) -> usize {
         self.pending.iter().map(Vec::len).sum::<usize>() + self.to_host.len()
+    }
+
+    /// After CONNECT's OPEN: the bytes are the stream's.
+    fn raw(&self) -> bool {
+        matches!(self.run, Some(Run::Tcp(_) | Run::Drain(_)))
     }
 
     /// Reads before OPEN, then unless deaf; cat only while its output has room.
@@ -495,6 +506,8 @@ pub(crate) struct FakeKwtty {
     /// The SHUTDOWN and RST packets the host sent to port 1022, with their flags, in order.
     pub closes: Vec<(u16, u32)>,
     pub requests: usize,
+    /// Raw bytes that Drain and Say read.
+    pub drained: usize,
     socks: HashMap<u32, KwConn>,
     pick: Box<dyn FnMut(&OpenSeen) -> Prog + Send>,
     refuse: usize,
@@ -510,6 +523,7 @@ impl FakeKwtty {
             hangups: 0,
             closes: Vec::new(),
             requests: 0,
+            drained: 0,
             socks: HashMap::new(),
             pick,
             refuse: 0,
@@ -520,6 +534,15 @@ impl FakeKwtty {
     /// The next `n` REQUESTs get an RST (kwtty is not up yet).
     pub(crate) fn refuse_next(&mut self, n: usize) {
         self.refuse = n;
+    }
+
+    /// Every connection resets: its RST, and it is forgotten.
+    pub(crate) fn reset_all(&mut self) -> Vec<Vec<u8>> {
+        let socks = std::mem::take(&mut self.socks);
+        socks
+            .into_values()
+            .map(|c| c.sock.pkt(OP_RST, 0, &[]))
+            .collect()
     }
 
     /// One packet from the host; the guest's packets in answer.
@@ -599,20 +622,19 @@ impl FakeKwtty {
             let n = c.sock.rx.len();
             let bytes = c.sock.app_read(n);
             read = true;
-            if matches!(c.run, Some(Run::Tcp(_))) {
-                c.pending.push_back(bytes);
+            if c.raw() {
+                self.take_raw(&mut c, bytes);
                 continue;
             }
             c.parser.push(&bytes);
-            while !matches!(c.run, Some(Run::Tcp(_)))
+            while !c.raw()
                 && let Some(f) = c.parser.next()
             {
                 self.frame(&mut c, f);
             }
-            // After CONNECT's OPEN the bytes are the stream's.
-            if matches!(c.run, Some(Run::Tcp(_))) {
-                c.pending
-                    .extend(Some(c.parser.rest()).filter(|b| !b.is_empty()));
+            if c.raw() {
+                let rest = c.parser.rest();
+                self.take_raw(&mut c, rest);
             }
         }
         if read && c.sock.established {
@@ -637,11 +659,24 @@ impl FakeKwtty {
             c.to_host.drain(..n);
         }
         let host_done = c.sock.peer_shut & SHUT_SEND != 0 && c.sock.rx.is_empty();
-        if c.run == Some(Run::Tcp(true)) && host_done && c.queued() == 0 && !c.shut {
+        let half_close = match c.run {
+            Some(Run::Tcp(true)) => host_done,
+            Some(Run::Drain(true)) => true,
+            _ => false,
+        };
+        if half_close && c.queued() == 0 && !c.shut {
             out.push(c.sock.pkt(OP_SHUTDOWN, SHUT_SEND, &[]));
             c.shut = true;
         }
         self.socks.insert(port, c);
+    }
+
+    /// CONNECT's raw bytes: Tcp echoes them, Drain counts them.
+    fn take_raw(&mut self, c: &mut KwConn, bytes: Vec<u8>) {
+        match c.run {
+            Some(Run::Tcp(_)) if !bytes.is_empty() => c.pending.push_back(bytes),
+            _ => self.drained += bytes.len(),
+        }
     }
 
     fn frame(&mut self, c: &mut KwConn, f: Frame) {
@@ -685,6 +720,11 @@ impl FakeKwtty {
                 (Run::Tcp(true), first)
             }
             Prog::Echo => (Run::Tcp(false), self::opened(FEAT_CONNECT, 0, u32::MAX)),
+            Prog::Drain => (Run::Drain(false), self::opened(FEAT_CONNECT, 0, u32::MAX)),
+            Prog::Say(greet) => {
+                let first = [self::opened(FEAT_CONNECT, 0, u32::MAX), greet].concat();
+                (Run::Drain(true), first)
+            }
             Prog::Print {
                 out,
                 err,

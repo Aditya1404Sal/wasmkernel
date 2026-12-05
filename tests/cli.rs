@@ -187,6 +187,25 @@ fn missing_kernel_file_exits_1() {
 }
 
 #[test]
+fn a_taken_forward_port_exits_1_before_boot() {
+    let dir = TempDir::new();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = held.local_addr().unwrap().port();
+    let forward = format!("{p}:80");
+    let d = wait(
+        host(&dir, &["/nonexistent.wasm", "--forward", &forward])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(1), "{d:?}");
+    let named = format!("cannot forward 127.0.0.1:{p} to guest port 80");
+    assert!(d.err.contains(&named), "{d:?}");
+    // The kernel file was not read: its error would name it.
+    assert!(!d.err.contains("nonexistent"), "{d:?}");
+}
+
+#[test]
 fn no_kernel_and_an_unreachable_release_exits_1() {
     // Outside a checkout the default kernel comes from the release, which nobody serves.
     let dir = TempDir::new();

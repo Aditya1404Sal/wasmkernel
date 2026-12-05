@@ -72,9 +72,8 @@ pub struct Options {
     /// there or `cwd` is a source checkout, else the release's `unkernel-up.wasm`, downloaded once.
     pub kernel: Option<PathBuf>,
     pub initrd: Initrd,
-    /// The whole command line; without it the bundle's (with `Initrd::Bundled` only), else
-    /// with `Initrd::None` `console=hvc0 root=/dev/wda ro` (a distro) or `... rw` (disks),
-    /// else `console=hvc0 rdinit=/init`.
+    /// The whole command line. Else the bundle's (`Initrd::Bundled` only); with `Initrd::None`,
+    /// `console=hvc0 root=/dev/wda ro` (distro) or `rw` (disks); else `console=hvc0 rdinit=/init`.
     pub append: Option<String>,
     /// Appends ` kw.user=NAME` to the command line.
     pub user: Option<String>,
@@ -202,9 +201,8 @@ impl Shared {
     }
 }
 
-/// Boots the kernel and returns when it has exited. `out` gets the console output, `log` the
-/// host's own lines, each as it happens. The release, when a NAME or the default kernel needs
-/// it, is the one the environment names (`Lookup::from_env`).
+/// Boots the kernel and returns once it exits; `out` gets the console, `log` the host's lines as
+/// they happen. A NAME's or the default kernel's release is the environment's (`Lookup::from_env`).
 pub fn run(
     opts: &Options,
     control: Arc<Control>,
@@ -320,7 +318,7 @@ pub(crate) struct Channel {
     pub handle: ChanHandle,
 }
 
-/// The channel loop of `opts.vsock`, running; None without the device.
+/// The channel loop of `opts.vsock` with its forwards bound, running; None without the device.
 pub(crate) fn start_channel(
     opts: &Options,
     control: &Arc<Control>,
@@ -330,7 +328,17 @@ pub(crate) fn start_channel(
         return Ok(None);
     };
     let cannot = |e: std::io::Error| format!("cannot start the guest channel: {e}");
-    let (lp, shared, api) = ChanLoop::new(&v.limits, control.clone(), log).map_err(cannot)?;
+    let (mut lp, shared, api) =
+        ChanLoop::new(&v.limits, control.clone(), log.clone()).map_err(cannot)?;
+    for f in &v.forwards {
+        let g = f.guest_port;
+        let (_, addr) = lp
+            .forward(f)
+            .map_err(|e| format!("cannot forward {} to guest port {g}: {e}", f.host))?;
+        log(&format!(
+            "[host] forwarding {addr} to the guest's 127.0.0.1:{g}"
+        ));
+    }
     let handle = chanloop::start(lp).map_err(cannot)?;
     Ok(Some(Channel {
         shared,
@@ -727,9 +735,10 @@ pub(crate) mod tests {
     use crate::testdir::{NoWrites, TempDir};
     use crate::testhttp::{self, Reply, Server};
     use crate::testwisp::{Mode, WispServer};
-    use crate::vsock::Vsock;
+    use crate::vsock::{ForwardSpec, Vsock};
     use crate::vsocktest::GuestSock;
     use sha2::Digest;
+    use std::net::SocketAddr;
 
     #[test]
     fn first_exit_wins() {
@@ -2144,6 +2153,44 @@ pub(crate) mod tests {
         assert!(took < Duration::from_secs(2), "{took:?}");
         // Not even "[host] vsock: the channel thread did not stop within 2 s; left running".
         assert_eq!(log, "");
+    }
+
+    fn forwarding(host: SocketAddr) -> Vsock {
+        Vsock {
+            forwards: vec![ForwardSpec {
+                host,
+                guest_port: 80,
+            }],
+            ..Vsock::closed()
+        }
+    }
+
+    #[test]
+    fn a_taken_forward_port_fails_the_start_before_the_kernel_is_read() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = taken.local_addr().unwrap();
+        let r = run_wasm(b"", |o| {
+            o.kernel = Some(PathBuf::from("/nonexistent/kernel.wasm"));
+            o.vsock = Some(forwarding(host));
+        });
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        let want = format!("cannot forward {host} to guest port 80: ");
+        assert!(r.exit.reason.starts_with(&want), "{r:?}");
+        assert!(!r.log.contains("forwarding"), "{r:?}");
+    }
+
+    #[test]
+    fn forwards_log_their_start() {
+        let quiet = wat(&tiny("", "(call $exit (i32.const 0))"));
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let r = run_wasm(&quiet, |o| o.vsock = Some(forwarding(any)));
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let port = r
+            .log
+            .strip_prefix("[host] forwarding 127.0.0.1:")
+            .and_then(|l| l.strip_suffix(" to the guest's 127.0.0.1:80\n"))
+            .and_then(|p| p.parse::<u16>().ok());
+        assert!(port.is_some_and(|p| p > 0), "{r:?}");
     }
 
     #[test]

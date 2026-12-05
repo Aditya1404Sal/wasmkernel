@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The channel thread: a `mio` loop that owns the vsock protocol end, its connections and its
-//! timers, so none of them needs a lock. It takes the guest's packets from `VsockShared` and the
-//! API's requests from `ChanApi`.
+//! The channel thread: a `mio` loop that owns, without locks, the vsock end, its connections, the
+//! forwards' sockets and the timers; packets come from `VsockShared`, requests from `ChanApi`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -19,19 +19,20 @@ use mio::{Events, Poll, Token, Waker};
 
 use crate::console::Control;
 use crate::disk::Log;
+use crate::forward::{ForwardId, Forwards};
 use crate::limits::ChannelLimits;
 use crate::loopthread::LoopThread;
 use crate::netloop::lock;
-use crate::stream::WakeFn;
+use crate::stream::{Completer, WakeFn};
 use crate::tty::{Cmd, Ends, OpenSpec, Session};
-use crate::vsock::VsockShared;
-use crate::vsockhost::{ConnId, Event, VsockHost};
+use crate::vsock::{ForwardSpec, VsockShared};
 #[cfg(test)]
-use crate::{stream::Completer, vsockhost::HostStats};
+use crate::vsockhost::HostStats;
+use crate::vsockhost::{ConnId, Event, VsockHost};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 
-/// The waker's token; forwards register their sockets from `Token(1)` on (Task 11).
+/// The waker's token; the forwards' sockets have tokens from `Token(1)` on.
 pub(crate) const WAKE: Token = Token(0);
 /// API requests that wait for the loop; a sender past them waits for room.
 pub(crate) const REQUESTS: usize = 1_024;
@@ -50,12 +51,19 @@ pub(crate) enum Request {
     },
     /// A command to a session; one for a session that has gone is dropped.
     Cmd(SessionKey, Cmd),
+    /// Listens now on the spec's host address; the address has the port it picked.
+    Forward(ForwardSpec, Completer<ForwardResult>),
+    /// Stops accepting on a forward; its connections go on.
+    Unforward(ForwardId),
     /// Listens on a host port, accepts and holds; the count of connections held.
     #[cfg(test)]
     Hold(u32, Completer<Arc<AtomicUsize>>),
     #[cfg(test)]
     Stats(Completer<HostStats>),
 }
+
+/// A forward's id and address, or the error of its bind (`io::Error` is not `Clone`).
+pub(crate) type ForwardResult = Result<(ForwardId, SocketAddr), (io::ErrorKind, String)>;
 
 struct ApiShared {
     queue: Mutex<VecDeque<Request>>,
@@ -139,8 +147,8 @@ impl ChanApi {
     }
 }
 
-/// One channel loop: its Poll, waker, protocol end, sessions and queues. `start` runs it on the
-/// thread `chan`; tests turn it by hand.
+/// One channel loop: its Poll, waker, protocol end, sessions, forwards and queues. `start` runs
+/// it on the thread `chan`; tests turn it by hand.
 pub(crate) struct ChanLoop {
     pub(crate) host: VsockHost,
     poll: Poll,
@@ -152,6 +160,7 @@ pub(crate) struct ChanLoop {
     sessions: HashMap<SessionKey, Session>,
     /// The session of each connection that a session holds.
     by_conn: HashMap<ConnId, SessionKey>,
+    forwards: Forwards,
     #[cfg(test)]
     held: Held,
 }
@@ -180,6 +189,9 @@ impl ChanLoop {
             next_key: AtomicU64::new(0),
             marked: Mutex::new(HashSet::new()),
         }));
+        let a = api.clone();
+        let mark = Arc::new(move |key| a.mark(key));
+        let forwards = Forwards::new(poll.registry().try_clone()?, &limits, log.clone(), mark);
         let lp = ChanLoop {
             host: VsockHost::new(&limits, log.clone()),
             poll,
@@ -190,6 +202,7 @@ impl ChanLoop {
             poll_failed: false,
             sessions: HashMap::new(),
             by_conn: HashMap::new(),
+            forwards,
             #[cfg(test)]
             held: Held::default(),
         };
@@ -213,8 +226,10 @@ impl ChanLoop {
         if let Some((guest_cid, rx_max)) = self.shared.take_init() {
             self.host.device_ready(guest_cid, rx_max);
         }
+        self.forward_events(now);
         self.requests(now);
         self.pump_marked(now);
+        self.pump_forwards(now);
         // One guest packet at a time, while the to-guest queue has room: a packet may need an
         // answer, and its events reach their users before the next packet is read.
         while self.pay(now) {
@@ -268,6 +283,10 @@ impl ChanLoop {
         match r {
             Request::Open { key, spec, ends } => self.open(key, spec, *ends, now),
             Request::Cmd(key, cmd) => self.with_session(key, |s, h| s.command(cmd, h, now)),
+            Request::Forward(spec, done) => {
+                done.complete(self.forward(&spec).map_err(|e| (e.kind(), e.to_string())));
+            }
+            Request::Unforward(id) => self.forwards.unlisten(id),
             #[cfg(test)]
             Request::Hold(port, done) => self.held.listen(&mut self.host, port, done),
             #[cfg(test)]
@@ -306,7 +325,7 @@ impl ChanLoop {
         }
     }
 
-    /// An event to the session of its connection; forwards (Task 11) take theirs too.
+    /// An event to the session of its connection.
     fn dispatch(&mut self, ev: &Event, now: Instant) {
         let (Event::Established(id)
         | Event::ConnectFailed(id, _)
@@ -357,11 +376,44 @@ impl ChanLoop {
         }
     }
 
-    /// The sessions whose pipes moved since the last turn.
+    /// The sessions whose pipes moved since the last turn, and their forwarded connections.
     fn pump_marked(&mut self, now: Instant) {
         let keys = std::mem::take(&mut *lock(&self.api.0.marked));
         for key in keys {
             self.with_session(key, |s, h| s.pump(h, now));
+            self.flush(now);
+            self.forwards.mark(key);
+        }
+    }
+
+    /// Listens on `spec`'s host address now; before `start`, the boot's forwards.
+    pub(crate) fn forward(&mut self, spec: &ForwardSpec) -> io::Result<(ForwardId, SocketAddr)> {
+        self.forwards.listen(spec)
+    }
+
+    /// The forwards' socket events; each connection they accept starts its CONNECT session.
+    fn forward_events(&mut self, now: Instant) {
+        let mut opens = Vec::new();
+        for ev in self.events.iter().filter(|ev| ev.token() != WAKE) {
+            let api = &self.api;
+            self.forwards.ready(ev, &mut |spec, ends| {
+                let key = api.next_key();
+                opens.push((key, spec, ends));
+                key
+            });
+        }
+        for (key, spec, ends) in opens {
+            self.open(key, spec, ends, now);
+            self.flush(now);
+        }
+    }
+
+    /// The forwards' connections that moved; a reset they ask for goes to its session.
+    fn pump_forwards(&mut self, now: Instant) {
+        let mut cmds = Vec::new();
+        self.forwards.pump(&mut |key, cmd| cmds.push((key, cmd)));
+        for (key, cmd) in cmds {
+            self.with_session(key, |s, h| s.command(cmd, h, now));
             self.flush(now);
         }
     }
@@ -380,14 +432,15 @@ impl ChanLoop {
         }
     }
 
-    /// The machine ended: sessions end as the kernel's exit says, before the host's own events;
-    /// connections end ECONNABORTED with `reason`, requests `Lost` or refused, queues emptied.
+    /// The machine ended: sessions end as the kernel's exit says, before the host's own events,
+    /// then forwards reset their sockets; connections end ECONNABORTED, requests `Lost` or refused.
     pub(crate) fn shut(&mut self, reason: &str) {
         for s in self.sessions.values_mut() {
             s.kernel_exited(&mut self.host);
         }
         self.sessions.clear();
         self.by_conn.clear();
+        self.forwards.shut();
         self.host.shutdown(reason);
         self.flush(Instant::now());
         self.api.close();
@@ -407,6 +460,10 @@ impl Drop for ChanLoop {
 impl ChanLoop {
     pub(crate) fn sessions(&self) -> usize {
         self.sessions.len()
+    }
+
+    pub(crate) fn forwards(&self) -> &Forwards {
+        &self.forwards
     }
 }
 

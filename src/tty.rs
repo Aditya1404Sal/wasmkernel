@@ -8,7 +8,7 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
 
-use crate::stream::{Completer, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, oneshot};
+use crate::stream::{Completer, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, oneshot, pipe};
 use crate::vsockhost::{
     CLOSE_WAIT, ConnId, ConnState, Event, Got, VsockCode, VsockError, VsockHost,
 };
@@ -77,6 +77,14 @@ impl Default for Size {
         }
     }
 }
+
+/// OPEN's size on pipes, as Node sends it.
+pub(crate) const PIPES_SIZE: Size = Size {
+    cols: 0,
+    rows: 0,
+    xpixel: 0,
+    ypixel: 0,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum User {
@@ -561,6 +569,34 @@ pub(crate) struct OpenSpec {
     pub exec: Option<Exec>,
 }
 
+impl OpenSpec {
+    /// CONNECT to TCP `port` on the guest's 127.0.0.1 through kwtty on `tty_port`, with Node's
+    /// OPEN (size 0x0, no TERM or USER). Err: the text of a port kwtty would refuse.
+    pub(crate) fn connect(port: u16, tty_port: u32, timeout: Duration) -> Result<OpenSpec, String> {
+        let payload = encode_open(&OpenOpts {
+            size: PIPES_SIZE,
+            term: None,
+            env: &[],
+            file: None,
+            args: &[],
+            cwd: None,
+            pipes: false,
+            connect: Some(port),
+            user: None,
+            detach: None,
+        })?;
+        Ok(OpenSpec {
+            mode: Mode::Connect(port),
+            payload,
+            port: tty_port,
+            timeout,
+            size: PIPES_SIZE,
+            detach_id: None,
+            exec: None,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Opening {
     pub pid: u32,
@@ -573,6 +609,13 @@ pub(crate) struct Opening {
 pub(crate) type ExecResult = Result<Output, SessionError>;
 /// A session's end.
 pub(crate) type EndResult = Result<End, SessionError>;
+
+/// The caller's side of a session whose input is a pipe: its two results and the input's writer.
+pub(crate) struct Streams {
+    pub opened: Waiter<Result<Opening, SessionError>>,
+    pub ended: Waiter<EndResult>,
+    pub input: PipeTx,
+}
 
 /// A session's ends: its two results and its streams.
 pub(crate) struct Ends {
@@ -610,6 +653,28 @@ impl Ends {
         (ends, collected_w, ended_w)
     }
 
+    /// Ends whose input is a pipe of `cap` bytes and whose output goes to `out` and `err`; also
+    /// the caller's side.
+    pub(crate) fn streams(cap: usize, out: Sink, err: Sink) -> (Ends, Streams) {
+        let (opened, opened_w) = oneshot();
+        let (ended, ended_w) = oneshot();
+        let (input, input_rx) = pipe(cap);
+        let ends = Ends {
+            opened,
+            ended,
+            input: Input::Pipe(input_rx),
+            out,
+            err,
+            collected: None,
+        };
+        let side = Streams {
+            opened: opened_w,
+            ended: ended_w,
+            input,
+        };
+        (ends, side)
+    }
+
     /// `hook` runs when the input has bytes or an output pipe has room again.
     pub(crate) fn on_move(&self, hook: &WakeFn) {
         if let Input::Pipe(rx) = &self.input {
@@ -638,7 +703,6 @@ pub(crate) enum Cmd {
         at: u64,
     },
     Close,
-    #[allow(dead_code)] // used by Task 11
     Reset,
     Cancel,
     /// CONNECT: the host reads no more (SHUTDOWN RCV); what comes is dropped.

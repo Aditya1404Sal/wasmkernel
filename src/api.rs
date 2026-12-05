@@ -6,21 +6,23 @@
 
 use std::fmt;
 use std::io::{self, Write};
-use std::net::Shutdown;
+use std::net::{Shutdown, SocketAddr};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use crate::chanloop::{ChanApi, Request, SessionKey};
 use crate::console::{Control, Exit};
+use crate::forward::{ForwardId, connect_spec};
 use crate::machine::{Options, run_machine};
 use crate::release::Lookup;
 use crate::stream::{Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WrittenCount, oneshot, pipe};
 use crate::tty::{
-    Cmd, End, Ends, Exec, Input, Mode, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output,
-    SessionCode, SessionError, Sink, Size, TTY_PORT, User, aborted, encode_open, kernel_gone,
-    over_cap, signal_name,
+    Cmd, End, Ends, Exec, Mode, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output, PIPES_SIZE,
+    SessionCode, SessionError, Sink, TTY_PORT, User, aborted, encode_open, kernel_gone, over_cap,
+    signal_name,
 };
+use crate::vsock::ForwardSpec;
 
 /// The stack of the thread `cpu`: what the CLI's main thread gives `run`.
 const CPU_STACK: usize = 8 << 20;
@@ -172,28 +174,7 @@ impl Machine {
     /// connected once it returns.
     pub fn connect(&self, port: u16, opts: &ConnectOptions) -> Result<GuestStream, SessionError> {
         let api = self.channel("connect")?;
-        let payload = encode_open(&OpenOpts {
-            size: PIPES_SIZE,
-            term: None,
-            env: &[],
-            file: None,
-            args: &[],
-            cwd: None,
-            pipes: false,
-            connect: Some(port),
-            user: None,
-            detach: None,
-        })
-        .map_err(range)?;
-        let spec = OpenSpec {
-            mode: Mode::Connect(port),
-            payload,
-            port: opts.tty_port,
-            timeout: opts.timeout,
-            size: PIPES_SIZE,
-            detach_id: None,
-            exec: None,
-        };
+        let spec = OpenSpec::connect(port, opts.tty_port, opts.timeout).map_err(range)?;
         let (out, rx) = pipe(api.limits().pipe);
         let cancel = opts.cancel.as_ref();
         let s = open_streams(api, spec, Sink::Pipe(out), Sink::Discard, cancel)?;
@@ -205,6 +186,31 @@ impl Machine {
             write_timeout: Mutex::new(None),
             port,
         })))
+    }
+
+    /// Forwards TCP connections to `host` (port 0 picks one) to `guest_port` on the guest's
+    /// 127.0.0.1, each through a CONNECT session; a dropped `Forward` goes on until the end.
+    pub fn forward(&self, host: SocketAddr, guest_port: u16) -> io::Result<Forward> {
+        let Some(api) = &self.0.chan else {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        };
+        connect_spec(guest_port)?;
+        let ended = || io::Error::new(io::ErrorKind::ConnectionAborted, "the machine has ended");
+        let (done, result) = oneshot();
+        let spec = ForwardSpec { host, guest_port };
+        if api.is_down() || !api.send(Request::Forward(spec, done)) {
+            return Err(ended());
+        }
+        // Lost: the loop went away with the machine.
+        match result.wait(None) {
+            Some(Ok(Ok((id, addr)))) => Ok(Forward {
+                id,
+                api: api.clone(),
+                addr,
+            }),
+            Some(Ok(Err((kind, message)))) => Err(io::Error::new(kind, message)),
+            _ => Err(ended()),
+        }
     }
 
     /// The channel for the call `what`; ENODEV without the device.
@@ -236,13 +242,6 @@ impl Machine {
     }
 }
 
-/// OPEN's size on pipes, as Node sends it.
-const PIPES_SIZE: Size = Size {
-    cols: 0,
-    rows: 0,
-    xpixel: 0,
-    ypixel: 0,
-};
 /// The most `wait_with_output` takes from a stream at once.
 const READ_CHUNK: usize = 65_536;
 
@@ -522,33 +521,23 @@ fn open_streams(
     err: Sink,
     cancel: Option<&CancelToken>,
 ) -> Result<Started, SessionError> {
-    let (opened, opening) = oneshot();
-    let (ended, end) = oneshot();
-    let (input, input_rx) = pipe(api.limits().pipe);
-    let count = input.written_count();
-    let ends = Ends {
-        opened,
-        ended,
-        input: Input::Pipe(input_rx),
-        out,
-        err,
-        collected: None,
-    };
+    let (ends, side) = Ends::streams(api.limits().pipe, out, err);
+    let count = side.input.written_count();
     let (key, _hook) = open_session(api, spec, ends, cancel)?;
     // Lost: the loop went away with the machine.
-    let opening = match opening.wait(None) {
+    let opening = match side.opened.wait(None) {
         Some(Ok(r)) => r?,
         _ => return Err(kernel_gone()),
     };
     let session = SessionHandle {
         key,
         api: api.clone(),
-        ended: end,
+        ended: side.ended,
         count,
     };
     Ok(Started {
         opening,
-        input,
+        input: side.input,
         session,
     })
 }
@@ -909,6 +898,33 @@ impl fmt::Debug for GuestStream {
     }
 }
 
+/// A forward of a host TCP port to a guest port (`Machine::forward`).
+pub struct Forward {
+    id: ForwardId,
+    api: ChanApi,
+    addr: SocketAddr,
+}
+
+impl Forward {
+    /// The address it listens on, with the port it picked for port 0.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stops accepting; the connections it has go on.
+    pub fn close(self) {
+        self.api.send(Request::Unforward(self.id));
+    }
+}
+
+impl fmt::Debug for Forward {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Forward")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A flag and a condition variable that pipe hooks ring, so no ring between a check and a
 /// wait is lost.
 #[derive(Default)]
@@ -949,6 +965,7 @@ fn ended(r: Result<Exit, Lost>) -> Exit {
 #[cfg(test)]
 mod tests {
     use std::io::{self, ErrorKind, Read as _};
+    use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::mpsc;
     use std::time::Instant;
@@ -1076,6 +1093,7 @@ mod tests {
         // As std's TcpStream: any thread reads, writes or shuts it down.
         fn shared<T: Send + Sync>() {}
         shared::<GuestStream>();
+        shared::<Forward>();
         check::<ConnectOptions>();
     }
 
@@ -2000,6 +2018,111 @@ mod tests {
         let e = m.connect(7999, &opts).unwrap_err();
         assert_eq!(e.code, SessionCode::Econnrefused, "{e:?}");
         assert!(e.message.contains("127.0.0.1:7999"), "{e:?}");
+        assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
+    fn local(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// A client of `addr` with a read timeout of 5 s.
+    fn tcp(addr: SocketAddr) -> TcpStream {
+        let c = TcpStream::connect(addr).expect("connected");
+        c.set_read_timeout(Some(5 * SEC)).unwrap();
+        c
+    }
+
+    /// `bytes` through `c` to the guest's echo and back.
+    fn echoed(c: &mut TcpStream, bytes: &[u8]) {
+        c.write_all(bytes).unwrap();
+        let mut got = vec![0; bytes.len()];
+        c.read_exact(&mut got).expect("the echo");
+        assert_eq!(got, bytes);
+    }
+
+    #[test]
+    fn forward_binds_port_0_and_reports_the_address() {
+        let rig = rig_of(|| Prog::Tcp(b"hi".to_vec()));
+        let f = rig.machine.forward(local(0), 80).expect("a forward");
+        assert_eq!(f.local_addr().ip(), local(0).ip());
+        assert!(f.local_addr().port() > 0, "{f:?}");
+        let mut c = tcp(f.local_addr());
+        let mut hi = [0; 2];
+        c.read_exact(&mut hi).expect("the greeting");
+        assert_eq!(&hi, b"hi");
+        let connect = (O_CONNECT | O_CRITICAL, 80u16.to_le_bytes().to_vec());
+        assert_eq!(lock(&rig.kw).opens[0].options, [connect]);
+    }
+
+    #[test]
+    fn a_dropped_forward_keeps_forwarding_and_close_stops_it() {
+        let rig = rig_of(|| Prog::Echo);
+        let dropped = rig.machine.forward(local(0), 80).unwrap();
+        let kept = dropped.local_addr();
+        drop(dropped);
+        echoed(&mut tcp(kept), b"a");
+        let closed = rig.machine.forward(local(0), 81).unwrap();
+        let addr = closed.local_addr();
+        let mut open = tcp(addr);
+        echoed(&mut open, b"b");
+        closed.close();
+        eventually("the closed forward refuses", 2 * SEC, || {
+            TcpStream::connect(addr).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+        });
+        // Its open connection goes on, and the dropped forward still takes new ones.
+        echoed(&mut open, b"c");
+        echoed(&mut tcp(kept), b"d");
+    }
+
+    #[test]
+    fn forward_errors_are_io_errors() {
+        let rig = rig_of(|| Prog::Echo);
+        let m = &rig.machine;
+        let kind = |r: io::Result<Forward>| r.expect_err("an error").kind();
+        assert_eq!(kind(m.forward(local(0), 0)), ErrorKind::InvalidInput);
+        let taken = std::net::TcpListener::bind(local(0)).unwrap();
+        let taken = taken.local_addr().unwrap();
+        assert_eq!(kind(m.forward(taken, 80)), ErrorKind::AddrInUse);
+        let (_done, exit) = oneshot::<Exit>();
+        let none = Machine::for_test(Control::new(), None, exit);
+        for port in [80, 0] {
+            let e = none.forward(local(0), port).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENODEV), "{e:?}");
+        }
+        rig.stop();
+        let t = Instant::now();
+        assert_eq!(kind(m.forward(local(0), 80)), ErrorKind::ConnectionAborted);
+        assert_eq!(kind(m.forward(local(0), 0)), ErrorKind::InvalidInput);
+        assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_forward_reaches_a_guest_server_on_the_real_kernel() {
+        let Some((m, _dir)) = real_machine() else {
+            return;
+        };
+        let nc = Command::new("nc")
+            .args(["-lk", "-s", "127.0.0.1", "-p", "8080", "-e", "cat"])
+            .discard_stdout()
+            .discard_stderr();
+        let _server = spawned(&m, &nc);
+        let f = m.forward(local(0), 8080).expect("a forward");
+        let once = || -> io::Result<Vec<u8>> {
+            let mut c = tcp(f.local_addr());
+            c.write_all(b"hello\n")?;
+            let mut got = vec![0; 6];
+            c.read_exact(&mut got)?;
+            Ok(got)
+        };
+        // nc listens a moment after it starts: until then the forward resets.
+        let t = Instant::now();
+        let got = loop {
+            match once() {
+                Err(_) if t.elapsed() < 10 * SEC => thread::sleep(100 * MS),
+                other => break other.expect("the echo within 10 s"),
+            }
+        };
+        assert_eq!(got, b"hello\n");
         assert_eq!(m.stop(test_stop()), test_stop());
     }
 }
