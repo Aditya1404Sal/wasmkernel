@@ -753,6 +753,8 @@ impl Drop for DirStream {
 mod tests {
     use super::*;
     use crate::fs::{Errno, FileKind, Fs, FsError, FsFile, FsOpenFlags, FsSetAttr};
+    use crate::p9::{ExportOpts, T_MKDIR, T_RENAMEAT, T_UNLINKAT, T_WALK};
+    use crate::p9test::{Dec, Enc, Lower, P9Client, P9Rig, RunMode, opts};
     use crate::testdir::TempDir;
     use std::ffi::{CString, OsStr};
     use std::fs as host;
@@ -1237,5 +1239,418 @@ mod tests {
         host::write(t.0.join("file"), "").unwrap();
         let e = HostDir::new(t.0.join("file")).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::ENOTDIR));
+    }
+
+    // The same Node cases the server runs on MemFs, through P9Rig on a host folder.
+
+    const O_RDONLY: u32 = 0;
+    const O_RDWR: u32 = 2;
+    const AT_REMOVEDIR: u32 = 0x200;
+
+    /// A host folder as one more way: `openat2` where the system has it, or the walk.
+    fn host_fs(dir: &Path, walk: bool) -> Arc<dyn Fs> {
+        let h = HostDir::new(dir).unwrap();
+        Arc::new(if walk { h.walk_only() } else { h })
+    }
+
+    /// `f` on a fresh DIR and OUTSIDE, once per way, with DIR as a filesystem of its own way.
+    fn each_way_walk(f: impl Fn(&Path, &Path, bool)) {
+        each_host_dir(|dir, out, h| {
+            let walk = h.walk_only;
+            f(dir, out, walk);
+        });
+    }
+
+    fn to(r: &mut P9Rig, c: &mut P9Client, fid: u32, names: &[&str]) -> u32 {
+        c.walk(r, fid, names).unwrap().1.unwrap()
+    }
+
+    fn list(p: &Path) -> Vec<String> {
+        let mut v: Vec<String> = host::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn walk_body(fid: u32, newfid: u32, names: &[&str]) -> Enc {
+        let mut e = Enc::new().u32(fid).u32(newfid).u16(names.len() as u16);
+        for n in names {
+            e = e.str(n);
+        }
+        e
+    }
+
+    fn held_tags(r: &P9Rig) -> Vec<u16> {
+        r.held.iter().map(|(_, j)| j.tag()).collect()
+    }
+
+    fn run_tag(r: &mut P9Rig, tag: u16) {
+        let at = r.held.iter().position(|(_, j)| j.tag() == tag);
+        let at = at.unwrap_or_else(|| panic!("no job for tag {tag}: {:?}", held_tags(r)));
+        r.run(at);
+    }
+
+    fn errnos(got: Vec<(u16, Result<Vec<u8>, u32>)>) -> Vec<(u16, Option<u32>)> {
+        got.into_iter().map(|(t, f)| (t, f.err())).collect()
+    }
+
+    fn the_reply(r: &mut P9Rig, c: &mut P9Client, tag: u16) -> Vec<u8> {
+        let got = c.replies(r);
+        assert_eq!(got.len(), 1, "one reply: {:?}", errnos(got));
+        assert_eq!(got[0].0, tag);
+        got.into_iter().next().unwrap().1.expect("not an error")
+    }
+
+    #[test]
+    fn the_same_swap_through_a_second_mount_answers_estale() {
+        each_way_walk(|dir, out, walk| {
+            host::write(out.join("secret"), "host-only\n").unwrap();
+            host::create_dir(dir.join("a")).unwrap();
+            host::write(dir.join("a/secret"), "guest\n").unwrap();
+            let mut rig = P9Rig::new(RunMode::Inline);
+            let r = &mut rig;
+            let (_, mut c1) = r.mount(host_fs(dir, walk), opts());
+            let (_, mut c2) = r.mount(host_fs(dir, walk), opts());
+            let sfid = to(r, &mut c1, 0, &["a", "secret"]);
+            let dfid = to(r, &mut c1, 0, &["a"]);
+            // The guest makes the swap through the other export: its server never sees export 1's fids.
+            let a2 = to(r, &mut c2, 0, &["a"]);
+            c2.unlinkat(r, a2, "secret", 0).unwrap();
+            c2.unlinkat(r, 0, "a", AT_REMOVEDIR).unwrap();
+            c2.symlink(r, 0, "a", out.to_str().unwrap()).unwrap();
+            assert_eq!(c1.lopen(r, sfid, O_RDONLY).err(), Some(116), "open");
+            assert_eq!(c1.getattr(r, sfid).err(), Some(116), "getattr");
+            assert_eq!(c1.walk(r, dfid, &["secret"]).err(), Some(116), "walk");
+            assert_eq!(list(out), ["secret"]);
+            assert_eq!(host::read(out.join("secret")).unwrap(), b"host-only\n");
+        });
+    }
+
+    #[test]
+    fn host_errnos_reach_the_guest_by_name() {
+        each_way_walk(|dir, _, walk| {
+            let mut rig = P9Rig::new(RunMode::Inline);
+            let r = &mut rig;
+            let (_, mut c) = r.mount(host_fs(dir, walk), opts());
+            c.mkdir(r, 0, "full").unwrap();
+            let full = to(r, &mut c, 0, &["full"]);
+            c.lcreate(r, full, "x", O_RDWR).unwrap();
+            assert_eq!(c.unlinkat(r, 0, "full", AT_REMOVEDIR), Err(39), "ENOTEMPTY");
+            let long = "n".repeat(300);
+            assert_eq!(c.mkdir(r, 0, &long).err(), Some(36), "ENAMETOOLONG");
+            assert_eq!(c.mkdir(r, 0, "full").err(), Some(17), "EEXIST");
+            assert_eq!(c.walk(r, 0, &["none"]).err(), Some(2), "ENOENT");
+        });
+    }
+
+    #[test]
+    fn tlink_on_a_host_folder() {
+        each_way_walk(|dir, out, walk| {
+            host::write(dir.join("a.txt"), "same").unwrap();
+            host::write(out.join("secret"), "host").unwrap();
+            let mut rig = P9Rig::new(RunMode::Inline);
+            let r = &mut rig;
+            let fs = host_fs(dir, walk);
+            let (_, mut c) = r.mount(fs.clone(), opts());
+            let a = to(r, &mut c, 0, &["a.txt"]);
+            c.link(r, 0, a, "b.txt").unwrap();
+            let ino = |n: &str| host::metadata(dir.join(n)).unwrap().ino();
+            assert_eq!(ino("b.txt"), ino("a.txt"), "one inode, two names");
+            assert_eq!(host::read(dir.join("b.txt")).unwrap(), b"same");
+            let b = to(r, &mut c, 0, &["b.txt"]);
+            assert_eq!(c.getattr(r, b).unwrap().nlink, 2);
+            let a = to(r, &mut c, 0, &["a.txt"]);
+            assert_eq!(
+                c.link(r, 0, a, "b.txt"),
+                Err(17),
+                "EEXIST: the name is taken"
+            );
+            c.mkdir(r, 0, "d").unwrap();
+            let d = to(r, &mut c, 0, &["d"]);
+            assert_eq!(
+                c.link(r, 0, d, "d2"),
+                Err(1),
+                "EPERM: no links to directories"
+            );
+
+            // A symlink to a file outside: refused by the server (the fid is a symlink) and by HostDir.
+            symlink(out.join("secret"), dir.join("evil")).unwrap();
+            let evil = to(r, &mut c, 0, &["evil"]);
+            assert_eq!(
+                c.link(r, 0, evil, "copy"),
+                Err(1),
+                "EPERM: a link to a symlink"
+            );
+            assert_eq!(code(fs.link("/evil", "/copy2")), Errno::Eperm);
+            assert_eq!(host::metadata(out.join("secret")).unwrap().nlink(), 1);
+            assert!(host::symlink_metadata(dir.join("copy")).is_err());
+            assert!(host::symlink_metadata(dir.join("copy2")).is_err());
+
+            let mem = crate::memfs::MemFs::new();
+            mem.write_file("/x.txt", "x").unwrap();
+            let (_, mut m) = r.mount(Arc::new(mem), opts());
+            let x = to(r, &mut m, 0, &["x.txt"]);
+            assert_eq!(
+                m.link(r, 0, x, "y.txt"),
+                Err(1),
+                "EPERM: an Fs without link"
+            );
+            let read_only = ExportOpts {
+                read_only: true,
+                ..opts()
+            };
+            let (_, mut ro) = r.mount(fs, read_only);
+            let a = to(r, &mut ro, 0, &["a.txt"]);
+            assert_eq!(
+                ro.link(r, 0, a, "c.txt"),
+                Err(30),
+                "EROFS: a read-only export"
+            );
+        });
+    }
+
+    #[test]
+    fn tlink_answers_estale_when_a_directory_on_its_path_is_a_symlink_now() {
+        each_way_walk(|dir, out, walk| {
+            host::write(out.join("secret"), "host").unwrap();
+            host::write(dir.join("payload"), "guest").unwrap();
+            host::create_dir(dir.join("a")).unwrap();
+            host::write(dir.join("a/secret"), "").unwrap();
+            let mut rig = P9Rig::new(RunMode::Inline);
+            let r = &mut rig;
+            let (_, mut c) = r.mount(host_fs(dir, walk), opts());
+            let src = to(r, &mut c, 0, &["a", "secret"]);
+            let into = to(r, &mut c, 0, &["a"]);
+            host::remove_dir_all(dir.join("a")).unwrap();
+            symlink(out, dir.join("a")).unwrap();
+            assert_eq!(
+                c.link(r, 0, src, "x"),
+                Err(116),
+                "ESTALE: the source's directory is a symlink now"
+            );
+            let payload = to(r, &mut c, 0, &["payload"]);
+            assert_eq!(
+                c.link(r, into, payload, "planted"),
+                Err(116),
+                "ESTALE: the new name's directory is a symlink now"
+            );
+            assert_eq!(host::metadata(out.join("secret")).unwrap().nlink(), 1);
+            assert!(host::symlink_metadata(dir.join("x")).is_err());
+            assert!(host::symlink_metadata(out.join("planted")).is_err());
+            assert_eq!(list(out), ["secret"]);
+        });
+    }
+
+    #[test]
+    fn a_fid_past_its_directorys_removal_answers_estale() {
+        each_way_walk(|dir, out, walk| {
+            host::write(out.join("secret"), "host-only\n").unwrap();
+            host::create_dir(dir.join("a")).unwrap();
+            host::write(dir.join("a/secret"), "guest\n").unwrap();
+            let mut rig = P9Rig::new(RunMode::Inline);
+            let r = &mut rig;
+            let (_, mut c) = r.mount(host_fs(dir, walk), opts());
+            // The guest keeps fids on a directory and a file in it, then removes the subtree and puts
+            // a symlink out of the tree in its place.
+            let sfid = to(r, &mut c, 0, &["a", "secret"]);
+            let dfid = to(r, &mut c, 0, &["a"]);
+            c.unlinkat(r, dfid, "secret", 0).unwrap();
+            c.unlinkat(r, 0, "a", AT_REMOVEDIR).unwrap();
+            c.symlink(r, 0, "a", out.to_str().unwrap()).unwrap();
+            assert_eq!(c.getattr(r, sfid).err(), Some(116), "getattr, file fid");
+            assert_eq!(
+                c.lopen(r, sfid, O_RDONLY).err(),
+                Some(116),
+                "open, file fid"
+            );
+            assert_eq!(c.lopen(r, dfid, O_RDONLY).err(), Some(116), "open, dir fid");
+            assert_eq!(c.walk(r, dfid, &["secret"]).err(), Some(116), "walk below");
+            assert_eq!(c.readdir(r, dfid, 0, 8192).err(), Some(116), "readdir");
+            assert_eq!(c.lcreate(r, dfid, "planted", O_RDWR).err(), Some(116));
+            assert_eq!(c.mkdir(r, dfid, "planted-dir").err(), Some(116));
+            assert_eq!(c.symlink(r, dfid, "planted-link", "/etc").err(), Some(116));
+            assert_eq!(c.unlinkat(r, dfid, "secret", 0), Err(116));
+            assert_eq!(c.renameat(r, dfid, "secret", 0, "pulled"), Err(116));
+            assert_eq!(host::read(out.join("secret")).unwrap(), b"host-only\n");
+            assert_eq!(list(out), ["secret"], "nothing was created outside");
+            assert_eq!(list(dir), ["a"], "nothing made or moved inside");
+        });
+    }
+
+    #[test]
+    fn a_remove_or_rename_runs_alone_on_a_host_folder() {
+        each_way_walk(|dir, out, walk| {
+            host::write(out.join("secret"), "host-only\n").unwrap();
+            host::create_dir(dir.join("a")).unwrap();
+            host::write(dir.join("a/secret"), "guest\n").unwrap();
+            host::create_dir(dir.join("b")).unwrap();
+            let mut rig = P9Rig::new(RunMode::Inline);
+            let r = &mut rig;
+            let (_, mut c) = r.mount(host_fs(dir, walk), opts());
+            let afid = to(r, &mut c, 0, &["a"]);
+            let bfid = to(r, &mut c, 0, &["b"]);
+            r.mode = RunMode::Held;
+            // A walk is in the backend when the guest removes the name it walks to.
+            c.send(r, T_WALK, walk_body(0, 100, &["a", "secret"]), 1);
+            c.send(r, T_UNLINKAT, Enc::new().u32(afid).str("secret").u32(0), 2);
+            assert_eq!(held_tags(r), [1], "the remove waits for the walk");
+            run_tag(r, 1);
+            assert_eq!(Dec::new(&the_reply(r, &mut c, 1)).u16(), 2, "walked");
+            assert_eq!(held_tags(r), [2], "then removed");
+            run_tag(r, 2);
+            the_reply(r, &mut c, 2);
+            r.mode = RunMode::Inline;
+            c.unlinkat(r, 0, "a", AT_REMOVEDIR).unwrap();
+            c.symlink(r, 0, "a", out.to_str().unwrap()).unwrap();
+            assert_eq!(
+                c.lopen(r, 100, O_RDONLY).err(),
+                Some(116),
+                "the walked fid is stale once its directory is gone"
+            );
+            // A mkdir is on its way to the backend when the guest removes its directory.
+            r.mode = RunMode::Held;
+            let mkdir = Enc::new().u32(bfid).str("planted").u32(0o755).u32(0);
+            c.send(r, T_MKDIR, mkdir, 3);
+            c.send(r, T_UNLINKAT, Enc::new().u32(0).str("b").u32(0x200), 4);
+            assert_eq!(held_tags(r), [3]);
+            run_tag(r, 3);
+            the_reply(r, &mut c, 3);
+            run_tag(r, 4);
+            assert_eq!(
+                errnos(c.replies(r)),
+                [(4, Some(39))],
+                "the rmdir ran after the mkdir, and found its directory"
+            );
+            assert!(host::metadata(dir.join("b/planted")).unwrap().is_dir());
+            // A rename is in the backend: path requests wait for it, then see where things went.
+            let rename = Enc::new().u32(0).str("b").u32(0).str("c");
+            c.send(r, T_RENAMEAT, rename, 5);
+            c.send(r, T_WALK, walk_body(bfid, 101, &["planted"]), 6);
+            assert_eq!(held_tags(r), [5]);
+            run_tag(r, 5);
+            the_reply(r, &mut c, 5);
+            assert_eq!(held_tags(r), [6]);
+            run_tag(r, 6);
+            assert_eq!(Dec::new(&the_reply(r, &mut c, 6)).u16(), 1);
+            r.mode = RunMode::Inline;
+            assert_eq!(
+                c.getattr(r, 101).unwrap().mode & 0o170_000,
+                0o040_000,
+                "the walk ran after the rename, below the directory's new name"
+            );
+            assert_eq!(list(out), ["secret"], "nothing was created outside");
+        });
+    }
+
+    #[test]
+    fn a_host_folder_known_by_several_names() {
+        each_way_walk(|dir, out, walk| {
+            host::write(out.join("secret"), "host-only\n").unwrap();
+            for d in ["a", "b"] {
+                host::create_dir(dir.join(d)).unwrap();
+                host::write(dir.join(d).join("secret"), "guest\n").unwrap();
+            }
+            let mut rig = P9Rig::new(RunMode::Inline);
+            let r = &mut rig;
+            let target = out.to_str().unwrap();
+            let (_, mut c) = r.mount(Arc::new(Lower(host_fs(dir, walk))), opts());
+            // Removed under another spelling.
+            let kept = to(r, &mut c, 0, &["a", "secret"]);
+            let kept_dir = to(r, &mut c, 0, &["a"]);
+            let upper = to(r, &mut c, 0, &["A"]);
+            c.unlinkat(r, upper, "secret", 0).unwrap();
+            c.unlinkat(r, 0, "A", AT_REMOVEDIR).unwrap();
+            c.symlink(r, 0, "a", target).unwrap();
+            assert_eq!(c.lopen(r, kept, O_RDONLY).err(), Some(116));
+            assert_eq!(c.getattr(r, kept).err(), Some(116));
+            assert_eq!(c.walk(r, kept_dir, &["secret"]).err(), Some(116));
+            assert_eq!(c.mkdir(r, kept_dir, "planted").err(), Some(116));
+            // Renamed under another spelling: that fid cannot follow and is stale; one under the
+            // spelling used follows.
+            let other = to(r, &mut c, 0, &["b", "secret"]);
+            let used = to(r, &mut c, 0, &["B", "secret"]);
+            c.renameat(r, 0, "B", 0, "moved").unwrap();
+            c.symlink(r, 0, "b", target).unwrap();
+            assert_eq!(c.lopen(r, other, O_RDONLY).err(), Some(116));
+            c.lopen(r, used, O_RDONLY).unwrap();
+            assert_eq!(c.read(r, used, 0, 100).unwrap(), b"guest\n");
+            // A rename to another spelling of the same name replaces nothing.
+            let in_moved = to(r, &mut c, 0, &["moved", "secret"]);
+            c.renameat(r, 0, "moved", 0, "MOVED").unwrap();
+            assert_eq!(c.getattr(r, in_moved).unwrap().size, 6);
+            // A fid moved by a rename is found under its new directories, one of them renamed
+            // under another spelling.
+            host::create_dir(out.join("x")).unwrap();
+            host::write(out.join("x/secret"), "host-only\n").unwrap();
+            for (up, name) in [(&[][..], "p"), (&["p"][..], "x"), (&[][..], "q")] {
+                let d = to(r, &mut c, 0, up);
+                c.mkdir(r, d, name).unwrap();
+            }
+            host::write(dir.join("p/x/secret"), "guest\n").unwrap();
+            let deep = to(r, &mut c, 0, &["p", "x", "secret"]);
+            let deep_dir = to(r, &mut c, 0, &["p", "x"]);
+            let (p, q) = (to(r, &mut c, 0, &["p"]), to(r, &mut c, 0, &["q"]));
+            c.renameat(r, p, "x", q, "x").unwrap();
+            assert_eq!(c.getattr(r, deep).unwrap().size, 6);
+            c.renameat(r, 0, "Q", 0, "r").unwrap();
+            c.symlink(r, 0, "q", target).unwrap();
+            assert_eq!(c.lopen(r, deep, O_RDWR).err(), Some(116));
+            assert_eq!(c.mkdir(r, deep_dir, "planted").err(), Some(116));
+            // A file fid whose name the guest makes a directory under another spelling never
+            // becomes a directory fid.
+            host::write(dir.join("f"), "file\n").unwrap();
+            let ffid = to(r, &mut c, 0, &["f"]);
+            c.unlinkat(r, 0, "F", 0).unwrap();
+            c.mkdir(r, 0, "F").unwrap();
+            assert_eq!(c.lopen(r, ffid, O_RDONLY).err(), Some(116));
+            c.unlinkat(r, 0, "F", AT_REMOVEDIR).unwrap();
+            c.symlink(r, 0, "f", target).unwrap();
+            assert_eq!(c.readdir(r, ffid, 0, 8192).err(), Some(20));
+            assert_eq!(c.walk(r, ffid, &["secret"]).err(), Some(20));
+            assert_eq!(list(out), ["secret", "x"]);
+            assert_eq!(list(&out.join("x")), ["secret"]);
+            assert_eq!(host::read(out.join("x/secret")).unwrap(), b"host-only\n");
+            assert_eq!(list(dir), ["a", "b", "f", "moved", "p", "q", "r"]);
+            assert_eq!(list(&dir.join("moved")), ["secret"], "nothing planted");
+            assert_eq!(list(&dir.join("p")), [""; 0]);
+            assert_eq!(list(&dir.join("r/x")), ["secret"]);
+        });
+    }
+
+    #[test]
+    fn fids_moved_out_stay_good_on_a_host_folder() {
+        each_way_walk(|dir, _, walk| {
+            for d in ["a", "a/sub", "b", "c", "c/sub"] {
+                host::create_dir(dir.join(d)).unwrap();
+            }
+            host::write(dir.join("a/f"), "data\n").unwrap();
+            host::write(dir.join("c/f"), "data\n").unwrap();
+            let mut rig = P9Rig::new(RunMode::Inline);
+            let r = &mut rig;
+            let (_, mut c) = r.mount(host_fs(dir, walk), opts());
+            let a = to(r, &mut c, 0, &["a"]);
+            let b = to(r, &mut c, 0, &["b"]);
+            let cd = to(r, &mut c, 0, &["c"]);
+            for (from, how) in [(a, "removed"), (cd, "renamed")] {
+                let f = to(r, &mut c, from, &["f"]);
+                let sub = to(r, &mut c, from, &["sub"]);
+                c.renameat(r, from, "f", b, &format!("f-{how}")).unwrap();
+                c.renameat(r, from, "sub", b, &format!("sub-{how}"))
+                    .unwrap();
+                if how == "removed" {
+                    c.unlinkat(r, 0, "a", AT_REMOVEDIR).unwrap();
+                } else {
+                    c.renameat(r, 0, "c", 0, "elsewhere").unwrap();
+                }
+                assert_eq!(c.getattr(r, f).unwrap().size, 5, "{how}");
+                c.lopen(r, f, O_RDONLY).unwrap();
+                assert_eq!(c.read(r, f, 0, 10).unwrap(), b"data\n");
+                c.mkdir(r, sub, "x").unwrap();
+                let made = host::metadata(dir.join(format!("b/sub-{how}/x"))).unwrap();
+                assert!(made.is_dir(), "{how}");
+            }
+        });
     }
 }
