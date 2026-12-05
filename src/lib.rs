@@ -15,6 +15,7 @@ mod forward;
 mod fs;
 #[allow(dead_code)] // used by the channel loop (Task 6)
 mod fswork;
+mod hostdir;
 mod http;
 mod images;
 mod jit;
@@ -67,6 +68,7 @@ pub use fs::{
     Errno, FileCaps, FileKind, Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags, FsSetAttr,
     FsStatFs,
 };
+pub use hostdir::HostDir;
 pub use images::is_name;
 pub use jit::JitTuning;
 pub use limits::ChannelLimits;
