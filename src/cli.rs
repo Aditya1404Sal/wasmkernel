@@ -133,6 +133,9 @@ Where this host differs from js/cli.ts:
   line.
 - A forwarded client that ends its sending side before the guest answers,
   having sent nothing, is reset.
+- A --forward listens with a backlog of 128 (js/cli.ts: 511). An accept
+  error (such as EMFILE) is not logged and waits for the next client
+  (js/cli.ts: "[host] forward H: ...").
 - The host also raises the vsock interrupt when the guest reads the clock;
   UNKERNEL_VSOCK_CLOCK_HOOK=0 turns that off.
 
