@@ -1593,7 +1593,10 @@ mod tests {
 
     #[test]
     fn a_call_in_flight_returns_when_the_machine_stops() {
-        let rig = rig_of(|| Prog::Sleep);
+        // poweroff's kwtty has not sent OPENED yet: its program ends the kernel first.
+        let poweroff = |o: &OpenSeen| o.option(O_ARG | O_CRITICAL) == Some(b"poweroff");
+        let pick = move |o: &OpenSeen| if poweroff(o) { Prog::Mute } else { Prog::Sleep };
+        let rig = ApiRig::new(ChannelLimits::closed(), pick);
         let m = &rig.machine;
         thread::scope(|s| {
             let a = s.spawn(|| m.exec(&Command::new("sleep")));
@@ -1616,6 +1619,9 @@ mod tests {
                     .any(|f| f.kind == T_EOF)
             };
             eventually("A's program runs", 5 * SEC, eof);
+            let d = s.spawn(|| m.exec(&Command::new("poweroff").arg("-f")));
+            let open = || rig.kw.lock().unwrap().opens.iter().any(poweroff);
+            eventually("D's OPEN reached kwtty", 5 * SEC, open);
             let requests = rig.kw.lock().unwrap().requests;
             rig.kw.lock().unwrap().refuse_next(usize::MAX);
             let c = s.spawn(|| m.exec(&Command::new("true")));
@@ -1626,6 +1632,7 @@ mod tests {
             assert_eq!(code(a.join().unwrap()), SessionCode::Econnreset);
             assert_eq!(b.join().unwrap(), (Ok(0), Ok(End::Lost)));
             assert_eq!(code(c.join().unwrap()), SessionCode::Econnaborted);
+            assert_eq!(code(d.join().unwrap()), SessionCode::Econnreset);
             assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
         });
     }

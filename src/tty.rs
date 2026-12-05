@@ -1091,12 +1091,17 @@ impl Session {
         }
     }
 
-    /// The kernel exited: an opening session fails, an open one is lost; the connection goes.
+    /// The kernel exited: an opening session fails, an open one is lost, and so is an exec whose
+    /// OPEN went out; the connection goes.
     pub(crate) fn kernel_exited(&mut self, host: &mut VsockHost) {
         match self.state {
             State::Ended => {}
             State::Open => {
                 self.fail_ends(io::ErrorKind::ConnectionAborted, "kwtty: the kernel exited");
+                self.finish(Ok(End::Lost));
+            }
+            // kwtty sends OPENED after the program's exec, which may end the kernel first.
+            State::Handshake if self.spec.exec.is_some() && self.open_sent() => {
                 self.finish(Ok(End::Lost));
             }
             _ => self.finish(Err(kernel_gone())),
@@ -1149,6 +1154,11 @@ impl Session {
             self.state,
             State::Connecting | State::Retrying | State::Handshake
         )
+    }
+
+    /// In the handshake: the whole OPEN went out (`tx` holds it until OPENED, unless a send failed).
+    fn open_sent(&self) -> bool {
+        !self.send_failed && self.tx_at == self.tx.len()
     }
 
     /// Connected: frames go both ways.
@@ -2350,10 +2360,11 @@ mod session_tests {
     use crate::limits::ChannelLimits;
     use crate::stream::{PipeEnd, PipeRx, Read, Waiter};
     use crate::ttytest::{
-        ExecHandles, Handles, OpenSeen, Rig, Sent, ends, exec_spec, exit, frame, opened, spec,
+        ExecHandles, Handles, OpenSeen, Rig, Sent, ends, exec_spec, exit, frame, open_payload,
+        opened, spec,
     };
     use crate::vsockhost::{
-        CLOSE_WAIT, FIRST_HOST_PORT, OP_RST, OP_RW, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND,
+        CLOSE_WAIT, FIRST_HOST_PORT, HEADER, OP_RST, OP_RW, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND,
     };
     use crate::vsocktest::Rng;
     use std::fmt::Debug;
@@ -3251,11 +3262,28 @@ mod session_tests {
         cap: usize,
         run_timeout: Option<Duration>,
     ) -> (Rig, Session, ExecHandles) {
-        let mut rig = Rig::new(ChannelLimits::open());
-        let (e, collected, ended) = Ends::exec(input.to_vec(), cap);
-        let mut s = rig.start(exec_spec(cap, run_timeout), e);
+        let rig = Rig::new(ChannelLimits::open());
+        let (mut rig, mut s, h) = exec_on(rig, exec_spec(cap, run_timeout), input);
         rig.guest_sends(&mut s, &opened(FEAT_PIPES, 5, u32::MAX));
+        (rig, s, h)
+    }
+
+    /// An exec of `sp` and `input` started on `rig`, before OPENED.
+    fn exec_on(mut rig: Rig, sp: OpenSpec, input: &[u8]) -> (Rig, Session, ExecHandles) {
+        let cap = sp.exec.as_ref().map_or(0, |e| e.cap);
+        let (e, collected, ended) = Ends::exec(input.to_vec(), cap);
+        let s = rig.start(sp, e);
         (rig, s, ExecHandles { collected, ended })
+    }
+
+    /// The kernel exits: the session hears of it first (as `shut` does), or the vsock end does.
+    fn kernel_exits(rig: &mut Rig, s: &mut Session, session_first: bool) {
+        if session_first {
+            s.kernel_exited(&mut rig.wire.host);
+            assert!(s.is_over(), "kernel_exited lets the connection go at once");
+        }
+        rig.wire.host.shutdown("the kernel exited");
+        rig.step(s);
     }
 
     /// The SIGNAL frames the host sent after OPEN.
@@ -3410,6 +3438,46 @@ mod session_tests {
             rig.guest_op(&mut s, op, flags);
             assert_eq!(error(&h.collected), err(SessionCode::Econnreset, text));
             assert!(s.is_over());
+        }
+    }
+
+    #[test]
+    fn at_the_kernels_exit_an_exec_whose_open_went_out_is_lost() {
+        let lost = "kwtty: the session was lost before the program exited (did the kernel exit?)";
+        let lost = err(SessionCode::Econnreset, lost);
+        let exited = err(SessionCode::Econnaborted, "kwtty: the kernel exited");
+        for session_first in [true, false] {
+            // kwtty sends OPENED after the program's exec, which may end the kernel first.
+            let rig = Rig::new(ChannelLimits::open());
+            let (mut rig, mut s, h) = exec_on(rig, exec_spec(1_000, None), b"");
+            assert!(rig.open_seen().is_some());
+            kernel_exits(&mut rig, &mut s, session_first);
+            assert_eq!(error(&h.collected), lost, "session first {session_first}");
+            assert_eq!(result(&h.ended), Some(Ok(End::Lost)));
+            assert!(s.is_over());
+
+            // Connected, but the whole OPEN never went out: the budget ran out after its first
+            // packet, and in the second case its send failed next.
+            for send_fails in [false, true] {
+                let mut rig = Rig::new(ChannelLimits::open());
+                rig.wire.host.device_ready(3, (HEADER + 4_096) as u32);
+                rig.wire.host.set_budget(2 * HEADER + 4_096, rig.wire.now);
+                let mut sp = exec_spec(1_000, None);
+                sp.payload = open_payload(Size::default(), &[(O_TERM, &[b'x'; 8_192])]);
+                let (mut rig, mut s, h) = exec_on(rig, sp, b"");
+                assert_eq!((rig.bytes.len(), rig.seen.len()), (4_096, 0));
+                if send_fails {
+                    rig.guest_op(&mut s, OP_SHUTDOWN, SHUT_RCV);
+                    rig.wire.host.set_budget(1 << 30, rig.wire.now);
+                    rig.step(&mut s);
+                }
+                assert!(kwtty(&rig).established && rig.seen.is_empty());
+                assert_eq!(s.send_failed, send_fails);
+                kernel_exits(&mut rig, &mut s, session_first);
+                let what = format!("session first {session_first}, send fails {send_fails}");
+                assert_eq!(error(&h.collected), exited, "{what}");
+                assert!(s.is_over());
+            }
         }
     }
 
