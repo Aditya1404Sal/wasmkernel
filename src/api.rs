@@ -14,11 +14,11 @@ use std::time::Duration;
 use crate::chanloop::{ChanApi, Request, SessionKey};
 use crate::console::{Control, Exit};
 use crate::forward::{ForwardId, connect_spec};
-use crate::fs::Fs;
+use crate::fs::{Errno, Fs};
 use crate::machine::{Options, run_machine};
 use crate::mounts::{Mount, MountCode, MountError, MountOptions, MountSpec, normalize_mount_path};
 use crate::release::Lookup;
-use crate::shm::ShmShared;
+use crate::shm::{ShmError, ShmFile, ShmOp, ShmShared, ShmStats};
 use crate::stream::{Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WrittenCount, oneshot, pipe};
 use crate::tty::{
     Cmd, End, Ends, Exec, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output, PIPES_SIZE,
@@ -26,6 +26,9 @@ use crate::tty::{
     over_cap, signal_name,
 };
 use crate::vsock::ForwardSpec;
+
+/// The largest integer Node's numbers hold exactly; a shm size past it is refused as Node does.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// The stack of the thread `cpu`: what the CLI's main thread gives `run`.
 const CPU_STACK: usize = 8 << 20;
@@ -39,7 +42,6 @@ pub struct Machine(Arc<Inner>);
 struct Inner {
     control: Arc<Control>,
     chan: Option<ChanApi>,
-    #[allow(dead_code)] // used by the shm API (Task 2)
     shm: Option<Arc<ShmShared>>,
     exit: Waiter<Exit>,
 }
@@ -308,6 +310,67 @@ impl Machine {
             );
             SessionError::new(SessionCode::Enodev, text)
         })
+    }
+
+    /// The shm device for the call `what`; ENODEV without it.
+    fn shm(&self, what: &str) -> Result<&Arc<ShmShared>, ShmError> {
+        self.0.shm.as_ref().ok_or_else(|| {
+            let text = format!(
+                "{what} needs the kwshm device, which this machine has not (Options.shm is None)"
+            );
+            ShmError::new(Errno::Enodev, text)
+        })
+    }
+
+    /// Opens the export `name` of the kernel's /dev/shm (Node's `shm.open`).
+    pub fn shm_open(&self, name: &str) -> Result<ShmFile, ShmError> {
+        let what = format!("open {name:?}");
+        let sh = self.shm(&what)?;
+        let op = ShmOp::Open {
+            name: name.as_bytes().to_vec(),
+        };
+        let id = sh.request(op, &what)?;
+        ShmFile::attach(sh, id as u32, "open", Some(name))
+    }
+
+    /// Creates the zeroed file `name` of `size` bytes with `mode & 0o777` and opens it.
+    pub fn shm_create(&self, name: &str, size: u64, mode: u32) -> Result<ShmFile, ShmError> {
+        let what = format!("create {name:?}");
+        let sh = self.shm(&what)?;
+        if size > MAX_SAFE_INTEGER {
+            let text = format!("create: bad size {size}");
+            return Err(ShmError::new(Errno::Einval, text));
+        }
+        let op = ShmOp::Create {
+            name: name.as_bytes().to_vec(),
+            size,
+            mode,
+        };
+        let id = sh.request(op, &what)?;
+        ShmFile::attach(sh, id as u32, "open", Some(name))
+    }
+
+    /// A handle to an export the kernel already holds, such as a guest's (no kernel request).
+    pub fn shm_open_id(&self, id: u32) -> Result<ShmFile, ShmError> {
+        ShmFile::attach(self.shm("openId")?, id, "openId", None)
+    }
+
+    pub fn shm_stats(&self) -> ShmStats {
+        self.0.shm.as_ref().map(|s| s.stats()).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_shm(
+        control: Arc<Control>,
+        shm: Option<Arc<ShmShared>>,
+        exit: Waiter<Exit>,
+    ) -> Machine {
+        Machine(Arc::new(Inner {
+            control,
+            chan: None,
+            shm,
+            exit,
+        }))
     }
 
     #[cfg(test)]
@@ -3308,5 +3371,352 @@ mod tests {
         let got = exec.join().unwrap().expect("the call runs");
         assert_eq!(got.status, End::Exited(0));
         assert!(rig.machine.mounts().is_empty());
+    }
+
+    // The shm API, on a Machine without a kernel: a ShmShared served by FakeKwshm.
+    use crate::fs::Errno;
+    use crate::shm::{Shm, ShmClose, ShmCode, ShmError, ShmInfo, ShmOrigin};
+    use crate::shmtest::FakeKwshm;
+    use crate::vsocktest::{Rng, kept_log};
+
+    struct ShmRig {
+        m: Machine,
+        sh: Arc<ShmShared>,
+        fake: Option<FakeKwshm>,
+        _exit: crate::stream::Completer<Exit>,
+    }
+
+    fn shm_rig_with(driver: bool, fake: bool) -> ShmRig {
+        let ctl = Control::new();
+        let cfg = Shm {
+            requests: 64,
+            timeout: Duration::from_secs(10),
+            clock_hook: true,
+        };
+        let sh = ShmShared::new(&cfg, driver, ctl.clone(), kept_log().0);
+        let fake = fake.then(|| FakeKwshm::start(sh.clone()));
+        let (c, w) = oneshot();
+        ShmRig {
+            m: Machine::with_shm(ctl, Some(sh.clone()), w),
+            sh,
+            fake,
+            _exit: c,
+        }
+    }
+
+    fn shm_rig() -> ShmRig {
+        shm_rig_with(true, true)
+    }
+
+    impl ShmRig {
+        fn fake(&self) -> &FakeKwshm {
+            self.fake.as_ref().unwrap()
+        }
+    }
+
+    fn content(len: usize, seed: u64) -> Vec<u8> {
+        let mut rng = Rng::new(seed);
+        (0..len).map(|_| rng.next() as u8).collect()
+    }
+
+    fn is<T: std::fmt::Debug>(r: Result<T, ShmError>, errno: Errno, text: &str) {
+        let e = r.expect_err("the call fails");
+        assert_eq!(e.code, ShmCode::Errno(errno), "{e}");
+        assert_eq!(e.message, text);
+    }
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn open_by_name_reads_and_writes_across_pages() {
+        let rig = shm_rig();
+        let big = content(MIB, 0x5f3);
+        rig.fake().put("big", &big);
+        let f = rig.m.shm_open("big").unwrap();
+        let info = f.info();
+        assert_eq!(
+            info,
+            ShmInfo {
+                id: info.id,
+                name: Some("big".into()),
+                origin: ShmOrigin::Host,
+                size: MIB as u64,
+                pages: 256,
+                writable: true,
+                generation: 1,
+            }
+        );
+        assert_eq!(f.read_all().unwrap(), big);
+        assert_eq!(f.read(4_095, 10_000).unwrap(), big[4_095..14_095]);
+        let data = content(300_001, 7);
+        f.write(65_536 + 123, &data).unwrap();
+        let now = rig.fake().content("big");
+        assert_eq!(now[65_536 + 123..65_536 + 123 + 300_001], data[..]);
+        assert_eq!(now[..65_536 + 123], big[..65_536 + 123]);
+        let size = MIB as u64;
+        let e = f.write(size - 10, &[0; 11]).unwrap_err();
+        assert_eq!(e.code, ShmCode::Errno(Errno::Einval));
+        let e = f.read(size, 1).unwrap_err();
+        assert_eq!(e.code, ShmCode::Errno(Errno::Einval));
+        assert_eq!(
+            e.message,
+            format!(
+                "read: {size}+1 is outside export {} ({size} bytes)",
+                info.id
+            )
+        );
+    }
+
+    #[test]
+    fn create_makes_zeros_and_refuses_an_existing_name() {
+        let rig = shm_rig();
+        let f = rig.m.shm_create("fromhost", 300_100, 0o600).unwrap();
+        assert_eq!(f.info().size, 300_100);
+        assert_eq!(f.read_all().unwrap(), vec![0; 300_100]);
+        let data = content(300_100, 9);
+        f.write(0, &data).unwrap();
+        assert_eq!(rig.fake().content("fromhost"), data);
+        let e = rig.m.shm_create("fromhost", 10, 0o600).unwrap_err();
+        assert_eq!(e.code, ShmCode::Errno(Errno::Eexist));
+        let e = rig.m.shm_create("huge", 1 << 53, 0o600).unwrap_err();
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (
+                ShmCode::Errno(Errno::Einval),
+                "create: bad size 9007199254740992"
+            )
+        );
+    }
+
+    #[test]
+    fn open_id_sees_a_guest_export_and_its_release() {
+        let rig = shm_rig();
+        let id = rig.fake().guest_export(b"from the guest", true);
+        let a = rig.m.shm_open_id(id).unwrap();
+        let info = a.info();
+        assert_eq!(
+            (info.origin, info.name, info.size),
+            (ShmOrigin::Guest, None, 14)
+        );
+        assert_eq!(a.read_all().unwrap(), b"from the guest");
+        let b = rig.m.shm_open_id(id).unwrap();
+        b.close().unwrap();
+        assert_eq!(b.closed(), Some(ShmClose::Closed));
+        assert_eq!(a.read(0, 4).unwrap(), b"from");
+        rig.fake().guest_release(id);
+        assert_eq!(
+            a.wait_closed(Some(Duration::from_secs(1))),
+            Some(ShmClose::Released)
+        );
+        is(
+            a.read(0, 1),
+            Errno::Ebadf,
+            "read: the handle is closed (released)",
+        );
+        is(
+            rig.m.shm_open_id(id),
+            Errno::Enoent,
+            &format!("openId: no export {id}"),
+        );
+    }
+
+    #[test]
+    fn a_read_only_guest_export_refuses_writes() {
+        let rig = shm_rig();
+        let id = rig.fake().guest_export(b"read me", false);
+        let f = rig.m.shm_open_id(id).unwrap();
+        assert!(!f.info().writable);
+        is(
+            f.write(0, b"x"),
+            Errno::Eacces,
+            &format!("write: export {id} is read-only for the host"),
+        );
+        assert_eq!(f.read_all().unwrap(), b"read me");
+    }
+
+    #[test]
+    fn stale_and_refresh_follow_the_generation() {
+        let rig = shm_rig();
+        rig.fake().put("big", &content(MIB, 3));
+        let f = rig.m.shm_open("big").unwrap();
+        assert!(!f.is_stale().unwrap());
+        rig.fake().put("small", &content(MIB, 4));
+        let g = rig.m.shm_open("small").unwrap();
+        rig.fake().truncate("small", 600_000);
+        assert!(g.is_stale().unwrap());
+        assert_eq!(g.info().size, MIB as u64);
+        assert!(g.refresh(false).unwrap());
+        let info = g.info();
+        assert_eq!((info.generation, info.size), (2, 600_000));
+        assert!(g.refresh(true).unwrap());
+        assert_eq!(g.info().generation, 3);
+        assert!(!g.is_stale().unwrap());
+    }
+
+    #[test]
+    fn refused_names() {
+        let rig = shm_rig();
+        for bad in ["../x", "", "dir/x"] {
+            let e = rig.m.shm_open(bad).unwrap_err();
+            assert_eq!(e.code, ShmCode::Errno(Errno::Einval), "{bad:?}: {e}");
+        }
+        let e = rig.m.shm_open("dir").unwrap_err();
+        assert_eq!(e.code, ShmCode::Errno(Errno::Eisdir));
+        let long = "x".repeat(256);
+        is(
+            rig.m.shm_open(&long),
+            Errno::Enametoolong,
+            &format!("open {long:?}: name longer than 255 bytes"),
+        );
+        is(
+            rig.m.shm_open("a\0b"),
+            Errno::Einval,
+            "open \"a\\0b\": name contains NUL",
+        );
+        is(
+            rig.m.shm_open_id(987_654),
+            Errno::Enoent,
+            "openId: no export 987654",
+        );
+    }
+
+    #[test]
+    fn closing_a_host_export_releases_its_other_handles() {
+        let rig = shm_rig();
+        rig.fake().put("big", &content(MIB, 5));
+        let a = rig.m.shm_open("big").unwrap();
+        let b = rig.m.shm_open("big").unwrap();
+        assert_ne!(a.info().id, b.info().id);
+        let a2 = rig.m.shm_open_id(a.info().id).unwrap();
+        a.close().unwrap();
+        assert_eq!(a.closed(), Some(ShmClose::Closed));
+        assert_eq!(
+            a2.wait_closed(Some(Duration::from_secs(1))),
+            Some(ShmClose::Released)
+        );
+        assert_eq!(b.closed(), None);
+        assert_eq!(b.read(0, 4).unwrap().len(), 4);
+        a.close().unwrap();
+        is(
+            a.write(0, b"x"),
+            Errno::Ebadf,
+            "write: the handle is closed (closed)",
+        );
+    }
+
+    #[test]
+    fn stats_count_handles_reads_and_writes() {
+        let rig = shm_rig();
+        assert_eq!(rig.m.shm_stats(), ShmStats::default());
+        rig.fake().put("big", &content(20_000, 6));
+        let a = rig.m.shm_open("big").unwrap();
+        let b = rig.m.shm_open("big").unwrap();
+        a.read(0, 100).unwrap();
+        a.read_all().unwrap();
+        b.write(5, b"abc").unwrap();
+        assert!(a.read(20_000, 1).is_err());
+        assert_eq!(
+            rig.m.shm_stats(),
+            ShmStats {
+                open: 2,
+                reads: 2,
+                bytes_read: 20_100,
+                writes: 1,
+                bytes_written: 3,
+            }
+        );
+        a.close().unwrap();
+        assert_eq!(rig.m.shm_stats().open, 1);
+        drop(b);
+        assert_eq!(rig.m.shm_stats().open, 0);
+    }
+
+    #[test]
+    fn without_the_driver_open_is_enodev_and_open_id_enoent() {
+        let rig = shm_rig_with(false, false);
+        is(
+            rig.m.shm_open("x"),
+            Errno::Enodev,
+            "open \"x\": the kernel has no kwshm",
+        );
+        is(
+            rig.m.shm_create("x", 1, 0o600),
+            Errno::Enodev,
+            "create \"x\": the kernel has no kwshm",
+        );
+        is(rig.m.shm_open_id(3), Errno::Enoent, "openId: no export 3");
+    }
+
+    #[test]
+    fn the_machine_end_ends_every_handle_with_exit_and_later_calls_econnaborted() {
+        let rig = shm_rig();
+        rig.fake().put("big", &content(8_192, 8));
+        let a = rig.m.shm_open("big").unwrap();
+        let b = rig.m.shm_open("big").unwrap();
+        rig.sh.close();
+        for h in [&a, &b] {
+            assert_eq!(
+                h.wait_closed(Some(Duration::from_secs(1))),
+                Some(ShmClose::Exit)
+            );
+        }
+        is(
+            a.read(0, 1),
+            Errno::Ebadf,
+            "read: the handle is closed (exit)",
+        );
+        is(
+            rig.m.shm_open("big"),
+            Errno::Econnaborted,
+            "the kernel exited",
+        );
+        is(
+            rig.m.shm_open_id(1),
+            Errno::Econnaborted,
+            "the kernel exited",
+        );
+        a.close().unwrap();
+        assert_eq!(a.closed(), Some(ShmClose::Exit));
+        assert_eq!(rig.m.shm_stats().open, 0);
+    }
+
+    #[test]
+    fn without_the_shm_device_every_call_is_enodev() {
+        let ctl = Control::new();
+        let (_c, w) = oneshot();
+        let m = Machine::with_shm(ctl, None, w);
+        let tail = "needs the kwshm device, which this machine has not (Options.shm is None)";
+        is(
+            m.shm_open("x"),
+            Errno::Enodev,
+            &format!("open \"x\" {tail}"),
+        );
+        is(
+            m.shm_create("x", 1, 0o600),
+            Errno::Enodev,
+            &format!("create \"x\" {tail}"),
+        );
+        is(m.shm_open_id(1), Errno::Enodev, &format!("openId {tail}"));
+        assert_eq!(m.shm_stats(), ShmStats::default());
+    }
+
+    #[test]
+    fn a_dropped_host_handle_closes_its_export() {
+        let rig = shm_rig();
+        rig.fake().put("big", &content(8_192, 10));
+        let f = rig.m.shm_open("big").unwrap();
+        let id = f.info().id;
+        drop(f);
+        let t = Instant::now();
+        while !rig.fake().seen().contains(&(5, id)) {
+            assert!(t.elapsed() < Duration::from_secs(1), "no CLOSE for {id}");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(rig.m.shm_stats().open, 0);
+        is(
+            rig.m.shm_open_id(id),
+            Errno::Enoent,
+            &format!("openId: no export {id}"),
+        );
     }
 }

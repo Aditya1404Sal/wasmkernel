@@ -347,20 +347,11 @@ impl Kernel {
         } else if !exists {
             return -ENOENT;
         }
-        let existing = self.files[name].id;
-        if let Some(id) = existing {
-            return id as i32;
-        }
+        // Each open is an export of its own over the file's pages, as the kernel makes it.
         let id = self.next_id();
         let file = self.files.remove(name).unwrap();
         self.attach(id, FLAG_WRITABLE, file.generation, &file);
-        self.files.insert(
-            name.to_string(),
-            File {
-                id: Some(id),
-                ..file
-            },
-        );
+        self.files.insert(name.to_string(), file);
         self.by_id.insert(id, name.to_string());
         id as i32
     }

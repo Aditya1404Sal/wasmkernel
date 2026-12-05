@@ -40,7 +40,6 @@ mod p9;
 #[allow(dead_code)] // used by the 9p rule tests (Task 4)
 mod p9test;
 mod release;
-#[allow(dead_code)] // used by the shm API (Task 2)
 mod shm;
 #[cfg(test)]
 mod shmtest;
@@ -83,6 +82,6 @@ pub use mounts::{
 };
 pub use net::{Net, NetBackendKind};
 pub use netpolicy::{Kind, Policy, Range};
-pub use shm::{Shm, ShmCode, ShmError};
+pub use shm::{Shm, ShmClose, ShmCode, ShmError, ShmFile, ShmInfo, ShmOrigin, ShmStats};
 pub use tty::{End, Output, SessionCode, SessionError, Size, Stage, User};
 pub use vsock::{ForwardSpec, Vsock};

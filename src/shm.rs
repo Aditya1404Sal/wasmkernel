@@ -8,10 +8,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{
-    AtomicBool,
-    Ordering::{AcqRel, Acquire, Release},
+    AtomicBool, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::console::Control;
@@ -108,7 +108,7 @@ pub struct ShmError {
 }
 
 impl ShmError {
-    fn new(errno: Errno, message: impl Into<String>) -> ShmError {
+    pub(crate) fn new(errno: Errno, message: impl Into<String>) -> ShmError {
         ShmError {
             code: ShmCode::Errno(errno),
             message: message.into(),
@@ -242,6 +242,8 @@ struct State {
     /// Exports whose late answer needs a CLOSE (at most `cap`).
     owed_closes: VecDeque<u32>,
     exports: HashMap<u32, (u64, ExportInfo)>,
+    /// The live handles of each export (at most the embedder's own).
+    handles: HashMap<u32, Vec<Weak<HandleState>>>,
     next_tag: u32,
     next_seq: u64,
     closed: bool,
@@ -284,6 +286,17 @@ pub(crate) struct ShmShared {
     attn: AtomicBool,
     /// Bit 7 is owed: a request waits for the kernel.
     owed: AtomicBool,
+    counters: Arc<Counters>,
+}
+
+/// What `Machine::shm_stats` reports.
+#[derive(Default)]
+struct Counters {
+    open: AtomicU64,
+    reads: AtomicU64,
+    bytes_read: AtomicU64,
+    writes: AtomicU64,
+    bytes_written: AtomicU64,
 }
 
 fn wait_until<'a, T>(
@@ -324,6 +337,7 @@ impl ShmShared {
                 lost: VecDeque::new(),
                 owed_closes: VecDeque::new(),
                 exports: HashMap::new(),
+                handles: HashMap::new(),
                 next_tag: 1,
                 next_seq: 0,
                 closed: false,
@@ -331,6 +345,7 @@ impl ShmShared {
             room: Condvar::new(),
             attn: AtomicBool::new(false),
             owed: AtomicBool::new(false),
+            counters: Arc::default(),
         })
     }
 
@@ -338,14 +353,17 @@ impl ShmShared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     pub(crate) fn control(&self) -> &Arc<Control> {
         &self.control
     }
 
+    #[cfg(test)]
     pub(crate) fn driver(&self) -> bool {
         self.driver
     }
 
+    #[cfg(test)]
     pub(crate) fn is_closed(&self) -> bool {
         self.lock().closed
     }
@@ -551,7 +569,7 @@ impl ShmShared {
 
     /// The kernel exited: what waits fails ECONNABORTED and every export is forgotten.
     pub(crate) fn close(&self) {
-        let (pending, jobs) = {
+        let (pending, jobs, handles) = {
             let mut st = self.lock();
             if st.closed {
                 return;
@@ -564,6 +582,7 @@ impl ShmShared {
             (
                 std::mem::take(&mut st.pending),
                 std::mem::take(&mut st.jobs),
+                std::mem::take(&mut st.handles),
             )
         };
         self.attn.store(false, Release);
@@ -574,6 +593,9 @@ impl ShmShared {
         }
         for j in jobs {
             j.done.complete(Err(exited_for(j.what)));
+        }
+        for h in handles.into_values().flatten().filter_map(|w| w.upgrade()) {
+            h.end(ShmClose::Exit);
         }
     }
 
@@ -635,8 +657,81 @@ impl ShmShared {
         }
     }
 
+    /// The export is gone: its handles end `Released` (`Closed` for the one closing it).
     fn remove_export(&self, id: u32) {
-        self.lock().exports.remove(&id);
+        let handles = {
+            let mut st = self.lock();
+            st.exports.remove(&id);
+            st.handles.remove(&id)
+        };
+        for h in handles.into_iter().flatten().filter_map(|w| w.upgrade()) {
+            h.released();
+        }
+    }
+
+    /// A handle for export `id`, registered while the export still exists.
+    fn new_handle(
+        &self,
+        id: u32,
+        what: &str,
+    ) -> Result<(Arc<HandleState>, u64, ExportInfo), ShmError> {
+        let mut st = self.lock();
+        if st.closed {
+            return Err(exited());
+        }
+        let Some((serial, info)) = st.exports.get(&id).cloned() else {
+            return Err(no_export(what, id));
+        };
+        let state = Arc::new(HandleState {
+            inner: Mutex::new(HandleInner {
+                ended: None,
+                closing: false,
+            }),
+            ended: Condvar::new(),
+            counters: self.counters.clone(),
+        });
+        let list = st.handles.entry(id).or_default();
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(&state));
+        self.counters.open.fetch_add(1, Relaxed);
+        Ok((state, serial, info))
+    }
+
+    /// A handle that ended on its own leaves the registry.
+    fn forget(&self, id: u32, state: &Arc<HandleState>) {
+        let mut st = self.lock();
+        if let Some(list) = st.handles.get_mut(&id) {
+            list.retain(|w| w.upgrade().is_some_and(|h| !Arc::ptr_eq(&h, state)));
+            if list.is_empty() {
+                st.handles.remove(&id);
+            }
+        }
+    }
+
+    /// Asks the kernel to close export `id` and does not wait for its answer.
+    fn close_nowait(&self, id: u32) {
+        let mut st = self.lock();
+        if st.closed || !self.driver {
+            return;
+        }
+        if st.owed_closes.len() >= self.cap {
+            st.owed_closes.pop_front();
+            self.log("[host] shm: too many late exports to close: the oldest stays pinned");
+        }
+        st.owed_closes.push_back(id);
+        drop(st);
+        self.submitted(true);
+    }
+
+    pub(crate) fn stats(&self) -> ShmStats {
+        let c = &self.counters;
+        ShmStats {
+            open: c.open.load(Relaxed),
+            reads: c.reads.load(Relaxed),
+            bytes_read: c.bytes_read.load(Relaxed),
+            writes: c.writes.load(Relaxed),
+            bytes_written: c.bytes_written.load(Relaxed),
+        }
     }
 
     #[cfg(test)]
@@ -946,6 +1041,267 @@ impl ShmDevice {
     #[cfg(test)]
     pub(crate) fn export_count(&self) -> usize {
         self.exports.len()
+    }
+}
+
+/// Where an export came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShmOrigin {
+    Host,
+    Guest,
+}
+
+/// An export as one handle sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShmInfo {
+    pub id: u32,
+    pub name: Option<String>,
+    pub origin: ShmOrigin,
+    pub size: u64,
+    pub pages: u32,
+    pub writable: bool,
+    pub generation: u32,
+}
+
+/// How a handle ended: closed by its own `close`, released by the kernel, or at the machine's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShmClose {
+    Closed,
+    Released,
+    Exit,
+}
+
+impl ShmClose {
+    fn name(self) -> &'static str {
+        match self {
+            ShmClose::Closed => "closed",
+            ShmClose::Released => "released",
+            ShmClose::Exit => "exit",
+        }
+    }
+}
+
+/// The machine's handles and copies so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShmStats {
+    pub open: u64,
+    pub reads: u64,
+    pub bytes_read: u64,
+    pub writes: u64,
+    pub bytes_written: u64,
+}
+
+struct HandleInner {
+    ended: Option<ShmClose>,
+    closing: bool,
+}
+
+/// What a handle and the registry share: how the handle ended.
+pub(crate) struct HandleState {
+    inner: Mutex<HandleInner>,
+    ended: Condvar,
+    counters: Arc<Counters>,
+}
+
+impl HandleState {
+    fn lock(&self) -> MutexGuard<'_, HandleInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn end(&self, how: ShmClose) {
+        let mut g = self.lock();
+        if g.ended.is_none() {
+            g.ended = Some(how);
+            self.counters.open.fetch_sub(1, Relaxed);
+            self.ended.notify_all();
+        }
+    }
+
+    fn released(&self) {
+        let closing = self.lock().closing;
+        self.end(if closing {
+            ShmClose::Closed
+        } else {
+            ShmClose::Released
+        });
+    }
+
+    fn how(&self) -> Option<ShmClose> {
+        self.lock().ended
+    }
+}
+
+/// A handle to one export of the kernel's (Node's `ShmFile`): copies in and out, no views.
+/// Dropping a live one closes it without waiting.
+pub struct ShmFile {
+    shared: Arc<ShmShared>,
+    state: Arc<HandleState>,
+    id: u32,
+    serial: u64,
+    name: Option<String>,
+    origin: ShmOrigin,
+    last: Mutex<ExportInfo>,
+}
+
+impl ShmFile {
+    /// A handle to export `id` (an answer of the kernel's or a known id); `what` names the call.
+    pub(crate) fn attach(
+        shared: &Arc<ShmShared>,
+        id: u32,
+        what: &str,
+        name: Option<&str>,
+    ) -> Result<ShmFile, ShmError> {
+        let (state, serial, info) = shared.new_handle(id, what)?;
+        let origin = if info.guest {
+            ShmOrigin::Guest
+        } else {
+            ShmOrigin::Host
+        };
+        Ok(ShmFile {
+            shared: shared.clone(),
+            state,
+            id,
+            serial,
+            name: name.map(str::to_string),
+            origin,
+            last: Mutex::new(info),
+        })
+    }
+
+    /// Size, pages and generation of the latest page list the kernel gave.
+    pub fn info(&self) -> ShmInfo {
+        let latest = self
+            .shared
+            .export(self.id)
+            .filter(|(s, _)| *s == self.serial)
+            .map(|(_, e)| e);
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = latest {
+            *last = e;
+        }
+        ShmInfo {
+            id: self.id,
+            name: self.name.clone(),
+            origin: self.origin,
+            size: last.size,
+            pages: last.pages,
+            writable: last.writable,
+            generation: last.generation,
+        }
+    }
+
+    fn live(&self, what: &str) -> Result<(), ShmError> {
+        match self.state.how() {
+            None => Ok(()),
+            Some(h) => Err(ShmError::new(
+                Errno::Ebadf,
+                format!("{what}: the handle is closed ({})", h.name()),
+            )),
+        }
+    }
+
+    pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, ShmError> {
+        self.live("read")?;
+        let data = self.shared.read(self.id, self.serial, offset, len)?;
+        let c = &self.shared.counters;
+        c.reads.fetch_add(1, Relaxed);
+        c.bytes_read.fetch_add(data.len() as u64, Relaxed);
+        Ok(data)
+    }
+
+    /// The whole export, as its size was when this handle last looked.
+    pub fn read_all(&self) -> Result<Vec<u8>, ShmError> {
+        self.live("read")?;
+        self.read(0, self.info().size)
+    }
+
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), ShmError> {
+        self.live("write")?;
+        self.shared
+            .write(self.id, self.serial, offset, data.to_vec())?;
+        let c = &self.shared.counters;
+        c.writes.fetch_add(1, Relaxed);
+        c.bytes_written.fetch_add(data.len() as u64, Relaxed);
+        Ok(())
+    }
+
+    /// Asks the kernel for a new page list (`force`: even when the file did not change).
+    pub fn refresh(&self, force: bool) -> Result<bool, ShmError> {
+        self.live("refresh")?;
+        let before = self.info().generation;
+        let op = ShmOp::Refresh { id: self.id, force };
+        self.shared.request(op, "refresh")?;
+        Ok(self.info().generation != before)
+    }
+
+    /// True when the file changed since the last page list.
+    pub fn is_stale(&self) -> Result<bool, ShmError> {
+        self.live("isStale")?;
+        let r = self
+            .shared
+            .request(ShmOp::Check { id: self.id }, "isStale")?;
+        Ok(r == 1)
+    }
+
+    /// Closes a host export for every handle of it; a guest export ends only this handle.
+    pub fn close(&self) -> Result<(), ShmError> {
+        if self.state.how().is_some() {
+            return Ok(());
+        }
+        if self.origin == ShmOrigin::Host {
+            self.state.lock().closing = true;
+            let r = self.shared.request(ShmOp::Close { id: self.id }, "close");
+            self.state.lock().closing = false;
+            match r {
+                Ok(_) => {}
+                Err(e) if e.code == ShmCode::Errno(Errno::Enoent) => {}
+                Err(e) => {
+                    if self.state.how().is_none() {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        self.state.end(ShmClose::Closed);
+        self.shared.forget(self.id, &self.state);
+        Ok(())
+    }
+
+    pub fn closed(&self) -> Option<ShmClose> {
+        self.state.how()
+    }
+
+    /// Waits for the handle to end: how it did, or None at the timeout (None: no timeout).
+    pub fn wait_closed(&self, timeout: Option<Duration>) -> Option<ShmClose> {
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        let mut g = self.state.lock();
+        while g.ended.is_none() {
+            g = wait_until(&self.state.ended, g, deadline)?;
+        }
+        g.ended
+    }
+}
+
+impl fmt::Debug for ShmFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShmFile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("closed", &self.closed())
+            .finish()
+    }
+}
+
+impl Drop for ShmFile {
+    fn drop(&mut self) {
+        if self.state.how().is_some() {
+            return;
+        }
+        if self.origin == ShmOrigin::Host {
+            self.shared.close_nowait(self.id);
+        }
+        self.state.end(ShmClose::Closed);
+        self.shared.forget(self.id, &self.state);
     }
 }
 
