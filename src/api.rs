@@ -13,13 +13,16 @@ use std::time::Duration;
 
 use crate::chanloop::{ChanApi, Request, SessionKey};
 use crate::console::{Control, Exit};
+use crate::fetch::{FetchError, FetchRequest, FetchResponse, fetch_over};
 use crate::forward::{ForwardId, connect_spec};
 use crate::fs::{Errno, Fs};
 use crate::machine::{Options, run_machine};
 use crate::mounts::{Mount, MountCode, MountError, MountOptions, MountSpec, normalize_mount_path};
 use crate::release::Lookup;
 use crate::shm::{ShmError, ShmFile, ShmOp, ShmShared, ShmStats};
-use crate::stream::{Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WrittenCount, oneshot, pipe};
+use crate::stream::{
+    Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, WrittenCount, oneshot, pipe,
+};
 use crate::tty::{
     Cmd, End, Ends, Exec, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output, PIPES_SIZE,
     SessionCode, SessionError, Sink, Size, TTY_PORT, User, aborted, kernel_gone, new_session_id,
@@ -190,13 +193,23 @@ impl Machine {
         let cancel = opts.cancel.as_ref();
         let s = open_streams(api, spec, Sink::Pipe(out), Sink::Discard, cancel)?;
         Ok(GuestStream(Arc::new(Connection {
-            session: s.session,
+            session: Some(s.session),
             rx,
             tx: s.input,
             read_timeout: Mutex::new(None),
             write_timeout: Mutex::new(None),
             port,
         })))
+    }
+
+    /// One HTTP/1.1 request to a server on a guest port, through `connect`; `bytes()` of the
+    /// response is capped at the limits' `exec_output`.
+    pub fn fetch(&self, req: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        let res = fetch_over(|port, opts| self.connect(port, opts), req)?;
+        Ok(match &self.0.chan {
+            Some(api) => res.capped(api.limits().exec_output),
+            None => res,
+        })
     }
 
     /// Starts `cmd` on a new pty once kwtty has opened it (Node's `vm.spawn()`); no program: the
@@ -443,7 +456,7 @@ impl CancelToken {
     }
 
     /// Runs `f` once at the cancel, at once when it came; the hook's drop removes it.
-    fn on_cancel(&self, f: Box<dyn FnOnce() + Send>) -> CancelHook {
+    pub(crate) fn on_cancel(&self, f: Box<dyn FnOnce() + Send>) -> CancelHook {
         let mut t = lock(&self.0);
         if t.cancelled {
             drop(t);
@@ -466,7 +479,7 @@ impl fmt::Debug for CancelToken {
 }
 
 /// A call's hook on a token, removed when the call returns.
-struct CancelHook(Option<(CancelToken, u64)>);
+pub(crate) struct CancelHook(Option<(CancelToken, u64)>);
 
 impl Drop for CancelHook {
     fn drop(&mut self) {
@@ -1124,8 +1137,8 @@ pub struct GuestStream(Arc<Connection>);
 /// What the clones share. Each pipe has its own lock inside, so no call of one clone waits
 /// behind another clone's read or write.
 struct Connection {
-    /// First, so a drop closes the session before its pipes end.
-    session: SessionHandle,
+    /// First, so a drop closes the session before its pipes end; None only in tests.
+    session: Option<SessionHandle>,
     rx: PipeRx,
     /// `shutdown(Write)` ends it: a write waiting for room, and every later one, fail.
     tx: PipeTx,
@@ -1145,10 +1158,54 @@ impl GuestStream {
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match how {
             Shutdown::Write => self.0.tx.end(PipeEnd::Eof),
-            Shutdown::Read => self.0.session.command(Cmd::ShutRead),
-            Shutdown::Both => self.0.session.close(),
+            Shutdown::Read => self.0.session.iter().for_each(|s| s.command(Cmd::ShutRead)),
+            Shutdown::Both => self.0.session.iter().for_each(SessionHandle::close),
         }
         Ok(())
+    }
+
+    /// Resets the connection: both ways fail at once and the guest sees a reset.
+    pub(crate) fn reset(&self) {
+        match &self.0.session {
+            Some(s) => s.command(Cmd::Reset),
+            None => {
+                let (kind, why) = (io::ErrorKind::ConnectionReset, "the connection was reset");
+                self.0.tx.end(PipeEnd::Failed(kind, why.into()));
+                self.0.rx.fail(kind, why);
+            }
+        }
+    }
+
+    /// Takes what fits of `data`, 0 when the pipe is full; never waits.
+    pub(crate) fn try_write(&self, data: &[u8]) -> Result<usize, PipeEnd> {
+        self.0.tx.try_write(data)
+    }
+
+    /// Up to `max` bytes, else the end once the bytes are read; never waits.
+    pub(crate) fn try_read(&self, max: usize) -> Read {
+        self.0.rx.try_read(max)
+    }
+
+    /// `f` runs when bytes or the end come, and when a full pipe has room again.
+    pub(crate) fn on_wake(&self, f: WakeFn) {
+        self.0.rx.on_data(f.clone());
+        self.0.tx.on_room(f);
+    }
+
+    /// A stream with no session; the test drives the guest's end of both pipes.
+    #[cfg(test)]
+    pub(crate) fn for_test(port: u16, pipe_size: usize) -> (GuestStream, PipeRx, PipeTx) {
+        let (to_guest, from_host) = pipe(pipe_size);
+        let (to_host, from_guest) = pipe(pipe_size);
+        let conn = Connection {
+            session: None,
+            rx: from_guest,
+            tx: to_guest,
+            read_timeout: Mutex::new(None),
+            write_timeout: Mutex::new(None),
+            port,
+        };
+        (GuestStream(Arc::new(conn)), from_host, to_host)
     }
 
     /// Another handle of the same stream; the timeouts are shared, as a socket's are.
@@ -1251,18 +1308,18 @@ impl fmt::Debug for Forward {
 /// A flag and a condition variable that pipe hooks ring, so no ring between a check and a
 /// wait is lost.
 #[derive(Default)]
-struct Bell {
+pub(crate) struct Bell {
     rung: Mutex<bool>,
     cv: Condvar,
 }
 
 impl Bell {
-    fn ring(&self) {
+    pub(crate) fn ring(&self) {
         *lock(&self.rung) = true;
         self.cv.notify_all();
     }
 
-    fn wait(&self) {
+    pub(crate) fn wait(&self) {
         let mut rung = lock(&self.rung);
         while !*rung {
             rung = self.cv.wait(rung).unwrap_or_else(PoisonError::into_inner);
@@ -1295,6 +1352,7 @@ mod tests {
 
     use super::*;
     use crate::chanloop::Request;
+    use crate::fetch::FetchCode;
     use crate::limits::{ChannelLimits, MIN_QUEUE};
     use crate::machine::tests::{
         Sink, idle_kernel, kernel_options, lookup, options, run, tiny, wat, yielding_kernel,
@@ -2161,6 +2219,91 @@ mod tests {
             assert!(!waiting.is_finished());
             s.shutdown(Shutdown::Read).unwrap();
             assert_eq!(waiting.join().unwrap(), Ok(0));
+        });
+    }
+
+    #[test]
+    fn machine_fetch_reaches_a_guest_port() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec();
+        let rig = rig_of(move || Prog::Tcp(wire.clone()));
+        let res = rig
+            .machine
+            .fetch(&FetchRequest::get("http://x:8080/f"))
+            .expect("fetched");
+        assert_eq!(res.status, 200);
+        assert_eq!(res.bytes().expect("the body"), b"ok");
+        let open = OpenSeen {
+            size: PIPES_SIZE,
+            options: vec![(O_CONNECT | O_CRITICAL, 8080u16.to_le_bytes().to_vec())],
+        };
+        assert_eq!(rig.kw.lock().unwrap().opens, [open]);
+        let (m, _done) = without_device();
+        let e = m.fetch(&FetchRequest::get("http://x/")).err().unwrap();
+        assert_eq!(e.code, FetchCode::Session(SessionCode::Enodev));
+    }
+
+    /// A guest server that sends part of a body it promised more of, then waits.
+    fn half_a_body() -> Prog {
+        Prog::Tcp(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\npart".to_vec())
+    }
+
+    /// Reads the body of `res` on a thread until it fails: how it failed and how long after `at`.
+    fn read_until_it_fails(
+        res: FetchResponse,
+        at: &Mutex<Option<Instant>>,
+    ) -> (FetchError, Duration) {
+        let mut body = res.into_body();
+        let mut buf = [0u8; 4096];
+        loop {
+            match body.read(&mut buf) {
+                Ok(0) => panic!("the body ended"),
+                Ok(_) => {}
+                Err(e) => {
+                    let took =
+                        Instant::now().saturating_duration_since(at.lock().unwrap().unwrap());
+                    let fe = e.get_ref().and_then(|i| i.downcast_ref::<FetchError>());
+                    return (fe.cloned().expect("a FetchError"), took);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_machine_end_or_a_cancel_during_a_body_read_fails_the_read() {
+        let at = Mutex::new(None);
+        // The machine ends while a read waits.
+        let rig = rig_of(half_a_body);
+        let res = rig
+            .machine
+            .fetch(&FetchRequest::get("http://x:8080/"))
+            .expect("fetched");
+        let (e, took) = thread::scope(|sc| {
+            let reader = sc.spawn(|| read_until_it_fails(res, &at));
+            thread::sleep(100 * MS);
+            *at.lock().unwrap() = Some(Instant::now());
+            rig.stop();
+            reader.join().unwrap()
+        });
+        assert_eq!(e.code, FetchCode::Io(ErrorKind::ConnectionAborted), "{e}");
+        assert!(took < SEC, "{took:?}");
+
+        // The caller cancels the token of the connect while a read waits.
+        let rig = rig_of(half_a_body);
+        let token = CancelToken::new();
+        let mut req = FetchRequest::get("http://x:8080/");
+        req.connect.cancel = Some(token.clone());
+        let res = rig.machine.fetch(&req).expect("fetched");
+        let (e, took) = thread::scope(|sc| {
+            let reader = sc.spawn(|| read_until_it_fails(res, &at));
+            thread::sleep(100 * MS);
+            *at.lock().unwrap() = Some(Instant::now());
+            token.cancel();
+            reader.join().unwrap()
+        });
+        assert_eq!(e.code, FetchCode::Aborted, "{e}");
+        assert!(took < SEC, "{took:?}");
+        eventually("the connection is gone", SEC, || {
+            rig.stats().map(|s| s.open) == Some(0)
         });
     }
 

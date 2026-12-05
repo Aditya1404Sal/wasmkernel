@@ -11,6 +11,7 @@ mod cpu;
 mod devices;
 mod disk;
 mod engine;
+mod fetch;
 mod forward;
 mod fs;
 mod fswork;
@@ -69,6 +70,10 @@ pub use api::{
 };
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};
+pub use fetch::{
+    FetchBody, FetchCode, FetchError, FetchRequest, FetchResponse, HTTP_MAX_HEADER_BYTES,
+    ResponseBody, fetch_over,
+};
 pub use fs::{
     Errno, FileCaps, FileKind, Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags, FsSetAttr,
     FsStatFs,
