@@ -151,6 +151,17 @@ fn help_names_mount() {
 }
 
 #[test]
+fn help_names_shm_and_wasi() {
+    let dir = TempDir::new();
+    let d = wait(
+        host(&dir, &["--help"]).spawn().unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(d.out.contains("--shm") && d.out.contains("--wasi"), "{d:?}");
+}
+
+#[test]
 fn refused_flag_exits_255() {
     let dir = TempDir::new();
     let d = wait(

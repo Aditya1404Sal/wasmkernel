@@ -93,7 +93,8 @@ binfmt_misc hands them to kwwasi (/usr/lib/kw/kwwasi, a link to kwbox), which
 talks to the host over vsock port 1021 and does the program's file and socket
 I/O in the guest, as that process; killing kwwasi ends the program. It needs
 vsock, and kwwasi registered in the guest (the kw layer's /usr/lib/kw/rc does
-it at boot, also in the base shell). A killed program's threads that wait in
+it at boot, also in the base shell). A program is compiled at its first run in
+the machine (no disk cache). A killed program's threads that wait in
 memory.atomic.wait are woken to end; one still parked 5 s after the kill is
 left running, counted and logged.
 
@@ -163,7 +164,14 @@ Where this host differs from js/cli.ts:
   having sent nothing, is reset.
 - --wasi with --no-vsock exits 255 (js/cli.ts: 1). Its program threads are
   host threads (js/cli.ts: workers), at most 256, and its module cache keeps
-  16 modules in 512 MiB.
+  16 modules in 512 MiB. A program's memory has no cap beyond wasm32's 4 GiB.
+  Modules are compiled by Cranelift at their first run, with no pool of idle
+  threads and no disk cache. A module that defines its own shared memory, or
+  has a 64-bit memory, exits 126. The CLI prints no WASI statistics at exit.
+- Poll sleeps of a WASI program are exact nanoseconds (js/cli.ts: rounded up
+  to milliseconds), and a pointer outside its memory is EFAULT.
+- --shm opens nothing itself. A shm call that waits for the kernel more than
+  10 s is ETIMEDOUT; a queue of 1,024 requests bounds the device.
 - A --forward listens with a backlog of 128 (js/cli.ts: 511). An accept
   error (such as EMFILE) is not logged and waits for the next client
   (js/cli.ts: "[host] forward H: ...").
@@ -187,8 +195,7 @@ Where this host differs from js/cli.ts:
 - The host also raises the vsock interrupt when the guest reads the clock;
   UNKERNEL_VSOCK_CLOCK_HOOK=0 turns that off.
 
-The other flags of js/cli.ts (WASI programs, shared memory,
-Tailscale, display, sound, saved snapshots ({save}, --restore), more CPUs,
+The other flags of js/cli.ts (Tailscale, display, sound, saved snapshots ({save}, --restore), more CPUs,
 ...) are not in this host yet.
 "#;
 
@@ -1253,8 +1260,11 @@ mod tests {
             !lacks.contains("forward") && !lacks.contains("mount"),
             "{lacks}"
         );
-        for s in ["WASI programs", "shared memory"] {
-            assert!(lacks.contains(s), "{s}: {lacks}");
+        for s in ["--shm", "--wasi", "WASI programs", "shared memory"] {
+            assert!(USAGE.contains(s), "{s}");
+        }
+        for s in ["--shm", "--wasi", "WASI programs", "shared memory"] {
+            assert!(!lacks.contains(s), "{s}: {lacks}");
         }
     }
 
