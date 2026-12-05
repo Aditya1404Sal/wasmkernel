@@ -154,12 +154,12 @@ fn help_names_mount() {
 fn refused_flag_exits_255() {
     let dir = TempDir::new();
     let d = wait(
-        host(&dir, &["k.wasm", "--wasi"]).spawn().unwrap(),
+        host(&dir, &["k.wasm", "--display"]).spawn().unwrap(),
         Duration::from_secs(20),
     );
     assert_eq!(d.status.code(), Some(255), "{d:?}");
     assert!(
-        d.err.contains("[host]") && d.err.contains("--wasi"),
+        d.err.contains("[host]") && d.err.contains("--display"),
         "{d:?}"
     );
     assert!(d.out.is_empty(), "{d:?}");
@@ -857,4 +857,96 @@ fn sync_logs_a_block_flush() {
     // The line before the request is empty, as Node writes it.
     assert!(d.err.contains("\n\n[host] sync requested\n"), "{d:?}");
     assert!(d.out.contains("echo x > /data/s"), "{d:?}");
+}
+
+/// The kernel set beside `UNKERNEL_TEST_KERNEL`: its bundle's `initramfs/base-test.cpio`.
+fn base_test(kernel: &std::ffi::OsStr) -> Option<PathBuf> {
+    let b = Path::new(kernel).parent()?.parent()?;
+    Some(b.join("initramfs/base-test.cpio")).filter(|i| i.is_file())
+}
+
+#[test]
+fn wasi_with_no_vsock_is_refused_by_the_binary() {
+    let dir = TempDir::new();
+    let d = wait(
+        host(&dir, &["k.wasm", "--wasi", "--no-vsock"])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(255), "{d:?}");
+    let want = "[host] --wasi needs vsock (kwwasi connects over it); drop --no-vsock";
+    assert_eq!(d.err.lines().collect::<Vec<_>>(), [want], "{d:?}");
+    assert!(d.out.is_empty(), "{d:?}");
+}
+
+/// `--shm` gives kwtest the device: its kwshm checks run instead of being skipped.
+#[test]
+fn shm_lets_kwtest_check_kwshm() {
+    let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+        eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+        return;
+    };
+    let Some(initrd) = base_test(&k) else {
+        eprintln!("skipped: no initramfs/base-test.cpio beside the kernel's bundle");
+        return;
+    };
+    let dir = TempDir::new();
+    let child = host(
+        &dir,
+        &["--distro", "none", "--no-net", "--shm", "--timeout", "120"],
+    )
+    .args([
+        "--append",
+        "console=hvc0 rdinit=/usr/bin/kwtest",
+        "--initrd",
+    ])
+    .arg(&initrd)
+    .arg("--kernel")
+    .arg(&k)
+    .spawn()
+    .unwrap();
+    let d = wait(child, Duration::from_secs(240));
+    eprintln!("[test] {}", d.out);
+    assert!(d.out.contains("ok   kwshm: export id"), "{d:?}");
+    assert!(d.out.contains("kwtest: 0 failure(s)"), "{d:?}");
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+}
+
+/// `--wasi` runs a module from the guest's console: it writes "hi" and exits 42.
+#[test]
+fn wasi_runs_a_program_from_the_console() {
+    let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+        eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+        return;
+    };
+    let wasm = wat::parse_str(
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $x (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 8) "hi\0a")
+          (data (i32.const 0) "\08\00\00\00\03\00\00\00")
+          (func (export "_start")
+            (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 32)))
+            (call $x (i32.const 42))))"#,
+    )
+    .unwrap();
+    let octal: String = wasm.iter().map(|b| format!("\\{b:03o}")).collect();
+    let input = format!(
+        r"{{3}}printf '{octal}' > /tmp/m.wasm\nchmod +x /tmp/m.wasm\n/tmp/m.wasm\necho rc=$?\n{{2}}poweroff -f\n"
+    );
+    let dir = TempDir::new();
+    let child = host(
+        &dir,
+        &["--distro", "none", "--no-net", "--wasi", "--timeout", "120"],
+    )
+    .args(["--input", &input, "--kernel"])
+    .arg(&k)
+    .spawn()
+    .unwrap();
+    let d = wait(child, Duration::from_secs(240));
+    eprintln!("[test] {}", d.out);
+    assert!(d.out.contains("hi\r\n") || d.out.contains("hi\n"), "{d:?}");
+    assert!(d.out.contains("rc=42"), "{d:?}");
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use unkernel_wasmtime::{
     DataArg, Distro, ForwardSpec, HostDir, Initrd, MountOptions, MountSpec, Net, NetBackendKind,
-    Options, Vsock, disk_of, is_name, normalize_mount_path,
+    Options, Shm, Vsock, WasiOptions, disk_of, is_name, normalize_mount_path,
 };
 
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm]
@@ -20,7 +20,7 @@ pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kern
        [--input "text"] [--input-delay seconds] [--size COLSxROWS]
        [--no-net | --net-wisp URL] [--net-mtu N]
        [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
-       [--mount HOSTDIR:GUESTPATH[:ro]]...
+       [--mount HOSTDIR:GUESTPATH[:ro]]... [--shm] [--wasi]
        [--no-jit] [--stats] [--jit-budget N] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU,
@@ -86,6 +86,22 @@ distro images' user); symlinks stay symlinks and are never followed on the
 host. The folder must exist: otherwise the run ends with exit 1 before the
 kernel is read.
 
+--wasi (prototype) runs the guest's WASI programs (wasm32-wasi .wasm files,
+preview 1 or 0, executable, run by path; wasi-threads too) on this host's
+wasm engine, each in a thread of its own (one per wasm thread): the guest's
+binfmt_misc hands them to kwwasi (/usr/lib/kw/kwwasi, a link to kwbox), which
+talks to the host over vsock port 1021 and does the program's file and socket
+I/O in the guest, as that process; killing kwwasi ends the program. It needs
+vsock, and kwwasi registered in the guest (the kw layer's /usr/lib/kw/rc does
+it at boot, also in the base shell). A killed program's threads that wait in
+memory.atomic.wait are woken to end; one still parked 5 s after the kill is
+left running, counted and logged.
+
+--shm gives the guest kwshm (/dev/kwshm: guest programs export shmem files to
+the host, which reads and writes their pages in place; the SDK's vm.shm). The
+CLI itself opens nothing; it is there for kwtest's checks. Without it there is
+no /dev/kwshm.
+
 kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
 --jit-budget N lets the host compile N JIT modules; later code runs on the
 interpreter (the default keeps JIT code under about 1 GiB). --stats prints
@@ -145,6 +161,9 @@ Where this host differs from js/cli.ts:
   line.
 - A forwarded client that ends its sending side before the guest answers,
   having sent nothing, is reset.
+- --wasi with --no-vsock exits 255 (js/cli.ts: 1). Its program threads are
+  host threads (js/cli.ts: workers), at most 256, and its module cache keeps
+  16 modules in 512 MiB.
 - A --forward listens with a backlog of 128 (js/cli.ts: 511). An accept
   error (such as EMFILE) is not logged and waits for the next client
   (js/cli.ts: "[host] forward H: ...").
@@ -219,7 +238,6 @@ const NOT_YET: &[&str] = &[
     "profile-insns",
     "profile-root",
     "restore",
-    "shm",
     "sound",
     "sound-wav",
     "tailscale",
@@ -230,7 +248,6 @@ const NOT_YET: &[&str] = &[
     "tailscale-login-server",
     "tailscale-rewrite",
     "tailscale-state",
-    "wasi",
     "worker",
 ];
 
@@ -397,6 +414,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut distro, mut snapshot) = (None, false);
     let (mut no_net, mut mtu, mut wisp, mut no_vsock) = (false, None, None, false);
     let (mut forwards, mut mounts) = (Vec::new(), Vec::<MountArg>::new());
+    let (mut shm, mut wasi) = (false, false);
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
@@ -475,6 +493,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--stats" => stats = true,
             "--no-net" => no_net = true,
             "--no-vsock" => no_vsock = true,
+            "--shm" => shm = true,
+            "--wasi" => wasi = true,
             "--forward" => forwards.push(forward_of(value("HOSTPORT:GUESTPORT")?)?),
             "--mount" => {
                 let m = mount_of(value("HOSTDIR:GUESTPATH[:ro]")?, &cwd)?;
@@ -535,6 +555,9 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--mount needs vsock (the 9p server and kwtty run over it); drop --no-vsock".into(),
         );
     }
+    if no_vsock && wasi {
+        return Err("--wasi needs vsock (kwwasi connects over it); drop --no-vsock".into());
+    }
     // --data-template without --data is ignored, as in js/cli.ts.
     let data = data.map(|file| DataArg { file, template });
     // Alpine, unless the boot is a custom one (js/cli.ts:327-330).
@@ -579,8 +602,10 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         // Node's device, with the open limits.
         vsock: (!no_vsock).then(|| Vsock {
             forwards,
+            wasi: wasi.then(WasiOptions::open),
             ..Vsock::cli().with_env(|k| std::env::var(k).ok())
         }),
+        shm: shm.then(|| Shm::cli().with_env(|k| std::env::var(k).ok())),
         ..defaults
     };
     opts.check_disk_count()?;
@@ -651,7 +676,8 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
     use unkernel_wasmtime::{
-        ChannelLimits, DataArg, DiskArg, Distro, ForwardSpec, Initrd, Net, NetBackendKind,
+        ChannelLimits, DataArg, DiskArg, Distro, ForwardSpec, Initrd, Net, NetBackendKind, Shm,
+        WasiOptions,
     };
 
     fn p(a: &[&str]) -> Parsed {
@@ -1102,15 +1128,40 @@ mod tests {
     }
 
     #[test]
+    fn shm_turns_the_device_on() {
+        let shm = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts.shm,
+            _ => panic!("{a:?} was refused"),
+        };
+        assert_eq!(shm(&["k", "--shm"]), Some(Shm::cli()));
+        assert_eq!(shm(&["k"]), None);
+    }
+
+    #[test]
+    fn wasi_serves_programs_with_the_open_limits() {
+        let wasi = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts.vsock.and_then(|v| v.wasi),
+            _ => panic!("{a:?} was refused"),
+        };
+        assert_eq!(wasi(&["k", "--wasi"]), Some(WasiOptions::open()));
+        assert_eq!(wasi(&["k"]), None);
+    }
+
+    #[test]
+    fn wasi_with_no_vsock_is_refused() {
+        let want = "--wasi needs vsock (kwwasi connects over it); drop --no-vsock";
+        assert_eq!(refused(&["k", "--no-vsock", "--wasi"]), want);
+        assert_eq!(refused(&["k", "--wasi", "--no-vsock"]), want);
+    }
+
+    #[test]
     fn everything_else_is_refused_by_name() {
         for (a, word) in [
             (&["k", "--cpus", "2"][..], "--cpus"),
             (&["k", "--smp", "2"], "--smp"),
             (&["k", "--display"], "--display"),
             (&["k", "--sound"], "--sound"),
-            (&["k", "--shm"], "--shm"),
             (&["k", "--worker"], "--worker"),
-            (&["k", "--wasi"], "--wasi"),
             (&["k", "--restore", "f"], "--restore"),
             (&["k", "--profile", "f"], "--profile"),
             (&["k", "--frobnicate"], "--frobnicate"),
