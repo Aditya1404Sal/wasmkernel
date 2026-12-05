@@ -25,7 +25,7 @@ use crate::smp::{self, Smp, SmpParts};
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
-use crate::{engine, images, kwsparse, load};
+use crate::{engine, images, kpatch, kwsparse, load};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
 /// bundle has a command line, or there are disks and no initramfs.
@@ -483,6 +483,29 @@ struct Booted {
 }
 
 /// Everything before the first task runs; an error is the reason of exit code 1.
+/// The bundle's SMP kernel when `cpus > 1`, the file is not SMP and it carries the patch; else the file.
+fn derive_smp(bytes: Vec<u8>, cpus: u32, log: &dyn Fn(&str)) -> Result<Vec<u8>, String> {
+    // A file `kernel_kind` cannot read is left to `read_kernel_file`'s error.
+    let up = load::kernel_kind(&bytes).is_ok_and(|k| !k.smp);
+    if cpus <= 1 || !up || !kpatch::has_smp_patch(&bytes) {
+        return Ok(bytes);
+    }
+    let t = Instant::now();
+    match kpatch::smp_kernel_from_bundle(&bytes) {
+        Ok(Some(smp)) => {
+            log(&format!(
+                "[host] SMP kernel from the bundle's patch ({:.0} ms)",
+                t.elapsed().as_secs_f64() * 1e3
+            ));
+            Ok(smp)
+        }
+        Ok(None) => Ok(bytes),
+        Err(e) => Err(format!(
+            "Deriving the SMP kernel from the bundle failed: {e}"
+        )),
+    }
+}
+
 fn boot(
     opts: &Options,
     l: &Lookup,
@@ -514,6 +537,8 @@ fn boot(
         };
         format!("{}{hint}", cannot(&e))
     })?;
+    // As js/cli.ts: with more than one CPU, a UP kernel that carries the patch becomes the SMP one.
+    let bytes = derive_smp(bytes, opts.cpus, &log)?;
     let load::KernelFile {
         wasm,
         initrd: bundled_initrd,
@@ -1447,6 +1472,144 @@ pub(crate) mod tests {
             log.text(),
             "[host] this kernel is not SMP: 4 CPUs asked, it runs on one\n"
         );
+    }
+
+    fn uleb(mut n: usize) -> Vec<u8> {
+        let mut o = Vec::new();
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                o.push(b);
+                return o;
+            }
+            o.push(b | 0x80);
+        }
+    }
+
+    fn custom(name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = uleb(name.len());
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(payload);
+        let mut s = vec![0];
+        s.extend(uleb(body.len()));
+        s.extend(body);
+        s
+    }
+
+    /// `kpatch/fixtures/boot-up.wat` as a bundle: an initramfs section and the patch to the SMP kernel.
+    fn tiny_bundle(patch: &[u8]) -> Vec<u8> {
+        [
+            wat(include_str!("kpatch/fixtures/boot-up.wat")),
+            custom("unkernel.initrd", b"x"),
+            custom(crate::kpatch::SMP_PATCH_SECTION, patch),
+        ]
+        .concat()
+    }
+
+    const SMP_LINE: &str = "[host] SMP kernel from the bundle's patch (";
+
+    fn run_bundle(bundle: &[u8], cpus: u32) -> Run {
+        run_wasm(bundle, |o| {
+            o.cpus = cpus;
+            o.initrd = Initrd::Bundled;
+        })
+    }
+
+    #[test]
+    fn cpus_2_with_a_bundle_that_carries_the_patch_boots_its_smp_kernel() {
+        let bundle = tiny_bundle(include_bytes!("kpatch/fixtures/boot-up-smp.kwpatch"));
+        let r = run_bundle(&bundle, 2);
+        assert_eq!((r.exit.code, r.out.as_str()), (0, "smp 2\n"), "{r:?}");
+        assert_eq!(r.log.matches(SMP_LINE).count(), 1, "{r:?}");
+        assert!(r.log.contains(" ms)\n"), "{r:?}");
+        assert!(!r.log.contains("not SMP"), "{r:?}");
+        let dir = TempDir::new();
+        let opts = {
+            let mut o = kernel_options(&dir, &bundle);
+            o.cpus = 2;
+            o.initrd = Initrd::Bundled;
+            o
+        };
+        let m = crate::api::Machine::start_in(
+            opts.clone(),
+            lookup(&opts),
+            Control::new(),
+            Box::new(io::sink()),
+            Box::new(io::sink()),
+        )
+        .unwrap();
+        assert_eq!(m.cpus(), 2);
+        assert_eq!(m.wait().code, 0);
+    }
+
+    #[test]
+    fn cpus_1_with_the_same_bundle_boots_the_up_kernel() {
+        let bundle = tiny_bundle(include_bytes!("kpatch/fixtures/boot-up-smp.kwpatch"));
+        let r = run_bundle(&bundle, 1);
+        assert_eq!(
+            (r.exit.code, r.out.as_str(), r.log.as_str()),
+            (0, "up\n", ""),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_bundle_whose_patch_does_not_match_ends_the_boot_with_nodes_text() {
+        let mut patch = include_bytes!("kpatch/fixtures/boot-up-smp.kwpatch").to_vec();
+        patch.truncate(patch.len() / 2);
+        let r = run_bundle(&tiny_bundle(&patch), 2);
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        assert!(
+            r.exit
+                .reason
+                .starts_with("Deriving the SMP kernel from the bundle failed: kernel patch: "),
+            "{r:?}"
+        );
+        assert_eq!(r.out, "");
+    }
+
+    #[test]
+    fn a_kernel_without_the_patch_and_cpus_2_runs_on_one_with_nodes_line() {
+        let up = wat(include_str!("kpatch/fixtures/boot-up.wat"));
+        let r = run_wasm(&up, |o| o.cpus = 2);
+        assert_eq!((r.exit.code, r.out.as_str()), (0, "up\n"), "{r:?}");
+        assert_eq!(
+            r.log,
+            "[host] this kernel is not SMP: 2 CPUs asked, it runs on one\n"
+        );
+    }
+
+    #[test]
+    fn cpus_2_with_the_release_bundle_derives_nodes_kernel() {
+        let (Some(bundle), Some(smp)) = (
+            std::env::var_os("UNKERNEL_TEST_SMP_BUNDLE"),
+            std::env::var_os("UNKERNEL_TEST_SMP_KERNEL"),
+        ) else {
+            eprintln!("skipped: set UNKERNEL_TEST_SMP_BUNDLE and UNKERNEL_TEST_SMP_KERNEL");
+            return;
+        };
+        let dir = TempDir::new();
+        let opts = Options {
+            kernel: Some(bundle.into()),
+            cpus: 2,
+            cache_dir: Some(dir.cache()),
+            ..Options::default()
+        };
+        let r = in_the_shell_for(&opts, "echo n-$(nproc)\n", "n-2", Duration::from_secs(300));
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        assert_eq!(r.log.matches(SMP_LINE).count(), 1, "{}", r.log);
+        assert!(r.out.contains("n-2"), "{}", r.out);
+        use sha2::Digest;
+        let sha: String = sha2::Sha256::digest(fs::read(smp).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let cached = fs::read_dir(dir.cache())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(&sha));
+        assert!(cached, "no cache entry for {sha}");
     }
 
     /// Prints `wasm_cpu_count` and exits 0.
