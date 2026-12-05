@@ -1041,17 +1041,36 @@ mod tests {
         cap: usize,
         log: Log,
     ) -> std::thread::JoinHandle<Served> {
+        let input = s.try_clone().unwrap();
+        serve_halves(input, s, hs, gone, cap, log)
+    }
+
+    fn serve_halves(
+        input: UnixStream,
+        output: UnixStream,
+        hs: Handlers,
+        gone: Gone,
+        cap: usize,
+        log: Log,
+    ) -> std::thread::JoinHandle<Served> {
         std::thread::spawn(move || {
-            let input = s.try_clone().unwrap();
             serve_command(
                 Box::new(input),
-                Box::new(s),
+                Box::new(output),
                 &gone,
                 &|n: &str| hs.get(n).cloned(),
                 cap,
                 &log,
             )
         })
+    }
+
+    /// A connection as two sockets, the guest's (tx, rx) and the host's (input, output); the guest
+    /// half-closes by dropping tx, since macOS can leave a recv asleep after the peer's shutdown(2).
+    fn split_conn() -> ((UnixStream, UnixStream), (UnixStream, UnixStream)) {
+        let (tx, input) = UnixStream::pair().unwrap();
+        let (output, rx) = UnixStream::pair().unwrap();
+        ((tx, rx), (input, output))
     }
 
     struct Run {
@@ -1317,17 +1336,19 @@ mod tests {
             vec![encode_frame(10, 0, b"a")],
         ];
         for frames in cases {
-            let (mut a, b) = UnixStream::pair().unwrap();
+            let ((mut tx, mut rx), (input, output)) = split_conn();
             let (log, _) = log_sink();
             let h = handler(|_| Ok(CommandExit::Status(0)));
-            let t = serve_on(b, handlers(vec![("a", h)]), Gone::default(), 1 << 20, log);
+            let hs = handlers(vec![("a", h)]);
+            let t = serve_halves(input, output, hs, Gone::default(), 1 << 20, log);
+            // The host may reset before the last frame; the guest's write then fails.
             for f in frames {
-                a.write_all(&f).unwrap();
+                let _ = tx.write_all(&f);
             }
-            a.shutdown(std::net::Shutdown::Write).unwrap();
+            drop(tx);
             assert!(matches!(t.join().unwrap(), Served::Reset));
             let mut rest = Vec::new();
-            a.read_to_end(&mut rest).unwrap();
+            rx.read_to_end(&mut rest).unwrap();
             assert!(rest.is_empty());
         }
     }
@@ -1418,7 +1439,7 @@ mod tests {
         let cap = 4096;
         let mut rng = Rng::new(0xc0d);
         for run in 0..2_000 {
-            let (mut a, b) = UnixStream::pair().unwrap();
+            let ((mut tx, mut rx), (input, output)) = split_conn();
             let h = handler(move |ctx| {
                 let sum: usize = ctx.args.iter().map(|s| s.len()).sum::<usize>()
                     + ctx
@@ -1433,15 +1454,11 @@ mod tests {
                 Ok(CommandExit::Status(0))
             });
             let (log, _) = log_sink();
-            // macOS sometimes loses the half-close of a socket pair; a read that waits this long
-            // ends as the end of the stream.
-            b.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
-            let t = serve_on(b, handlers(vec![("x", h)]), Gone::default(), cap, log);
-            let mut drain = a.try_clone().unwrap();
+            let hs = handlers(vec![("x", h)]);
+            let t = serve_halves(input, output, hs, Gone::default(), cap, log);
             let d = std::thread::spawn(move || {
                 let mut sink = Vec::new();
-                let _ = drain.read_to_end(&mut sink);
+                let _ = rx.read_to_end(&mut sink);
             });
             let mut bytes = Vec::new();
             if rng.below(2) == 0 {
@@ -1464,8 +1481,8 @@ mod tests {
                 bytes.extend(encode_frame(kind, flags, &p));
             }
             let cut = rng.below(bytes.len() as u64 + 1) as usize;
-            let _ = a.write_all(&bytes[..cut]);
-            let _ = a.shutdown(std::net::Shutdown::Write);
+            let _ = tx.write_all(&bytes[..cut]);
+            drop(tx);
             t.join().unwrap_or_else(|_| panic!("run {run} panicked"));
             d.join().unwrap();
         }
