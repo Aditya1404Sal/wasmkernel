@@ -130,6 +130,125 @@ pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
     })
 }
 
+#[allow(dead_code)] // used by the boot (Task 6)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KernelKind {
+    pub smp: bool,
+    pub shared: bool,
+}
+
+/// A LEB128 of up to 10 bytes (a u64 limit or a heap type); only skipped.
+#[allow(dead_code)] // used by the boot (Task 6)
+fn skip_leb(b: &[u8], pos: &mut usize) -> Result<(), LoadError> {
+    for _ in 0..10 {
+        let byte = *b.get(*pos).ok_or(LoadError::BadSection)?;
+        *pos += 1;
+        if byte & 0x80 == 0 {
+            return Ok(());
+        }
+    }
+    Err(LoadError::BadSection)
+}
+
+/// Skips a limits entry; returns its flags byte.
+#[allow(dead_code)] // used by the boot (Task 6)
+fn skip_limits(b: &[u8], pos: &mut usize) -> Result<u8, LoadError> {
+    let flags = *b.get(*pos).ok_or(LoadError::BadSection)?;
+    *pos += 1;
+    skip_leb(b, pos)?;
+    if flags & 1 != 0 {
+        skip_leb(b, pos)?;
+    }
+    if flags & 8 != 0 {
+        skip_leb(b, pos)?;
+    }
+    Ok(flags)
+}
+
+/// Skips a value or reference type; `(ref null? ht)` carries a heap type.
+#[allow(dead_code)] // used by the boot (Task 6)
+fn skip_valtype(b: &[u8], pos: &mut usize) -> Result<(), LoadError> {
+    let t = *b.get(*pos).ok_or(LoadError::BadSection)?;
+    *pos += 1;
+    if t == 0x63 || t == 0x64 {
+        skip_leb(b, pos)?;
+    }
+    Ok(())
+}
+
+/// Reads the import section: `unkernel.wasm_cpu_start` makes the kernel SMP, `env.memory`'s
+/// flags say whether its memory is shared (`js/core/kernel.ts`). Never panics on bad bytes.
+#[allow(dead_code)] // used by the boot (Task 6)
+pub(crate) fn kernel_kind(wasm: &[u8]) -> Result<KernelKind, LoadError> {
+    if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
+        return Err(LoadError::NotWasm);
+    }
+    let mut kind = KernelKind {
+        smp: false,
+        shared: false,
+    };
+    let mut pos = 8;
+    while pos < wasm.len() {
+        let id = wasm[pos];
+        pos += 1;
+        let size = leb_u32(wasm, &mut pos)? as usize;
+        let end = pos
+            .checked_add(size)
+            .filter(|&e| e <= wasm.len())
+            .ok_or(LoadError::BadSection)?;
+        if id == 2 {
+            let b = &wasm[..end];
+            let name = |pos: &mut usize| -> Result<std::ops::Range<usize>, LoadError> {
+                let n = leb_u32(b, pos)? as usize;
+                let e = pos
+                    .checked_add(n)
+                    .filter(|&e| e <= b.len())
+                    .ok_or(LoadError::BadSection)?;
+                let r = *pos..e;
+                *pos = e;
+                Ok(r)
+            };
+            for _ in 0..leb_u32(b, &mut pos)? {
+                let module = name(&mut pos)?;
+                let field = name(&mut pos)?;
+                let k = *b.get(pos).ok_or(LoadError::BadSection)?;
+                pos += 1;
+                let (m, f) = (&b[module], &b[field]);
+                match k {
+                    0 => skip_leb(b, &mut pos)?,
+                    1 => {
+                        skip_valtype(b, &mut pos)?;
+                        skip_limits(b, &mut pos)?;
+                    }
+                    2 => {
+                        let flags = skip_limits(b, &mut pos)?;
+                        if m == b"env" && f == b"memory" {
+                            kind.shared = flags & 2 != 0;
+                        }
+                    }
+                    3 => {
+                        skip_valtype(b, &mut pos)?;
+                        pos += 1;
+                    }
+                    4 => {
+                        pos += 1;
+                        skip_leb(b, &mut pos)?;
+                    }
+                    _ => return Err(LoadError::BadSection),
+                }
+                if pos > end {
+                    return Err(LoadError::BadSection);
+                }
+                if k == 0 && m == b"unkernel" && f == b"wasm_cpu_start" {
+                    kind.smp = true;
+                }
+            }
+        }
+        pos = end;
+    }
+    Ok(kind)
+}
+
 /// The pages of the memory to give the kernel: `mem_mib` MiB, within the import's limits and 65536 pages.
 pub(crate) fn memory_pages(module: &wasmtime::Module, mem_mib: u64) -> Result<u32, LoadError> {
     let ty = module
@@ -278,6 +397,41 @@ mod tests {
             memory_pages(&m("(module)"), 512),
             Err(LoadError::NoMemoryImport)
         );
+    }
+    fn kind_of(wat: &str) -> Result<KernelKind, LoadError> {
+        kernel_kind(&wat::parse_str(wat).unwrap())
+    }
+    const START: &str =
+        r#"(import "unkernel" "wasm_cpu_start" (func (param i32 i64) (result i32)))"#;
+    #[test]
+    fn kernel_kind_reads_smp_and_shared_from_the_imports() {
+        let k = |smp, shared| Ok(KernelKind { smp, shared });
+        assert_eq!(
+            kind_of(r#"(module (import "env" "memory" (memory 1 2)))"#),
+            k(false, false)
+        );
+        assert_eq!(
+            kind_of(&format!(
+                r#"(module (import "env" "x" (table 1 funcref)) (import "env" "g" (global i32)) {START} (import "env" "memory" (memory 1 2 shared)))"#
+            )),
+            k(true, true)
+        );
+        assert_eq!(
+            kind_of(r#"(module (import "env" "memory" (memory 1 2 shared)))"#),
+            k(false, true)
+        );
+    }
+    #[test]
+    fn kernel_kind_of_cut_or_bad_bytes_is_an_error() {
+        let w = wat::parse_str(format!(
+            r#"(module (import "env" "t" (table 1 2 funcref)) {START} (import "env" "memory" (memory 1 2 shared)))"#
+        ))
+        .unwrap();
+        for n in 0..w.len() {
+            let _ = kernel_kind(&w[..n]);
+        }
+        assert!(kernel_kind(&w[..w.len() - 1]).is_err());
+        assert_eq!(kernel_kind(b"hello world"), Err(LoadError::NotWasm));
     }
     #[test]
     fn initrd_fit_rule() {

@@ -19,7 +19,8 @@ pub(crate) fn config() -> wasmtime::Config {
     cfg.max_wasm_stack(1 << 20)
         .async_stack_size(4 << 20)
         .cranelift_opt_level(wasmtime::OptLevel::Speed)
-        .native_unwind_info(false);
+        .native_unwind_info(false)
+        .shared_memory(true);
     cfg
 }
 
@@ -359,6 +360,19 @@ mod tests {
         let other = wasmtime::Engine::new(&with_unwind).unwrap();
         let (dir, w) = (Path::new("/c"), wasm(7));
         assert_ne!(cache_file(&engine(), &w, dir), cache_file(&other, &w, dir));
+    }
+    #[test]
+    fn the_cache_file_does_not_change_with_shared_memory() {
+        let mut off = config();
+        off.shared_memory(false);
+        let other = wasmtime::Engine::new(&off).unwrap();
+        let (dir, w) = (Path::new("/c"), wasm(7));
+        assert_eq!(cache_file(&engine(), &w, dir), cache_file(&other, &w, dir));
+    }
+    #[test]
+    fn the_engine_makes_a_shared_memory() {
+        let t = wasmtime::MemoryType::shared(1, 1);
+        assert!(wasmtime::SharedMemory::new(&engine(), t).is_ok());
     }
     #[test]
     fn no_cache_directory_still_compiles() {
