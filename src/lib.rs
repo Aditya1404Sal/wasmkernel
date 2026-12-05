@@ -60,6 +60,8 @@ mod vsockhost;
 #[cfg(test)]
 mod vsocktest;
 mod wasi;
+#[allow(dead_code)] // used by the WASI server (Task 8)
+mod wasiprog;
 
 pub use api::{
     AttachOptions, CancelToken, Command, ConnectOptions, Forward, GuestStream, Machine, Process,
