@@ -4,6 +4,7 @@
 //! The WASI server on vsock port 1021: it takes kwwasi's connections, gets each program's module
 //! (compiled once per SHA-256 of its bytes) and runs it on a thread of its own.
 
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
@@ -18,16 +19,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use wasmtime::{Engine, ExternType, Module};
+use wasmtime::{Engine, ExternType, Linker, MemoryType, Module, SharedMemory};
 
 use crate::chanloop::{ChanApi, Request};
 use crate::disk::Log;
 use crate::stream::{PipeEnd, WakeFn};
 use crate::vsockapi::{ConnSink, ListenerId, RawParts, VsockStream};
 use crate::wasiprog::{
-    Ending, Killed, Link, OP_DATA, OP_END, OP_EXIT, OP_MODULE, OP_REPLY, OP_START, OP_THREAD,
-    ProgState, ProgramStart, Reply, WASI_MODULES, WASI_PROTOCOL_VERSION, linker, program_clock,
-    program_engine, reply_limit, run_program,
+    Ending, Entry, Killed, Link, OP_DATA, OP_END, OP_EXIT, OP_MODULE, OP_REPLY, OP_START,
+    OP_THREAD, ProgState, ProgramCpu, ProgramStart, Reply, WASI_MODULES, WASI_PROTOCOL_VERSION,
+    linker, program_clock, program_engine, reply_limit, run_entry, run_program,
 };
 
 /// kwwasi's MAX_FRAME, CHUNK and the identity's size (without its u64 flags).
@@ -41,6 +42,16 @@ const TICK: Duration = Duration::from_millis(20);
 const PROGRAM_STACK: usize = 4 << 20;
 /// The text of a module whose own memory is 64-bit; `compile` gives it as its error.
 const WASM64: &str = "a wasm64 module (64-bit memory); WASI preview 1 is wasm32 only";
+/// The text of a module whose own memory is shared: no reaper could sweep a memory it never sees.
+const OWN_SHARED: &str = "a shared memory of its own; wasi-threads programs import env.memory";
+/// How long a killed program's threads get to end by the epoch before the reaper sweeps.
+const GRACE: Duration = Duration::from_millis(50);
+/// How long the reaper sweeps a killed program's memory before it leaves its threads running.
+const REAP_BUDGET: Duration = Duration::from_secs(5);
+/// Bytes of memory one reaper step notifies over (about 1.3 ms), so programs take turns.
+const REAP_STEP: u64 = 1 << 20;
+/// The pause after a pass, for the woken threads to reach their trap.
+const PASS_GAP: Duration = Duration::from_millis(2);
 
 /// How the WASI server is bounded.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,8 +66,10 @@ pub struct WasiOptions {
     pub cache_bytes: u64,
     /// File identities remembered, oldest dropped first.
     pub identities: usize,
-    /// Programs running at once, one thread each; past it kwwasi gets EXIT 126.
+    /// Program threads running at once (wasi-threads threads too); past it kwwasi gets EXIT 126.
     pub program_threads: usize,
+    /// wasi-threads: each thread runs on a program thread of its own on the program's shared memory.
+    pub threads: bool,
 }
 
 impl WasiOptions {
@@ -69,6 +82,7 @@ impl WasiOptions {
             cache_bytes: 512 << 20,
             identities: 256,
             program_threads: 256,
+            threads: true,
         }
     }
 
@@ -81,6 +95,7 @@ impl WasiOptions {
             cache_bytes: 128 << 20,
             identities: 256,
             program_threads: 16,
+            threads: false,
         }
     }
 }
@@ -108,6 +123,8 @@ pub struct WasiStats {
     pub received: u64,
     /// Compiled modules kept.
     pub cached: u64,
+    /// Threads of killed programs still parked after the reaper's budget, left running.
+    pub stuck: u64,
 }
 
 /// A running WASI server. Dropping it leaves the server serving until the machine ends.
@@ -141,42 +158,71 @@ impl WasiServer {
     pub fn close(&self) {
         self.api.send(Request::Unlisten(self.id));
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_reap_budget(&self, d: Duration) {
+        *lock(&self.core.reaper.0.budget) = d;
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What the programs share: their Engine, the module cache, the counts and the clock offset.
+/// What the programs share: their Engine, the module cache, the counts, the clock offset, the
+/// running wasi-threads programs and their reaper.
 pub(crate) struct WasiCore {
     engine: Engine,
     cache: ModuleCache,
     opts: WasiOptions,
     log: Log,
     started: AtomicU64,
+    /// Program threads that are not (yet) wasi-threads threads.
     running: AtomicUsize,
+    threads: AtomicUsize,
+    stuck: AtomicU64,
     failed: AtomicU64,
     requests: AtomicU64,
     received: AtomicU64,
     clock_best: Mutex<Option<(i128, Instant)>>,
     ticking: AtomicBool,
+    /// Threaded programs by token, until they end (at most one per running program thread).
+    programs: Mutex<Vec<Arc<ProgramShared>>>,
+    reaper: Reaper,
 }
 
 impl WasiCore {
     pub(crate) fn new(opts: &WasiOptions, log: Log) -> wasmtime::Result<Arc<WasiCore>> {
         Ok(Arc::new(WasiCore {
-            engine: program_engine()?,
+            engine: program_engine(opts.threads)?,
             cache: ModuleCache::new(opts.cache_count, opts.cache_bytes, opts.identities),
             opts: opts.clone(),
+            reaper: Reaper::new(log.clone()),
             log,
             started: AtomicU64::new(0),
             running: AtomicUsize::new(0),
+            threads: AtomicUsize::new(0),
+            stuck: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             received: AtomicU64::new(0),
             clock_best: Mutex::new(None),
             ticking: AtomicBool::new(false),
+            programs: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// Program threads in use: programs, connections not yet known, and wasi-threads threads.
+    fn busy(&self) -> usize {
+        self.running.load(Acquire) + self.threads.load(Acquire)
+    }
+
+    /// The running threaded program whose token `t` is.
+    fn program(&self, t: &[u8]) -> Option<Arc<ProgramShared>> {
+        lock(&self.programs)
+            .iter()
+            .find(|p| p.token[..] == *t)
+            .cloned()
     }
 
     /// While programs run, bumps the epoch every `TICK`: a kill's own bump can land between a
@@ -190,10 +236,10 @@ impl WasiCore {
             loop {
                 thread::sleep(TICK);
                 core.engine.increment_epoch();
-                if core.running.load(Acquire) == 0 {
+                if core.busy() == 0 {
                     core.ticking.store(false, Release);
                     // A program that began after the check found the flag still set.
-                    if core.running.load(Acquire) == 0 || core.ticking.swap(true, AcqRel) {
+                    if core.busy() == 0 || core.ticking.swap(true, AcqRel) {
                         return;
                     }
                 }
@@ -213,10 +259,11 @@ impl WasiCore {
             started: self.started.load(Relaxed),
             running: self.running.load(Acquire) as u64,
             failed: self.failed.load(Relaxed),
-            threads: 0,
+            threads: self.threads.load(Acquire) as u64,
             requests: self.requests.load(Relaxed),
             received: self.received.load(Relaxed),
             cached: self.cache.len() as u64,
+            stuck: self.stuck.load(Acquire),
         }
     }
 
@@ -227,21 +274,24 @@ impl WasiCore {
         let mut next = 0u64;
         Box::new(move |parts| {
             let cap = core.opts.program_threads;
-            if core.running.load(Acquire) >= cap {
+            if core.busy() >= cap {
                 let text = format!("the host runs its limit of {cap} program threads");
                 return refuse(parts, &text);
             }
             next += 1;
             core.running.fetch_add(1, AcqRel);
-            let guard = RunGuard(core.clone());
+            let guard = RunGuard {
+                core: core.clone(),
+                thread: Cell::new(false),
+            };
             // The thread takes the connection from the slot; a thread that cannot start leaves it.
             let slot = Arc::new(Mutex::new(Some(parts)));
             let (slot2, core2, api2) = (slot.clone(), core.clone(), api.clone());
             let run = move || {
-                let _guard = guard;
+                let guard = guard;
                 let parts = lock(&slot2).take();
                 if let Some(parts) = parts {
-                    program_thread(parts, api2, core2);
+                    program_thread(parts, api2, core2, &guard);
                 }
             };
             let built = thread::Builder::new()
@@ -259,12 +309,29 @@ impl WasiCore {
     }
 }
 
-/// Lowers the count of running programs when its thread ends.
-struct RunGuard(Arc<WasiCore>);
+/// Lowers the count of running programs (or of threads, once it became one) when its thread ends.
+struct RunGuard {
+    core: Arc<WasiCore>,
+    thread: Cell<bool>,
+}
+
+impl RunGuard {
+    /// The connection is a wasi-threads thread's: counted in `threads` from now on.
+    fn become_thread(&self) {
+        self.core.threads.fetch_add(1, AcqRel);
+        self.core.running.fetch_sub(1, AcqRel);
+        self.thread.set(true);
+    }
+}
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        self.0.running.fetch_sub(1, AcqRel);
+        let n = if self.thread.get() {
+            &self.core.threads
+        } else {
+            &self.core.running
+        };
+        n.fetch_sub(1, AcqRel);
     }
 }
 
@@ -290,22 +357,62 @@ fn refuse(parts: RawParts, text: &str) {
 }
 
 /// One connection on a thread of its own; its closing kills the program, also in a computation.
-fn program_thread(parts: RawParts, api: ChanApi, core: Arc<WasiCore>) {
+fn program_thread(parts: RawParts, api: ChanApi, core: Arc<WasiCore>, guard: &RunGuard) {
     core.ensure_ticker();
-    let kill = Arc::new(AtomicBool::new(false));
-    let (flag, engine) = (kill.clone(), core.engine.clone());
-    let on_closed: WakeFn = Arc::new(move || {
-        flag.store(true, Release);
-        engine.increment_epoch();
+    let conn = Arc::new(Conn {
+        kill: Arc::new(AtomicBool::new(false)),
+        target: Mutex::new(None),
     });
+    let (hook, engine) = (conn.clone(), core.engine.clone());
+    let on_closed: WakeFn = Arc::new(move || hook.closed(&engine));
     let stream = VsockStream::from_parts_with(parts, api, Some(on_closed));
     let spare = stream.try_clone();
     let log = core.log.clone();
-    let run = catch_unwind(AssertUnwindSafe(|| run_connection(stream, core, kill)));
+    let run = catch_unwind(AssertUnwindSafe(|| {
+        run_connection(stream, core, &conn, guard)
+    }));
     if run.is_err() {
         log("[wasi] a program thread panicked; connection reset");
         if let Ok(s) = spare {
             s.reset();
+        }
+        let target = lock(&conn.target).take();
+        if let Some(t) = target {
+            t.program.end(None);
+            t.program.core.reaper.kill(t.program.clone());
+        }
+    }
+}
+
+/// One connection's kill flag (a program's own) and, once it is a part of a threaded program,
+/// that program.
+struct Conn {
+    kill: Arc<AtomicBool>,
+    target: Mutex<Option<Target>>,
+}
+
+#[derive(Clone)]
+struct Target {
+    program: Arc<ProgramShared>,
+    part: u64,
+}
+
+impl Conn {
+    /// The connection ended (on the loop: nothing here blocks).
+    fn closed(&self, engine: &Engine) {
+        self.kill.store(true, Release);
+        engine.increment_epoch();
+        let t = lock(&self.target).clone();
+        if let Some(t) = t {
+            t.program.part_lost(t.part);
+        }
+    }
+
+    /// The connection is `t`'s part now; one that ended meanwhile ends the program.
+    fn attach(&self, t: Target) {
+        *lock(&self.target) = Some(t.clone());
+        if self.kill.load(Acquire) {
+            t.program.part_lost(t.part);
         }
     }
 }
@@ -437,6 +544,8 @@ struct StreamLink {
     kill: Arc<AtomicBool>,
     core: Arc<WasiCore>,
     name: String,
+    /// A threaded program's main link: its requests and the program's EXIT do not interleave.
+    gate: Option<Arc<ProgramShared>>,
 }
 
 impl StreamLink {
@@ -454,10 +563,17 @@ impl Link for StreamLink {
         }
         let mut parts = vec![req];
         parts.extend_from_slice(tail);
-        self.core.requests.fetch_add(1, Relaxed);
-        self.stream
-            .write_all(&frame(op, &parts))
-            .map_err(|_| Killed)?;
+        {
+            let main = self.gate.as_ref().map(|p| lock(&p.main));
+            // The program ended: its EXIT went out.
+            if main.as_ref().is_some_and(|m| m.is_none()) {
+                return Err(Killed);
+            }
+            self.core.requests.fetch_add(1, Relaxed);
+            self.stream
+                .write_all(&frame(op, &parts))
+                .map_err(|_| Killed)?;
+        }
         let (rop, len) = read_head(&mut self.stream).ok_or(Killed)?;
         if rop != OP_REPLY || len < 4 {
             return Err(self.broken("unexpected frame from kwwasi"));
@@ -489,8 +605,8 @@ impl Link for StreamLink {
 }
 
 /// Runs one connection on the program's thread, in Node's order: START (or THREAD), the module,
-/// the checks, the program, its ending. `kill` is set when the connection ends.
-pub(crate) fn run_connection(stream: VsockStream, core: Arc<WasiCore>, kill: Arc<AtomicBool>) {
+/// the checks, the program, its ending. `conn.kill` is set when the connection ends.
+fn run_connection(stream: VsockStream, core: Arc<WasiCore>, conn: &Conn, guard: &RunGuard) {
     let mut s = stream;
     let Some((op, len)) = read_head(&mut s) else {
         return s.reset();
@@ -503,13 +619,10 @@ pub(crate) fn run_connection(stream: VsockStream, core: Arc<WasiCore>, kill: Arc
         return s.reset();
     };
     if op == OP_THREAD {
-        let line =
-            "[wasi] a THREAD connection, and this host runs no wasi-threads; connection reset";
-        (core.log)(line);
-        return s.reset();
+        return run_thread(s, &payload, &core, conn, guard);
     }
     core.started.fetch_add(1, Relaxed);
-    run_start(s, &payload, &core, kill);
+    run_start(s, &payload, &core, conn);
 }
 
 /// EXIT with `code` and `text`, then nothing more from this side. 126 and 134 count as failed.
@@ -522,7 +635,8 @@ fn finish(s: &VsockStream, core: &WasiCore, code: u32, text: &str) {
     let _ = s.shutdown(Shutdown::Write);
 }
 
-fn run_start(mut s: VsockStream, payload: &[u8], core: &Arc<WasiCore>, kill: Arc<AtomicBool>) {
+fn run_start(mut s: VsockStream, payload: &[u8], core: &Arc<WasiCore>, conn: &Conn) {
+    let kill = conn.kill.clone();
     let host = Instant::now();
     let mut cur = Cursor { b: payload, at: 0 };
     match cur.u32() {
@@ -581,7 +695,7 @@ fn run_start(mut s: VsockStream, payload: &[u8], core: &Arc<WasiCore>, kill: Arc
                 Ok(m) => m,
                 Err(text) => {
                     drop(claim);
-                    let text = if text == WASM64 {
+                    let text = if text == WASM64 || text == OWN_SHARED {
                         text
                     } else {
                         format!("not a valid WebAssembly module: {text}")
@@ -595,18 +709,12 @@ fn run_start(mut s: VsockStream, payload: &[u8], core: &Arc<WasiCore>, kill: Arc
             module
         }
     };
-    if let Err(text) = check_imports(&module, &name, false) {
+    if let Err(text) = check_imports(&module, &name, core.opts.threads) {
         return finish(&s, core, 126, &text);
     }
     let clock = program_clock(&mut lock(&core.clock_best), st.real, st.mono, host);
     let Ok(link_stream) = s.try_clone() else {
         return s.reset();
-    };
-    let link = StreamLink {
-        stream: link_stream,
-        kill: kill.clone(),
-        core: core.clone(),
-        name: name.clone(),
     };
     let start = ProgramStart {
         name: name.clone(),
@@ -619,6 +727,20 @@ fn run_start(mut s: VsockStream, payload: &[u8], core: &Arc<WasiCore>, kill: Arc
         Ok(l) => l,
         Err(e) => return refuse(&s, &e.root_cause().to_string()),
     };
+    if let Some(ty) = shared_memory_import(&module) {
+        let program = match ProgramShared::new(core, &s, token, module, linker, start, ty, &kill) {
+            Ok(p) => p,
+            Err(text) => return refuse(&s, &text),
+        };
+        return run_main(program, link_stream, conn);
+    }
+    let link = StreamLink {
+        stream: link_stream,
+        kill: kill.clone(),
+        core: core.clone(),
+        name: name.clone(),
+        gate: None,
+    };
     let state = ProgState::new(Box::new(link), start, kill.clone());
     let ending = run_program(&core.engine, &module, &linker, state);
     // Any ending of a program whose connection went is a kill, never a success.
@@ -629,9 +751,446 @@ fn run_start(mut s: VsockStream, payload: &[u8], core: &Arc<WasiCore>, kill: Arc
     };
     match ending {
         Ending::Exit(n) => finish(&s, core, n, ""),
+        Ending::Returned => finish(&s, core, 0, ""),
         Ending::Trap(t) => finish(&s, core, 134, &format!("kwwasi: {name}: wasm trap: {t}")),
         Ending::Refused(t) => refuse(&s, &t),
         Ending::Killed => s.reset(),
+    }
+}
+
+/// The env.memory a module imports, when it is shared: a wasi-threads program's.
+fn shared_memory_import(module: &Module) -> Option<MemoryType> {
+    module.imports().find_map(|i| match i.ty() {
+        ExternType::Memory(t) if i.module() == "env" && i.name() == "memory" && t.is_shared() => {
+            Some(t)
+        }
+        _ => None,
+    })
+}
+
+/// A threaded program's `_start`, on the main connection's thread.
+fn run_main(program: Arc<ProgramShared>, link_stream: VsockStream, conn: &Conn) {
+    let core = &program.core;
+    let Some(part) = program.add_part(None) else {
+        return;
+    };
+    lock(&core.programs).push(program.clone());
+    conn.attach(Target {
+        program: program.clone(),
+        part: part.id,
+    });
+    let _cpu = program.cpu.join();
+    let link = StreamLink {
+        stream: link_stream,
+        kill: program.kill.clone(),
+        core: core.clone(),
+        name: program.name.clone(),
+        gate: Some(program.clone()),
+    };
+    let state = ProgState::new(Box::new(link), program.start.clone(), program.kill.clone())
+        .with_shared(program.memory.clone(), program.cpu.clone());
+    let ending = run_program(&core.engine, &program.module, &program.linker, state);
+    program.conclude(ending, part.id, None);
+    // The loop's hook must not hold the last reference (the memory, maybe the Engine).
+    lock(&conn.target).take();
+}
+
+/// THREAD: one wasi-threads thread of a running program, on its own connection.
+fn run_thread(s: VsockStream, t: &[u8], core: &Arc<WasiCore>, conn: &Conn, guard: &RunGuard) {
+    if !core.opts.threads {
+        let line =
+            "[wasi] a THREAD connection, and this host runs no wasi-threads; connection reset";
+        (core.log)(line);
+        return s.reset();
+    }
+    let known = t.len() == 12 + TOKEN && word(t) == WASI_PROTOCOL_VERSION;
+    let program = known.then(|| core.program(&t[4..4 + TOKEN])).flatten();
+    let part = program
+        .as_ref()
+        .and_then(|p| Some((p.clone(), p.add_part(Some(s.try_clone().ok()?))?)));
+    let Some((program, part)) = part else {
+        (core.log)("[wasi] a thread of no running program; connection reset");
+        return s.reset();
+    };
+    let (tid, arg) = (word(&t[4 + TOKEN..]), word(&t[8 + TOKEN..]));
+    guard.become_thread();
+    conn.attach(Target {
+        program: program.clone(),
+        part: part.id,
+    });
+    let _cpu = program.cpu.join();
+    let link = StreamLink {
+        stream: s,
+        kill: program.kill.clone(),
+        core: core.clone(),
+        name: program.name.clone(),
+        gate: None,
+    };
+    let state = ProgState::new(Box::new(link), program.start.clone(), program.kill.clone())
+        .with_shared(program.memory.clone(), program.cpu.clone());
+    let entry = Entry::Thread(tid, arg);
+    let ending = run_entry(&core.engine, &program.module, &program.linker, state, entry);
+    program.conclude(ending, part.id, Some(tid));
+    lock(&conn.target).take();
+}
+
+/// One part (the main or a thread) of a threaded program.
+struct PartEntry {
+    id: u64,
+    /// A thread's connection; taken when its thread returned.
+    stream: Option<VsockStream>,
+    returned: bool,
+}
+
+#[derive(Default)]
+struct Parts {
+    ended: bool,
+    next: u64,
+    live: Vec<PartEntry>,
+    /// Of `live`, those the reaper left running.
+    stuck: usize,
+}
+
+/// A running wasi-threads program: what its threads share, and how it ends as a whole.
+pub(crate) struct ProgramShared {
+    core: Arc<WasiCore>,
+    token: [u8; TOKEN],
+    name: String,
+    memory: SharedMemory,
+    kill: Arc<AtomicBool>,
+    module: Arc<Module>,
+    linker: Linker<ProgState>,
+    start: ProgramStart,
+    cpu: Arc<ProgramCpu>,
+    /// The main connection, for EXIT: the main's requests are written under this lock too.
+    main: Mutex<Option<VsockStream>>,
+    parts: Mutex<Parts>,
+    reaping: AtomicBool,
+}
+
+/// A live part of a threaded program; dropped on any way out, it leaves the program.
+struct PartHandle {
+    program: Arc<ProgramShared>,
+    id: u64,
+}
+
+impl Drop for PartHandle {
+    fn drop(&mut self) {
+        self.program.part_ended(self.id);
+    }
+}
+
+impl ProgramShared {
+    /// A program on a shared memory made from env.memory's type; the error is EXIT 126's text.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        core: &Arc<WasiCore>,
+        main: &VsockStream,
+        token: [u8; TOKEN],
+        module: Arc<Module>,
+        linker: Linker<ProgState>,
+        start: ProgramStart,
+        ty: MemoryType,
+        kill: &Arc<AtomicBool>,
+    ) -> Result<Arc<ProgramShared>, String> {
+        core.reaper
+            .start()
+            .map_err(|e| format!("cannot start the reaper: {e}"))?;
+        let memory = SharedMemory::new(&core.engine, ty)
+            .map_err(|e| format!("cannot make its shared memory: {}", e.root_cause()))?;
+        let main = main.try_clone().map_err(|e| e.to_string())?;
+        Ok(Arc::new(ProgramShared {
+            core: core.clone(),
+            token,
+            name: start.name.clone(),
+            memory,
+            kill: kill.clone(),
+            module,
+            linker,
+            start,
+            cpu: Arc::new(ProgramCpu::default()),
+            main: Mutex::new(Some(main)),
+            parts: Mutex::new(Parts::default()),
+            reaping: AtomicBool::new(false),
+        }))
+    }
+
+    /// A new part; None once the program ended.
+    fn add_part(self: &Arc<Self>, stream: Option<VsockStream>) -> Option<PartHandle> {
+        let mut g = lock(&self.parts);
+        if g.ended {
+            return None;
+        }
+        g.next += 1;
+        let id = g.next;
+        g.live.push(PartEntry {
+            id,
+            stream,
+            returned: false,
+        });
+        Some(PartHandle {
+            program: self.clone(),
+            id,
+        })
+    }
+
+    fn part_ended(&self, id: u64) {
+        let mut g = lock(&self.parts);
+        if let Some(i) = g.live.iter().position(|p| p.id == id) {
+            g.live.remove(i);
+        }
+        if g.stuck > 0 {
+            g.stuck -= 1;
+            self.core.stuck.fetch_sub(1, AcqRel);
+        }
+    }
+
+    fn live(&self) -> usize {
+        lock(&self.parts).live.len()
+    }
+
+    /// A part's connection ended while the part runs: the program is killed.
+    fn part_lost(self: &Arc<Self>, id: u64) {
+        {
+            let g = lock(&self.parts);
+            if g.ended || !g.live.iter().any(|p| p.id == id && !p.returned) {
+                return;
+            }
+        }
+        self.kill.store(true, Release);
+        self.core.engine.increment_epoch();
+        self.core.reaper.kill(self.clone());
+    }
+
+    /// What a part's ending does: a thread that returned ends alone; `proc_exit`, the end of
+    /// `_start` or a trap ends the program with its status; any end after a kill is a kill.
+    fn conclude(self: &Arc<Self>, ending: Ending, id: u64, tid: Option<u32>) {
+        let name = &self.name;
+        let status = if self.kill.load(Acquire) {
+            None
+        } else {
+            match ending {
+                Ending::Returned => return self.part_returned(id),
+                Ending::Exit(n) => Some((n, String::new())),
+                Ending::Trap(t) => {
+                    let at = tid.map_or(String::new(), |t| format!(" (in thread {t})"));
+                    Some((134, format!("kwwasi: {name}: wasm trap: {t}{at}")))
+                }
+                Ending::Refused(t) => Some((126, format!("kwwasi: {name}: {t}"))),
+                Ending::Killed => None,
+            }
+        };
+        self.end(status);
+        self.core.reaper.kill(self.clone());
+    }
+
+    /// A thread returned: its connection is half-closed, which ends kwwasi's pthread for it.
+    fn part_returned(&self, id: u64) {
+        let stream = {
+            let mut g = lock(&self.parts);
+            let p = g.live.iter_mut().find(|p| p.id == id);
+            p.and_then(|p| {
+                p.returned = true;
+                p.stream.take()
+            })
+        };
+        if let Some(s) = stream {
+            let _ = s.shutdown(Shutdown::Write);
+        }
+    }
+
+    /// Ends the program once: EXIT with `status` on the main connection (none: its connections
+    /// reset), and the kill flag for every thread.
+    fn end(&self, status: Option<(u32, String)>) {
+        let threads: Vec<VsockStream> = {
+            let mut g = lock(&self.parts);
+            if g.ended {
+                return;
+            }
+            g.ended = true;
+            self.kill.store(true, Release);
+            g.live.iter_mut().filter_map(|p| p.stream.take()).collect()
+        };
+        self.core.engine.increment_epoch();
+        lock(&self.core.programs).retain(|p| p.token != self.token);
+        let mut main = lock(&self.main);
+        match (status, main.take()) {
+            (Some((code, text)), Some(s)) => finish(&s, &self.core, code, &text),
+            (None, Some(s)) => s.reset(),
+            _ => {}
+        }
+        drop(main);
+        for s in threads {
+            s.reset();
+        }
+    }
+
+    /// The reaper's budget ran out: the threads still there are left, counted and logged.
+    fn left_running(&self, budget: Duration, log: &Log) {
+        let n = {
+            let mut g = lock(&self.parts);
+            let n = g.live.len();
+            g.stuck = n;
+            self.core.stuck.fetch_add(n as u64, AcqRel);
+            n
+        };
+        if n > 0 {
+            let threads = if n == 1 { "thread" } else { "threads" };
+            log(&format!(
+                "[wasi] {}: {n} {threads} did not end {} after the kill; left running",
+                self.name,
+                duration_text(budget)
+            ));
+        }
+    }
+}
+
+/// "5 s", or "100 ms" for a part of a second.
+fn duration_text(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{} ms", d.as_millis())
+    }
+}
+
+#[derive(Default)]
+struct ReapState {
+    queue: Vec<Arc<ProgramShared>>,
+    running: bool,
+    closed: bool,
+}
+
+struct ReapShared {
+    state: Mutex<ReapState>,
+    wake: Condvar,
+    log: Log,
+    budget: Mutex<Duration>,
+}
+
+/// One thread, "wasi-reaper": a killed program's thread parked in `memory.atomic.wait` wakes only
+/// by a notify at its address, so it notifies every word of the memory, pass after pass.
+pub(crate) struct Reaper(Arc<ReapShared>);
+
+/// One killed program being swept.
+struct Job {
+    program: Arc<ProgramShared>,
+    killed: Instant,
+    /// The next address of this pass, and when the next step may run.
+    at: u64,
+    not_before: Instant,
+}
+
+impl Reaper {
+    fn new(log: Log) -> Reaper {
+        Reaper(Arc::new(ReapShared {
+            state: Mutex::new(ReapState::default()),
+            wake: Condvar::new(),
+            log,
+            budget: Mutex::new(REAP_BUDGET),
+        }))
+    }
+
+    /// Starts the thread once, before any threaded program runs.
+    fn start(&self) -> std::io::Result<()> {
+        let mut g = lock(&self.0.state);
+        if !g.running {
+            let sh = self.0.clone();
+            thread::Builder::new()
+                .name("wasi-reaper".into())
+                .spawn(move || reap(&sh))?;
+            g.running = true;
+        }
+        Ok(())
+    }
+
+    /// Ends `program` (as killed, unless it ended already) and sweeps its memory until its
+    /// threads ended. Never blocks; once per program.
+    pub(crate) fn kill(&self, program: Arc<ProgramShared>) {
+        if program.reaping.swap(true, AcqRel) {
+            return;
+        }
+        lock(&self.0.state).queue.push(program);
+        self.0.wake.notify_all();
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        lock(&self.0.state).closed = true;
+        self.0.wake.notify_all();
+    }
+}
+
+fn reap(sh: &ReapShared) {
+    let mut jobs: Vec<Job> = Vec::new();
+    loop {
+        let mut g = lock(&sh.state);
+        // Wait for a kill, or for the first job that may step.
+        loop {
+            if !g.queue.is_empty() {
+                break;
+            }
+            let now = Instant::now();
+            match jobs.iter().map(|j| j.not_before).min() {
+                Some(t) if t <= now => break,
+                Some(t) => {
+                    g = sh
+                        .wake
+                        .wait_timeout(g, t - now)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                None if g.closed => return,
+                None => g = sh.wake.wait(g).unwrap_or_else(PoisonError::into_inner),
+            }
+        }
+        let fresh = std::mem::take(&mut g.queue);
+        drop(g);
+        for program in fresh {
+            program.end(None);
+            let killed = Instant::now();
+            jobs.push(Job {
+                program,
+                killed,
+                at: 0,
+                not_before: killed + GRACE,
+            });
+        }
+        let budget = *lock(&sh.budget);
+        jobs.retain_mut(|j| j.step(budget, &sh.log));
+    }
+}
+
+impl Job {
+    /// One step of a pass (`REAP_STEP` bytes); false once the job is over.
+    fn step(&mut self, budget: Duration, log: &Log) -> bool {
+        let now = Instant::now();
+        if self.program.live() == 0 {
+            return false;
+        }
+        if now >= self.killed + budget {
+            self.program.left_running(budget, log);
+            return false;
+        }
+        if now < self.not_before {
+            return true;
+        }
+        // The memory's current size: a thread may have grown it.
+        let memory = &self.program.memory;
+        let size = memory.data_size() as u64;
+        let end = (self.at + REAP_STEP).min(size);
+        let mut a = self.at;
+        while a + 4 <= end {
+            let _ = memory.atomic_notify(a, u32::MAX);
+            a += 4;
+        }
+        self.at = end;
+        if end >= size {
+            self.at = 0;
+            self.not_before = now + PASS_GAP;
+        }
+        true
     }
 }
 
@@ -885,10 +1444,9 @@ impl ModuleCache {
         });
         g.bytes += bytes.len() as u64;
         drop(g);
-        let compiled = if own_memory_is_64(bytes) {
-            Err(WASM64.to_string())
-        } else {
-            Module::new(engine, bytes).map_err(|e| e.root_cause().to_string())
+        let compiled = match own_memory_refusal(bytes) {
+            Some(text) => Err(text.to_string()),
+            None => Module::new(engine, bytes).map_err(|e| e.root_cause().to_string()),
         };
         let mut g = sh.state();
         let at = g.modules.iter().position(|c| c.key == key);
@@ -937,9 +1495,9 @@ fn touch(g: &mut CacheState, key: &Key) -> Option<Arc<Module>> {
     Some(m)
 }
 
-/// Whether the module's own memory (its memory section) is 64-bit, read from the section
-/// headers: only the sections up to the memory section matter, and only for a module that compiles.
-fn own_memory_is_64(b: &[u8]) -> bool {
+/// Why the module's own memories (its memory section) cannot run here, read from the section
+/// headers: a 64-bit one, or a shared one. Only needs to be right for a module that compiles.
+fn own_memory_refusal(b: &[u8]) -> Option<&'static str> {
     let mut at = 8;
     let byte = |at: &mut usize| {
         let v = *b.get(*at)?;
@@ -957,21 +1515,40 @@ fn own_memory_is_64(b: &[u8]) -> bool {
         }
         None
     };
-    let scan = |at: &mut usize| -> Option<bool> {
+    // Each memory: flags, the minimum, the maximum (flag 1), the page size (flag 8).
+    let memories = |at: &mut usize| -> Option<Option<&'static str>> {
+        for _ in 0..leb(at)? {
+            let flags = byte(at)?;
+            if flags & 4 != 0 {
+                return Some(Some(WASM64));
+            }
+            if flags & 2 != 0 {
+                return Some(Some(OWN_SHARED));
+            }
+            leb(at)?;
+            for bit in [1, 8] {
+                if flags & bit != 0 {
+                    leb(at)?;
+                }
+            }
+        }
+        Some(None)
+    };
+    let scan = |at: &mut usize| -> Option<Option<&'static str>> {
         while *at < b.len() {
             let id = byte(at)?;
             let size = leb(at)?;
             if id > 5 {
-                return Some(false);
+                return Some(None);
             }
             if id == 5 {
-                return Some(leb(at)? > 0 && byte(at)? & 4 != 0);
+                return memories(at);
             }
             *at = at.checked_add(usize::try_from(size).ok()?)?;
         }
-        Some(false)
+        Some(None)
     };
-    scan(&mut at).unwrap_or(false)
+    scan(&mut at).flatten()
 }
 
 #[cfg(test)]
@@ -980,14 +1557,21 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::thread::JoinHandle;
+
     use super::{WasiOptions, WasiServer};
     use crate::limits::ChannelLimits;
-    use crate::ttytest::{ApiRig, FakeKwtty, GuestEndState, Prog};
+    use crate::ttytest::{ApiRig, FakeKwtty, GuestEnd, GuestEndState, Prog};
     use crate::vsocktest::Rng;
-    use crate::wasiprog::{OP_DATA, OP_END, OP_EXIT, OP_MODULE, OP_START, R_READ, R_WRITE};
+    use crate::wasiprog::{
+        OP_DATA, OP_END, OP_EXIT, OP_MODULE, OP_START, OP_THREAD, R_READ, R_WRITE,
+    };
     use crate::wasitest::{
-        FakeKwwasi, WasiRun, WasiStart, frame, hello_wasm, identity, loop_wasm, padded, read_frame,
-        read_wasm, threads_wasm, trap_wasm,
+        Dial, FakeKwwasi, KwThreads, OwnedEnd, WasiRun, WasiStart, frame, hello_wasm, identity,
+        loop_wasm, padded, read_frame, read_wasm, thread_payload, threaded_wasm, threads_wasm,
+        trap_wasm,
     };
 
     const SEC: Duration = Duration::from_secs(1);
@@ -1051,6 +1635,7 @@ mod tests {
                 cache_bytes: 512 * mib,
                 identities: 256,
                 program_threads: 256,
+                threads: true,
             }
         );
         let closed = WasiOptions::closed();
@@ -1063,6 +1648,7 @@ mod tests {
                 cache_bytes: 128 * mib,
                 identities: 256,
                 program_threads: 16,
+                threads: false,
             }
         );
         assert_eq!(WasiOptions::default(), closed);
@@ -1454,5 +2040,444 @@ mod tests {
             !lines.iter().any(|l| l.contains("panicked")),
             "seed {seed:#x}: {lines:?}"
         );
+    }
+
+    // wasi-threads.
+
+    /// The closed preset with threads on.
+    fn threads_on() -> WasiOptions {
+        WasiOptions {
+            threads: true,
+            ..WasiOptions::closed()
+        }
+    }
+
+    fn dial_of(rig: &ApiRig) -> Dial {
+        let kw = rig.kw.clone();
+        Arc::new(move || kw.lock().unwrap_or_else(PoisonError::into_inner).dial(1021))
+    }
+
+    /// A threaded program run to its EXIT on this thread; its threads served as kwwasi does.
+    fn run_threaded(rig: &ApiRig, st: &WasiStart, m: &[u8]) -> (WasiRun, KwThreads) {
+        let end = guest(rig).dial(1021);
+        let k = FakeKwwasi::start(&*end, st, m);
+        let kt = KwThreads::new(dial_of(rig), k.token().expect("MODULE brings the token"));
+        let r = k.serve(|op, p| kt.answer(op, p));
+        end.shutdown_write();
+        (r, kt)
+    }
+
+    /// The same, served on a thread of its own: the main connection's end, the threads, the run.
+    fn start_threaded(
+        rig: &ApiRig,
+        st: &WasiStart,
+        m: &[u8],
+    ) -> (Arc<GuestEnd>, KwThreads, JoinHandle<WasiRun>) {
+        let end = guest(rig).dial(1021);
+        let k = FakeKwwasi::start(OwnedEnd(end.clone()), st, m);
+        let kt = KwThreads::new(dial_of(rig), k.token().expect("MODULE brings the token"));
+        let kt2 = kt.clone();
+        let run = thread::spawn(move || k.serve(|op, p| kt2.answer(op, p)));
+        (end, kt, run)
+    }
+
+    fn le32(b: &[u8]) -> u32 {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    fn le64(b: &[u8]) -> u64 {
+        u64::from_le_bytes(b[..8].try_into().unwrap())
+    }
+
+    fn quiet(server: &WasiServer) -> bool {
+        let s = server.stats();
+        s.running == 0 && s.threads == 0
+    }
+
+    /// Spawns three threads (start arguments `a`, `b`, `c`), then computes without end.
+    fn spawn3_compute(a: u32, b: u32, c: u32) -> String {
+        format!(
+            "(drop (call $spawn (i32.const {a}))) (drop (call $spawn (i32.const {b})))
+             (drop (call $spawn (i32.const {c}))) (loop $c (br $c))"
+        )
+    }
+
+    const SUM_START: &str = r#"
+        (local.set $i (i32.const 1))
+        (loop $s
+            (i32.store (i32.add (i32.const 12) (i32.mul (local.get $i) (i32.const 4)))
+                (call $spawn (local.get $i)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $s (i32.le_u (local.get $i) (i32.const 4))))
+        (block $b (loop $w
+            (local.set $v (i32.atomic.load (i32.const 0)))
+            (br_if $b (i32.eq (local.get $v) (i32.const 4)))
+            (drop (memory.atomic.wait32 (i32.const 0) (local.get $v) (i64.const -1)))
+            (br $w)))
+        (i32.store (i32.const 64) (i32.const 4))
+        (i32.store (i32.const 68) (i32.const 44))
+        (drop (call $write (i32.const 1) (i32.const 64) (i32.const 1) (i32.const 72)))"#;
+
+    const SUM_THREAD: &str = r#"
+        (i32.store (i32.add (i32.const 28) (i32.mul (local.get $arg) (i32.const 4))) (local.get $tid))
+        (local.set $i (i32.const 1000))
+        (loop $l
+            (drop (i32.atomic.rmw.add (i32.const 4) (local.get $arg)))
+            (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+            (br_if $l (local.get $i)))
+        (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+        (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))"#;
+
+    #[test]
+    fn threads_run_on_one_shared_memory() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        let m = threaded_wasm("1 1", SUM_START, SUM_THREAD);
+        let (r, kt) = run_threaded(&rig, &start_of(&m, 1), &m);
+        assert_eq!(r.exit, Some((0, String::new())));
+        let out = &r.stdout;
+        assert_eq!(out.len(), 44, "{out:?}");
+        assert_eq!(
+            le32(out),
+            10_000,
+            "four threads each added 1000 times their argument"
+        );
+        let spawned: Vec<u32> = out[12..28].chunks(4).map(le32).collect();
+        let seen: Vec<u32> = out[28..44].chunks(4).map(le32).collect();
+        assert_eq!(spawned, kt.tids());
+        assert_eq!(seen, spawned, "each thread got its tid and argument");
+        let mut unique = spawned.clone();
+        unique.sort();
+        unique.dedup();
+        assert!(
+            spawned.iter().all(|&t| t > 0) && unique.len() == 4,
+            "{spawned:?}"
+        );
+        eventually("all end", SEC, || quiet(&server));
+        let runs = kt.join();
+        assert_eq!(runs.len(), 4);
+        let s = server.stats();
+        assert_eq!((s.started, s.failed, s.stuck), (1, 0, 0));
+    }
+
+    #[test]
+    fn proc_exit_in_a_thread_ends_the_program() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        let m = threaded_wasm(
+            "1 1",
+            "(drop (call $spawn (i32.const 7))) (call $park (i32.const 8))",
+            "(call $exit (local.get $arg))",
+        );
+        let (r, kt) = run_threaded(&rig, &start_of(&m, 1), &m);
+        assert_eq!(r.exit, Some((7, String::new())));
+        eventually("the parked main ends too", SEC, || quiet(&server));
+        kt.join();
+        assert_eq!((server.stats().failed, server.stats().stuck), (0, 0));
+    }
+
+    #[test]
+    fn a_trap_in_a_thread_ends_the_program_with_its_tid() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        let m = threaded_wasm(
+            "1 1",
+            "(drop (call $spawn (i32.const 1))) (call $park (i32.const 8))",
+            "unreachable",
+        );
+        let (r, kt) = run_threaded(&rig, &start_of(&m, 1), &m);
+        let tid = kt.tids()[0];
+        assert_eq!(
+            r.exit,
+            Some((
+                134,
+                format!("kwwasi: /w/prog.wasm: wasm trap: unreachable (in thread {tid})")
+            ))
+        );
+        eventually("all end", SEC, || quiet(&server));
+        kt.join();
+        assert_eq!(server.stats().failed, 1);
+    }
+
+    #[test]
+    fn a_kill_ends_threads_parked_in_atomic_wait() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        let m = threaded_wasm(
+            "1 1",
+            &spawn3_compute(64, 128, 192),
+            "(call $park (local.get $arg))",
+        );
+        let (end, kt, main) = start_threaded(&rig, &start_of(&m, 1), &m);
+        eventually("three threads run", 5 * SEC, || server.stats().threads == 3);
+        thread::sleep(Duration::from_millis(100));
+        end.reset();
+        eventually("all end within 1 s", SEC, || quiet(&server));
+        let s = server.stats();
+        assert_eq!((s.threads, s.stuck, s.failed), (0, 0, 0));
+        assert_eq!(main.join().unwrap().exit, None);
+        assert_eq!(kt.join().len(), 3);
+    }
+
+    #[test]
+    fn the_process_cpu_clock_counts_every_thread() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        let spin = threaded_wasm(
+            "1 1",
+            r#"(drop (call $clock (i32.const 2) (i64.const 0) (i32.const 128)))
+               (drop (call $spawn (i32.const 1))) (drop (call $spawn (i32.const 2)))
+               (block $b (loop $w
+                   (local.set $v (i32.atomic.load (i32.const 0)))
+                   (br_if $b (i32.eq (local.get $v) (i32.const 2)))
+                   (drop (memory.atomic.wait32 (i32.const 0) (local.get $v) (i64.const -1)))
+                   (br $w)))
+               (drop (call $clock (i32.const 2) (i64.const 0) (i32.const 136)))
+               (i32.store (i32.const 64) (i32.const 128)) (i32.store (i32.const 68) (i32.const 16))
+               (drop (call $write (i32.const 1) (i32.const 64) (i32.const 1) (i32.const 72)))"#,
+            r#"(local.set $i (i32.add (i32.const 256) (i32.mul (local.get $arg) (i32.const 16))))
+               (local.set $t (call $now (i32.const 1) (local.get $i)))
+               (loop $l (br_if $l (i64.lt_u
+                   (i64.sub (call $now (i32.const 1) (local.get $i)) (local.get $t))
+                   (i64.const 200000000))))
+               (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+               (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))"#,
+        );
+        let (r, kt) = run_threaded(&rig, &start_of(&spin, 1), &spin);
+        assert_eq!(r.exit, Some((0, String::new())));
+        let grew = (le64(&r.stdout[8..]) - le64(&r.stdout)) / 1_000_000;
+        eprintln!("process clock: two threads spun 200 ms each, it grew {grew} ms");
+        assert!(
+            (300..=500).contains(&grew),
+            "two threads spun 200 ms each: {grew} ms"
+        );
+        eventually("all end", SEC, || quiet(&server));
+        kt.join();
+
+        let idle = threaded_wasm(
+            "1 1",
+            r#"(drop (call $spawn (i32.const 64)))
+               (call $sleep (i64.const 50000000))
+               (drop (call $clock (i32.const 2) (i64.const 0) (i32.const 128)))
+               (call $sleep (i64.const 400000000))
+               (drop (call $clock (i32.const 2) (i64.const 0) (i32.const 136)))
+               (i32.store (i32.const 64) (i32.const 128)) (i32.store (i32.const 68) (i32.const 16))
+               (drop (call $write (i32.const 1) (i32.const 64) (i32.const 1) (i32.const 72)))
+               (call $exit (i32.const 0))"#,
+            "(call $park (local.get $arg))",
+        );
+        let (r, kt) = run_threaded(&rig, &start_of(&idle, 2), &idle);
+        assert_eq!(r.exit, Some((0, String::new())));
+        let grew = (le64(&r.stdout[8..]) - le64(&r.stdout)) / 1_000_000;
+        eprintln!("process clock: a parked thread, 400 ms, it grew {grew} ms");
+        assert!(grew < 40, "a parked thread in 400 ms: {grew} ms");
+        eventually("all end", SEC, || quiet(&server));
+        kt.join();
+    }
+
+    #[test]
+    fn threads_off_still_refuses() {
+        let rig = rig();
+        let server = serve(&rig, &WasiOptions::closed());
+        let m = threaded_wasm("1 1", SUM_START, SUM_THREAD);
+        assert_eq!(
+            refused(&rig, &start_of(&m, 1), &m),
+            (
+                126,
+                "kwwasi: /w/prog.wasm: a wasi-threads module cannot run on this host (wasi-threads is off)"
+                    .into()
+            )
+        );
+        eventually("failed", SEC, || server.stats().failed == 1);
+    }
+
+    #[test]
+    fn a_kill_wakes_threads_parked_at_the_first_a_middle_and_the_last_word_of_64_mib() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        let start = "(drop (call $spawn (i32.const 0))) (drop (call $spawn (i32.const 33554432)))
+                     (drop (call $spawn (i32.const 67108860))) (call $park (i32.const 4))";
+        let m = threaded_wasm("1024 1024", start, "(call $park (local.get $arg))");
+        let (end, kt, main) = start_threaded(&rig, &start_of(&m, 1), &m);
+        eventually("three threads run", 5 * SEC, || server.stats().threads == 3);
+        thread::sleep(Duration::from_millis(100));
+        // One pass over 64 MiB: about 90 ms optimized, about 1.6 s in the unoptimized test build.
+        let limit = if cfg!(debug_assertions) { 4 * SEC } else { SEC };
+        let t = Instant::now();
+        end.reset();
+        eventually("all end", limit, || quiet(&server));
+        eprintln!(
+            "64 MiB, four parked: all ended {:?} after the kill",
+            t.elapsed()
+        );
+        assert_eq!(server.stats().stuck, 0);
+        main.join().unwrap();
+        kt.join();
+    }
+
+    #[test]
+    fn a_kill_does_not_wake_another_programs_parked_thread() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        // A wake of the thread shows as a WRITE on its connection.
+        let thread = "(loop $l
+            (drop (memory.atomic.wait32 (local.get $arg) (i32.const 0) (i64.const -1)))
+            (drop (call $write (i32.const 1) (i32.const 64) (i32.const 0) (i32.const 72)))
+            (br $l))";
+        let start = "(drop (call $spawn (i32.const 0))) (loop $c (br $c))";
+        let m = threaded_wasm("1 1", start, thread);
+        let (end_a, kt_a, main_a) = start_threaded(&rig, &start_of(&m, 1), &m);
+        let (end_b, kt_b, main_b) = start_threaded(&rig, &start_of(&m, 1), &m);
+        eventually("both threads run", 5 * SEC, || server.stats().threads == 2);
+        thread::sleep(Duration::from_millis(100));
+        end_a.reset();
+        eventually("A ends", SEC, || {
+            let s = server.stats();
+            s.threads == 1 && s.running == 1
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(kt_a.requests.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            kt_b.requests.load(Ordering::SeqCst),
+            0,
+            "B's thread was woken by A's kill"
+        );
+        assert_eq!(server.stats().threads, 1);
+        end_b.reset();
+        eventually("B ends", SEC, || quiet(&server));
+        assert_eq!(kt_b.requests.load(Ordering::SeqCst), 0);
+        main_a.join().unwrap();
+        main_b.join().unwrap();
+        kt_a.join();
+        kt_b.join();
+    }
+
+    #[test]
+    fn a_thread_that_waits_again_after_each_wake_is_still_reaped() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        // Eight waits with no loop or call between them: each pass wakes one.
+        let chain =
+            "(drop (memory.atomic.wait32 (i32.const 64) (i32.const 0) (i64.const -1)))".repeat(8);
+        let m = threaded_wasm(
+            "1 1",
+            "(drop (call $spawn (i32.const 0))) (loop $c (br $c))",
+            &chain,
+        );
+        let (end, kt, main) = start_threaded(&rig, &start_of(&m, 1), &m);
+        eventually("the thread runs", 5 * SEC, || server.stats().threads == 1);
+        thread::sleep(Duration::from_millis(100));
+        end.reset();
+        eventually("all end", 2 * SEC, || quiet(&server));
+        assert_eq!(server.stats().stuck, 0);
+        main.join().unwrap();
+        kt.join();
+    }
+
+    #[test]
+    fn a_kill_sweeps_the_words_a_grown_memory_added() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        let thread = "(drop (memory.grow (i32.const 1)))
+            (call $park (i32.sub (i32.mul (memory.size) (i32.const 65536)) (i32.const 4)))";
+        let m = threaded_wasm(
+            "1 4",
+            "(drop (call $spawn (i32.const 0))) (call $park (i32.const 0))",
+            thread,
+        );
+        let (end, kt, main) = start_threaded(&rig, &start_of(&m, 1), &m);
+        eventually("the thread runs", 5 * SEC, || server.stats().threads == 1);
+        thread::sleep(Duration::from_millis(100));
+        end.reset();
+        eventually("all end within 1 s", SEC, || quiet(&server));
+        main.join().unwrap();
+        kt.join();
+    }
+
+    #[test]
+    fn a_chain_past_the_budget_is_left_counted_and_logged_once() {
+        let rig = rig();
+        let opts = WasiOptions {
+            program_threads: 2,
+            ..threads_on()
+        };
+        let server = serve(&rig, &opts);
+        server.set_reap_budget(Duration::from_millis(100));
+        // Four waits of 1 s each: after the budget the thread stays parked for 2 s or more.
+        let chain =
+            "(drop (memory.atomic.wait32 (i32.const 64) (i32.const 0) (i64.const 1000000000)))"
+                .repeat(4);
+        let m = threaded_wasm(
+            "1024 1024",
+            "(drop (call $spawn (i32.const 0))) (loop $c (br $c))",
+            &chain,
+        );
+        let (end, kt, main) = start_threaded(&rig, &start_of(&m, 1), &m);
+        eventually("the thread runs", 5 * SEC, || server.stats().threads == 1);
+        thread::sleep(Duration::from_millis(100));
+        end.reset();
+        eventually("left running", SEC, || server.stats().stuck == 1);
+        let s = server.stats();
+        assert_eq!((s.running, s.threads, s.stuck), (0, 1, 1));
+        let line = "[wasi] /w/prog.wasm: 1 thread did not end 100 ms after the kill; left running";
+        assert!(logged(&rig, line), "{:?}", rig.lines.lock().unwrap());
+        // It still holds one of the two program threads.
+        let l = loop_wasm();
+        let other = guest(&rig).dial(1021);
+        let _k = FakeKwwasi::start(&*other, &start_of(&l, 2), &l);
+        eventually("a second program runs", SEC, || server.stats().running == 1);
+        assert_eq!(
+            run(&rig, &start_of(&hello_wasm(), 3), &hello_wasm()).1.exit,
+            Some((
+                126,
+                "kwwasi: the host runs its limit of 2 program threads".into()
+            ))
+        );
+        other.reset();
+        // Its waits time out at last: it ends, and its slot and count go.
+        eventually("the chain ends", 5 * SEC, || quiet(&server));
+        assert_eq!(server.stats().stuck, 0);
+        let n = rig
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("did not end"))
+            .count();
+        assert_eq!(n, 1);
+        main.join().unwrap();
+        kt.join();
+    }
+
+    #[test]
+    fn a_shared_memory_of_its_own_is_refused() {
+        let rig = rig();
+        let _server = serve(&rig, &threads_on());
+        // A wait there could never be swept: the host does not know the memory.
+        let m = wat::parse_str(
+            r#"(module (memory 1 1 shared) (func (export "_start")
+                (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))))"#,
+        )
+        .unwrap();
+        assert_eq!(
+            refused(&rig, &start_of(&m, 1), &m),
+            (
+                126,
+                "kwwasi: /w/prog.wasm: a shared memory of its own; wasi-threads programs import env.memory"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_thread_of_no_running_program_is_reset() {
+        let rig = rig();
+        let _server = serve(&rig, &threads_on());
+        let end = guest(&rig).dial(1021);
+        end.write(&frame(OP_THREAD, &thread_payload(&[9; 16], 5, 0)));
+        end.read_to_end(5 * SEC).expect("the connection ends");
+        assert_eq!(end.state(), GuestEndState::Reset);
+        let line = "[wasi] a thread of no running program; connection reset";
+        eventually(line, SEC, || logged(&rig, line));
     }
 }

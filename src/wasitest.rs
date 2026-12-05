@@ -5,9 +5,15 @@
 //! only).
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 
+use crate::ttytest::GuestEnd;
 use crate::wasiexec::Identity;
-use crate::wasiprog::{OP_DATA, OP_END, OP_EXIT, OP_MODULE, OP_REPLY, OP_START, R_WRITE};
+use crate::wasiprog::{
+    OP_DATA, OP_END, OP_EXIT, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, R_SPAWN, R_WRITE,
+};
 
 /// The fields of kwwasi's START frame.
 pub(crate) struct WasiStart {
@@ -90,6 +96,7 @@ pub(crate) fn read_frame<S: Read>(s: &mut S) -> Option<(u32, Vec<u8>)> {
 pub(crate) struct FakeKwwasi<S: Read + Write> {
     s: S,
     asked: Option<bool>,
+    token: Option<[u8; 16]>,
     first: Option<(u32, Vec<u8>)>,
 }
 
@@ -105,15 +112,12 @@ impl<S: Read + Write> FakeKwwasi<S> {
     /// Sends START; sends the module when MODULE asks for it (DATA of 256 KiB, then END).
     pub(crate) fn start(mut s: S, st: &WasiStart, module: &[u8]) -> FakeKwwasi<S> {
         let _ = s.write_all(&frame(OP_START, &st.payload()));
-        let mut k = FakeKwwasi {
-            s,
-            asked: None,
-            first: None,
-        };
+        let mut k = FakeKwwasi::over(s);
         match read_frame(&mut k.s) {
             Some((OP_MODULE, p)) if p.len() == 20 => {
                 let wants = p[0] != 0;
                 k.asked = Some(wants);
+                k.token = p[4..].try_into().ok();
                 if wants {
                     for c in module.chunks(256 << 10) {
                         let _ = k.s.write_all(&frame(OP_DATA, c));
@@ -128,9 +132,24 @@ impl<S: Read + Write> FakeKwwasi<S> {
         k
     }
 
+    /// A connection with nothing sent yet: a wasm thread's, after its THREAD.
+    pub(crate) fn over(s: S) -> FakeKwwasi<S> {
+        FakeKwwasi {
+            s,
+            asked: None,
+            token: None,
+            first: None,
+        }
+    }
+
     /// Whether MODULE asked for the bytes; None when the host answered with something else.
     pub(crate) fn module_asked(&self) -> Option<bool> {
         self.asked
+    }
+
+    /// The program's token, which MODULE brought.
+    pub(crate) fn token(&self) -> Option<[u8; 16]> {
+        self.token
     }
 
     /// Answers each request until EXIT or the end.
@@ -157,6 +176,117 @@ impl<S: Read + Write> FakeKwwasi<S> {
             }
         }
         run
+    }
+}
+
+/// THREAD's payload: the version, the program's token, the tid and the start argument.
+pub(crate) fn thread_payload(token: &[u8; 16], tid: u32, arg: u32) -> Vec<u8> {
+    let mut p = 3u32.to_le_bytes().to_vec();
+    p.extend_from_slice(token);
+    p.extend_from_slice(&tid.to_le_bytes());
+    p.extend_from_slice(&arg.to_le_bytes());
+    p
+}
+
+/// A guest end that a thread can own.
+pub(crate) struct OwnedEnd(pub Arc<GuestEnd>);
+
+impl Read for OwnedEnd {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        Read::read(&mut &*self.0, buf)
+    }
+}
+
+impl Write for OwnedEnd {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Write::write(&mut &*self.0, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A connection to the host's WASI port, as kwwasi's pthreads open them.
+pub(crate) type Dial = Arc<dyn Fn() -> Arc<GuestEnd> + Send + Sync>;
+
+/// One wasm thread kwwasi started: its tid and its connection's run.
+pub(crate) struct KwThread {
+    pub tid: u32,
+    pub run: Option<JoinHandle<WasiRun>>,
+}
+
+/// kwwasi's threads: SPAWN dials a connection of its own, sends THREAD there, and a thread
+/// serves its requests; the reply is the new tid (1001 on).
+#[derive(Clone)]
+pub(crate) struct KwThreads {
+    dial: Dial,
+    token: [u8; 16],
+    next: Arc<AtomicU32>,
+    pub threads: Arc<Mutex<Vec<KwThread>>>,
+    /// Requests the threads' connections made.
+    pub requests: Arc<AtomicUsize>,
+}
+
+impl KwThreads {
+    pub(crate) fn new(dial: Dial, token: [u8; 16]) -> KwThreads {
+        KwThreads {
+            dial,
+            token,
+            next: Arc::new(AtomicU32::new(1001)),
+            threads: Arc::new(Mutex::new(Vec::new())),
+            requests: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// SPAWN as kwwasi answers it, WRITE with its count, anything else ENOSYS.
+    pub(crate) fn answer(&self, op: u32, p: &[u8]) -> (u32, Vec<u8>) {
+        match op {
+            R_SPAWN if p.len() == 4 => {
+                let arg = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                let tid = self.next.fetch_add(1, Ordering::SeqCst);
+                let end = (self.dial)();
+                end.write(&frame(OP_THREAD, &thread_payload(&self.token, tid, arg)));
+                let kt = self.clone();
+                let run = thread::spawn(move || {
+                    let k = FakeKwwasi::over(OwnedEnd(end.clone()));
+                    let r = k.serve(|op, p| {
+                        kt.requests.fetch_add(1, Ordering::SeqCst);
+                        kt.answer(op, p)
+                    });
+                    end.shutdown_write();
+                    r
+                });
+                self.lock().push(KwThread {
+                    tid,
+                    run: Some(run),
+                });
+                (0, tid.to_le_bytes().to_vec())
+            }
+            R_WRITE => (0, ((p.len() - 4) as u32).to_le_bytes().to_vec()),
+            _ => (38, Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<KwThread>> {
+        self.threads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The tids handed out so far, in order.
+    pub(crate) fn tids(&self) -> Vec<u32> {
+        self.lock().iter().map(|t| t.tid).collect()
+    }
+
+    /// Each thread's tid and run, once its connection ended.
+    pub(crate) fn join(&self) -> Vec<(u32, WasiRun)> {
+        let runs: Vec<_> = self
+            .lock()
+            .iter_mut()
+            .filter_map(|t| Some((t.tid, t.run.take()?)))
+            .collect();
+        runs.into_iter()
+            .map(|(tid, h)| (tid, h.join().unwrap_or_default()))
+            .collect()
     }
 }
 
@@ -202,6 +332,37 @@ pub(crate) fn threads_wasm() -> Vec<u8> {
         (import "wasi" "thread-spawn" (func (param i32) (result i32)))
         (func (export "_start"))
         (func (export "wasi_thread_start") (param i32 i32)))"#)
+}
+
+/// A wasi-threads program on a shared env.memory of `pages`: `start` and `thread` are the bodies of
+/// `_start` and `wasi_thread_start` ($tid, $arg), with locals $i $v $t and the helpers below.
+pub(crate) fn threaded_wasm(pages: &str, start: &str, thread: &str) -> Vec<u8> {
+    wat(&format!(
+        r#"(module
+        (import "env" "memory" (memory {pages} shared))
+        (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+        (func $park (param $a i32)
+            (loop $l (drop (memory.atomic.wait32 (local.get $a) (i32.const 0) (i64.const -1))) (br $l)))
+        (func $sleep (param $ns i64)
+            (i64.store (i32.const 0x200) (i64.const 0))
+            (i32.store8 (i32.const 0x208) (i32.const 0))
+            (i32.store (i32.const 0x210) (i32.const 1))
+            (i64.store (i32.const 0x218) (local.get $ns))
+            (i64.store (i32.const 0x220) (i64.const 0))
+            (i32.store16 (i32.const 0x228) (i32.const 0))
+            (drop (call $poll (i32.const 0x200) (i32.const 0x240) (i32.const 1) (i32.const 0x260))))
+        (func $now (param $id i32) (param $at i32) (result i64)
+            (drop (call $clock (local.get $id) (i64.const 0) (local.get $at)))
+            (i64.load (local.get $at)))
+        (func (export "_start") (local $i i32) (local $v i32) (local $t i64)
+            {start})
+        (func (export "wasi_thread_start") (param $tid i32) (param $arg i32) (local $i i32) (local $v i32) (local $t i64)
+            {thread}))"#
+    ))
 }
 
 /// Reads 16 bytes from fd 0 and exits with 0.

@@ -4,15 +4,18 @@
 //! One WASI program (preview 1 and 0): its file and socket calls are requests to the guest's
 //! kwwasi, the rest are answered here, as `js/core/wasi-program.ts` does.
 
+use std::borrow::Cow;
+use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use wasmtime::{
-    Caller, Config, Engine, ExternType, FuncType, Linker, Memory, Module, Store, Trap,
-    UpdateDeadline, Val, ValType,
+    Caller, Config, Engine, ExternType, FuncType, Linker, Memory, Module, SharedMemory, Store,
+    Trap, UpdateDeadline, Val, ValType,
 };
 
 use crate::mem::{Fault, GuestMem};
@@ -52,7 +55,6 @@ pub(crate) const R_ACCEPT: u32 = 39;
 pub(crate) const R_RECV: u32 = 40;
 pub(crate) const R_SEND: u32 = 41;
 pub(crate) const R_SHUTDOWN: u32 = 42;
-#[allow(dead_code)] // used by wasi-threads (Task 9)
 pub(crate) const R_SPAWN: u32 = 43;
 pub(crate) const R_ALLOCATE: u32 = 44;
 /// The most one read or write asks of kwwasi.
@@ -279,9 +281,9 @@ pub(crate) fn program_clock(
     }
 }
 
-/// What START brings.
+/// What START brings (each wasi-threads thread gets the same).
+#[derive(Clone)]
 pub(crate) struct ProgramStart {
-    #[allow(dead_code)] // used by wasi-threads (Task 9)
     pub name: String,
     pub args: Vec<Vec<u8>>,
     pub env: Vec<Vec<u8>>,
@@ -297,6 +299,9 @@ pub(crate) struct ProgState {
     preopens: BTreeMap<u32, Vec<u8>>,
     clock: ProgramClock,
     memory: Option<Memory>,
+    /// A wasi-threads program's env.memory, and its threads' CPU time (clock 2).
+    shared: Option<SharedMemory>,
+    cpu: Option<Arc<ProgramCpu>>,
     kill: Arc<AtomicBool>,
 }
 
@@ -313,8 +318,17 @@ impl ProgState {
             preopens: start.preopens.into_iter().collect(),
             clock: start.clock,
             memory: None,
+            shared: None,
+            cpu: None,
             kill,
         }
+    }
+
+    /// A thread of a wasi-threads program: `memory` is its env.memory.
+    pub(crate) fn with_shared(mut self, memory: SharedMemory, cpu: Arc<ProgramCpu>) -> ProgState {
+        self.shared = Some(memory);
+        self.cpu = Some(cpu);
+        self
     }
 
     /// One request; the reply's result, or its errno as WASI's.
@@ -333,7 +347,11 @@ impl ProgState {
         match id {
             0 => Some(clamp(host + self.clock.real)),
             1 => Some(clamp(host + self.clock.mono)),
-            2 | 3 => thread_cpu_ns(),
+            2 => match &self.cpu {
+                Some(cpu) => Some(cpu.total()),
+                None => thread_cpu_ns(),
+            },
+            3 => thread_cpu_ns(),
             _ => None,
         }
     }
@@ -343,6 +361,8 @@ impl ProgState {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Ending {
     Exit(u32),
+    /// A wasi-threads thread's `wasi_thread_start` returned; the program goes on.
+    Returned,
     Trap(String),
     Killed,
     /// It never ran: instantiation failed (Node's EXIT 126 with this text).
@@ -385,18 +405,226 @@ fn fail<T>(errno: i32) -> Res<T> {
     Err(Fail::Errno(errno))
 }
 
-/// The thread's CPU time in ns (the CPU clocks of a program are its thread's).
+/// The calling thread's CPU time in ns.
 fn thread_cpu_ns() -> Option<u64> {
+    clock_ns(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
+/// Clock `id` in ns.
+fn clock_ns(id: libc::clockid_t) -> Option<u64> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: `ts` is a valid timespec for clock_gettime to fill; the clock id is a constant.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    // SAFETY: `ts` is a valid timespec for clock_gettime to fill.
+    let rc = unsafe { libc::clock_gettime(id, &mut ts) };
     if rc != 0 {
         return None;
     }
     Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+}
+
+/// A thread's CPU clock, which the program's other threads read while it lives.
+#[derive(Clone, Copy)]
+struct ThreadClock(
+    #[cfg(target_os = "macos")] libc::mach_port_t,
+    #[cfg(not(target_os = "macos"))] libc::clockid_t,
+);
+
+impl ThreadClock {
+    /// The calling thread's.
+    #[cfg(target_os = "macos")]
+    fn current() -> Option<ThreadClock> {
+        // SAFETY: pthread_self names the calling thread, which is alive; the port is its own.
+        let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+        (port != 0).then_some(ThreadClock(port))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn current() -> Option<ThreadClock> {
+        let mut id: libc::clockid_t = 0;
+        // SAFETY: pthread_self names the calling thread, which is alive; `id` is a valid place.
+        let rc = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) };
+        (rc == 0).then_some(ThreadClock(id))
+    }
+
+    /// The thread's CPU time in ns (user and system); only while it lives.
+    #[cfg(target_os = "macos")]
+    fn ns(self) -> Option<u64> {
+        let zero = libc::time_value_t {
+            seconds: 0,
+            microseconds: 0,
+        };
+        let mut info = libc::thread_basic_info {
+            user_time: zero,
+            system_time: zero,
+            cpu_usage: 0,
+            policy: 0,
+            run_state: 0,
+            flags: 0,
+            suspend_count: 0,
+            sleep_time: 0,
+        };
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        // SAFETY: `info` holds THREAD_BASIC_INFO_COUNT words, as `count` says; the port is a live thread's.
+        let rc = unsafe {
+            libc::thread_info(
+                self.0,
+                libc::THREAD_BASIC_INFO as libc::thread_flavor_t,
+                (&raw mut info).cast(),
+                &mut count,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let us = |t: libc::time_value_t| {
+            u64::try_from(t.seconds).unwrap_or(0) * 1_000_000
+                + u64::try_from(t.microseconds).unwrap_or(0)
+        };
+        Some((us(info.user_time) + us(info.system_time)) * 1000)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ns(self) -> Option<u64> {
+        clock_ns(self.0)
+    }
+}
+
+#[derive(Default)]
+struct CpuState {
+    live: Vec<(u64, ThreadClock)>,
+    ended: u64,
+    next: u64,
+    last: u64,
+}
+
+/// A threaded program's CPU time (clock 2): its live threads' clocks and the time of those that
+/// ended. A waiting thread adds nothing.
+#[derive(Default)]
+pub(crate) struct ProgramCpu(Mutex<CpuState>);
+
+impl ProgramCpu {
+    fn state(&self) -> std::sync::MutexGuard<'_, CpuState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts the calling thread until the member is dropped (on this thread).
+    pub(crate) fn join(self: &Arc<Self>) -> CpuMember {
+        let mut g = self.state();
+        g.next += 1;
+        let id = g.next;
+        if let Some(c) = ThreadClock::current() {
+            g.live.push((id, c));
+        }
+        CpuMember {
+            cpu: self.clone(),
+            id,
+            _here: PhantomData,
+        }
+    }
+
+    /// The sum, never less than one read before.
+    fn total(&self) -> u64 {
+        let mut g = self.state();
+        let live: u64 = g.live.iter().filter_map(|(_, c)| c.ns()).sum();
+        g.last = g.last.max(g.ended + live);
+        g.last
+    }
+}
+
+/// A thread's place in its program's CPU time; dropped on that thread, it keeps its total.
+pub(crate) struct CpuMember {
+    cpu: Arc<ProgramCpu>,
+    id: u64,
+    _here: PhantomData<*const ()>,
+}
+
+impl Drop for CpuMember {
+    fn drop(&mut self) {
+        let mut g = self.cpu.state();
+        if let Some(i) = g.live.iter().position(|e| e.0 == self.id) {
+            let (_, c) = g.live.remove(i);
+            g.ended += c.ns().unwrap_or(0);
+        }
+    }
+}
+
+/// A program's memory as an import sees it: its own, in place, or a shared one, by copies (the
+/// program's other threads may write it at any time).
+enum PMem<'a> {
+    Own(GuestMem<'a>),
+    Shared(SharedMemory),
+}
+
+/// The bytes of a shared memory at `addr`; a Fault outside its current size.
+fn shared_cells(m: &SharedMemory, addr: u64, len: u64) -> Result<&[UnsafeCell<u8>], Fault> {
+    let d = m.data();
+    let end = addr.checked_add(len).ok_or(Fault)?;
+    if end > d.len() as u64 {
+        return Err(Fault);
+    }
+    Ok(&d[addr as usize..end as usize])
+}
+
+/// A copy of shared bytes.
+fn copy_out(cells: &[UnsafeCell<u8>]) -> Vec<u8> {
+    let mut v = vec![0u8; cells.len()];
+    // SAFETY: `cells` is in the shared memory, mapped for its life; a write by the program's own
+    // threads meanwhile changes only the copied bytes (wasmtime's wiggle copies shared memory alike).
+    unsafe {
+        std::ptr::copy_nonoverlapping(UnsafeCell::raw_get(cells.as_ptr()), v.as_mut_ptr(), v.len())
+    };
+    v
+}
+
+/// Writes `src` over shared bytes of its length.
+fn copy_in(cells: &[UnsafeCell<u8>], src: &[u8]) {
+    let n = cells.len().min(src.len());
+    // SAFETY: as copy_out's; `n` bytes are within both.
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), UnsafeCell::raw_get(cells.as_ptr()), n) };
+}
+
+impl PMem<'_> {
+    fn check(&self, addr: u64, len: u64) -> Result<(), Fault> {
+        match self {
+            PMem::Own(g) => g.get(addr, len).map(|_| ()),
+            PMem::Shared(m) => shared_cells(m, addr, len).map(|_| ()),
+        }
+    }
+
+    fn read(&self, addr: u64, len: u64) -> Result<Cow<'_, [u8]>, Fault> {
+        match self {
+            PMem::Own(g) => Ok(Cow::Borrowed(g.get(addr, len)?)),
+            PMem::Shared(m) => Ok(Cow::Owned(copy_out(shared_cells(m, addr, len)?))),
+        }
+    }
+
+    fn write(&mut self, addr: u64, b: &[u8]) -> Result<(), Fault> {
+        match self {
+            PMem::Own(g) => g.get_mut(addr, b.len() as u64)?.copy_from_slice(b),
+            PMem::Shared(m) => copy_in(shared_cells(m, addr, b.len() as u64)?, b),
+        }
+        Ok(())
+    }
+
+    fn read_u32(&self, addr: u64) -> Result<u32, Fault> {
+        let b = self.read(addr, 4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, Fault> {
+        let b = self.read(addr, 8)?;
+        Ok(u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])))
+    }
+
+    fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), Fault> {
+        self.write(addr, &v.to_le_bytes())
+    }
+
+    fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), Fault> {
+        self.write(addr, &v.to_le_bytes())
+    }
 }
 
 /// Little-endian request builder (Node's Enc without the frame header).
@@ -435,15 +663,15 @@ fn data_u64(d: &[u8]) -> Res<u64> {
         .ok_or(Fail::Errno(EIO))
 }
 
-fn path(m: &GuestMem, ptr: u32, len: u32) -> Res<Vec<u8>> {
+fn path(m: &PMem, ptr: u32, len: u32) -> Res<Vec<u8>> {
     if u64::from(len) > MAX_PATH {
         return fail(ENAMETOOLONG);
     }
-    Ok(m.get(ptr.into(), len.into())?.to_vec())
+    Ok(m.read(ptr.into(), len.into())?.into_owned())
 }
 
 /// The (pointer, length) of each iovec, every buffer checked.
-fn iovecs(m: &GuestMem, iovs: u32, n: u32) -> Res<Vec<(u32, u32)>> {
+fn iovecs(m: &PMem, iovs: u32, n: u32) -> Res<Vec<(u32, u32)>> {
     if n > MAX_ENTRIES {
         return fail(EINVAL);
     }
@@ -452,7 +680,7 @@ fn iovecs(m: &GuestMem, iovs: u32, n: u32) -> Res<Vec<(u32, u32)>> {
         let at = u64::from(iovs) + 8 * i;
         let (p, l) = (m.read_u32(at)?, m.read_u32(at + 4)?);
         if l > 0 {
-            m.get(p.into(), l.into())?;
+            m.check(p.into(), l.into())?;
         }
         list.push((p, l));
     }
@@ -460,15 +688,14 @@ fn iovecs(m: &GuestMem, iovs: u32, n: u32) -> Res<Vec<(u32, u32)>> {
 }
 
 /// Spreads `data` over the iovecs; the bytes placed.
-fn scatter(m: &mut GuestMem, iovs: &[(u32, u32)], data: &[u8]) -> Res<u32> {
+fn scatter(m: &mut PMem, iovs: &[(u32, u32)], data: &[u8]) -> Res<u32> {
     let mut at = 0;
     for &(p, l) in iovs {
         if at >= data.len() {
             break;
         }
         let take = (l as usize).min(data.len() - at);
-        m.get_mut(p.into(), take as u64)?
-            .copy_from_slice(&data[at..at + take]);
+        m.write(p.into(), &data[at..at + take])?;
         at += take;
     }
     Ok(at as u32)
@@ -487,13 +714,13 @@ fn file_type(mode: u32) -> u8 {
 }
 
 fn read(
-    m: &mut GuestMem,
+    m: &mut PMem,
     st: &mut ProgState,
     (fd, iovs, n, nread): (u32, u32, u32, u32),
     offset: Option<u64>,
 ) -> Res {
     let v = iovecs(m, iovs, n)?;
-    m.get(nread.into(), 4)?;
+    m.check(nread.into(), 4)?;
     let room = v.iter().map(|x| x.1 as usize).sum::<usize>().min(MAX_IO);
     let mut req = Enc::new().u32(fd).u32(room as u32);
     let mut op = R_READ;
@@ -507,14 +734,14 @@ fn read(
 }
 
 /// sock_recv: riflags 1 RECV_PEEK, 2 RECV_WAITALL; roflags 1 RECV_DATA_TRUNCATED.
-fn recv(m: &mut GuestMem, st: &mut ProgState, a: [u32; 6]) -> Res {
+fn recv(m: &mut PMem, st: &mut ProgState, a: [u32; 6]) -> Res {
     let [fd, iovs, n, riflags, nread, roflags] = a;
     if riflags & !3 != 0 {
         return fail(EINVAL);
     }
     let v = iovecs(m, iovs, n)?;
-    m.get(nread.into(), 4)?;
-    m.get(roflags.into(), 2)?;
+    m.check(nread.into(), 4)?;
+    m.check(roflags.into(), 2)?;
     let room = v.iter().map(|x| x.1 as usize).sum::<usize>().min(MAX_IO);
     let data = st.ask(
         R_RECV,
@@ -524,21 +751,20 @@ fn recv(m: &mut GuestMem, st: &mut ProgState, a: [u32; 6]) -> Res {
     let flags = data_u32(&data)?;
     let placed = scatter(m, &v, &data[4..])?;
     m.write_u32(nread.into(), placed)?;
-    m.get_mut(roflags.into(), 2)?
-        .copy_from_slice(&((flags & 1) as u16).to_le_bytes());
+    m.write(roflags.into(), &((flags & 1) as u16).to_le_bytes())?;
     Ok(())
 }
 
 /// fd_write, fd_pwrite (`offset`) and sock_send (`send`, siflags 0).
 fn write(
-    m: &mut GuestMem,
+    m: &mut PMem,
     st: &mut ProgState,
     (fd, iovs, n, nwritten): (u32, u32, u32, u32),
     offset: Option<u64>,
     send: bool,
 ) -> Res {
     let v = iovecs(m, iovs, n)?;
-    m.get(nwritten.into(), 4)?;
+    m.check(nwritten.into(), 4)?;
     let mut req = Enc::new().u32(fd);
     if let Some(o) = offset {
         req = req.u64(o);
@@ -553,24 +779,27 @@ fn write(
     } else {
         R_WRITE
     };
-    let mut total = 0usize;
-    let mut tail: Vec<&[u8]> = Vec::new();
-    for &(p, l) in &v {
-        let take = (l as usize).min(MAX_IO - total);
-        tail.push(m.get(p.into(), take as u64)?);
-        total += take;
-        if total >= MAX_IO {
-            break;
+    let data = {
+        let mut total = 0usize;
+        let mut bufs: Vec<Cow<[u8]>> = Vec::new();
+        for &(p, l) in &v {
+            let take = (l as usize).min(MAX_IO - total);
+            bufs.push(m.read(p.into(), take as u64)?);
+            total += take;
+            if total >= MAX_IO {
+                break;
+            }
         }
-    }
-    let data = st.ask(op, req, &tail)?;
+        let tail: Vec<&[u8]> = bufs.iter().map(|b| &**b).collect();
+        st.ask(op, req, &tail)?
+    };
     let written = data_u32(&data)?;
     Ok(m.write_u32(nwritten.into(), written)?)
 }
 
 /// A filestat from a Linux stat reply: preview 1's 64 bytes (u64 nlink), or preview 0's 56
 /// (a u32 nlink at 20, the rest 8 bytes earlier).
-fn put_filestat(m: &mut GuestMem, out: u32, data: &[u8], p0: bool) -> Res {
+fn put_filestat(m: &mut PMem, out: u32, data: &[u8], p0: bool) -> Res {
     if data.len() < 60 {
         return fail(EIO);
     }
@@ -591,12 +820,12 @@ fn put_filestat(m: &mut GuestMem, out: u32, data: &[u8], p0: bool) -> Res {
     for (i, src) in [3, 4, 5, 6].into_iter().enumerate() {
         b[at + 8 * i..at + 8 * i + 8].copy_from_slice(&q(src));
     }
-    m.get_mut(out.into(), b.len() as u64)?.copy_from_slice(&b);
+    m.write(out.into(), &b)?;
     Ok(())
 }
 
-fn stat(m: &mut GuestMem, st: &mut ProgState, op: u32, req: Enc, out: u32, p0: bool) -> Res {
-    m.get(out.into(), if p0 { 56 } else { 64 })?;
+fn stat(m: &mut PMem, st: &mut ProgState, op: u32, req: Enc, out: u32, p0: bool) -> Res {
+    m.check(out.into(), if p0 { 56 } else { 64 })?;
     let data = st.ask(op, req, &[])?;
     put_filestat(m, out, &data, p0)
 }
@@ -606,8 +835,8 @@ fn simple(st: &mut ProgState, op: u32, req: Enc) -> Res {
 }
 
 /// A request whose result is a u32 or u64 to store at `out`.
-fn scalar(m: &mut GuestMem, st: &mut ProgState, op: u32, req: Enc, out: u32, wide: bool) -> Res {
-    m.get(out.into(), if wide { 8 } else { 4 })?;
+fn scalar(m: &mut PMem, st: &mut ProgState, op: u32, req: Enc, out: u32, wide: bool) -> Res {
+    m.check(out.into(), if wide { 8 } else { 4 })?;
     let data = st.ask(op, req, &[])?;
     if wide {
         m.write_u64(out.into(), data_u64(&data)?)?;
@@ -619,17 +848,17 @@ fn scalar(m: &mut GuestMem, st: &mut ProgState, op: u32, req: Enc, out: u32, wid
 
 /// A request whose result is bytes for the program's buffer (at most `len`; `used` gets the count).
 fn into_buf(
-    m: &mut GuestMem,
+    m: &mut PMem,
     st: &mut ProgState,
     op: u32,
     req: Enc,
     (buf, len, used): (u32, u32, u32),
 ) -> Res {
-    m.get(buf.into(), len.into())?;
-    m.get(used.into(), 4)?;
+    m.check(buf.into(), len.into())?;
+    m.check(used.into(), 4)?;
     let data = st.ask(op, req, &[])?;
     let n = (len as usize).min(data.len());
-    m.get_mut(buf.into(), n as u64)?.copy_from_slice(&data[..n]);
+    m.write(buf.into(), &data[..n])?;
     Ok(m.write_u32(used.into(), n as u32)?)
 }
 
@@ -647,7 +876,7 @@ fn times(atim: u64, mtim: u64, flags: u32) -> (u64, u64) {
     (pick(2, 1, atim), pick(8, 4, mtim))
 }
 
-fn fd_seek(m: &mut GuestMem, st: &mut ProgState, fd: u32, off: u64, whence: u32, out: u32) -> Res {
+fn fd_seek(m: &mut PMem, st: &mut ProgState, fd: u32, off: u64, whence: u32, out: u32) -> Res {
     if whence > 2 {
         return fail(EINVAL);
     }
@@ -679,8 +908,8 @@ fn fd_renumber(st: &mut ProgState, from: u32, to: u32) -> Res {
     Ok(())
 }
 
-fn fd_fdstat_get(m: &mut GuestMem, st: &mut ProgState, fd: u32, out: u32) -> Res {
-    m.get(out.into(), 24)?;
+fn fd_fdstat_get(m: &mut PMem, st: &mut ProgState, fd: u32, out: u32) -> Res {
+    m.check(out.into(), 24)?;
     let d = st.ask(R_FDSTAT, Enc::new().u32(fd), &[])?;
     let (mode, fl, tty, sotype) = (
         data_u32(&d)?,
@@ -720,7 +949,7 @@ fn fd_fdstat_get(m: &mut GuestMem, st: &mut ProgState, fd: u32, out: u32) -> Res
     b[2..4].copy_from_slice(&flags.to_le_bytes());
     b[8..16].copy_from_slice(&base.to_le_bytes());
     b[16..24].copy_from_slice(&(if sock { RIGHTS_SOCKET } else { RIGHTS_ALL }).to_le_bytes());
-    m.get_mut(out.into(), 24)?.copy_from_slice(&b);
+    m.write(out.into(), &b)?;
     Ok(())
 }
 
@@ -743,7 +972,7 @@ fn fd_fdstat_set_flags(st: &mut ProgState, fd: u32, flags: u32) -> Res {
 
 #[allow(clippy::too_many_arguments)]
 fn path_open(
-    m: &mut GuestMem,
+    m: &mut PMem,
     st: &mut ProgState,
     a: [u32; 5],
     base: u64,
@@ -801,7 +1030,7 @@ fn nofollow(lookup: u32) -> u32 {
 }
 
 fn path_filestat_set_times(
-    m: &mut GuestMem,
+    m: &mut PMem,
     st: &mut ProgState,
     (fd, lookup, ptr, plen): (u32, u32, u32, u32),
     (atim, mtim, flags): (u64, u64, u32),
@@ -823,13 +1052,13 @@ fn path_filestat_set_times(
     )
 }
 
-fn path_rename(m: &mut GuestMem, st: &mut ProgState, a: [u32; 6]) -> Res {
+fn path_rename(m: &mut PMem, st: &mut ProgState, a: [u32; 6]) -> Res {
     let [fd, old, olen, nfd, new, nlen] = a;
     let (o, n) = (path(m, old, olen)?, path(m, new, nlen)?);
     simple(st, R_RENAMEAT, Enc::new().u32(fd).u32(nfd).str(&o).str(&n))
 }
 
-fn path_link(m: &mut GuestMem, st: &mut ProgState, a: [u32; 7]) -> Res {
+fn path_link(m: &mut PMem, st: &mut ProgState, a: [u32; 7]) -> Res {
     let [fd, lookup, old, olen, nfd, new, nlen] = a;
     let (o, n) = (path(m, old, olen)?, path(m, new, nlen)?);
     let follow = if lookup & 1 != 0 {
@@ -844,7 +1073,7 @@ fn path_link(m: &mut GuestMem, st: &mut ProgState, a: [u32; 7]) -> Res {
     )
 }
 
-fn path_symlink(m: &mut GuestMem, st: &mut ProgState, a: [u32; 5]) -> Res {
+fn path_symlink(m: &mut PMem, st: &mut ProgState, a: [u32; 5]) -> Res {
     let [old, olen, fd, new, nlen] = a;
     let (o, n) = (path(m, old, olen)?, path(m, new, nlen)?);
     simple(st, R_SYMLINKAT, Enc::new().u32(fd).str(&o).str(&n))
@@ -864,20 +1093,20 @@ struct Event(u64, u16, u8, u16);
 
 /// poll_oneoff. Subscriptions are 48 bytes in preview 1; preview 0's are 56, its clock
 /// subscription starting with a u64 `identifier` (so id, timeout and flags are 8 bytes later).
-fn poll(m: &mut GuestMem, st: &mut ProgState, a: [u32; 4], p0: bool) -> Res {
+fn poll(m: &mut PMem, st: &mut ProgState, a: [u32; 4], p0: bool) -> Res {
     let [inp, outp, nsubs, nev] = a;
     if nsubs == 0 || nsubs > MAX_ENTRIES {
         return fail(EINVAL);
     }
     let (size, clock) = if p0 { (56u64, 24u64) } else { (48, 16) };
-    m.get(inp.into(), u64::from(nsubs) * size)?;
-    m.get(outp.into(), u64::from(nsubs) * 32)?;
-    m.get(nev.into(), 4)?;
+    m.check(inp.into(), u64::from(nsubs) * size)?;
+    m.check(outp.into(), u64::from(nsubs) * 32)?;
+    m.check(nev.into(), 4)?;
     let mut subs = Vec::new();
     let mut events: Vec<Event> = Vec::new();
     for i in 0..u64::from(nsubs) {
         let p = u64::from(inp) + i * size;
-        let tag = m.get(p + 8, 1)?[0];
+        let tag = m.read(p + 8, 1)?[0];
         let userdata = m.read_u64(p)?;
         let mut sub = Sub {
             userdata,
@@ -889,7 +1118,8 @@ fn poll(m: &mut GuestMem, st: &mut ProgState, a: [u32; 4], p0: bool) -> Res {
             // An absolute time (flags 1) is on the same clocks as clock_time_get.
             let id = m.read_u32(p + clock)?;
             let mut t = m.read_u64(p + clock + 8)?;
-            let flags = u16::from_le_bytes(m.get(p + clock + 24, 2)?.try_into().unwrap_or([0; 2]));
+            let f = m.read(p + clock + 24, 2)?;
+            let flags = u16::from_le_bytes([f[0], f[1]]);
             let Some(now) = st.now(id) else {
                 events.push(Event(userdata, EINVAL as u16, tag, 0));
                 continue;
@@ -946,29 +1176,28 @@ fn poll(m: &mut GuestMem, st: &mut ProgState, a: [u32; 4], p0: bool) -> Res {
         b[8..10].copy_from_slice(&error.to_le_bytes());
         b[10] = *ty;
         b[24..26].copy_from_slice(&flags.to_le_bytes());
-        m.get_mut(u64::from(outp) + 32 * i as u64, 32)?
-            .copy_from_slice(&b);
+        m.write(u64::from(outp) + 32 * i as u64, &b)?;
     }
     Ok(m.write_u32(nev.into(), events.len() as u32)?)
 }
 
-fn sizes(m: &mut GuestMem, list: &[Vec<u8>], count: u32, size: u32) -> Res {
-    m.get(count.into(), 4)?;
-    m.get(size.into(), 4)?;
+fn sizes(m: &mut PMem, list: &[Vec<u8>], count: u32, size: u32) -> Res {
+    m.check(count.into(), 4)?;
+    m.check(size.into(), 4)?;
     m.write_u32(count.into(), list.len() as u32)?;
     let total: usize = list.iter().map(|s| s.len() + 1).sum();
     Ok(m.write_u32(size.into(), total as u32)?)
 }
 
-fn strings(m: &mut GuestMem, list: &[Vec<u8>], ptrs: u32, buf: u32) -> Res {
+fn strings(m: &mut PMem, list: &[Vec<u8>], ptrs: u32, buf: u32) -> Res {
     let total: u64 = list.iter().map(|s| s.len() as u64 + 1).sum();
-    let dst = m.get_mut(buf.into(), total)?;
-    let mut at = 0;
+    m.check(buf.into(), total)?;
+    let mut dst = Vec::with_capacity(total as usize);
     for s in list {
-        dst[at..at + s.len()].copy_from_slice(s);
-        dst[at + s.len()] = 0;
-        at += s.len() + 1;
+        dst.extend_from_slice(s);
+        dst.push(0);
     }
+    m.write(buf.into(), &dst)?;
     let mut at = u64::from(buf);
     for (i, s) in list.iter().enumerate() {
         m.write_u32(u64::from(ptrs) + 4 * i as u64, at as u32)?;
@@ -977,41 +1206,58 @@ fn strings(m: &mut GuestMem, list: &[Vec<u8>], ptrs: u32, buf: u32) -> Res {
     Ok(())
 }
 
-fn fd_prestat_get(m: &mut GuestMem, st: &ProgState, fd: u32, out: u32) -> Res {
+fn fd_prestat_get(m: &mut PMem, st: &ProgState, fd: u32, out: u32) -> Res {
     let Some(name) = st.preopens.get(&fd) else {
         return fail(EBADF);
     };
-    m.get(out.into(), 8)?;
+    m.check(out.into(), 8)?;
     // Tag 0: a directory.
     m.write_u32(out.into(), 0)?;
     Ok(m.write_u32(u64::from(out) + 4, name.len() as u32)?)
 }
 
-fn fd_prestat_dir_name(m: &mut GuestMem, st: &ProgState, fd: u32, buf: u32, len: u32) -> Res {
+fn fd_prestat_dir_name(m: &mut PMem, st: &ProgState, fd: u32, buf: u32, len: u32) -> Res {
     let Some(name) = st.preopens.get(&fd) else {
         return fail(EBADF);
     };
     let n = name.len().min(len as usize);
-    m.get_mut(buf.into(), n as u64)?.copy_from_slice(&name[..n]);
+    m.write(buf.into(), &name[..n])?;
     Ok(())
 }
 
-fn clock_res_get(m: &mut GuestMem, id: u32, out: u32) -> Res {
+fn clock_res_get(m: &mut PMem, id: u32, out: u32) -> Res {
     if id > 3 {
         return fail(EINVAL);
     }
     Ok(m.write_u64(out.into(), 1)?)
 }
 
-fn clock_time_get(m: &mut GuestMem, st: &ProgState, id: u32, out: u32) -> Res {
+fn clock_time_get(m: &mut PMem, st: &ProgState, id: u32, out: u32) -> Res {
     let Some(t) = st.now(id) else {
         return fail(EINVAL);
     };
     Ok(m.write_u64(out.into(), t)?)
 }
 
-fn random(m: &mut GuestMem, buf: u32, len: u32) -> Res {
-    match crate::wasi::random_get(m, buf, len) {
+fn random(m: &mut PMem, buf: u32, len: u32) -> Res {
+    let e = match m {
+        PMem::Own(g) => crate::wasi::random_get(g, buf, len),
+        PMem::Shared(_) => {
+            m.check(buf.into(), len.into())?;
+            // In pieces, so a large ask never takes a copy of the whole memory.
+            let mut piece = vec![0u8; 64 << 10];
+            let mut at = 0u32;
+            let mut e = 0;
+            while at < len && e == 0 {
+                let n = (len - at).min(piece.len() as u32);
+                e = crate::wasi::random_get(&mut GuestMem::new(&mut piece), 0, n);
+                m.write(u64::from(buf) + u64::from(at), &piece[..n as usize])?;
+                at += n;
+            }
+            e
+        }
+    };
+    match e {
         0 => Ok(()),
         e => fail(e),
     }
@@ -1027,15 +1273,16 @@ fn alive(st: &ProgState) -> wasmtime::Result<()> {
 
 /// The shared entry of every import that touches memory: checks the kill flag, then gives the
 /// program's memory (bounds-checked) and its state.
-fn enter<'a>(
-    c: &'a mut Caller<'_, ProgState>,
-) -> wasmtime::Result<(GuestMem<'a>, &'a mut ProgState)> {
+fn enter<'a>(c: &'a mut Caller<'_, ProgState>) -> wasmtime::Result<(PMem<'a>, &'a mut ProgState)> {
     alive(c.data())?;
+    if let Some(m) = c.data().shared.clone() {
+        return Ok((PMem::Shared(m), c.data_mut()));
+    }
     let Some(mem) = c.data().memory else {
         return Err(wasmtime::Error::msg("the program exports no memory"));
     };
     let (bytes, st) = mem.data_and_store_mut(c);
-    Ok((GuestMem::new(bytes), st))
+    Ok((PMem::Own(GuestMem::new(bytes)), st))
 }
 
 /// A call's result as the import's i32: 0, an errno, or the program's end.
@@ -1243,16 +1490,33 @@ fn define_unknown(
     Ok(())
 }
 
+/// wasi-threads' thread-spawn: SPAWN, whose reply is the new thread's tid; an errno is -errno.
+fn define_spawn(l: &mut Linker<ProgState>) -> wasmtime::Result<()> {
+    l.func_wrap(
+        "wasi",
+        "thread-spawn",
+        |mut c: Caller<'_, ProgState>, arg: i32| -> wasmtime::Result<i32> {
+            alive(c.data())?;
+            let r = c.data_mut().link.call(R_SPAWN, &arg.to_le_bytes(), &[])?;
+            if r.err != 0 {
+                return Ok(-(r.err.min(4095) as i32));
+            }
+            Ok(data_u32(&r.data).map_or(-5, |t| t as i32))
+        },
+    )?;
+    Ok(())
+}
+
 /// A second Engine for programs: epoch interruption lets a kill end one in the middle of a
-/// computation; wasm threads validate (a threaded module is Task 9's), memory is not shared.
-pub(crate) fn program_engine() -> wasmtime::Result<Engine> {
+/// computation; wasm threads validate, and with `threads` memories can be shared.
+pub(crate) fn program_engine(threads: bool) -> wasmtime::Result<Engine> {
     let mut cfg = Config::new();
     cfg.max_wasm_stack(1 << 20)
         .cranelift_opt_level(wasmtime::OptLevel::Speed)
         .native_unwind_info(false)
         .epoch_interruption(true)
         .wasm_threads(true)
-        .shared_memory(false);
+        .shared_memory(threads);
     Engine::new(&cfg)
 }
 
@@ -1262,12 +1526,16 @@ pub(crate) fn linker(engine: &Engine, module: &Module) -> wasmtime::Result<Linke
     l.allow_shadowing(true);
     for imp in module.imports() {
         let ns = imp.module();
-        if !WASI_MODULES.contains(&ns) {
-            continue;
-        }
         let ExternType::Func(ty) = imp.ty() else {
             continue;
         };
+        if ns == "wasi" && imp.name() == "thread-spawn" {
+            define_spawn(&mut l)?;
+            continue;
+        }
+        if !WASI_MODULES.contains(&ns) {
+            continue;
+        }
         if !define_known(&mut l, ns, imp.name())? {
             define_unknown(&mut l, ns, imp.name(), ty)?;
         }
@@ -1305,12 +1573,31 @@ fn ending_of(e: &wasmtime::Error, killed: bool) -> Ending {
     Ending::Trap(trap_text(e))
 }
 
+/// What a thread of a program runs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Entry {
+    Start,
+    /// A wasi-threads thread: `wasi_thread_start(tid, start argument)`.
+    Thread(u32, u32),
+}
+
 /// Instantiates the module and runs `_start` to its end on this thread.
 pub(crate) fn run_program(
     engine: &Engine,
     module: &Module,
     linker: &Linker<ProgState>,
     st: ProgState,
+) -> Ending {
+    run_entry(engine, module, linker, st, Entry::Start)
+}
+
+/// Instantiates the module (on the program's env.memory when it is shared) and runs `entry`.
+pub(crate) fn run_entry(
+    engine: &Engine,
+    module: &Module,
+    linker: &Linker<ProgState>,
+    st: ProgState,
+    entry: Entry,
 ) -> Ending {
     let mut store = Store::new(engine, st);
     store.set_epoch_deadline(1);
@@ -1322,7 +1609,8 @@ pub(crate) fn run_program(
     });
     for imp in module.imports() {
         let ns = imp.module();
-        if WASI_MODULES.contains(&ns)
+        if matches!(entry, Entry::Start)
+            && WASI_MODULES.contains(&ns)
             && matches!(imp.ty(), ExternType::Func(_))
             && !is_known(ns, imp.name())
         {
@@ -1333,6 +1621,18 @@ pub(crate) fn run_program(
         }
     }
     let killed = |store: &Store<ProgState>| store.data().kill.load(Ordering::Acquire);
+    let with_memory;
+    let linker = match store.data().shared.clone() {
+        Some(m) => {
+            let mut l = linker.clone();
+            if let Err(e) = l.define(&store, "env", "memory", m) {
+                return Ending::Refused(e.root_cause().to_string());
+            }
+            with_memory = l;
+            &with_memory
+        }
+        None => linker,
+    };
     let instance = match linker.instantiate(&mut store, module) {
         Ok(i) => i,
         Err(e) => {
@@ -1346,13 +1646,24 @@ pub(crate) fn run_program(
         }
     };
     store.data_mut().memory = instance.get_memory(&mut store, "memory");
-    let start = match instance.get_typed_func::<(), ()>(&mut store, "_start") {
-        Ok(f) => f,
-        Err(e) => return Ending::Refused(e.root_cause().to_string()),
+    if killed(&store) {
+        return Ending::Killed;
+    }
+    let called = match entry {
+        Entry::Start => instance
+            .get_typed_func::<(), ()>(&mut store, "_start")
+            .map(|f| f.call(&mut store, ()).map(|()| Ending::Exit(0))),
+        Entry::Thread(tid, arg) => instance
+            .get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")
+            .map(|f| {
+                f.call(&mut store, (tid as i32, arg as i32))
+                    .map(|()| Ending::Returned)
+            }),
     };
-    match start.call(&mut store, ()) {
-        Ok(()) => Ending::Exit(0),
-        Err(e) => ending_of(&e, killed(&store)),
+    match called {
+        Ok(Ok(ending)) => ending,
+        Ok(Err(e)) => ending_of(&e, killed(&store)),
+        Err(e) => Ending::Refused(e.root_cause().to_string()),
     }
 }
 
@@ -1519,7 +1830,7 @@ mod tests {
         let ending = std::thread::Builder::new()
             .stack_size(4 << 20)
             .spawn(move || {
-                let engine = program_engine().unwrap();
+                let engine = program_engine(false).unwrap();
                 let module = Module::new(&engine, &wat).unwrap();
                 let l = linker(&engine, &module).unwrap();
                 run_program(&engine, &module, &l, state)
@@ -1848,7 +2159,7 @@ mod tests {
             start(&[], &[]),
             kill.clone(),
         );
-        let engine = program_engine().unwrap();
+        let engine = program_engine(false).unwrap();
         let e2 = engine.clone();
         let k2 = kill.clone();
         let killer = std::thread::spawn(move || {
