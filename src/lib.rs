@@ -12,6 +12,7 @@ mod devices;
 mod disk;
 mod engine;
 mod forward;
+mod fs;
 mod http;
 mod images;
 mod jit;
@@ -54,6 +55,10 @@ pub use api::{
 };
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};
+pub use fs::{
+    Errno, FileCaps, FileKind, Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags, FsSetAttr,
+    FsStatFs,
+};
 pub use images::is_name;
 pub use jit::JitTuning;
 pub use limits::ChannelLimits;
