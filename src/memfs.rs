@@ -516,15 +516,15 @@ enum Body {
     Link(String),
 }
 
-/// One inode. Times stay None (the server reads "now") unless setattr gives one.
+/// One inode; its times are stamped where Node's `Date.now()` stamps them.
 struct Node {
     body: Body,
     mode: u32,
     uid: u32,
     gid: u32,
-    atime: Option<SystemTime>,
-    mtime: Option<SystemTime>,
-    ctime: Option<SystemTime>,
+    atime: SystemTime,
+    mtime: SystemTime,
+    ctime: SystemTime,
     version: u32,
     nlink: u64,
     /// Open files on this inode; an unlinked one is freed at the last close.
@@ -535,14 +535,15 @@ struct Node {
 impl Node {
     fn new(body: Body, mode: u32) -> Node {
         let nlink = if matches!(body, Body::Dir(_)) { 2 } else { 1 };
+        let now = SystemTime::now();
         Node {
             body,
             mode,
             uid: OWNER,
             gid: OWNER,
-            atime: None,
-            mtime: None,
-            ctime: None,
+            atime: now,
+            mtime: now,
+            ctime: now,
             version: 1,
             nlink,
             opens: 0,
@@ -584,10 +585,10 @@ impl Node {
         }
     }
 
-    /// Node stamps mtime and ctime with now here; ours go back to None.
+    /// Node's `#changed` and `#touchDir`: new mtime, ctime and version.
     fn changed(&mut self) {
-        self.mtime = None;
-        self.ctime = None;
+        self.mtime = SystemTime::now();
+        self.ctime = self.mtime;
         self.version = bump(self.version);
     }
 
@@ -608,9 +609,9 @@ impl Node {
             uid: Some(self.uid),
             gid: Some(self.gid),
             nlink: Some(self.nlink),
-            atime: self.atime,
-            mtime: self.mtime,
-            ctime: self.ctime,
+            atime: Some(self.atime),
+            mtime: Some(self.mtime),
+            ctime: Some(self.ctime),
             ino: Some(ino),
             dev: None,
             version: Some(version),
@@ -792,7 +793,7 @@ impl Tree {
         d.changed();
         let n = self.node_mut(ino)?;
         n.nlink = n.nlink.saturating_sub(1);
-        n.ctime = None;
+        n.ctime = SystemTime::now();
         self.detach(ino);
         Ok(())
     }
@@ -985,7 +986,7 @@ impl Tree {
             a.nlink = a.nlink.saturating_sub(1);
             self.node_mut(bdir)?.nlink += 1;
         }
-        self.node_mut(ino)?.ctime = None;
+        self.node_mut(ino)?.ctime = SystemTime::now();
         self.node_mut(adir)?.changed();
         if bdir != adir {
             self.node_mut(bdir)?.changed();
@@ -1081,13 +1082,13 @@ impl Tree {
             n.gid = gid;
         }
         if let Some(t) = attr.atime {
-            n.atime = Some(t);
+            n.atime = t;
         }
         if let Some(t) = attr.mtime {
-            n.mtime = Some(t);
+            n.mtime = t;
             n.version = bump(n.version);
         }
-        n.ctime = None;
+        n.ctime = SystemTime::now();
         Ok(())
     }
 
@@ -1326,5 +1327,28 @@ mod tests {
             1,
             "only the root is left"
         );
+    }
+
+    #[test]
+    fn times_change_only_when_the_file_changes() {
+        let fs = MemFs::new();
+        let f = fs.create("/t.txt", 0o644).unwrap();
+        f.write(0, b"one").unwrap();
+        let a = Fs::getattr(&fs, "/t.txt").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let b = Fs::getattr(&fs, "/t.txt").unwrap();
+        assert!(a.mtime.is_some(), "a stamped mtime");
+        assert_eq!(a.mtime, b.mtime, "no change, no new time");
+        f.write(3, b"two").unwrap();
+        let c = Fs::getattr(&fs, "/t.txt").unwrap();
+        assert!(c.mtime >= a.mtime);
+        assert!(c.ctime.is_some());
+        let given = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let set = FsSetAttr {
+            mtime: Some(given),
+            ..Default::default()
+        };
+        Fs::setattr(&fs, "/t.txt", &set).unwrap();
+        assert_eq!(Fs::getattr(&fs, "/t.txt").unwrap().mtime, Some(given));
     }
 }
