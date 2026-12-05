@@ -4673,10 +4673,19 @@ mod tests {
         }
     }
 
+    /// How long the rig's guest waits so a spawned call is queued at the boot gate first.
+    const GATE_HOLD: Duration = Duration::from_millis(500);
+
     #[test]
     fn a_failed_boot_sync_fails_the_waiting_calls_and_later_ones_run() {
         let list = vec![CommandSpec::new("hello", hello)];
-        let rig = ApiRig::with_boot_commands(ChannelLimits::closed(), list, failing_sync);
+        let rig = ApiRig::with_boot_held(
+            ChannelLimits::closed(),
+            Vec::new(),
+            list,
+            Some(GATE_HOLD),
+            failing_sync,
+        );
         let m = rig.machine.clone();
         let e = thread::spawn(move || m.exec(&Command::new("true")))
             .join()
@@ -4712,7 +4721,8 @@ mod tests {
         };
         let mounts = vec![boot_spec("/etc/passwd")];
         let list = vec![CommandSpec::new("hello", hello)];
-        let rig = ApiRig::with_boot_both(ChannelLimits::closed(), mounts, list, pick);
+        let rig =
+            ApiRig::with_boot_held(ChannelLimits::closed(), mounts, list, Some(GATE_HOLD), pick);
         let m = rig.machine.clone();
         let e = thread::spawn(move || m.exec(&Command::new("true")))
             .join()

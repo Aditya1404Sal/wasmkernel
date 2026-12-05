@@ -1394,7 +1394,22 @@ impl ApiRig {
         commands: Vec<CommandSpec>,
         pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
     ) -> ApiRig {
+        ApiRig::with_boot_held(limits, mounts, commands, None, pick)
+    }
+
+    /// `with_boot_both`, the guest taking nothing for `hold` from the start, so a call spawned
+    /// next is queued at the boot gate before the boot work can finish.
+    pub(crate) fn with_boot_held(
+        limits: ChannelLimits,
+        mounts: Vec<MountSpec>,
+        commands: Vec<CommandSpec>,
+        hold: Option<Duration>,
+        pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
+    ) -> ApiRig {
         let (mut rig, control) = ApiRig::build(limits, mounts, commands);
+        if let Some(d) = hold {
+            rig.pause_guest(d);
+        }
         *lock(&rig.kw) = FakeKwtty::new(Box::new(pick));
         let done = Arc::new(AtomicBool::new(false));
         let (shared, kw, paused) = (rig.shared.clone(), rig.kw.clone(), rig.paused_until.clone());
