@@ -50,7 +50,8 @@ impl Drop for Inner {
 }
 
 impl Machine {
-    /// Returns once the kernel is loaded, compiled and instantiated; Err is the exit `run` would have returned.
+    /// Returns once the kernel is loaded, compiled and instantiated; Err is the exit `run` would
+    /// have returned. `out` and `log` are called on the machine's threads and must not block.
     pub fn start(
         opts: Options,
         control: Arc<Control>,
@@ -64,7 +65,8 @@ impl Machine {
         Machine::start_in(opts, lookup, control, out, log)
     }
 
-    /// `start` with the release lookup `l`, whose `cwd` is `opts.cwd`.
+    /// `start` with the release lookup `l`, whose `cwd` is `opts.cwd`. `out` and `log` are called
+    /// on the machine's threads and must not block.
     pub(crate) fn start_in(
         opts: Options,
         l: Lookup,
@@ -739,6 +741,7 @@ impl Process {
     }
 
     /// Sends `signal` ("TERM" or "SIGTERM") after the input written so far; Ok once it ended.
+    /// It waits behind that input: a program that does not read it is ended by `close()` or a drop.
     pub fn kill(&self, signal: &str) -> Result<(), SessionError> {
         self.session.signal(signal)
     }
@@ -939,8 +942,8 @@ impl Pty {
         Ok(())
     }
 
-    /// Sends `signal` ("HUP" or "SIGHUP", Node's default on a pty) after the input written so
-    /// far; Ok once it ended.
+    /// Sends `signal` ("HUP" or "SIGHUP") after the input written so far; Ok once it ended.
+    /// It waits behind that input: a program that does not read it is ended by `close()` or a drop.
     pub fn kill(&self, signal: &str) -> Result<(), SessionError> {
         self.session.signal(signal)
     }

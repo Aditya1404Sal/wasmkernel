@@ -16,7 +16,8 @@ pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kern
        [--data-template TPL] [--snapshot] [--initrd none|NAME|FILE]
        [--append "cmdline"] [--user NAME] [--mem MiB] [--timeout seconds]
        [--input "text"] [--input-delay seconds] [--size COLSxROWS]
-       [--no-net | --net-wisp URL] [--net-mtu N] [--no-vsock]
+       [--no-net | --net-wisp URL] [--net-mtu N]
+       [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
        [--no-jit] [--stats] [--jit-budget N] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU,
@@ -62,10 +63,22 @@ The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
 --net-wisp URL sends the guest's TCP and UDP through a Wisp server instead
 (ws:// or wss://; http:// and https:// stand for them, as in Node).
 
+The guest has a vsock device (kwvsock: AF_VSOCK, guest CID 3, host CID 2):
+the guest's kwtty serves terminals, programs and TCP connects over it.
+Nothing listens on the host, so guest connections to CID 2 are refused.
+--no-vsock leaves it out: the guest has no vsock transport (connect() fails
+with ENODEV). --forward HOSTPORT:GUESTPORT listens on the host's
+127.0.0.1:HOSTPORT and connects each connection to the guest's
+127.0.0.1:GUESTPORT (repeatable), e.g. --forward 8000:80 for a web server in
+the guest: through kwtty over vsock, not the network, so it works with
+--no-net too, and it needs vsock. Half-closes pass through; a refused guest
+port resets the host connection.
+
 kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
 --jit-budget N lets the host compile N JIT modules; later code runs on the
 interpreter (the default keeps JIT code under about 1 GiB). --stats prints
-the counters at exit, with disks and a network also theirs.
+the counters at exit, with disks and a network also theirs, and with the
+vsock device a "[host] vsock:" line.
 
 Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
 the text is typed into the console (\n = Enter, ^C = Ctrl-C, {N} = pause N
@@ -110,10 +123,22 @@ Where this host differs from js/cli.ts:
 - With --net-wisp, data to the server waits while 1 MiB is unsent, the
   WebSocket is not read while 4 MiB waits for the guest, a message over 4 MiB
   ends it, and wss:// trusts the bundled Mozilla roots only.
+- A bad --forward and --forward with --no-vsock exit 255 (js/cli.ts: 1). A
+  forward port that is taken ends the start with exit 1 and "[host] kernel
+  exited: cannot forward 127.0.0.1:H to guest port G: ..." (js/cli.ts:
+  "[host] --forward H:G: ...").
+- The guest channel has caps where js/cli.ts has none: 1,024 vsock
+  connections, 256 connections per --forward (one past it is reset), queues
+  of 16 MiB each way and 256 KiB per stream. --stats adds a "[host] vsock:"
+  line.
+- A forwarded client that ends its sending side before the guest answers,
+  having sent nothing, is reset.
+- The host also raises the vsock interrupt when the guest reads the clock;
+  UNKERNEL_VSOCK_CLOCK_HOOK=0 turns that off.
 
-The other flags of js/cli.ts (port forwards, Tailscale, display, sound,
-mounts, saved snapshots ({save}, --restore), more CPUs, ...) are not in this
-host yet.
+The other flags of js/cli.ts (mounts, WASI programs, shared memory,
+Tailscale, display, sound, saved snapshots ({save}, --restore), more CPUs,
+...) are not in this host yet.
 "#;
 
 /// What `main` runs: the boot options and what the CLI does around the boot.
@@ -938,9 +963,25 @@ mod tests {
         assert!(USAGE.starts_with("Usage: unkernel-wasmtime "));
         // The network's flags, as js/cli.ts lists them; --no-net is not among the no-ops.
         assert!(USAGE.contains("[--no-net | --net-wisp URL] [--net-mtu N]"));
-        assert!(USAGE.contains("[--no-vsock]"));
+        assert_eq!(USAGE.matches("[--no-vsock]").count(), 1);
         assert!(!USAGE.contains("--no-vsock and --cpus 1 are accepted"));
         assert!(!USAGE.contains("--no-net, --no-vsock"));
+        // The guest channel: its flags, its stats line and the clock hook's variable.
+        for s in [
+            "[--forward HOSTPORT:GUESTPORT]...",
+            "--forward HOSTPORT:GUESTPORT listens",
+            "--no-vsock leaves it out",
+            "[host] vsock:",
+            "UNKERNEL_VSOCK_CLOCK_HOOK",
+        ] {
+            assert!(USAGE.contains(s), "{s}");
+        }
+        let lacks = USAGE.split("The other flags of js/cli.ts").nth(1);
+        let lacks = lacks.expect("the paragraph of the flags it lacks");
+        assert!(!lacks.contains("forward"), "{lacks}");
+        for s in ["mounts", "WASI programs", "shared memory"] {
+            assert!(lacks.contains(s), "{s}: {lacks}");
+        }
     }
 
     #[test]

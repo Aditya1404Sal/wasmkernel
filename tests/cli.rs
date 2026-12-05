@@ -170,6 +170,27 @@ fn net_flags_are_checked_by_the_binary() {
 }
 
 #[test]
+fn forward_flags_are_checked_by_the_binary() {
+    let dir = TempDir::new();
+    let rows: [(&[&str], &str); 2] = [
+        (
+            &["k.wasm", "--forward", "0:80"],
+            r#"[host] --forward HOSTPORT:GUESTPORT (ports 1 to 65535), not "0:80""#,
+        ),
+        (
+            &["k.wasm", "--no-vsock", "--forward", "1:2"],
+            "[host] --forward needs vsock (kwtty connects in the guest); drop --no-vsock",
+        ),
+    ];
+    for (args, want) in rows {
+        let d = wait(host(&dir, args).spawn().unwrap(), Duration::from_secs(20));
+        assert_eq!(d.status.code(), Some(255), "{d:?}");
+        assert_eq!(d.err.lines().collect::<Vec<_>>(), [want], "{d:?}");
+        assert!(d.out.is_empty(), "{d:?}");
+    }
+}
+
+#[test]
 fn missing_kernel_file_exits_1() {
     let dir = TempDir::new();
     let d = wait(
