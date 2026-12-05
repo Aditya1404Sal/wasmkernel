@@ -148,6 +148,8 @@ struct ApiShared {
     marked: Mutex<HashSet<SessionKey>>,
     /// The counts at the machine's end, for a caller that asks after it.
     last_stats: Mutex<Option<HostStats>>,
+    /// The loop's log for the services that run on threads; let go at the loop's end.
+    log: Mutex<Option<Log>>,
 }
 
 /// The API's end of the loop: any thread queues requests here.
@@ -193,6 +195,11 @@ impl ChanApi {
         let _ = self.0.waker.wake();
     }
 
+    /// The machine's log, for a service that runs on threads of its own.
+    pub(crate) fn log(&self) -> Option<Log> {
+        lock(&self.0.log).clone()
+    }
+
     pub(crate) fn next_key(&self) -> SessionKey {
         SessionKey(self.0.next_key.fetch_add(1, Relaxed) + 1)
     }
@@ -234,6 +241,8 @@ impl ChanApi {
         };
         self.0.room.notify_all();
         drop(dropped);
+        let log = lock(&self.0.log).take();
+        drop(log);
     }
 }
 
@@ -379,6 +388,7 @@ impl ChanLoop {
             next_key: AtomicU64::new(0),
             marked: Mutex::new(HashSet::new()),
             last_stats: Mutex::new(None),
+            log: Mutex::new(Some(log.clone())),
         }));
         let a = api.clone();
         let mark = Arc::new(move |key| a.mark(key));

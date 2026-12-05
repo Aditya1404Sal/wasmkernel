@@ -18,6 +18,7 @@ use crate::limits::ChannelLimits;
 use crate::mem::GuestMem;
 use crate::mounts::MountSpec;
 use crate::vsockhost::{HEADER, HostStats, MAX_PAYLOAD};
+use crate::wasiexec::WasiOptions;
 
 /// The kernel's IRQ bit for kwvsock.
 pub(crate) const IRQ_VSOCK: u32 = 1 << 6;
@@ -45,6 +46,8 @@ pub struct Vsock {
     /// The machine's own host commands: linked in the guest before the kernel's first exec,
     /// spawn or connect runs (after the mounts).
     pub commands: Vec<CommandSpec>,
+    /// Serves the guest's WASI programs from boot (the CLI's `--wasi`).
+    pub wasi: Option<WasiOptions>,
     /// `clock_time_get` raises bit 6 when a raise waits (design M4).
     pub clock_hook: bool,
 }
@@ -57,6 +60,7 @@ impl Vsock {
             forwards: Vec::new(),
             mounts: Vec::new(),
             commands: Vec::new(),
+            wasi: None,
             clock_hook: true,
         }
     }

@@ -34,6 +34,7 @@ use crate::tty::{
 use crate::vsock::ForwardSpec;
 use crate::vsockapi::{VsockListener, VsockStats, VsockStream, kernel_exited_error};
 use crate::vsockhost::{CONNECT_TIMEOUT, GUEST_CID, VsockCode, VsockError};
+use crate::wasiexec::{WasiCore, WasiOptions, WasiServer};
 
 /// The largest integer Node's numbers hold exactly; a shm size past it is refused as Node does.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -214,6 +215,30 @@ impl Machine {
             });
         match sent.then(|| result.wait(None)).flatten() {
             Some(Ok(Ok(id))) => Ok(VsockListener::new(id, port, api.clone())),
+            Some(Ok(Err(e))) => Err(e),
+            // Lost: the loop went away with the machine.
+            _ => Err(kernel_exited_error()),
+        }
+    }
+
+    /// Serves the WASI programs the guest's `kwwasi` hands over, on `opts.port`: each runs on a
+    /// thread of its own, up to `opts.program_threads`. The server runs until the machine ends.
+    pub fn serve_wasi(&self, opts: &WasiOptions) -> Result<WasiServer, VsockError> {
+        let api = self.vsock_channel("serve_wasi")?;
+        let log = api.log().ok_or_else(kernel_exited_error)?;
+        let core = WasiCore::new(opts, log).map_err(|e| {
+            let text = format!("cannot start the WASI engine: {e}");
+            VsockError::new(VsockCode::Einval, text)
+        })?;
+        let (done, result) = oneshot();
+        let sent = !api.is_down()
+            && api.send(Request::Listen {
+                port: opts.port,
+                sink: Some(core.sink(api.clone())),
+                done,
+            });
+        match sent.then(|| result.wait(None)).flatten() {
+            Some(Ok(Ok(id))) => Ok(WasiServer::new(opts.port, id, core, api.clone())),
             Some(Ok(Err(e))) => Err(e),
             // Lost: the loop went away with the machine.
             _ => Err(kernel_exited_error()),
@@ -4866,5 +4891,108 @@ mod tests {
         );
         assert_eq!(m.remove_command("x", &CommandOptions::default()), Ok(()));
         assert!(m.commands().is_empty());
+    }
+
+    fn wasi_rig() -> ApiRig {
+        ApiRig::new(ChannelLimits::closed(), |_| Prog::Mute)
+    }
+
+    /// One run of `module` as `/w/prog.wasm` over a dial to port 1021: its exit status.
+    fn wasi_run(rig: &ApiRig, module: &[u8], tag: u64) -> Option<u32> {
+        use crate::wasitest::{FakeKwwasi, WasiStart};
+        let end = guest(rig).dial(1021);
+        let k = FakeKwwasi::start(&*end, &WasiStart::of(module, tag), module);
+        let r = k.serve(|_, p| (0, (p.len() as u32 - 4).to_le_bytes().to_vec()));
+        end.shutdown_write();
+        r.exit.map(|e| e.0)
+    }
+
+    #[test]
+    fn serve_wasi_listens_and_close_stops_new_programs() {
+        let rig = wasi_rig();
+        let server = rig.machine.serve_wasi(&WasiOptions::closed()).unwrap();
+        assert_eq!(server.port(), 1021);
+        let m = crate::wasitest::hello_wasm();
+        assert_eq!(wasi_run(&rig, &m, 1), Some(3));
+        server.close();
+        // The stats request is queued after the unlisten.
+        rig.machine.vsock_stats().unwrap();
+        let end = guest(&rig).dial(1021);
+        end.read_to_end(5 * Duration::from_secs(1))
+            .expect("the dial ends");
+        assert_eq!(end.state(), GuestEndState::Refused);
+    }
+
+    #[test]
+    fn serve_wasi_twice_is_eaddrinuse() {
+        let rig = wasi_rig();
+        let _first = rig.machine.serve_wasi(&WasiOptions::closed()).unwrap();
+        let e = rig
+            .machine
+            .serve_wasi(&WasiOptions::closed())
+            .err()
+            .unwrap();
+        assert_eq!(e.code, VsockCode::Eaddrinuse);
+        let other = WasiOptions {
+            port: 1022,
+            ..WasiOptions::closed()
+        };
+        assert_eq!(rig.machine.serve_wasi(&other).unwrap().port(), 1022);
+    }
+
+    #[test]
+    fn without_the_device_serve_wasi_is_enodev() {
+        let (m, _done) = without_device();
+        let e = m.serve_wasi(&WasiOptions::closed()).err().unwrap();
+        assert_eq!(e.code, VsockCode::Enodev);
+        assert_eq!(
+            e.message,
+            "serve_wasi needs the vsock device, which this machine has not (Options.vsock is None)"
+        );
+    }
+
+    #[test]
+    fn serve_wasi_after_the_end_is_econnaborted() {
+        let rig = wasi_rig();
+        rig.stop();
+        let e = rig
+            .machine
+            .serve_wasi(&WasiOptions::closed())
+            .err()
+            .unwrap();
+        assert_eq!(e.code, VsockCode::Econnaborted);
+    }
+
+    #[test]
+    fn the_machine_end_kills_running_programs() {
+        use crate::wasitest::{FakeKwwasi, WasiStart, loop_wasm};
+        let rig = wasi_rig();
+        let server = rig.machine.serve_wasi(&WasiOptions::closed()).unwrap();
+        let m = loop_wasm();
+        let end = guest(&rig).dial(1021);
+        let _k = FakeKwwasi::start(&*end, &WasiStart::of(&m, 1), &m);
+        eventually("it runs", 5 * Duration::from_secs(1), || {
+            server.stats().running == 1
+        });
+        thread::sleep(Duration::from_millis(100));
+        rig.stop();
+        eventually("it ends", Duration::from_secs(1), || {
+            server.stats().running == 0
+        });
+    }
+
+    #[test]
+    fn a_boot_wasi_option_serves_its_port_before_the_kernel_runs() {
+        let dir = TempDir::new();
+        let mut opts = kernel_options(&dir, &idle_kernel());
+        opts.vsock = Some(Vsock {
+            wasi: Some(WasiOptions::closed()),
+            ..Vsock::closed()
+        });
+        let (m, _, _) = start(&opts);
+        let m = m.expect("the machine starts");
+        let taken = m.vsock_listen(1021).expect_err("the port is served");
+        assert_eq!(taken.code, VsockCode::Eaddrinuse);
+        m.stop(test_stop());
     }
 }

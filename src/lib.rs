@@ -66,8 +66,10 @@ mod vsockhost;
 #[cfg(test)]
 mod vsocktest;
 mod wasi;
-#[allow(dead_code)] // used by the WASI server (Task 8)
+mod wasiexec;
 mod wasiprog;
+#[cfg(test)]
+mod wasitest;
 
 pub use api::{
     AttachOptions, CancelToken, Command, ConnectOptions, Forward, GuestStream, Machine, Process,
@@ -103,3 +105,4 @@ pub use tty::{End, Output, SessionCode, SessionError, Size, Stage, User};
 pub use vsock::{ForwardSpec, Vsock};
 pub use vsockapi::{VsockClose, VsockListener, VsockStats, VsockStream};
 pub use vsockhost::{VsockCode, VsockError};
+pub use wasiexec::{WasiOptions, WasiServer, WasiStats};

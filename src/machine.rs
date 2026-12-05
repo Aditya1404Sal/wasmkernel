@@ -22,6 +22,7 @@ use crate::release::Lookup;
 use crate::shm::{Shm, ShmDevice, ShmShared};
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
+use crate::wasiexec::WasiCore;
 use crate::{engine, images, kwsparse, load};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
@@ -364,6 +365,16 @@ pub(crate) fn start_channel(
     }
     lp.boot_mounts(v.mounts.clone());
     lp.boot_commands(v.commands.clone());
+    if let Some(w) = &v.wasi {
+        let core = WasiCore::new(w, log.clone())
+            .map_err(|e| format!("cannot start the WASI engine: {e}"))?;
+        lp.serve_port(w.port, core.sink(api.clone())).map_err(|e| {
+            format!(
+                "cannot serve WASI programs on vsock port {}: {}",
+                w.port, e.message
+            )
+        })?;
+    }
     let handle = chanloop::start(lp).map_err(cannot)?;
     Ok(Some(Channel {
         shared,

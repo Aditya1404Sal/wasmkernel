@@ -52,6 +52,7 @@ pub(crate) const R_ACCEPT: u32 = 39;
 pub(crate) const R_RECV: u32 = 40;
 pub(crate) const R_SEND: u32 = 41;
 pub(crate) const R_SHUTDOWN: u32 = 42;
+#[allow(dead_code)] // used by wasi-threads (Task 9)
 pub(crate) const R_SPAWN: u32 = 43;
 pub(crate) const R_ALLOCATE: u32 = 44;
 /// The most one read or write asks of kwwasi.
@@ -132,7 +133,7 @@ const FT_SOCK_DGRAM: u8 = 5;
 const FT_SOCK: u8 = 6;
 const FT_LINK: u8 = 7;
 
-const WASI_MODULES: [&str; 2] = ["wasi_snapshot_preview1", "wasi_unstable"];
+pub(crate) const WASI_MODULES: [&str; 2] = ["wasi_snapshot_preview1", "wasi_unstable"];
 
 /// Linux errno (asm-generic) to WASI errno, sorted by Linux's; Node's LINUX_TO_WASI.
 const LINUX_TO_WASI: &[(u32, u16)] = &[
@@ -280,6 +281,7 @@ pub(crate) fn program_clock(
 
 /// What START brings.
 pub(crate) struct ProgramStart {
+    #[allow(dead_code)] // used by wasi-threads (Task 9)
     pub name: String,
     pub args: Vec<Vec<u8>>,
     pub env: Vec<Vec<u8>>,
