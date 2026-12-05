@@ -139,6 +139,18 @@ fn help_prints_usage() {
 }
 
 #[test]
+fn help_names_mount() {
+    let dir = TempDir::new();
+    let d = wait(
+        host(&dir, &["--help"]).spawn().unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(d.out.contains("--mount HOSTDIR:GUESTPATH"), "{d:?}");
+    assert!(d.out.contains(":ro makes it read-only"), "{d:?}");
+}
+
+#[test]
 fn refused_flag_exits_255() {
     let dir = TempDir::new();
     let d = wait(

@@ -77,11 +77,14 @@ the guest: through kwtty over vsock, not the network, so it works with
 --no-net too, and it needs vsock. Half-closes pass through; a refused guest
 port resets the host connection.
 
---mount HOSTDIR:GUESTPATH[:ro] (repeatable) shares a host folder with the
-guest at GUESTPATH (an absolute path), over 9p on vsock: the guest sees the
-folder's files and symlinks (never followed on the host), and writes to them
-unless :ro is given (:rw is the default). It needs vsock. The folder must
-exist, or the run ends with exit 1 before the kernel is read.
+--mount HOSTDIR:GUESTPATH[:ro] (repeatable) mounts a host folder in the guest:
+the folder is served over 9p on vsock and the guest's kw9p mounts it once
+kwtty answers (it needs vsock). :ro makes it read-only (:rw, the default,
+is accepted). Each guest write(2) reaches the host as it happens; host
+changes show in the guest within 1 s. Files show as uid and gid 1000's (the
+distro images' user); symlinks stay symlinks and are never followed on the
+host. The folder must exist: otherwise the run ends with exit 1 before the
+kernel is read.
 
 kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
 --jit-budget N lets the host compile N JIT modules; later code runs on the
@@ -145,11 +148,23 @@ Where this host differs from js/cli.ts:
 - A --forward listens with a backlog of 128 (js/cli.ts: 511). An accept
   error (such as EMFILE) is not logged and waits for the next client
   (js/cli.ts: "[host] forward H: ...").
-- A bad --mount value and --mount with --no-vsock exit 255 (js/cli.ts: 1). A
-  guest path given twice exits 255 (js/cli.ts keeps the first and logs
-  "already mounted by this SDK"). A folder that cannot be opened for another
-  reason than not being a folder exits 1 before boot with "[host] --mount:
-  cannot open DIR: ERR" (js/cli.ts finds it at the guest's first request).
+- A bad --mount value, --mount with --no-vsock and a missing value exit 255
+  (js/cli.ts: 1; for a missing value it prints this host's "needs a value"
+  line). A guest path given twice exits 255 with "--mount: the guest path P
+  is given twice" (js/cli.ts keeps the first folder and logs "already
+  mounted by this SDK"). A folder that cannot be opened for another reason
+  than not being a folder exits 1 before boot with "[host] --mount: cannot
+  open DIR: ERR" (js/cli.ts finds it at the guest's first request).
+- A directory on a mounted path that a host program swaps for a symlink
+  answers ESTALE in the guest, where js/cli.ts would follow the link out of
+  the folder. A FIFO or socket opened for writing answers EPERM (ENXIO in
+  js/cli.ts), so it never blocks. A name change of the folder itself (the
+  mount's root) answers EBUSY. A mode change on a symlink is ignored, as in
+  js/cli.ts; on Linux with an old glibc or without /proc it answers
+  EOPNOTSUPP. A time the guest does not set is left alone, and times keep
+  nanoseconds. Error texts name the guest path, never the host's.
+- A mount's host calls run on up to four threads (js/cli.ts: on its one
+  thread), so one slow call does not hold up the others.
 - The host also raises the vsock interrupt when the guest reads the clock;
   UNKERNEL_VSOCK_CLOCK_HOOK=0 turns that off.
 
@@ -1170,6 +1185,16 @@ mod tests {
             "UNKERNEL_VSOCK_CLOCK_HOOK",
         ] {
             assert!(USAGE.contains(s), "{s}");
+        }
+        let flat = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        for s in [
+            "kw9p mounts it once kwtty answers",
+            ":ro makes it read-only",
+            "host changes show in the guest within 1 s",
+            "uid and gid 1000's",
+            "never followed on the host",
+        ] {
+            assert!(flat.contains(s), "{s}");
         }
         let lacks = USAGE.split("The other flags of js/cli.ts").nth(1);
         let lacks = lacks.expect("the paragraph of the flags it lacks");
