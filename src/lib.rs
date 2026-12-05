@@ -6,6 +6,10 @@
 mod api;
 mod block;
 mod chanloop;
+#[cfg(test)]
+mod cmdtest;
+#[allow(dead_code)] // used by the command table (Task 5)
+mod commands;
 mod console;
 mod cpu;
 mod devices;
@@ -70,6 +74,10 @@ pub use api::{
     Pty, PtyOptions, StreamReader, StreamWriter,
 };
 pub use block::MAX_DISKS;
+pub use commands::{
+    CommandCode, CommandContext, CommandError, CommandExit, CommandFailure, CommandHandler,
+    CommandInput, CommandOutput, Ttys,
+};
 pub use console::{Control, Exit, SyncEnd};
 pub use fetch::{
     FetchBody, FetchCode, FetchError, FetchRequest, FetchResponse, HTTP_MAX_HEADER_BYTES,
