@@ -23,6 +23,8 @@ mod hostdir;
 mod http;
 mod images;
 mod jit;
+#[allow(dead_code)] // used by the boot (Task 9)
+mod kpatch;
 mod kwsparse;
 mod limits;
 mod load;
