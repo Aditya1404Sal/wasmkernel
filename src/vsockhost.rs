@@ -672,7 +672,6 @@ impl VsockHost {
     }
 
     /// The writer is done: SHUTDOWN(SEND) with the flags sent before; while connecting, a reset.
-    #[allow(dead_code)] // used by Task 10
     pub(crate) fn shutdown_write(&mut self, id: ConnId, now: Instant) {
         if self.held(id).is_some() {
             self.stop_writer(id, false);
@@ -681,7 +680,6 @@ impl VsockHost {
     }
 
     /// Node's cancel of the reader: what is unread and what comes counts as read and goes.
-    #[allow(dead_code)] // used by Task 10
     pub(crate) fn stop_reading(&mut self, id: ConnId, now: Instant) {
         let Some(c) = self.held_mut(id) else {
             return;

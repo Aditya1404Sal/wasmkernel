@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -16,9 +17,9 @@ use crate::machine::{Options, run_machine};
 use crate::release::Lookup;
 use crate::stream::{Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WrittenCount, oneshot, pipe};
 use crate::tty::{
-    Cmd, End, Ends, Exec, Input, Mode, OPEN_TIMEOUT, OpenOpts, OpenSpec, Output, SessionCode,
-    SessionError, Sink, Size, TTY_PORT, User, aborted, encode_open, kernel_gone, over_cap,
-    signal_name,
+    Cmd, End, Ends, Exec, Input, Mode, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output,
+    SessionCode, SessionError, Sink, Size, TTY_PORT, User, aborted, encode_open, kernel_gone,
+    over_cap, signal_name,
 };
 
 /// The stack of the thread `cpu`: what the CLI's main thread gives `run`.
@@ -169,11 +170,7 @@ impl Machine {
             collected: None,
         };
         let (key, _hook) = open_session(api, spec, ends, cmd.cancel.as_ref())?;
-        let pid = match opening.wait(None) {
-            Some(Ok(Ok(o))) => o.pid,
-            Some(Ok(Err(e))) => return Err(e),
-            _ => return Err(kernel_gone()),
-        };
+        let pid = wait_opened(&opening)?.pid;
         Ok(Process {
             stdin: Some(StreamWriter::new(input)),
             stdout,
@@ -187,6 +184,63 @@ impl Machine {
                 count,
             },
         })
+    }
+
+    /// Connects to TCP `port` on the guest's 127.0.0.1 through kwtty (CONNECT); the guest has
+    /// connected once it returns.
+    pub fn connect(&self, port: u16, opts: &ConnectOptions) -> Result<GuestStream, SessionError> {
+        let api = self.channel("connect")?;
+        let payload = encode_open(&OpenOpts {
+            size: PIPES_SIZE,
+            term: None,
+            env: &[],
+            file: None,
+            args: &[],
+            cwd: None,
+            pipes: false,
+            connect: Some(port),
+            user: None,
+            detach: None,
+        })
+        .map_err(range)?;
+        let spec = OpenSpec {
+            mode: Mode::Connect(port),
+            payload,
+            port: opts.tty_port,
+            timeout: opts.timeout,
+            size: PIPES_SIZE,
+            detach_id: None,
+            exec: None,
+        };
+        let pipe_size = api.limits().pipe;
+        let (opened, opening) = oneshot();
+        let (ended, end) = oneshot();
+        let (input, input_rx) = pipe(pipe_size);
+        let (out, rx) = pipe(pipe_size);
+        let count = input.written_count();
+        let ends = Ends {
+            opened,
+            ended,
+            input: Input::Pipe(input_rx),
+            out: Sink::Pipe(out),
+            err: Sink::Discard,
+            collected: None,
+        };
+        let (key, _hook) = open_session(api, spec, ends, opts.cancel.as_ref())?;
+        wait_opened(&opening)?;
+        Ok(GuestStream(Arc::new(Connection {
+            session: SessionHandle {
+                key,
+                api: api.clone(),
+                ended: end,
+                count,
+            },
+            rx: Mutex::new(rx),
+            tx: Mutex::new(Some(input)),
+            read_timeout: Mutex::new(None),
+            write_timeout: Mutex::new(None),
+            port,
+        })))
     }
 
     /// The channel for the call `what`; ENODEV without the device.
@@ -488,6 +542,14 @@ fn open_session(
     Ok((key, hook))
 }
 
+/// kwtty's OPENED, or the open's failure; one the loop dropped is ECONNABORTED.
+fn wait_opened(w: &Waiter<Result<Opening, SessionError>>) -> Result<Opening, SessionError> {
+    match w.wait(None) {
+        Some(Ok(r)) => r,
+        _ => Err(kernel_gone()),
+    }
+}
+
 /// What every session handle holds: the session's key, its end and its input's written count.
 struct SessionHandle {
     key: SessionKey,
@@ -497,31 +559,31 @@ struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// `cmd` to the session, unless it has ended.
+    fn command(&self, cmd: Cmd) {
+        if self.ended.peek().is_none() {
+            self.api.send(Request::Cmd(self.key, cmd));
+        }
+    }
+
     /// SIGNAL after the input written so far; Ok, and nothing sent, once the session has ended.
     fn signal(&self, signal: &str) -> Result<(), SessionError> {
         let Some(name) = signal_name(signal) else {
             return Err(range(format!("kwtty: unknown signal {signal:?}")));
         };
-        if self.ended.peek().is_none() {
-            let at = self.count.get();
-            self.api
-                .send(Request::Cmd(self.key, Cmd::Signal { at, name }));
-        }
+        let at = self.count.get();
+        self.command(Cmd::Signal { at, name });
         Ok(())
     }
 
     /// SIGNAL KILL after the input written so far; no EXIT within KILL_WAIT hangs the session up.
     fn kill_or_hang_up(&self) {
-        if self.ended.peek().is_none() {
-            let at = self.count.get();
-            self.api.send(Request::Cmd(self.key, Cmd::Kill { at }));
-        }
+        let at = self.count.get();
+        self.command(Cmd::Kill { at });
     }
 
     fn close(&self) {
-        if self.ended.peek().is_none() {
-            self.api.send(Request::Cmd(self.key, Cmd::Close));
-        }
+        self.command(Cmd::Close);
     }
 
     fn try_wait(&self) -> Option<Result<End, SessionError>> {
@@ -719,6 +781,140 @@ impl fmt::Debug for Process {
     }
 }
 
+/// How `Machine::connect` reaches the guest (Node's ConnectOptions).
+#[derive(Clone, Debug)]
+pub struct ConnectOptions {
+    /// Reaching kwtty, the guest's TCP connect and the handshake together; default 30 s.
+    pub timeout: Duration,
+    /// Ends the connect with ABORTED; it does nothing once connected.
+    pub cancel: Option<CancelToken>,
+    /// kwtty's vsock port; default 1022.
+    pub tty_port: u32,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> ConnectOptions {
+        ConnectOptions {
+            timeout: OPEN_TIMEOUT,
+            cancel: None,
+            tty_port: TTY_PORT,
+        }
+    }
+}
+
+/// A raw byte stream to a TCP port of the guest, with the shape of std's `TcpStream`; the
+/// last clone's drop closes it.
+pub struct GuestStream(Arc<Connection>);
+
+/// What the clones share; a lock per direction, so one clone reads while another writes.
+struct Connection {
+    /// First, so a drop closes the session before its pipes end.
+    session: SessionHandle,
+    rx: Mutex<PipeRx>,
+    /// None after `shutdown(Write)`.
+    tx: Mutex<Option<PipeTx>>,
+    read_timeout: Mutex<Option<Duration>>,
+    write_timeout: Mutex<Option<Duration>>,
+    port: u16,
+}
+
+impl GuestStream {
+    /// The guest's TCP port.
+    pub fn port(&self) -> u16 {
+        self.0.port
+    }
+
+    /// Write: a half-close after what was written; Read: the guest's later bytes are dropped;
+    /// Both: a close, which still sends what was written.
+    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match how {
+            Shutdown::Write => {
+                if let Some(tx) = lock(&self.0.tx).take() {
+                    tx.end(PipeEnd::Eof);
+                }
+            }
+            Shutdown::Read => self.0.session.command(Cmd::ShutRead),
+            Shutdown::Both => self.0.session.close(),
+        }
+        Ok(())
+    }
+
+    /// Another handle of the same stream; the timeouts are shared, as a socket's are.
+    pub fn try_clone(&self) -> io::Result<GuestStream> {
+        Ok(GuestStream(self.0.clone()))
+    }
+
+    /// A read that waits longer than `d` fails with `TimedOut`; None waits without end.
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        *lock(&self.0.read_timeout) = nonzero(d)?;
+        Ok(())
+    }
+
+    /// A write that waits longer than `d` for room fails with `TimedOut`; None waits without end.
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        *lock(&self.0.write_timeout) = nonzero(d)?;
+        Ok(())
+    }
+}
+
+/// std's rule for socket timeouts: zero is refused.
+fn nonzero(d: Option<Duration>) -> io::Result<Option<Duration>> {
+    if d == Some(Duration::ZERO) {
+        let e = "cannot set a 0 duration timeout";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
+    }
+    Ok(d)
+}
+
+impl io::Read for &GuestStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let limit = *lock(&self.0.read_timeout);
+        lock(&self.0.rx).read(buf, limit)
+    }
+}
+
+impl io::Write for &GuestStream {
+    /// After `shutdown(Write)`, or once the guest's reading side has shut, `BrokenPipe`.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let limit = *lock(&self.0.write_timeout);
+        match &*lock(&self.0.tx) {
+            Some(tx) => tx.write(buf, limit),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "kwtty: the stream was shut down for writing",
+            )),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl io::Read for GuestStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self).read(buf)
+    }
+}
+
+impl io::Write for GuestStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl fmt::Debug for GuestStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestStream")
+            .field("port", &self.0.port)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A flag and a condition variable that pipe hooks ring, so no ring between a check and a
 /// wait is lost.
 #[derive(Default)]
@@ -771,9 +967,10 @@ mod tests {
     };
     use crate::testdir::TempDir;
     use crate::tty::{
-        KILL_WAIT, O_ARG, O_CRITICAL, O_CWD, O_ENV, O_PIPES, O_USER, Size, Stage, T_DATA, T_EOF,
+        KILL_WAIT, O_ARG, O_CONNECT, O_CRITICAL, O_CWD, O_ENV, O_PIPES, O_USER, Size, Stage,
+        T_DATA, T_EOF,
     };
-    use crate::ttytest::{ApiRig, Prog};
+    use crate::ttytest::{ApiRig, OpenSeen, Prog};
     use crate::vsock::Vsock;
     use crate::vsockhost::{OP_RST, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND};
 
@@ -882,6 +1079,10 @@ mod tests {
         send::<Process>();
         send::<StreamReader>();
         send::<StreamWriter>();
+        // As std's TcpStream: any thread reads, writes or shuts it down.
+        fn shared<T: Send + Sync>() {}
+        shared::<GuestStream>();
+        check::<ConnectOptions>();
     }
 
     #[test]
@@ -1346,11 +1547,19 @@ mod tests {
         let took = t.elapsed();
         assert_eq!(e.code, SessionCode::Enobufs, "{e:?}");
         assert!(took >= KILL_WAIT && took < KILL_WAIT + SEC, "{took:?}");
-        let closes = [(OP_SHUTDOWN, SHUT_RCV | SHUT_SEND), (OP_RST, 0)];
+        // SHUTDOWN(3), then the reset; the host refuses whatever the flood sent across them.
         eventually("the close, then the RST", SEC, || {
-            rig.kw.lock().unwrap().closes == closes
+            rig.kw.lock().unwrap().closes.len() >= 2
         });
         let kw = rig.kw.lock().unwrap();
+        let (first, rest) = kw.closes.split_first().expect("a close");
+        assert_eq!(
+            *first,
+            (OP_SHUTDOWN, SHUT_RCV | SHUT_SEND),
+            "{:?}",
+            kw.closes
+        );
+        assert!(rest.iter().all(|c| *c == (OP_RST, 0)), "{:?}", kw.closes);
         assert!(kw.signals.is_empty() && kw.hangups == 1, "{:?}", kw.signals);
     }
 
@@ -1388,6 +1597,178 @@ mod tests {
         assert!(took >= grace && took < grace + SEC, "{took:?}");
         eventually("the hangup", SEC, || rig.kw.lock().unwrap().hangups == 1);
         assert!(rig.kw.lock().unwrap().signals.is_empty());
+    }
+
+    /// A stream to the fake guest's TCP port 7000.
+    fn connected(rig: &ApiRig) -> GuestStream {
+        let s = rig.machine.connect(7000, &ConnectOptions::default());
+        s.expect("connected")
+    }
+
+    #[test]
+    fn a_guest_stream_echoes_1_mib_under_credit() {
+        let rig = rig_of(|| Prog::Tcp(b"hi\n".to_vec()));
+        let s = connected(&rig);
+        assert_eq!(s.port(), 7000);
+        let data = pattern(1 << 20, 5);
+        let mut writer = s.try_clone().expect("a clone");
+        let d = data.clone();
+        let w = thread::spawn(move || {
+            for piece in d.chunks(50_000) {
+                writer.write_all(piece).expect("the write");
+            }
+            writer.shutdown(Shutdown::Write).expect("the half-close");
+        });
+        let mut got = Vec::new();
+        (&s).read_to_end(&mut got).expect("the echo ends with EOF");
+        w.join().unwrap();
+        assert!(got == [&b"hi\n"[..], &data].concat(), "the echo differs");
+        let open = OpenSeen {
+            size: PIPES_SIZE,
+            options: vec![(O_CONNECT | O_CRITICAL, 7000u16.to_le_bytes().to_vec())],
+        };
+        assert_eq!(rig.kw.lock().unwrap().opens, [open], "no TERM, no USER");
+    }
+
+    #[test]
+    fn connect_refuses_port_0_and_maps_a_refused_port() {
+        let rig = rig_of(|| Prog::Refuse("ECONNREFUSED: 127.0.0.1:7999".into()));
+        let opts = ConnectOptions::default();
+        let e = rig.machine.connect(0, &opts).unwrap_err();
+        let port0 = "kwtty: TCP port 0 is not an integer from 1 to 65535";
+        assert_eq!((e.code, e.message.as_str()), (SessionCode::Range, port0));
+        assert_eq!(rig.kw.lock().unwrap().requests, 0);
+        let refused = SessionError::new(
+            SessionCode::Econnrefused,
+            "kwtty: ECONNREFUSED: 127.0.0.1:7999",
+        );
+        assert_eq!(rig.machine.connect(7999, &opts).unwrap_err(), refused);
+    }
+
+    #[test]
+    fn connect_options_reach_the_session() {
+        let rig = rig_of(|| Prog::Mute);
+        let other = ConnectOptions {
+            timeout: 300 * MS,
+            tty_port: 5555,
+            ..ConnectOptions::default()
+        };
+        let e = rig.machine.connect(80, &other).unwrap_err();
+        assert_eq!(e.code, SessionCode::Etimedout);
+        assert!(e.message.contains("vsock port 5555 within 300 ms"), "{e}");
+
+        // A cancel: before the call nothing is sent; while opening the call ends ABORTED.
+        let token = CancelToken::new();
+        let opts = ConnectOptions {
+            cancel: Some(token.clone()),
+            ..ConnectOptions::default()
+        };
+        let canceller = thread::spawn({
+            let token = token.clone();
+            move || {
+                thread::sleep(100 * MS);
+                token.cancel();
+            }
+        });
+        let t = Instant::now();
+        assert_eq!(code(rig.machine.connect(80, &opts)), SessionCode::Aborted);
+        assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
+        canceller.join().unwrap();
+        let requests = rig.kw.lock().unwrap().requests;
+        assert_eq!(code(rig.machine.connect(80, &opts)), SessionCode::Aborted);
+        assert_eq!(rig.kw.lock().unwrap().requests, requests);
+    }
+
+    #[test]
+    fn a_read_timeout_gives_timed_out() {
+        let rig = rig_of(|| Prog::Tcp(Vec::new()));
+        let s = connected(&rig);
+        s.set_read_timeout(Some(50 * MS)).unwrap();
+        let t = Instant::now();
+        let e = (&s).read(&mut [0u8; 16]).unwrap_err();
+        let took = t.elapsed();
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+        assert!(took >= 50 * MS && took < SEC, "{took:?}");
+        // As std's: a zero timeout is refused.
+        let zero = Some(Duration::ZERO);
+        let kind = |r: io::Result<()>| r.unwrap_err().kind();
+        assert_eq!(kind(s.set_read_timeout(zero)), ErrorKind::InvalidInput);
+        assert_eq!(kind(s.set_write_timeout(zero)), ErrorKind::InvalidInput);
+
+        // Nobody reads the echo: the write side fills and a write times out too.
+        s.set_write_timeout(Some(50 * MS)).unwrap();
+        let block = vec![b'w'; 65_536];
+        let mut taken = 0;
+        let e = loop {
+            match (&s).write(&block) {
+                Ok(n) => taken += n,
+                Err(e) => break e,
+            }
+            assert!(taken < 8 << 20, "{taken} bytes taken");
+        };
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_stream_of_a_machine_that_stopped_is_connection_aborted() {
+        let rig = rig_of(|| Prog::Tcp(Vec::new()));
+        let s = connected(&rig);
+        let (read, took) = thread::scope(|sc| {
+            let reader = sc.spawn(|| {
+                let r = (&s).read(&mut [0u8; 16]);
+                (r.map_err(|e| e.kind()), Instant::now())
+            });
+            thread::sleep(100 * MS);
+            let t = Instant::now();
+            rig.stop();
+            let (r, at) = reader.join().unwrap();
+            (r, at.saturating_duration_since(t))
+        });
+        assert_eq!(read, Err(ErrorKind::ConnectionAborted));
+        assert!(took < SEC, "{took:?}");
+        let w = (&s).write(b"x").unwrap_err();
+        assert_eq!(w.kind(), ErrorKind::ConnectionAborted);
+        let again = rig.machine.connect(7000, &ConnectOptions::default());
+        assert_eq!(code(again), SessionCode::Econnaborted);
+    }
+
+    #[test]
+    fn dropping_the_last_clone_closes_the_stream() {
+        let rig = rig_of(|| Prog::Tcp(Vec::new()));
+        let a = connected(&rig);
+        let mut b = a.try_clone().expect("a clone");
+        drop(a);
+        b.write_all(b"still").unwrap();
+        let mut buf = [0u8; 5];
+        b.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"still", "the fake still echoes");
+        assert!(rig.kw.lock().unwrap().closes.is_empty());
+        drop(b);
+        // An orderly close (SHUTDOWN 3), not a reset.
+        let shut_both = (OP_SHUTDOWN, SHUT_RCV | SHUT_SEND);
+        eventually("the close", SEC, || {
+            rig.kw.lock().unwrap().closes.last() == Some(&shut_both)
+        });
+        assert!(
+            !rig.kw
+                .lock()
+                .unwrap()
+                .closes
+                .iter()
+                .any(|(op, _)| *op == OP_RST)
+        );
+        let open = || rig.stats().map(|s| s.open);
+        eventually("no connection left", SEC, || open() == Some(0));
+    }
+
+    #[test]
+    fn connect_without_the_device_is_enodev() {
+        let (_done, exit) = oneshot::<Exit>();
+        let m = Machine::for_test(Control::new(), None, exit);
+        let e = m.connect(80, &ConnectOptions::default()).unwrap_err();
+        let text =
+            "connect needs the vsock device, which this machine has not (Options.vsock is None)";
+        assert_eq!((e.code, e.message.as_str()), (SessionCode::Enodev, text));
     }
 
     /// A machine on the kernel that `UNKERNEL_TEST_KERNEL` names, with the base initramfs and
@@ -1542,6 +1923,39 @@ mod tests {
         p.close();
         assert_eq!(p.wait(), Ok(End::Closed));
         until_it_prints(&m, "ps | grep -c '[s]leep 30'", "0\n", 3 * SEC);
+        assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
+    #[test]
+    fn connect_to_an_echo_server_on_the_real_kernel() {
+        let Some((m, _dir)) = real_machine() else {
+            return;
+        };
+        let nc = Command::new("nc")
+            .args(["-lk", "-s", "127.0.0.1", "-p", "7000", "-e", "cat"])
+            .discard_stdout()
+            .discard_stderr();
+        let _server = spawned(&m, &nc);
+        let opts = ConnectOptions::default();
+        // nc listens a moment after it starts.
+        let mut refused = 0;
+        let s = loop {
+            match m.connect(7000, &opts) {
+                Err(e) if e.code == SessionCode::Econnrefused && refused < 100 => {
+                    refused += 1;
+                    thread::sleep(100 * MS);
+                }
+                other => break other.expect("connected to nc"),
+            }
+        };
+        (&s).write_all(b"hello, guest\n").unwrap();
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        (&s).read_to_end(&mut got).expect("the echo ends with EOF");
+        assert_eq!(got, b"hello, guest\n");
+        let e = m.connect(7999, &opts).unwrap_err();
+        assert_eq!(e.code, SessionCode::Econnrefused, "{e:?}");
+        assert!(e.message.contains("127.0.0.1:7999"), "{e:?}");
         assert_eq!(m.stop(test_stop()), test_stop());
     }
 }

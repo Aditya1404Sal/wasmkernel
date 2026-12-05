@@ -47,7 +47,9 @@ mod vsockhost;
 mod vsocktest;
 mod wasi;
 
-pub use api::{CancelToken, Command, Machine, Process, StreamReader, StreamWriter};
+pub use api::{
+    CancelToken, Command, ConnectOptions, GuestStream, Machine, Process, StreamReader, StreamWriter,
+};
 pub use block::MAX_DISKS;
 pub use console::{Control, Exit, SyncEnd};
 pub use images::is_name;

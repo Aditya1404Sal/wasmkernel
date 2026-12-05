@@ -16,9 +16,9 @@ use crate::console::{Control, Exit, Wake};
 use crate::limits::ChannelLimits;
 use crate::stream::{Completer, PipeRx, PipeTx, Waiter, WakeFn, oneshot, pipe};
 use crate::tty::{
-    Cmd, End, Ends, Exec, Frame, FrameParser, Input, Mode, O_TERM, OPEN_TIMEOUT, OpenSpec, Opening,
-    Output, Session, SessionError, Sink, Size, T_DATA, T_EOF, T_ERROR, T_OPEN, T_SIGNAL, T_STDERR,
-    TTY_PORT,
+    Cmd, End, Ends, Exec, FEAT_CONNECT, Frame, FrameParser, Input, Mode, O_TERM, OPEN_TIMEOUT,
+    OpenSpec, Opening, Output, Session, SessionError, Sink, Size, T_DATA, T_EOF, T_ERROR, T_OPEN,
+    T_SIGNAL, T_STDERR, TTY_PORT,
 };
 use crate::vsock::VsockShared;
 use crate::vsockhost::{
@@ -161,6 +161,8 @@ pub(crate) struct Rig {
     pub sock: Option<GuestSock>,
     /// Frames the host sent on the current connection, as they arrived.
     pub seen: Vec<Frame>,
+    /// The bytes of those packets: after CONNECT's OPEN, the raw stream.
+    pub bytes: Vec<u8>,
     /// The op and flags of each packet the host sent on the current connection.
     pub ops: Vec<(u16, u32)>,
     /// When each REQUEST came, and its host port.
@@ -181,6 +183,7 @@ impl Rig {
             wire,
             sock: None,
             seen: Vec::new(),
+            bytes: Vec::new(),
             ops: Vec::new(),
             requests: Vec::new(),
             refuse: 0,
@@ -338,6 +341,7 @@ impl Rig {
             }
             self.sock = Some(g);
             self.seen.clear();
+            self.bytes.clear();
             self.ops = vec![(p.h.op, p.h.flags)];
             self.parser = FrameParser::default();
             self.to_host.clear();
@@ -353,6 +357,7 @@ impl Rig {
         self.ops.push((p.h.op, p.h.flags));
         match p.h.op {
             OP_RW => {
+                self.bytes.extend_from_slice(&p.data);
                 self.parser.push(&p.data);
                 self.seen.extend(std::iter::from_fn(|| self.parser.next()));
             }
@@ -402,6 +407,9 @@ pub(crate) enum Prog {
     DeafFlood,
     /// ERROR with this text in place of OPENED.
     Refuse(String),
+    /// CONNECT: OPENED and these bytes in one packet, then an echo of the raw bytes; it
+    /// half-closes once the host has and the echo is out.
+    Tcp(Vec<u8>),
     /// No OPENED.
     Mute,
 }
@@ -420,6 +428,8 @@ enum Run {
     Reads,
     Deaf,
     DeafFlood,
+    /// Raw bytes after OPEN, echoed.
+    Tcp,
 }
 
 /// One connection of the fake kwtty and its program.
@@ -433,6 +443,8 @@ struct KwConn {
     to_host: Vec<u8>,
     /// The program ended: its EXIT is queued.
     exited: bool,
+    /// Tcp: its SHUTDOWN(SEND) went out.
+    shut: bool,
 }
 
 impl KwConn {
@@ -445,7 +457,7 @@ impl KwConn {
         match self.run {
             None => true,
             Some(Run::Deaf | Run::DeafFlood) => false,
-            Some(Run::Cat) => self.queued() < KW_QUEUE,
+            Some(Run::Cat | Run::Tcp) => self.queued() < KW_QUEUE,
             Some(_) => true,
         }
     }
@@ -533,6 +545,7 @@ impl FakeKwtty {
                 pending: VecDeque::new(),
                 to_host: Vec::new(),
                 exited: false,
+                shut: false,
             };
             self.socks.insert(port, c);
             return out;
@@ -584,9 +597,20 @@ impl FakeKwtty {
             let n = c.sock.rx.len();
             let bytes = c.sock.app_read(n);
             read = true;
+            if c.run == Some(Run::Tcp) {
+                c.pending.push_back(bytes);
+                continue;
+            }
             c.parser.push(&bytes);
-            while let Some(f) = c.parser.next() {
+            while c.run != Some(Run::Tcp)
+                && let Some(f) = c.parser.next()
+            {
                 self.frame(&mut c, f);
+            }
+            // After CONNECT's OPEN the bytes are the stream's.
+            if c.run == Some(Run::Tcp) {
+                c.pending
+                    .extend(Some(c.parser.rest()).filter(|b| !b.is_empty()));
             }
         }
         if read && c.sock.established {
@@ -609,6 +633,11 @@ impl FakeKwtty {
                 .min(MAX_PAYLOAD);
             out.push(c.sock.data(&c.to_host[..n]));
             c.to_host.drain(..n);
+        }
+        let host_done = c.sock.peer_shut & SHUT_SEND != 0 && c.sock.rx.is_empty();
+        if c.run == Some(Run::Tcp) && host_done && c.queued() == 0 && !c.shut {
+            out.push(c.sock.pkt(OP_SHUTDOWN, SHUT_SEND, &[]));
+            c.shut = true;
         }
         self.socks.insert(port, c);
     }
@@ -649,6 +678,10 @@ impl FakeKwtty {
             Prog::Sleep => (Run::Reads, opened),
             Prog::Deaf => (Run::Deaf, opened),
             Prog::DeafFlood => (Run::DeafFlood, opened),
+            Prog::Tcp(greet) => {
+                let first = [self::opened(FEAT_CONNECT, 0, u32::MAX), greet].concat();
+                (Run::Tcp, first)
+            }
             Prog::Print {
                 out,
                 err,

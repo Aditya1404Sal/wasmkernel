@@ -9,7 +9,9 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::stream::{Completer, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, oneshot};
-use crate::vsockhost::{ConnId, ConnState, Event, Got, VsockCode, VsockError, VsockHost};
+use crate::vsockhost::{
+    CLOSE_WAIT, ConnId, ConnState, Event, Got, VsockCode, VsockError, VsockHost,
+};
 
 pub(crate) const TTY_PORT: u32 = 1022;
 pub(crate) const VERSION: u16 = 1;
@@ -52,7 +54,6 @@ pub(crate) const O_CRITICAL: u8 = 0x80;
 // OPENED's feature bits.
 #[cfg(test)]
 pub(crate) const FEAT_PIPES: u32 = 1;
-#[allow(dead_code)] // used by Task 10
 pub(crate) const FEAT_CONNECT: u32 = 2;
 #[cfg(test)]
 pub(crate) const FEAT_USER: u32 = 4;
@@ -324,7 +325,6 @@ impl FrameParser {
     }
 
     /// Takes the bytes held (after CONNECT's OPENED they belong to the stream).
-    #[allow(dead_code)] // used by Task 10
     pub(crate) fn rest(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.buf)
     }
@@ -535,14 +535,14 @@ pub(crate) enum Mode {
     #[allow(dead_code)] // used by Task 12
     Pty,
     Pipes,
-    #[allow(dead_code)] // used by Task 10
+    /// A raw byte stream to this TCP port of the guest after OPENED.
     Connect(u16),
     #[allow(dead_code)] // used by Task 12
     Attach,
 }
 
 #[cfg(test)]
-pub(crate) const FUZZ_MODES: &[Mode] = &[Mode::Pty, Mode::Pipes];
+pub(crate) const FUZZ_MODES: &[Mode] = &[Mode::Pty, Mode::Pipes, Mode::Connect(80)];
 
 pub(crate) struct Exec {
     pub cap: usize,
@@ -641,6 +641,8 @@ pub(crate) enum Cmd {
     #[allow(dead_code)] // used by Task 11
     Reset,
     Cancel,
+    /// CONNECT: the host reads no more (SHUTDOWN RCV); what comes is dropped.
+    ShutRead,
 }
 
 impl Sink {
@@ -677,6 +679,14 @@ impl Sink {
                 *self = other;
                 Vec::new()
             }
+        }
+    }
+
+    /// What it takes now: a pipe's room; the others take any amount.
+    fn room(&self) -> usize {
+        match self {
+            Sink::Pipe(tx) => tx.room(),
+            _ => usize::MAX,
         }
     }
 
@@ -798,9 +808,19 @@ pub(crate) struct Session {
     collected: Option<Completer<Result<Output, SessionError>>>,
     /// exec: the failure that ends it once EXIT comes (the first stays).
     failure: Option<SessionError>,
-    /// exec: when the run timeout passes, from OPENED; when the kill gives up and hangs up.
+    /// exec: when the run timeout passes, from OPENED.
     run_at: Option<Instant>,
-    kill_at: Option<Instant>,
+    /// The hangup: after a kill (KILL_WAIT), or a CONNECT close that still sends (CLOSE_WAIT).
+    hang_up_at: Option<Instant>,
+    /// CONNECT: the guest's bytes not in `out` yet, and how many of them went.
+    raw: Vec<u8>,
+    raw_at: usize,
+    /// CONNECT: the reading side is done (the guest's EOF, or ShutRead).
+    read_eof: bool,
+    /// CONNECT: SHUTDOWN(SEND) went out after the input.
+    write_shut: bool,
+    /// CONNECT: Close came; the input written so far still goes.
+    closing: bool,
 }
 
 impl Session {
@@ -833,7 +853,12 @@ impl Session {
             collected: ends.collected,
             failure: None,
             run_at: None,
-            kill_at: None,
+            hang_up_at: None,
+            raw: Vec::new(),
+            raw_at: 0,
+            read_eof: false,
+            write_shut: false,
+            closing: false,
         };
         s.connect(host, now);
         s
@@ -870,6 +895,9 @@ impl Session {
         if self.talking() {
             self.pump_out(host, now);
         }
+        if self.raw() {
+            self.raw_settle(host, now);
+        }
         self.release_if_closed(host);
     }
 
@@ -895,6 +923,7 @@ impl Session {
                 );
                 self.fail_open(e, host, now);
             }
+            Cmd::Close if self.raw() => self.raw_close(now),
             Cmd::Close if self.state == State::Open => self.end(Ok(End::Closed), host, now),
             Cmd::Reset if self.state == State::Open => {
                 self.finish(Ok(End::Lost));
@@ -909,7 +938,15 @@ impl Session {
                 );
                 self.kill(e, now);
             }
-            Cmd::Close | Cmd::Reset | Cmd::Cancel => {}
+            Cmd::ShutRead if self.raw() && !self.read_eof && !self.closing => {
+                self.read_eof = true;
+                self.drop_raw();
+                std::mem::replace(&mut self.out, Sink::Discard).end(PipeEnd::Eof);
+                if let Some(id) = self.conn {
+                    host.stop_reading(id, now);
+                }
+            }
+            Cmd::Close | Cmd::Reset | Cmd::Cancel | Cmd::ShutRead => {}
         }
         self.pump(host, now);
     }
@@ -921,7 +958,7 @@ impl Session {
         } else if self.state == State::Retrying && due(self.retry_at) {
             self.retry_at = None;
             self.connect(host, now);
-        } else if self.state == State::Open && due(self.kill_at) {
+        } else if self.state == State::Open && due(self.hang_up_at) {
             self.hang_up(host, now);
         } else if self.state == State::Open && due(self.run_at) {
             let ms = self.run_timeout_ms();
@@ -939,7 +976,7 @@ impl Session {
         match self.state {
             State::Connecting | State::Handshake => self.deadline,
             State::Retrying => self.deadline.into_iter().chain(self.retry_at).min(),
-            State::Open => self.run_at.into_iter().chain(self.kill_at).min(),
+            State::Open => self.run_at.into_iter().chain(self.hang_up_at).min(),
             State::Ended => None,
         }
     }
@@ -949,9 +986,7 @@ impl Session {
         match self.state {
             State::Ended => {}
             State::Open => {
-                if let Input::Pipe(rx) = &self.input {
-                    rx.fail(io::ErrorKind::ConnectionAborted, "kwtty: the kernel exited");
-                }
+                self.fail_ends(io::ErrorKind::ConnectionAborted, "kwtty: the kernel exited");
                 self.finish(Ok(End::Lost));
             }
             _ => self.finish(Err(kernel_gone())),
@@ -973,7 +1008,7 @@ impl Session {
 
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        self.held.as_ref().map_or(0, |(_, b)| b.len())
+        self.held.as_ref().map_or(0, |(_, b)| b.len()) + self.raw.len() - self.raw_at
     }
 
     #[cfg(test)]
@@ -995,6 +1030,15 @@ impl Session {
     /// Connected: frames go both ways.
     fn talking(&self) -> bool {
         matches!(self.state, State::Handshake | State::Open)
+    }
+
+    fn is_connect(&self) -> bool {
+        matches!(self.spec.mode, Mode::Connect(_))
+    }
+
+    /// CONNECT after OPENED: raw bytes both ways.
+    fn raw(&self) -> bool {
+        self.state == State::Open && self.is_connect()
     }
 
     fn timed_out(&self) -> SessionError {
@@ -1064,6 +1108,9 @@ impl Session {
             return;
         };
         while self.talking() {
+            if self.raw() {
+                return self.raw_in(id, host, now);
+            }
             if !self.flush_held() {
                 // The short write armed the room hook.
                 return;
@@ -1150,10 +1197,20 @@ impl Session {
     fn handshake_frame(&mut self, f: Frame, host: &mut VsockHost, now: Instant) {
         match f.kind {
             T_OPENED => match decode_opened(&f.payload) {
+                Ok(o) if self.is_connect() && o.features & FEAT_CONNECT == 0 => {
+                    let e = eproto("the guest opened a session without the CONNECT feature");
+                    self.fail_open(e, host, now);
+                }
                 Ok(o) => self.on_opened(o, now),
                 Err(text) => self.fail_open(eproto(&text), host, now),
             },
-            T_ERROR => self.fail_open(remote_error(&f.payload), host, now),
+            T_ERROR => {
+                let mut e = remote_error(&f.payload);
+                if self.is_connect() && e.message.starts_with("kwtty: ECONNREFUSED:") {
+                    e = SessionError::new(SessionCode::Econnrefused, e.message);
+                }
+                self.fail_open(e, host, now);
+            }
             kind if matches!(kind, T_DATA | T_EXIT) || f.flags & F_CRITICAL != 0 => {
                 self.fail_open(
                     eproto(&format!("frame type {kind} before OPENED")),
@@ -1174,6 +1231,10 @@ impl Session {
             .filter(|_| o.features & FEAT_DETACH != 0);
         self.state = State::Open;
         self.deadline = None;
+        if self.is_connect() {
+            // The bytes that came with OPENED are the stream's first.
+            self.raw = self.parser.rest();
+        }
         if let Some(Exec {
             run_timeout: Some(t),
             ..
@@ -1219,6 +1280,9 @@ impl Session {
                     Err(e) if e.code == VsockCode::Econnaborted => {
                         return self.kernel_exited(host);
                     }
+                    Err(e) if self.raw() && e.code == VsockCode::Econnreset => {
+                        return self.raw_reset(&e, host, now);
+                    }
                     Err(_) => return self.stop_sending(),
                 }
                 if self.tx_at < self.tx.len() {
@@ -1237,7 +1301,8 @@ impl Session {
         }
     }
 
-    /// A control frame whose place came, else DATA up to the next control's place, else EOF.
+    /// A control frame whose place came, else DATA up to the next control's place, else EOF; on
+    /// CONNECT the input's raw bytes.
     fn next_frame(&mut self) -> Option<Vec<u8>> {
         loop {
             if let Some(c) = self.controls.front()
@@ -1248,13 +1313,18 @@ impl Session {
             if self.input_over {
                 return None;
             }
-            let max = self.controls.front().map_or(MAX_WRITE, |c| {
-                usize::try_from(c.at - self.framed).map_or(MAX_WRITE, |n| n.min(MAX_WRITE))
-            });
+            let raw = self.is_connect();
+            let max = match self.controls.front() {
+                _ if raw => MAX_FRAME,
+                None => MAX_WRITE,
+                Some(c) => {
+                    usize::try_from(c.at - self.framed).map_or(MAX_WRITE, |n| n.min(MAX_WRITE))
+                }
+            };
             match self.take_input(max) {
                 Read::Bytes(b) => {
                     self.framed += b.len() as u64;
-                    return Some(encode_frame(T_DATA, 0, &b));
+                    return Some(if raw { b } else { encode_frame(T_DATA, 0, &b) });
                 }
                 Read::Empty => return None,
                 Read::End(_) => {
@@ -1296,7 +1366,8 @@ impl Session {
 
     /// A RESIZE replaces a waiting RESIZE that is last in the line; past the bound a frame is dropped.
     fn queue(&mut self, c: Control) {
-        if self.state == State::Ended || self.send_failed {
+        // A raw stream has no frames to put them between.
+        if self.state == State::Ended || self.send_failed || self.is_connect() {
             return;
         }
         let n = self.controls.len();
@@ -1331,17 +1402,114 @@ impl Session {
             frame: encode_frame(T_SIGNAL, F_CRITICAL, b"KILL"),
             resize: false,
         });
-        if self.state == State::Open && self.kill_at.is_none() {
-            self.kill_at = now.checked_add(KILL_WAIT);
+        if self.state == State::Open && self.hang_up_at.is_none() {
+            self.hang_up_at = now.checked_add(KILL_WAIT);
         }
     }
 
-    /// The kill had no EXIT within KILL_WAIT (kwtty does not read behind a full stdin): the
-    /// session is hung up, so kwtty sends SIGHUP, then its connection is reset.
+    /// A kill without EXIT by KILL_WAIT (kwtty does not read behind a full stdin), or a CONNECT
+    /// close still sending at CLOSE_WAIT: the session is hung up (SIGHUP), then reset.
     fn hang_up(&mut self, host: &mut VsockHost, now: Instant) {
         self.end(Ok(End::Closed), host, now);
         if let Some(id) = self.conn {
             host.reset(id, now);
+        }
+    }
+
+    /// The input's writer, and on CONNECT the reader of `out`, get `kind`.
+    fn fail_ends(&mut self, kind: io::ErrorKind, msg: &str) {
+        if let Input::Pipe(rx) = &self.input {
+            rx.fail(kind, msg);
+        }
+        if self.raw() {
+            let end = PipeEnd::Failed(kind, msg.to_string());
+            std::mem::replace(&mut self.out, Sink::Discard).end(end);
+        }
+    }
+
+    /// CONNECT: the guest's bytes go to `out` while it has room; its end of file ends `out`.
+    fn raw_in(&mut self, id: ConnId, host: &mut VsockHost, now: Instant) {
+        while self.raw() && !self.read_eof {
+            if !self.flush_raw() {
+                // The short write armed the room hook.
+                return;
+            }
+            if let Some(tx) = self.out.full() {
+                tx.want_room();
+                return;
+            }
+            match host.read(id, self.out.room().min(MAX_FRAME), now) {
+                Got::Bytes(b) => {
+                    self.raw = b;
+                    self.raw_at = 0;
+                }
+                Got::Wait => return,
+                Got::Eof => {
+                    self.read_eof = true;
+                    std::mem::replace(&mut self.out, Sink::Discard).end(PipeEnd::Eof);
+                }
+                Got::Reset(e) if e.code == VsockCode::Econnaborted => {
+                    return self.kernel_exited(host);
+                }
+                Got::Reset(e) => return self.raw_reset(&e, host, now),
+            }
+        }
+    }
+
+    /// CONNECT: writes what fits of the guest's bytes held; true when none is left.
+    fn flush_raw(&mut self) -> bool {
+        if self.raw_at < self.raw.len() {
+            self.raw_at += self.out.put(&self.raw[self.raw_at..]);
+        }
+        self.raw_at >= self.raw.len()
+    }
+
+    fn drop_raw(&mut self) {
+        self.raw = Vec::new();
+        self.raw_at = 0;
+    }
+
+    /// CONNECT: a reset fails both ways and the session is lost.
+    fn raw_reset(&mut self, e: &VsockError, host: &mut VsockHost, now: Instant) {
+        self.fail_ends(
+            io::ErrorKind::ConnectionReset,
+            &format!("kwtty: {}", e.message),
+        );
+        self.end(Ok(End::Lost), host, now);
+    }
+
+    /// CONNECT's close: what was not read goes; the input written so far still goes, until
+    /// CLOSE_WAIT at most (then the hangup).
+    fn raw_close(&mut self, now: Instant) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        self.drop_raw();
+        std::mem::replace(&mut self.out, Sink::Discard).end(PipeEnd::Eof);
+        if let Input::Pipe(rx) = &self.input {
+            rx.fail(io::ErrorKind::BrokenPipe, "kwtty: the stream was closed");
+        }
+        if self.hang_up_at.is_none() {
+            self.hang_up_at = now.checked_add(CLOSE_WAIT);
+        }
+    }
+
+    /// CONNECT: the input's end goes as SHUTDOWN(SEND) after its bytes; both ways done (on a
+    /// close: the input sent) ends the session.
+    fn raw_settle(&mut self, host: &mut VsockHost, now: Instant) {
+        let Some(id) = self.conn else {
+            return;
+        };
+        // next_frame reads the input's end only once the bytes before it are out.
+        let sent = self.input_over;
+        if sent && !self.closing && !self.write_shut {
+            host.shutdown_write(id, now);
+            self.write_shut = true;
+        }
+        let writing = !(sent || self.send_failed) && host.state(id) == ConnState::Established;
+        if (self.read_eof || self.closing) && !writing {
+            self.end(Ok(End::Closed), host, now);
         }
     }
 
@@ -1415,7 +1583,8 @@ impl Session {
         self.deadline = None;
         self.retry_at = None;
         self.run_at = None;
-        self.kill_at = None;
+        self.hang_up_at = None;
+        self.drop_raw();
         // Only an error ends a session before OPENED.
         if let (Some(c), Err(e)) = (self.opened.take(), &end) {
             c.complete(Err(e.clone()));
@@ -2036,7 +2205,9 @@ mod session_tests {
     use crate::ttytest::{
         ExecHandles, Handles, OpenSeen, Rig, ends, exec_spec, exit, frame, opened, spec,
     };
-    use crate::vsockhost::{FIRST_HOST_PORT, OP_RST, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND};
+    use crate::vsockhost::{
+        CLOSE_WAIT, FIRST_HOST_PORT, OP_RST, OP_RW, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND,
+    };
     use crate::vsocktest::Rng;
     use std::fmt::Debug;
     use std::io::ErrorKind;
@@ -2058,7 +2229,11 @@ mod session_tests {
     /// A session on `mode` that kwtty opened.
     fn open(mode: Mode) -> (Rig, Session, Handles) {
         let (mut rig, mut s, h) = started(spec(mode), ChannelLimits::open());
-        let features = if mode == Mode::Pipes { FEAT_PIPES } else { 0 };
+        let features = match mode {
+            Mode::Pipes => FEAT_PIPES,
+            Mode::Connect(_) => FEAT_CONNECT,
+            _ => 0,
+        };
         rig.guest_sends(&mut s, &opened(features, 42, 1));
         assert!(matches!(result(&h.opened), Some(Ok(_))), "not opened");
         (rig, s, h)
@@ -2099,6 +2274,25 @@ mod session_tests {
 
     fn data(text: &[u8]) -> Vec<u8> {
         frame(T_DATA, 0, text)
+    }
+
+    /// `text` as kwtty sends it on `mode`: raw after CONNECT's OPENED, else DATA.
+    fn sent_as(mode: Mode, text: &[u8]) -> Vec<u8> {
+        match mode {
+            Mode::Connect(_) => text.to_vec(),
+            _ => data(text),
+        }
+    }
+
+    /// The end of `out` at the kernel's exit: CONNECT's reader hears of it, others read EOF.
+    fn out_end(mode: Mode) -> PipeEnd {
+        match mode {
+            Mode::Connect(_) => PipeEnd::Failed(
+                ErrorKind::ConnectionAborted,
+                "kwtty: the kernel exited".into(),
+            ),
+            _ => PipeEnd::Eof,
+        }
     }
 
     /// `n` bytes of output in kwtty's largest frames.
@@ -2405,7 +2599,7 @@ mod session_tests {
         assert_eq!(after_open(&rig), want);
 
         // kwtty takes nothing until all four wait in the session behind earlier input.
-        let (mut rig, mut s, h) = credit_spent();
+        let (mut rig, mut s, h) = credit_spent(Mode::Pty);
         let before = h.input.written();
         four(&mut rig, &mut s, &h, false);
         guest_reads_everything(&mut rig, &mut s);
@@ -2431,8 +2625,8 @@ mod session_tests {
     }
 
     /// An open session whose input filled kwtty's buffer: what comes now waits in the session.
-    fn credit_spent() -> (Rig, Session, Handles) {
-        let (mut rig, mut s, h) = open(Mode::Pty);
+    fn credit_spent(mode: Mode) -> (Rig, Session, Handles) {
+        let (mut rig, mut s, h) = open(mode);
         let block = vec![b'i'; 65_536];
         while kwtty(&rig).rx.len() < kwtty(&rig).buf_alloc as usize {
             assert!(h.input.try_write(&block).is_ok());
@@ -2455,7 +2649,7 @@ mod session_tests {
 
     #[test]
     fn at_most_64_control_frames_wait() {
-        let (mut rig, mut s, h) = credit_spent();
+        let (mut rig, mut s, h) = credit_spent(Mode::Pty);
         let count = h.input.written_count();
         for i in 0..100 {
             let size = Size {
@@ -2478,7 +2672,7 @@ mod session_tests {
         assert_eq!(resizes.len(), 1);
         assert_eq!(resizes[0].payload, [99, 0, 99, 0, 0, 0, 0, 0]);
 
-        let (mut rig, mut s, h) = credit_spent();
+        let (mut rig, mut s, h) = credit_spent(Mode::Pty);
         let count = h.input.written_count();
         for _ in 0..100 {
             let cmd = Cmd::Signal {
@@ -2761,14 +2955,14 @@ mod session_tests {
         s.kernel_exited(&mut rig.wire.host);
         assert!(s.is_over());
 
-        for mode in [Mode::Pty, Mode::Pipes] {
+        for mode in [Mode::Pty, Mode::Pipes, Mode::Connect(80)] {
             let (mut rig, mut s, h) = open(mode);
-            rig.guest_sends(&mut s, &data(b"z"));
+            rig.guest_sends(&mut s, &sent_as(mode, b"z"));
             s.kernel_exited(&mut rig.wire.host);
             rig.wire.host.shutdown("the kernel exited");
             rig.step(&mut s);
             assert_eq!(result(&h.ended), Some(Ok(End::Lost)));
-            assert_eq!(drained(&h.out), (b"z".to_vec(), Some(PipeEnd::Eof)));
+            assert_eq!(drained(&h.out), (b"z".to_vec(), Some(out_end(mode))));
             assert!(matches!(
                 h.input.try_write(b"x"),
                 Err(PipeEnd::Failed(ErrorKind::ConnectionAborted, _))
@@ -2995,12 +3189,14 @@ mod session_tests {
         assert_eq!(error(&h.opened), exited, "the handshake");
         assert!(s.is_over());
 
-        for mode in [Mode::Pty, Mode::Pipes] {
+        for mode in [Mode::Pty, Mode::Pipes, Mode::Connect(80)] {
             let (mut rig, mut s, h) = open(mode);
-            rig.guest_sends(&mut s, &data(b"z"));
+            rig.guest_sends(&mut s, &sent_as(mode, b"z"));
             rig.wire.host.shutdown("the kernel exited");
             rig.step(&mut s);
             assert_eq!(result(&h.ended), Some(Ok(End::Lost)), "{mode:?}");
+            let want = (b"z".to_vec(), Some(out_end(mode)));
+            assert_eq!(drained(&h.out), want, "{mode:?}");
             assert!(
                 matches!(
                     h.input.try_write(b"x"),
@@ -3012,7 +3208,7 @@ mod session_tests {
         }
 
         // A full output pipe: the reset is met by the next write, not by a read.
-        let (mut rig, mut s, h) = credit_spent();
+        let (mut rig, mut s, h) = credit_spent(Mode::Pty);
         rig.guest_sends(&mut s, &output(T_DATA, PIPE + 20_000));
         assert_eq!(h.out.len(), PIPE);
         rig.wire.host.shutdown("the kernel exited");
@@ -3022,6 +3218,254 @@ mod session_tests {
             h.input.try_write(b"x"),
             Err(PipeEnd::Failed(ErrorKind::ConnectionAborted, _))
         ));
+    }
+
+    /// The raw bytes the host sent after OPEN.
+    fn streamed(rig: &Rig) -> Vec<u8> {
+        let open = FRAME_HEADER + rig.seen.first().map_or(0, |f| f.payload.len());
+        rig.bytes[open..].to_vec()
+    }
+
+    /// A CONNECT session that kwtty opened with `first` in OPENED's packet; its out pipe holds
+    /// `pipe` bytes.
+    fn connected(first: &[u8], pipe: usize) -> (Rig, Session, Handles) {
+        let mut rig = Rig::new(ChannelLimits::open());
+        let (e, h) = ends(pipe);
+        let mut s = rig.start(spec(Mode::Connect(80)), e);
+        let packet = [&opened(FEAT_CONNECT, 0, u32::MAX)[..], first].concat();
+        rig.guest_sends(&mut s, &packet);
+        (rig, s, h)
+    }
+
+    #[test]
+    fn bytes_that_came_with_opened_are_the_streams_first_bytes() {
+        let (_rig, _s, h) = connected(b"hello", PIPE);
+        let want = Opening {
+            pid: 0,
+            pts: u32::MAX,
+            features: FEAT_CONNECT,
+            session_id: None,
+        };
+        assert_eq!(result(&h.opened), Some(Ok(want)));
+        assert_eq!(drained(&h.out), (b"hello".to_vec(), None));
+
+        // Bytes that look like frames (a whole one and part of one), split across packets.
+        let early = [data(b"looks like a frame"), vec![2, 0, 9]].concat();
+        let (mut rig, mut s, h) = connected(&early[..5], PIPE);
+        rig.guest_sends(&mut s, &early[5..]);
+        rig.guest_sends(&mut s, &[5, 0, 0xff, 0xff]);
+        let want = [&early[..], &[5, 0, 0xff, 0xff]].concat();
+        assert_eq!(drained(&h.out), (want, None));
+
+        // More than the pipe holds came with OPENED: it goes out in order as the reader reads.
+        let first: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
+        let (mut rig, mut s, h) = connected(&first, 1_000);
+        assert_eq!((h.out.len(), s.held()), (1_000, 4_000));
+        let mut got = Vec::new();
+        while got.len() < first.len() {
+            let (bytes, end) = drained(&h.out);
+            assert!(!bytes.is_empty() && end.is_none(), "{} read", got.len());
+            got.extend(bytes);
+            rig.step(&mut s);
+        }
+        assert!(got == first, "the stream differs");
+    }
+
+    #[test]
+    fn raw_bytes_cross_both_ways_and_a_half_close_passes_through() {
+        let (mut rig, mut s, h) = open(Mode::Connect(80));
+        let Handles {
+            input, out, ended, ..
+        } = h;
+        assert_eq!(input.try_write(b"ping"), Ok(4));
+        // A frame's header goes raw too.
+        assert_eq!(input.try_write(&[1, 0x80, 0xff, 0]), Ok(4));
+        input.end(PipeEnd::Eof);
+        rig.step(&mut s);
+        assert_eq!(streamed(&rig), b"ping\x01\x80\xff\x00");
+        let shut = (OP_SHUTDOWN, SHUT_SEND);
+        assert_eq!(rig.ops.last(), Some(&shut), "a half-close after the bytes");
+        assert_eq!(ended.peek(), None);
+        rig.guest_sends(&mut s, b"pong");
+        assert_eq!(out.try_read(100), Read::Bytes(b"pong".to_vec()));
+        rig.guest_op(&mut s, OP_SHUTDOWN, SHUT_SEND);
+        assert_eq!(out.try_read(100), Read::End(PipeEnd::Eof));
+        assert_eq!(result(&ended), Some(Ok(End::Closed)));
+        assert!(s.is_over());
+
+        // The guest's half-close first: the host still writes, then ends its side.
+        let (mut rig, mut s, h) = open(Mode::Connect(80));
+        let Handles {
+            input, out, ended, ..
+        } = h;
+        rig.guest_sends(&mut s, b"reply");
+        rig.guest_op(&mut s, OP_SHUTDOWN, SHUT_SEND);
+        assert_eq!(drained(&out), (b"reply".to_vec(), Some(PipeEnd::Eof)));
+        assert_eq!(input.try_write(b"after EOF"), Ok(9));
+        rig.step(&mut s);
+        assert_eq!(streamed(&rig), b"after EOF");
+        assert_eq!(ended.peek(), None, "the host's side is open");
+        input.end(PipeEnd::Eof);
+        rig.step(&mut s);
+        assert_eq!(result(&ended), Some(Ok(End::Closed)));
+        assert!(s.is_over());
+
+        // Input that waits for credit: the half-close waits for it.
+        let (mut rig, mut s, h) = credit_spent(Mode::Connect(80));
+        let Handles { input, .. } = h;
+        assert_eq!(input.try_write(b"tail"), Ok(4));
+        let total = input.written();
+        input.end(PipeEnd::Eof);
+        rig.step(&mut s);
+        assert!(!rig.ops.iter().any(|(op, _)| *op == OP_SHUTDOWN));
+        guest_reads_everything(&mut rig, &mut s);
+        let got = streamed(&rig);
+        assert!(got.len() as u64 == total && got.ends_with(b"tail"));
+        let last = rig
+            .ops
+            .iter()
+            .rposition(|(op, _)| *op == OP_RW)
+            .expect("RW");
+        let shut = rig.ops.iter().position(|o| *o == (OP_SHUTDOWN, SHUT_SEND));
+        assert!(shut.is_some_and(|at| at > last), "{:?}", rig.ops);
+    }
+
+    #[test]
+    fn connect_errors_map_to_nodes_codes() {
+        let no_feature = "kwtty: the guest opened a session without the CONNECT feature";
+        let cases = [
+            (
+                frame(T_ERROR, 0, b"ECONNREFUSED: 127.0.0.1:7999"),
+                err(
+                    SessionCode::Econnrefused,
+                    "kwtty: ECONNREFUSED: 127.0.0.1:7999",
+                ),
+            ),
+            (
+                frame(T_ERROR, 0, b"ETIMEDOUT: x"),
+                err(SessionCode::Eremote, "kwtty: ETIMEDOUT: x"),
+            ),
+            (
+                frame(T_ERROR, 0, b"unknown critical OPEN option"),
+                err(SessionCode::Eremote, "kwtty: unknown critical OPEN option"),
+            ),
+            (
+                opened(FEAT_PIPES, 0, u32::MAX),
+                err(SessionCode::Eproto, no_feature),
+            ),
+        ];
+        for (bytes, want) in cases {
+            let (mut rig, mut s, h) = started(spec(Mode::Connect(80)), ChannelLimits::open());
+            rig.guest_sends(&mut s, &bytes);
+            assert_eq!(error(&h.opened), want);
+            assert_eq!(error(&h.ended), want);
+            assert!(kwtty(&rig).was_reset, "{want:?}: the connection is reset");
+            assert!(s.is_over());
+        }
+        // Off CONNECT the text is the guest's like any other.
+        let (mut rig, mut s, h) = started(spec(Mode::Pipes), ChannelLimits::open());
+        rig.guest_sends(&mut s, &frame(T_ERROR, 0, b"ECONNREFUSED: x"));
+        assert_eq!(error(&h.opened).code, SessionCode::Eremote);
+    }
+
+    #[test]
+    fn a_guest_reset_fails_both_directions() {
+        let reset = |end: &Option<PipeEnd>| {
+            matches!(end, Some(PipeEnd::Failed(ErrorKind::ConnectionReset, _)))
+        };
+        let (mut rig, mut s, h) = open(Mode::Connect(80));
+        rig.guest_sends(&mut s, b"before");
+        rig.guest_op(&mut s, OP_RST, 0);
+        let (got, end) = drained(&h.out);
+        assert_eq!(got, b"before");
+        assert!(reset(&end), "{end:?}");
+        assert!(reset(&h.input.try_write(b"x").err()));
+        assert_eq!(result(&h.ended), Some(Ok(End::Lost)));
+        assert!(s.is_over());
+
+        // A full output pipe: the reset is met by the next write, not by a read.
+        let (mut rig, mut s, h) = open(Mode::Connect(80));
+        rig.guest_sends(&mut s, &vec![b'o'; PIPE + 20_000]);
+        assert_eq!(h.out.len(), PIPE);
+        rig.guest_op(&mut s, OP_RST, 0);
+        assert_eq!(h.ended.peek(), None);
+        assert_eq!(h.input.try_write(b"x"), Ok(1));
+        rig.step(&mut s);
+        assert!(reset(&h.input.try_write(b"y").err()));
+        let (got, end) = drained(&h.out);
+        assert_eq!(got.len(), PIPE);
+        assert!(reset(&end), "{end:?}");
+        assert_eq!(result(&h.ended), Some(Ok(End::Lost)));
+    }
+
+    #[test]
+    fn shut_read_tells_the_guest_and_drops_what_comes() {
+        let (mut rig, mut s, h) = open(Mode::Connect(80));
+        rig.guest_sends(&mut s, b"kept");
+        rig.command(&mut s, Cmd::ShutRead);
+        assert_eq!(rig.ops.last(), Some(&(OP_SHUTDOWN, SHUT_RCV)));
+        assert_eq!(drained(&h.out), (b"kept".to_vec(), Some(PipeEnd::Eof)));
+        // Past the window: what comes is counted as read, so the guest's credit keeps returning.
+        rig.guest_sends(&mut s, &vec![b'd'; 1 << 20]);
+        assert_eq!(rig.unsent(), 0, "the credit kept returning");
+        assert_eq!(h.out.len(), 0);
+        assert_eq!(h.input.try_write(b"still"), Ok(5));
+        rig.step(&mut s);
+        assert_eq!(streamed(&rig), b"still");
+        assert_eq!(h.ended.peek(), None);
+    }
+
+    #[test]
+    fn close_still_sends_what_was_written_for_8_s_at_most() {
+        let tail: Vec<u8> = (0..100_000u32).map(|i| (i % 253) as u8).collect();
+        let shut_both = (OP_SHUTDOWN, SHUT_RCV | SHUT_SEND);
+        let (mut rig, mut s, h) = credit_spent(Mode::Connect(80));
+        assert_eq!(h.input.try_write(&tail), Ok(100_000));
+        rig.step(&mut s);
+        rig.command(&mut s, Cmd::Close);
+        // What was not read is dropped; nothing more is written.
+        assert_eq!(drained(&h.out), (vec![], Some(PipeEnd::Eof)));
+        let late = h.input.try_write(b"late");
+        assert!(matches!(
+            late,
+            Err(PipeEnd::Failed(ErrorKind::BrokenPipe, _))
+        ));
+        assert_eq!(h.ended.peek(), None);
+        assert!(!rig.ops.iter().any(|(op, _)| *op == OP_SHUTDOWN));
+        guest_reads_everything(&mut rig, &mut s);
+        let got = streamed(&rig);
+        assert_eq!(got.len() as u64, h.input.written());
+        assert!(got.ends_with(&tail), "the last 100_000 bytes differ");
+        let last = rig
+            .ops
+            .iter()
+            .rposition(|(op, _)| *op == OP_RW)
+            .expect("RW");
+        let shuts: Vec<_> = rig
+            .ops
+            .iter()
+            .filter(|(op, _)| *op == OP_SHUTDOWN)
+            .collect();
+        assert_eq!(shuts, [&shut_both]);
+        assert!(
+            rig.ops[last..].contains(&shut_both),
+            "SHUTDOWN(3) after the bytes"
+        );
+        assert_eq!(result(&h.ended), Some(Ok(End::Closed)));
+        assert!(s.is_over());
+
+        // No credit: the close gives up at 8 s with a reset.
+        let (mut rig, mut s, h) = credit_spent(Mode::Connect(80));
+        assert_eq!(h.input.try_write(&tail), Ok(100_000));
+        rig.command(&mut s, Cmd::Close);
+        rig.advance(&mut s, CLOSE_WAIT - MS);
+        assert!(!rig.ops.contains(&(OP_RST, 0)));
+        assert_eq!(h.ended.peek(), None);
+        rig.advance(&mut s, MS);
+        assert_eq!(rig.ops.last(), Some(&(OP_RST, 0)));
+        assert_eq!(result(&h.ended), Some(Ok(End::Closed)));
+        assert!(s.is_over());
+        assert_eq!(rig.wire.host.conn_count(), 0);
     }
 
     #[test]
@@ -3215,7 +3659,8 @@ mod session_tests {
                             0 => Cmd::Close,
                             1 => Cmd::Reset,
                             2..=9 => Cmd::Cancel,
-                            10..=299 => Cmd::Signal {
+                            10 => Cmd::ShutRead,
+                            11..=299 => Cmd::Signal {
                                 at,
                                 name: signal_name("TERM").expect("a name"),
                             },
