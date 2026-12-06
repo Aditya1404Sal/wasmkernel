@@ -985,6 +985,11 @@ impl ShmDevice {
         self.shared.as_ref().is_some_and(|s| s.busy())
     }
 
+    /// The machine has the device and the kernel's driver started it.
+    pub(crate) fn started(&self) -> bool {
+        self.shared.is_some() && self.probed
+    }
+
     /// A restored kernel's exports and tag counter, from its snapshot; its driver had started.
     pub(crate) fn restore(&mut self, state: &serde_json::Value) -> Result<(), String> {
         let Some(sh) = &self.shared else {

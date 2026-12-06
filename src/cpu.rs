@@ -8,10 +8,12 @@
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -157,8 +159,12 @@ impl HostState {
         }
     }
 
-    /// Ends the machine with 255 and `why`, with Node's `[host] fatal:` line.
+    /// Ends the machine with 255 and `why`, with Node's `[host] fatal:` line; nothing past a
+    /// snapshot's copy (D3.4).
     pub(crate) fn fatal(&mut self, why: String) {
+        if self.discarding() {
+            return;
+        }
         self.shared.log_line(&format!("[host] fatal: {why}"));
         self.end_with(Exit {
             code: 255,
@@ -344,6 +350,10 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
         W,
         "proc_exit",
         |mut c: Caller<'_, HostState>, code: i32| -> wasmtime::Result<()> {
+            // Past a snapshot's copy the exit is the stop's, or a reset restarts from the copy.
+            if c.data().discarding() {
+                return Err(ExitNow.into());
+            }
             let shared = &c.data().shared;
             let exit = if code == EXIT_PANIC {
                 let text = shared.output.panic_text();
@@ -835,11 +845,18 @@ pub(crate) struct CpuParts {
     pub devices: Devices,
 }
 
+/// How CPU 0's run of one core ended.
+pub(crate) enum Ran {
+    Exit(Exit),
+    /// A JIT reset copied the memory at its point (`MemImage`) when the copy began (`Instant`).
+    Reset(MemImage, Instant),
+}
+
 /// How CPU 0 begins: a boot at `_start`, or `kw_resume` over a snapshot's memory or a reset's copy.
+#[derive(Clone, Copy)]
 pub(crate) enum Begin<'a> {
     Start,
     Restore(&'a Snapshot),
-    #[allow(dead_code)] // used by the JIT reset
     Reset(&'a MemImage),
 }
 
@@ -847,6 +864,10 @@ pub(crate) enum Begin<'a> {
 pub(crate) struct Cpu {
     tasks: Tasks<HostState>,
     shared: Arc<Shared>,
+    engine: Engine,
+    module: Module,
+    /// The memory's size in pages.
+    pages: u32,
     /// The address of `kw_prof` (CPU 0 only), None without that export.
     prof: Option<u64>,
     /// The export its first task calls.
@@ -861,6 +882,7 @@ fn link(
     module: &Module,
     ram: &Ram,
     cpu: u32,
+    quiet: bool,
 ) -> wasmtime::Result<()> {
     let smp = module
         .imports()
@@ -874,8 +896,12 @@ fn link(
     }
     linker.define(store, "env", "memory", ram.to_extern())?;
     if cpu == 0 {
+        // A reset's core does not log the boot's lines again.
         let shared = &store.data().shared;
-        devices::stub_unknown_imports(linker, module, &mut *shared.log())?;
+        match quiet {
+            true => devices::stub_unknown_imports(linker, module, &mut io::sink())?,
+            false => devices::stub_unknown_imports(linker, module, &mut *shared.log())?,
+        };
     } else {
         devices::stub_cpu0_only(linker, module, cpu)?;
     }
@@ -961,6 +987,24 @@ fn mac_of(v: &Value) -> Option<[u8; 6]> {
     Some(mac)
 }
 
+/// Word 0 after a JIT reset: every started device's bit, and the sync bit while a sync waits;
+/// a batch raised before the copy is not lost, a spurious one finds its queue empty.
+fn reset_word(h: &HostState) -> u32 {
+    let mut word = IRQ_CONSOLE;
+    for (on, bit) in [
+        (!h.block.is_empty(), IRQ_BLOCK),
+        (h.net.state().is_some(), IRQ_NET),
+        (h.vsock.state().is_some_and(|v| !v.is_null()), IRQ_VSOCK),
+        (h.shm.started(), IRQ_SHM),
+        (h.shared.control.sync_waits(), IRQ_SYNC),
+    ] {
+        if on {
+            word |= bit;
+        }
+    }
+    word
+}
+
 impl Cpu {
     /// Makes CPU 0: the memory of `pages` pages, both import sets, the instance, the boot task.
     pub(crate) fn boot(p: CpuParts, begin: Begin<'_>) -> Result<Cpu, String> {
@@ -980,7 +1024,6 @@ impl Cpu {
             vsock,
             shm,
         } = devices;
-        let (engine, module) = (&engine, &module);
         let initrd_len = wasi.initrd.as_ref().map_or(0, |i| i.len() as u64);
         let state = HostState {
             switch: SwitchState::default(),
@@ -1001,7 +1044,7 @@ impl Cpu {
             cycle: Cycle::default(),
             can_resume: false,
         };
-        let mut store = Store::new(engine, state);
+        let mut store = Store::new(&engine, state);
         jit::limit_instances(&mut store);
         let ram = match memory {
             Some(m) => Ram::Shared(m),
@@ -1013,10 +1056,11 @@ impl Cpu {
         };
         store.data_mut().memory = Some(ram.clone());
 
-        let mut linker = Linker::new(engine);
-        link(&mut linker, &store, module, &ram, 0)
+        let mut linker = Linker::new(&engine);
+        let reset = matches!(begin, Begin::Reset(_));
+        link(&mut linker, &store, &module, &ram, 0, reset)
             .map_err(|e| format!("cannot link the kernel: {e:#}"))?;
-        let instance = instantiate(&linker, &mut store, module)?;
+        let instance = instantiate(&linker, &mut store, &module)?;
 
         // A restored kernel never runs `_start` (Node's loadSnapshot).
         let start = match begin {
@@ -1056,7 +1100,7 @@ impl Cpu {
         (h.can_resume, h.cycle.fingerprint) = (can_resume, fingerprint);
         let prof = address(&instance, &mut store, "kw_prof").ok();
         let mem_bytes = u64::from(pages) * 65536;
-        if initrd_len > 0 {
+        if initrd_len > 0 && matches!(begin, Begin::Start) {
             load::check_initrd_fits(mem_bytes, initrd_len, end).map_err(|e| e.to_string())?;
         }
         store.data_mut().irqs = Some(irqs);
@@ -1066,15 +1110,27 @@ impl Cpu {
                 resume(&mut store, &instance, end, Some(s), &s.memory)?,
                 "kw_resume",
             ),
-            (None, Begin::Reset(image)) => (
-                resume(&mut store, &instance, end, None, image)?,
-                "kw_resume",
-            ),
+            (None, Begin::Reset(image)) => {
+                let entry = resume(&mut store, &instance, end, None, image)?;
+                let word = reset_word(store.data());
+                let ram = store
+                    .data()
+                    .memory
+                    .clone()
+                    .ok_or("the kernel has no memory")?;
+                ram.view(&mut store).write_u32(irqs, word).map_err(|_| {
+                    format!("the kernel's wasm_host_irqs at {irqs:#x} is outside its memory")
+                })?;
+                (entry, "kw_resume")
+            }
             (None, Begin::Start) => return Err(no_export("_start", "a function () -> ()")),
         };
         Ok(Cpu {
             tasks: Tasks::new(store, entry, ret_from_fork),
             shared,
+            engine,
+            module,
+            pages,
             prof,
             entry: name,
         })
@@ -1125,7 +1181,7 @@ impl Cpu {
             ));
         }
         let mut linker = Linker::new(&p.engine);
-        link(&mut linker, &store, &p.module, &ram, cpu)
+        link(&mut linker, &store, &p.module, &ram, cpu, false)
             .map_err(|e| format!("cannot link the kernel: {e:#}"))?;
         let instance = instantiate(&linker, &mut store, &p.module)?;
         let name = match p.resume {
@@ -1149,6 +1205,9 @@ impl Cpu {
         Ok(Cpu {
             tasks: Tasks::new(store, entry, ret_from_fork),
             shared: p.shared.clone(),
+            engine: p.engine.clone(),
+            module: p.module.clone(),
+            pages: u32::try_from(p.memory.size()).unwrap_or(u32::MAX),
             prof: None,
             entry: name,
         })
@@ -1161,24 +1220,85 @@ impl Cpu {
         (h.irqs.unwrap_or(0), h.init_flag, self.prof)
     }
 
+    /// The engine and the kernel's module this CPU runs.
+    pub(crate) fn kernel(&self) -> (Engine, Module) {
+        (self.engine.clone(), self.module.clone())
+    }
+
     /// Gives CPU 0 the other CPUs: its `wasm_cpu_count` and `wasm_cpu_start` answer for them.
     pub(crate) fn attach_smp(&mut self, smp: Arc<Smp>) {
         self.tasks.store().data_mut().smp = Some(smp);
     }
 
-    /// Runs the kernel's tasks until the machine ends, and returns the first exit.
-    pub(crate) fn run(&mut self) -> Exit {
+    /// Runs CPU 0's tasks until the machine ends (its first exit) or a JIT reset's copy ends
+    /// this core.
+    pub(crate) fn run_core(&mut self) -> Ran {
         let stop = self.tasks.run();
-        self.tasks.store().data_mut().write_jit_log();
-        if let Some(exit) = exit_of(&self.shared, 0, self.entry, stop) {
-            record(&self.shared, exit);
+        let (shared, entry) = (self.shared.clone(), self.entry);
+        let mut cx = self.tasks.store();
+        let h = cx.data_mut();
+        h.write_jit_log();
+        // What ran past a snapshot's copy is thrown away, its exit or trap too (D3.4).
+        if !h.discarding()
+            && let Some(exit) = exit_of(&shared, 0, entry, stop)
+        {
+            record(&shared, exit);
         }
-        let exit = self.shared.exited().unwrap_or_else(|| Exit {
+        if let Some((image, t)) = h.cycle.reset.take() {
+            if let Some(stop) = shared.control.stop_requested() {
+                shared.exit_once(stop);
+            }
+            if shared.exited().is_none() {
+                return Ran::Reset(image, t);
+            }
+        }
+        let exit = shared.exited().unwrap_or_else(|| Exit {
             code: 255,
             reason: "the kernel ended without an exit".into(),
         });
-        cycle::ended(self.tasks.store().data_mut(), &exit);
-        exit
+        cycle::ended(h, &exit);
+        Ran::Exit(exit)
+    }
+
+    /// Runs the kernel's tasks until the machine ends, and returns the first exit.
+    #[cfg(test)]
+    pub(crate) fn run(&mut self) -> Exit {
+        match self.run_core() {
+            Ran::Exit(exit) => exit,
+            Ran::Reset(..) => Exit {
+                code: 255,
+                reason: "a JIT reset of a core run alone".into(),
+            },
+        }
+    }
+
+    /// CPU 0's parts for the next core of a JIT reset, on CPU 0's thread: the Store goes with
+    /// every JIT module (and a plain memory); the devices, WASI state and `Shared` carry over.
+    pub(crate) fn into_parts(self) -> CpuParts {
+        let Cpu {
+            tasks,
+            shared,
+            engine,
+            module,
+            pages,
+            ..
+        } = self;
+        let h = tasks.into_data();
+        CpuParts {
+            shared,
+            engine,
+            module,
+            pages,
+            memory: None,
+            jit: h.jit.fresh(),
+            wasi: h.wasi,
+            devices: Devices {
+                block: h.block,
+                net: h.net,
+                vsock: h.vsock,
+                shm: h.shm,
+            },
+        }
     }
 
     /// Runs another CPU's tasks until it ends: the machine's exit when this CPU recorded it.
@@ -1188,7 +1308,9 @@ impl Cpu {
         let mut cx = self.tasks.store();
         let h = cx.data_mut();
         h.write_jit_log();
-        if let Some(exit) = exit_of(&self.shared, h.cpu, entry, stop) {
+        if !h.discarding()
+            && let Some(exit) = exit_of(&self.shared, h.cpu, entry, stop)
+        {
             h.end_with(exit);
         }
         h.recorded.take()

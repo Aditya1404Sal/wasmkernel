@@ -22,7 +22,7 @@ use crate::machine::Shared;
 use crate::mem::GuestMem;
 use crate::p9::panic_text;
 use crate::snapshot::{
-    self, CommitFn, DeviceStates, HOLD_CLOCK_LAG, HoldDecision, Snapshot, SnapshotError,
+    self, CommitFn, DeviceStates, HOLD_CLOCK_LAG, HoldDecision, MemImage, Snapshot, SnapshotError,
     SnapshotOptions, TtySession, WASM_IRQ_DROP_CACHES, WASM_IRQ_SNAPSHOT,
 };
 use crate::stream::{Completer, Waiter, oneshot};
@@ -52,10 +52,34 @@ impl Request {
 }
 
 /// The cycle CPU 0 raised.
-#[allow(dead_code)] // Reset: used by the JIT reset
 pub(crate) enum Kind {
     User(Request),
     Reset,
+}
+
+/// The first wait after a JIT reset's park failed; each failure doubles it up to the max.
+pub(crate) const RESET_BACKOFF_FIRST: Duration = Duration::from_secs(1);
+pub(crate) const RESET_BACKOFF_MAX: Duration = Duration::from_secs(64);
+
+/// When CPU 0 may raise the next JIT reset after park failures.
+#[derive(Default)]
+pub(crate) struct Backoff {
+    until: Option<Instant>,
+    next: Duration,
+}
+
+impl Backoff {
+    /// No back-off runs at `now`.
+    pub(crate) fn allows(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    /// A reset's park failed at `now`.
+    pub(crate) fn failed(&mut self, now: Instant) {
+        let wait = self.next.max(RESET_BACKOFF_FIRST);
+        self.until = now.checked_add(wait);
+        self.next = wait.saturating_mul(2).min(RESET_BACKOFF_MAX);
+    }
 }
 
 /// CPU 0's part of the cycle.
@@ -64,6 +88,9 @@ pub(crate) struct Cycle {
     raised: Option<Kind>,
     /// The kernel's build: its `linux_banner`, trimmed; "" without that export.
     pub(crate) fingerprint: String,
+    pub(crate) backoff: Backoff,
+    /// A JIT reset's copy, and when it began: this core ends at its next stop point.
+    pub(crate) reset: Option<(MemImage, Instant)>,
 }
 
 /// Answers `req`; the snapshot in progress ends first, so its caller may ask for another.
@@ -84,7 +111,7 @@ pub(crate) fn raise(c: &mut Caller<'_, HostState>) {
         return;
     }
     let Some(req) = c.data().shared.control.take_snapshot_request() else {
-        return;
+        return raise_reset(c);
     };
     let (m, h) = cpu::guest(c);
     if !h.can_resume {
@@ -102,6 +129,22 @@ pub(crate) fn raise(c: &mut Caller<'_, HostState>) {
     let bits = WASM_IRQ_SNAPSHOT | if drop_caches { WASM_IRQ_DROP_CACHES } else { 0 };
     cpu::set_irqs(&m, h.irqs, bits, 0);
     h.cycle.raised = Some(Kind::User(req));
+}
+
+/// Raises a wanted JIT reset (bit 8 alone) when no user request waits and no back-off runs.
+fn raise_reset(c: &mut Caller<'_, HostState>) {
+    #[cfg(test)]
+    if c.data().shared.control.take_forced_reset() {
+        c.data().jit.budget().force();
+    }
+    let h = c.data();
+    let budget = h.jit.budget();
+    if !budget.want_reset() || !budget.resets() || !h.cycle.backoff.allows(Instant::now()) {
+        return;
+    }
+    let (m, h) = cpu::guest(c);
+    cpu::set_irqs(&m, h.irqs, WASM_IRQ_SNAPSHOT, 0);
+    h.cycle.raised = Some(Kind::Reset);
 }
 
 /// What the guest channel adds to a snapshot: the host file systems' state and the ttys.
@@ -131,8 +174,10 @@ pub(crate) fn snapshot_point(
     if h.discarding() {
         return -EBUSY;
     }
-    let Some(Kind::User(mut req)) = h.cycle.raised.take() else {
-        return -EBUSY;
+    let mut req = match h.cycle.raised.take() {
+        Some(Kind::User(req)) => req,
+        Some(Kind::Reset) => return reset_point(&m, h, result, free_map, free_bits),
+        None => return -EBUSY,
     };
     if result != 0 {
         let who = c_string(&m, blocker as u64, BLOCKER_MAX);
@@ -198,6 +243,30 @@ pub(crate) fn snapshot_point(
         stop_here(h);
     }
     finish(h, req, Ok(Arc::new(snap)));
+    0
+}
+
+/// A JIT reset's point (D3.11): copies the used memory for the next core, then discards until
+/// this core ends. No busy check, no seals (the host state stays); a failed park backs off.
+fn reset_point(m: &GuestMem, h: &mut HostState, result: i32, free_map: i64, free_bits: i64) -> i32 {
+    let now = Instant::now();
+    if result != 0 {
+        h.cycle.backoff.failed(now);
+        return 0;
+    }
+    #[cfg(test)]
+    {
+        let at_point = h.shared.control.reset_probe().at_point.take();
+        if let Some(f) = at_point {
+            f();
+        }
+        let busy = h.block.busy();
+        h.shared.control.reset_probe().block_busy.push(busy);
+    }
+    let map = free_pages(m, free_map as u64, free_bits as u64);
+    let (image, _) = snapshot::copy_memory(m, map, free_bits as u64);
+    h.cycle.reset = Some((image, now));
+    h.shared.discard.store(true, Ordering::Relaxed);
     0
 }
 
@@ -973,5 +1042,24 @@ mod tests {
         type_until(&ctl, &out, "echo ran-$((1+1))-on\n", "ran-2-on", limit);
         ok(m.snapshot(stop()));
         assert_eq!(m.wait(), stopped(), "{}", log.text());
+    }
+
+    #[test]
+    fn the_backoff_doubles_to_64_s() {
+        let mut b = Backoff::default();
+        let mut now = Instant::now();
+        assert!(b.allows(now), "no failure yet");
+        for secs in [1, 2, 4, 8, 16, 32, 64, 64] {
+            b.failed(now);
+            let wait = Duration::from_secs(secs);
+            let just_before = now + wait - Duration::from_millis(1);
+            assert!(!b.allows(just_before), "+{secs} s: allowed early");
+            assert!(b.allows(now + wait), "+{secs} s: not allowed");
+            now += wait;
+        }
+        assert_eq!(
+            (RESET_BACKOFF_FIRST, RESET_BACKOFF_MAX),
+            (Duration::from_secs(1), Duration::from_secs(64))
+        );
     }
 }

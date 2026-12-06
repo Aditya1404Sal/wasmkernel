@@ -21,7 +21,7 @@ pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kern
        [--no-net | --net-wisp URL] [--net-mtu N]
        [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--shm] [--wasi]
-       [--cpus N] [--no-jit] [--stats] [--jit-budget N] [--help]
+       [--cpus N] [--no-jit] [--stats] [--jit-budget N] [--no-jit-reset] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU by default,
 with the console on stdio. With no arguments it boots Alpine; Ctrl-] quits.
@@ -104,10 +104,13 @@ CLI itself opens nothing; it is there for kwtest's checks. Without it there is
 no /dev/kwshm.
 
 kwemu's JIT tier is offered by default; --no-jit runs the interpreter only.
---jit-budget N lets the host compile N JIT modules; later code runs on the
-interpreter (the default keeps JIT code under about 1 GiB). --stats prints
-the counters at exit, with disks and a network also theirs, and with the
-vsock device a "[host] vsock:" line.
+--jit-budget N lets the host compile N JIT modules (the default keeps JIT
+code under about 1 GiB). Then the host restarts the kernel's code from a
+copy of its memory, which frees them (a JIT reset; one log line), and counts
+again; --no-jit-reset leaves later code on the interpreter instead. --stats
+prints the counters at exit, with disks and a network also theirs, with the
+vsock device a "[host] vsock:" line, and the JIT resets on the "[host] jit:"
+line.
 
 Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
 the text is typed into the console (\n = Enter, ^C = Ctrl-C, {N} = pause N
@@ -201,6 +204,9 @@ Where this host differs from js/cli.ts:
   does not imply --worker (there is no worker mode). The warning for more
   CPUs than host threads names std::thread::available_parallelism().
 - The JIT budget (--jit-budget) is for the whole machine, not per CPU.
+- At the JIT budget the host restarts the kernel's code from a copy of its
+  memory (js/cli.ts has no budget: V8 collects JIT code); --no-jit-reset
+  runs later code on the interpreter instead.
 - The other CPUs end at stop points (also their clock reads), not by
   terminating a worker. After a kernel panic they stay parked until the
   process exits: "[host] CPU N did not stop within 100 ms; left running".
@@ -439,6 +445,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut kernel, mut initrd, mut append, mut user) = (None, None, None, None);
     let (mut mem, mut timeout, mut input, mut delay) = (None, None, None, None);
     let (mut size, mut budget, mut jit, mut stats) = (None, None, true, false);
+    let mut jit_reset = true;
     let (mut disks, mut data, mut template) = (Vec::new(), None, None);
     let (mut distro, mut snapshot) = (None, false);
     let (mut no_net, mut mtu, mut wisp, mut no_vsock) = (false, None, None, false);
@@ -520,6 +527,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--snapshot" => snapshot = true,
             "--no-jit" => jit = false,
+            "--no-jit-reset" => jit_reset = false,
             "--stats" => stats = true,
             "--no-net" => no_net = true,
             "--no-vsock" => no_vsock = true,
@@ -610,6 +618,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         mem_mib: mem.unwrap_or(defaults.mem_mib),
         jit,
         jit_budget: budget,
+        jit_reset,
         stats,
         cpus: cpus.unwrap_or(defaults.cpus),
         distro,
@@ -716,6 +725,20 @@ mod tests {
             Parsed::Refused(m) => m,
             _ => panic!("{a:?} was not refused"),
         }
+    }
+
+    #[test]
+    fn no_jit_reset_turns_the_jit_reset_off() {
+        let Parsed::Run(c) = p(&["k.wasm"]) else {
+            panic!()
+        };
+        assert!(c.opts.jit_reset, "on by default");
+        let Parsed::Run(c) = p(&["k.wasm", "--no-jit-reset", "--jit-budget", "64"]) else {
+            panic!("--no-jit-reset is a flag")
+        };
+        assert_eq!((c.opts.jit_reset, c.opts.jit_budget), (false, Some(64)));
+        assert!(USAGE.contains("[--no-jit-reset]"), "{USAGE}");
+        assert!(USAGE.contains("--no-jit-reset leaves"), "{USAGE}");
     }
 
     #[test]

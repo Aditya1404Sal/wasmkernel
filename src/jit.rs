@@ -23,6 +23,7 @@ use wasmtime::{
     StoreLimits, StoreLimitsBuilder, Table, ValType,
 };
 
+use crate::console::Control;
 use crate::mem::Ram;
 
 const U: &str = "unkernel";
@@ -223,15 +224,65 @@ pub(crate) struct JitBudget {
     kept: AtomicUsize,
     /// The budget line was logged: once per machine.
     logged: AtomicBool,
+    /// At the budget a JIT reset is asked for (D3.11), woken through this; None: the interpreter.
+    resets: Option<Arc<Control>>,
+    /// A compile was refused and a reset is wanted.
+    want: AtomicBool,
 }
 
 impl JitBudget {
+    #[cfg(test)]
     pub(crate) fn new(limit: usize) -> Arc<JitBudget> {
+        JitBudget::with_resets(limit, None)
+    }
+
+    /// A budget whose end asks for a JIT reset, which `control` wakes CPU 0 for.
+    pub(crate) fn with_resets(limit: usize, resets: Option<Arc<Control>>) -> Arc<JitBudget> {
         Arc::new(JitBudget {
             limit,
             kept: AtomicUsize::new(0),
             logged: AtomicBool::new(false),
+            resets,
+            want: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// The budget ends in a JIT reset rather than the interpreter.
+    pub(crate) fn resets(&self) -> bool {
+        self.resets.is_some()
+    }
+
+    /// Set when `take` failed and resets are on.
+    pub(crate) fn want_reset(&self) -> bool {
+        self.want.load(Ordering::Relaxed)
+    }
+
+    /// After a reset: no Store keeps a module, and none is wanted.
+    pub(crate) fn reset(&self) {
+        self.kept.store(0, Ordering::SeqCst);
+        self.want.store(false, Ordering::SeqCst);
+    }
+
+    /// A compile was refused: with resets on, one is wanted and CPU 0 is woken for it once;
+    /// false when the budget ends on the interpreter.
+    fn refused(&self) -> bool {
+        let Some(control) = &self.resets else {
+            return false;
+        };
+        if !self.want.swap(true, Ordering::SeqCst) {
+            control.wake_snapshot();
+        }
+        true
+    }
+
+    /// Asks for a reset as a refused compile does.
+    #[cfg(test)]
+    pub(crate) fn force(&self) {
+        self.refused();
     }
 
     /// Takes one module of the budget; false when it is used up.
@@ -286,6 +337,20 @@ impl JitHost {
             log: Vec::new(),
             failures_logged: 0,
         }
+    }
+
+    /// A JIT with this one's setup and budget and nothing compiled, for a new Store.
+    pub(crate) fn fresh(&self) -> JitHost {
+        let cfg = JitConfig {
+            enabled: self.enabled,
+            tuning: self.tuning,
+            fma: self.fma,
+        };
+        JitHost::new(cfg, self.budget.clone())
+    }
+
+    pub(crate) fn budget(&self) -> &Arc<JitBudget> {
+        &self.budget
     }
 
     /// The kernel's memory and function table: after instantiation, before `_start`.
@@ -385,7 +450,7 @@ fn compile_import<T: HasJit + 'static>(
     }
     let j = c.data_mut().jit();
     if !j.budget.take() {
-        if !j.budget.logged.swap(true, Ordering::SeqCst) {
+        if !j.budget.refused() && !j.budget.logged.swap(true, Ordering::SeqCst) {
             j.log.push(format!(
                 "[host] JIT budget used up ({} modules): new code runs on the interpreter",
                 j.budget.limit

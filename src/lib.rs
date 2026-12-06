@@ -51,6 +51,8 @@ mod p9;
 mod p9test;
 mod release;
 #[cfg(test)]
+mod resettest;
+#[cfg(test)]
 mod restoretest;
 mod shm;
 #[cfg(test)]

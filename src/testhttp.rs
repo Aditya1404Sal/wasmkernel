@@ -70,6 +70,10 @@ struct State {
     /// The pulses so far: each lets the answers held before it go.
     pulses: u64,
     stop: bool,
+    /// How long each answer waits before it is written.
+    delay: Duration,
+    /// Answers written (or given up on) so far.
+    answered: usize,
 }
 
 struct Shared {
@@ -122,6 +126,8 @@ impl Server {
                 released: false,
                 pulses: 0,
                 stop: false,
+                delay: Duration::ZERO,
+                answered: 0,
             }),
             changed: Condvar::new(),
         });
@@ -186,6 +192,17 @@ impl Server {
             Some((_, b)) => *b = bytes,
             None => files.push((name.into(), bytes)),
         }
+    }
+
+    /// Every answer from now on waits `d` before it is written.
+    pub(crate) fn set_delay(&self, d: Duration) {
+        self.0.lock().delay = d;
+    }
+
+    /// Requests read and not answered yet.
+    pub(crate) fn in_flight(&self) -> usize {
+        let s = self.0.lock();
+        s.log.len().saturating_sub(s.answered)
     }
 
     /// Lets every held answer go, now and later.
@@ -334,15 +351,23 @@ fn answer(s: &Shared, path: &str, range: Option<(u64, u64)>, replies: &[Reply]) 
     a
 }
 
-fn serve(mut conn: TcpStream, s: &Shared) {
+fn serve(conn: TcpStream, s: &Shared) {
+    if answer_one(conn, s) {
+        s.lock().answered += 1;
+        s.changed.notify_all();
+    }
+}
+
+/// Reads one request and answers it; true once the request was logged.
+fn answer_one(mut conn: TcpStream, s: &Shared) -> bool {
     let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
     let Ok(read) = conn.try_clone() else {
-        return;
+        return false;
     };
     let mut lines = BufReader::new(read).lines().map_while(Result::ok);
     // None: the connection that ends the accept loop.
     let Some(first) = lines.next() else {
-        return;
+        return false;
     };
     let mut words = first.split_whitespace();
     let method = words.next().unwrap_or_default().to_string();
@@ -378,9 +403,13 @@ fn serve(mut conn: TcpStream, s: &Shared) {
     };
     let go = |st: &State| st.released || st.pulses > pulse;
     s.changed.notify_all();
+    let delay = s.lock().delay;
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
     if a.stall {
         s.wait(|_| false);
-        return;
+        return true;
     }
     let mut head = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", a.status);
     for (name, value) in [
@@ -399,7 +428,7 @@ fn serve(mut conn: TcpStream, s: &Shared) {
         .hold
         .map_or(a.body.len(), |n| (n as usize).min(a.body.len()));
     if a.hold == Some(0) && !s.wait(go) {
-        return;
+        return true;
     }
     // A client that left makes these fail.
     let _ = conn
@@ -409,11 +438,12 @@ fn serve(mut conn: TcpStream, s: &Shared) {
     if a.hold.is_some_and(|n| n > 0) {
         if a.stall_body {
             s.wait(|_| false);
-            return;
+            return true;
         }
         if !s.wait(go) {
-            return;
+            return true;
         }
     }
     let _ = conn.write_all(&a.body[first..]);
+    true
 }

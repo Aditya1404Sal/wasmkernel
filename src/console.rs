@@ -125,6 +125,20 @@ pub struct Control {
     stopping: AtomicBool,
     /// A snapshot request waits for CPU 0: read without the lock at each `device_irqs`.
     snapshot_queued: AtomicBool,
+    #[cfg(test)]
+    reset_probe: Mutex<ResetProbe>,
+}
+
+/// The tests' hold on JIT resets: force one, act at its point, see what was in flight.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ResetProbe {
+    /// CPU 0 forces the budget's reset at its next look.
+    pub(crate) force: bool,
+    /// Run on CPU 0 at the next reset's point, before the copy.
+    pub(crate) at_point: Option<Box<dyn FnOnce() + Send>>,
+    /// For each reset's copy: block requests were in flight.
+    pub(crate) block_busy: Vec<bool>,
 }
 
 impl Control {
@@ -163,11 +177,33 @@ impl Control {
             watch: Condvar::new(),
             stopping: AtomicBool::new(false),
             snapshot_queued: AtomicBool::new(false),
+            #[cfg(test)]
+            reset_probe: Mutex::new(ResetProbe::default()),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_probe(&self) -> MutexGuard<'_, ResetProbe> {
+        self.reset_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A test's forced JIT reset, as a used-up budget asks for one.
+    #[cfg(test)]
+    pub(crate) fn force_jit_reset(&self) {
+        self.reset_probe().force = true;
+        self.wake_snapshot();
+    }
+
+    /// CPU 0 takes a test's forced reset.
+    #[cfg(test)]
+    pub(crate) fn take_forced_reset(&self) -> bool {
+        std::mem::take(&mut self.reset_probe().force)
     }
 
     /// Queues what fits and waits for room for the rest; after a stop the rest is dropped.
@@ -573,6 +609,22 @@ impl Control {
     pub(crate) fn close_watch(&self) {
         self.lock().watch_closed = true;
         self.watch.notify_all();
+    }
+
+    /// After a JIT reset: the next core's `irq0` watches again (its old one has ended).
+    pub(crate) fn reopen_watch(&self) {
+        self.lock().watch_closed = false;
+    }
+
+    /// Ends CPU 0's idle wait, so that it looks for a cycle to raise: a wanted JIT reset.
+    pub(crate) fn wake_snapshot(&self) {
+        self.lock().snapshot_wake = true;
+        self.idle.notify_all();
+    }
+
+    /// A sync waits for its flushes.
+    pub(crate) fn sync_waits(&self) -> bool {
+        self.lock().syncs > 0
     }
 }
 

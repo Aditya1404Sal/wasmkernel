@@ -219,6 +219,9 @@ impl Smp {
     /// the exit when it is the machine's.
     fn fatal(&self, cpu: u32, why: &str) -> Option<Exit> {
         let shared = &self.parts.shared;
+        if shared.discard.load(Ordering::Relaxed) {
+            return None;
+        }
         let why = format!("CPU {cpu}: {why}");
         shared.log_line(&format!("[host] fatal: {why}"));
         let exit = Exit {
@@ -255,11 +258,38 @@ impl Smp {
     /// clock among them), and every 1 ms each CPU's word gets a kick and a notify; 2 s at most,
     /// 100 ms after a guest panic (`panicked`). Their ends, by CPU; one line per CPU left.
     pub(crate) fn end(&self, panicked: bool) -> Vec<CpuEnd> {
-        self.ending.store(true, Ordering::SeqCst);
         let (wait, said) = match panicked {
             true => (PANIC_WAIT, "100 ms"),
             false => (END_WAIT, "2 s"),
         };
+        let ended = self.end_within(wait);
+        let log = |line: &str| self.parts.shared.log_line(line);
+        for cpu in &ended.left {
+            log(&format!(
+                "[host] CPU {cpu} did not stop within {said}; left running"
+            ));
+        }
+        if !ended.watcher {
+            log("[host] the interrupt watcher did not stop; left running");
+        }
+        ended.ends
+    }
+
+    /// `end` at a JIT reset (2 s): a CPU left running would spin in the old memory for good, so
+    /// it is the text of a fatal.
+    pub(crate) fn end_for_reset(&self) -> Result<Vec<CpuEnd>, String> {
+        let ended = self.end_within(END_WAIT);
+        if let Some(cpu) = ended.left.first() {
+            return Err(format!("jit reset: CPU {cpu} did not stop"));
+        }
+        if !ended.watcher {
+            return Err("jit reset: the interrupt watcher did not stop".into());
+        }
+        Ok(ended.ends)
+    }
+
+    fn end_within(&self, wait: Duration) -> Ended {
+        self.ending.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + wait;
         let words = lock(&self.words).clone();
         let mut running = std::mem::take(&mut *lock(&self.threads));
@@ -283,23 +313,29 @@ impl Smp {
             }
             thread::sleep(Duration::from_millis(1));
         }
-        for (cpu, _) in running {
-            p.shared.log_line(&format!(
-                "[host] CPU {cpu} did not stop within {said}; left running"
-            ));
-        }
+        let mut left: Vec<u32> = running.iter().map(|(cpu, _)| *cpu).collect();
+        left.sort_unstable();
         self.watching.store(false, Ordering::Relaxed);
         let irq0 = lock(&self.watcher).take();
         let until = deadline + WATCH_WAIT;
-        if let Some(t) = irq0
-            && !close_watcher(&p.shared.control, &p.memory, p.word0, t, until)
-        {
-            p.shared
-                .log_line("[host] the interrupt watcher did not stop; left running");
-        }
+        let watcher = match irq0 {
+            Some(t) => close_watcher(&p.shared.control, &p.memory, p.word0, t, until),
+            None => true,
+        };
         ends.sort_by_key(|e| e.cpu);
-        ends
+        Ended {
+            ends,
+            left,
+            watcher,
+        }
     }
+}
+
+/// How the other CPUs ended: their ends, the CPUs left running, and whether `irq0` ended.
+struct Ended {
+    ends: Vec<CpuEnd>,
+    left: Vec<u32>,
+    watcher: bool,
 }
 
 /// The `irq0` thread (D3.4): in each idle period of CPU 0 it waits on CPU 0's word and ends the
@@ -493,6 +529,24 @@ mod tests {
         let t = Instant::now();
         assert_eq!(lone.wait_idle_watched(LONG, &pending), Wake::Ipi);
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_closed_watch_opens_again_for_the_next_core() {
+        let mut w = Watched::new();
+        let irq0 = w.irq0.take().unwrap();
+        w.ctl.close_watch();
+        ends(irq0);
+        w.ctl.reopen_watch();
+        let (c, memory) = (w.ctl.clone(), w.memory.clone());
+        w.irq0 = Some(thread::spawn(move || watch_word0(&c, &memory, WORD)));
+        let (ram, mut store) = w.ram();
+        let m = ram.view(&mut store);
+        raise(&w.memory, &m);
+        // Only the new watcher can end this wait: `pending` says nothing.
+        let quiet = || false;
+        let wait = Some(Duration::from_secs(5));
+        assert_eq!(w.ctl.wait_idle_watched(wait, &quiet), Wake::Ipi);
     }
 
     #[test]

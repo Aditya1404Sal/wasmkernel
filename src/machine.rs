@@ -7,7 +7,7 @@
 use std::fmt::Display;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use crate::block::{BlockHost, BlockStats, MAX_DISKS};
 use crate::chanloop::{self, ChanApi, ChanHandle, ChanLoop};
 use crate::clock::MachineClock;
 use crate::console::{Control, Exit, Output};
-use crate::cpu::{self, Begin, Cpu, CpuParts, Devices};
+use crate::cpu::{self, Begin, Counts, Cpu, CpuParts, Devices, Ran};
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
 use crate::images::Finder;
@@ -23,8 +23,8 @@ use crate::jit::{self, DEFAULT_JIT_BUDGET, JitBudget, JitConfig, JitHost, JitSta
 use crate::net::{Net, NetDevice, NetStats};
 use crate::release::Lookup;
 use crate::shm::{Shm, ShmDevice, ShmShared};
-use crate::smp::{self, Smp, SmpParts};
-use crate::snapshot::{self, Present, Snapshot};
+use crate::smp::{self, CpuEnd, Smp, SmpParts};
+use crate::snapshot::{self, MemImage, Present, Snapshot};
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
@@ -319,6 +319,7 @@ pub(crate) fn run_machine(
 
 /// Boots CPU 0 with `vsock` and runs it to its exit, then ends the other CPUs: the exit, and the
 /// `--stats` lines when asked. `booted` is called before the first task runs, with the CPU count.
+/// A JIT reset ends one core and makes the next (D3.11); the counters add up over the cores.
 fn boot_and_run(
     opts: &Options,
     l: &Lookup,
@@ -327,12 +328,13 @@ fn boot_and_run(
     booted: impl FnOnce(Option<Arc<ShmShared>>, u32),
 ) -> (Exit, Option<Vec<String>>) {
     let Booted {
-        mut cpu,
+        cpu,
         smp,
         compile,
         kernel,
         shm,
         cpus,
+        next,
     } = match boot(opts, l, shared, vsock) {
         Ok(booted) => booted,
         Err(reason) => return (Exit { code: 1, reason }, None),
@@ -341,34 +343,66 @@ fn boot_and_run(
     shared.control.mark_started();
     booted(shm, cpus);
     let ran = Instant::now();
-    let exit = cpu.run();
+    let mut carry = Carry::new(cpus);
+    let mut core = Some((cpu, smp));
+    let exit = loop {
+        let Some((mut cpu, smp)) = core.take() else {
+            break reset_failed(shared, "jit reset: no core".into());
+        };
+        match cpu.run_core() {
+            Ran::Exit(exit) => {
+                core = Some((cpu, smp));
+                break exit;
+            }
+            Ran::Reset(image, began) => match reset(cpu, smp, &image, &next, shared, &mut carry) {
+                Ok(c) => {
+                    core = Some(c);
+                    shared.log_line(&format!(
+                        "[host] jit reset: the budget of {} modules was used up; the kernel's code restarted from a copy of {:.1} MiB in {} ms",
+                        next.budget.limit(),
+                        image.data.len() as f64 / (1 << 20) as f64,
+                        began.elapsed().as_millis()
+                    ));
+                }
+                Err(why) => break reset_failed(shared, why),
+            },
+        }
+    };
     let ran = ran.elapsed();
     let panicked = exit.code == cpu::EXIT_PANIC;
-    let ends = smp.as_ref().map(|s| s.end(panicked)).unwrap_or_default();
-    let c = cpu.counts();
+    let (c, ends) = match &mut core {
+        Some((cpu, smp)) => {
+            let ends = smp.as_ref().map(|s| s.end(panicked)).unwrap_or_default();
+            (cpu.counts(), ends)
+        }
+        None => (Counts::default(), Vec::new()),
+    };
     let name = kernel.file_name().unwrap_or(kernel.as_os_str());
     let stats = format!(
         "[host] {} (32-bit memory), compile {:.0} ms, ran {:.2} s, switches {}, idles {}, yields {}",
         name.to_string_lossy(),
         compile.as_secs_f64() * 1e3,
         ran.as_secs_f64(),
-        c.switches,
+        carry.switches + c.switches,
         c.idles,
-        c.yields
+        carry.yields + c.yields
     );
     let lines = opts.stats.then(|| {
-        let others: Vec<JitStats> = ends.iter().map(|e| e.counts.jit.clone()).collect();
-        let total = sum_jit_stats(&c.jit, &others);
-        let mut lines = vec![stats, jit_line("jit", opts.jit, &total)];
+        let per_cpu: Vec<JitStats> = (0..cpus)
+            .map(|n| {
+                let now = match n {
+                    0 => Some(&c.jit),
+                    n => ends.iter().find(|e| e.cpu == n).map(|e| &e.counts.jit),
+                };
+                carry.total(n, now)
+            })
+            .collect();
+        let total = sum_jit_stats(&per_cpu[0], &per_cpu[1..]);
+        let resets = next.budget.resets().then_some(carry.resets);
+        let mut lines = vec![stats, jit_line("jit", opts.jit, &total, resets)];
         if cpus > 1 {
-            lines.push(jit_line("jit cpu0", opts.jit, &c.jit));
-            for n in 1..cpus {
-                let j = ends.iter().find(|e| e.cpu == n).map(|e| &e.counts.jit);
-                lines.push(jit_line(
-                    &format!("jit cpu{n}"),
-                    opts.jit,
-                    j.unwrap_or(&JitStats::default()),
-                ));
+            for (n, j) in per_cpu.iter().enumerate() {
+                lines.push(jit_line(&format!("jit cpu{n}"), opts.jit, j, None));
             }
         }
         lines.extend(c.block.as_ref().map(block_line));
@@ -377,6 +411,153 @@ fn boot_and_run(
         lines
     });
     (exit, lines)
+}
+
+/// A JIT reset that cannot go on ends the machine: Node's fatal line, exit 255.
+fn reset_failed(shared: &Shared, why: String) -> Exit {
+    shared.log_line(&format!("[host] fatal: {why}"));
+    let exit = Exit {
+        code: 255,
+        reason: why,
+    };
+    cpu::record(shared, exit.clone());
+    shared.exited().unwrap_or(exit)
+}
+
+/// The counters of the cores a JIT reset ended, for `--stats`.
+struct Carry {
+    /// By CPU.
+    jit: Vec<JitStats>,
+    switches: u64,
+    yields: u64,
+    resets: u64,
+}
+
+impl Carry {
+    fn new(cpus: u32) -> Carry {
+        Carry {
+            jit: vec![JitStats::default(); cpus as usize],
+            switches: 0,
+            yields: 0,
+            resets: 0,
+        }
+    }
+
+    /// CPU 0's counts and the other CPUs' ends of a core that a reset ended.
+    fn add(&mut self, cpu0: Counts, ends: &[CpuEnd]) {
+        self.switches += cpu0.switches;
+        self.yields += cpu0.yields;
+        self.resets += 1;
+        let ends = ends.iter().map(|e| (e.cpu, &e.counts.jit));
+        for (n, j) in std::iter::once((0, &cpu0.jit)).chain(ends) {
+            if let Some(kept) = self.jit.get_mut(n as usize) {
+                *kept = over_cores(kept, j);
+            }
+        }
+    }
+
+    /// CPU `n`'s counts over every core, `now` the running core's.
+    fn total(&self, n: u32, now: Option<&JitStats>) -> JitStats {
+        let kept = self.jit.get(n as usize).cloned().unwrap_or_default();
+        match now {
+            Some(now) => over_cores(&kept, now),
+            None => kept,
+        }
+    }
+}
+
+/// One CPU's counts of an earlier core and a later one: the live modules are the later core's.
+fn over_cores(before: &JitStats, after: &JitStats) -> JitStats {
+    JitStats {
+        asked: before.asked || after.asked,
+        compiled: before.compiled + after.compiled,
+        live: after.live,
+        max_live: before.max_live.max(after.max_live),
+        freed: before.freed + after.freed,
+        failed: before.failed + after.failed,
+        refused: before.refused + after.refused,
+        compile_ns: before.compile_ns + after.compile_ns,
+        max_compile_ns: before.max_compile_ns.max(after.max_compile_ns),
+        bytes: before.bytes + after.bytes,
+    }
+}
+
+/// What every core of the machine is made from, beyond CPU 0's parts: whether its memory is
+/// shared, the JIT's setup and the machine's budget.
+struct NextCore {
+    shared_memory: bool,
+    jit: JitConfig,
+    budget: Arc<JitBudget>,
+}
+
+/// A JIT reset (D3.11): the other CPUs end, CPU 0's Store goes with every JIT module, and the
+/// next core resumes from `image` on a fresh memory. Err is the text of a fatal.
+fn reset(
+    mut cpu: Cpu,
+    smp: Option<Arc<Smp>>,
+    image: &MemImage,
+    next: &NextCore,
+    shared: &Arc<Shared>,
+    carry: &mut Carry,
+) -> Result<(Cpu, Option<Arc<Smp>>), String> {
+    let cpus = smp.as_ref().map_or(1, |s| s.cpus());
+    let ends = match &smp {
+        Some(s) => s.end_for_reset()?,
+        None => Vec::new(),
+    };
+    drop(smp);
+    carry.add(cpu.counts(), &ends);
+    let mut parts = cpu.into_parts();
+    next.budget.reset();
+    if next.shared_memory {
+        let pages = parts.pages;
+        let ty = wasmtime::MemoryType::shared(pages, pages);
+        let memory = wasmtime::SharedMemory::new(&parts.engine, ty).map_err(|e| {
+            format!(
+                "jit reset: cannot make {} MiB of guest memory: {e:#}",
+                pages / 16
+            )
+        })?;
+        parts.memory = Some(memory);
+    }
+    let memory = parts.memory.clone();
+    shared.discard.store(false, Ordering::Relaxed);
+    let mut cpu = Cpu::boot(parts, Begin::Reset(image)).map_err(|e| format!("jit reset: {e}"))?;
+    let smp = memory.filter(|_| cpus > 1).map(|memory| {
+        shared.control.reopen_watch();
+        other_cpus(&mut cpu, shared, next, memory, cpus, true)
+    });
+    Ok((cpu, smp))
+}
+
+/// The other CPUs of the core whose CPU 0 is `cpu`, on `memory`; `resume`: they resume a
+/// restored or reset kernel (`kw_secondary_resume`).
+fn other_cpus(
+    cpu: &mut Cpu,
+    shared: &Arc<Shared>,
+    next: &NextCore,
+    memory: wasmtime::SharedMemory,
+    cpus: u32,
+    resume: bool,
+) -> Arc<Smp> {
+    let (word0, init_flag, prof) = cpu.smp_addresses();
+    let (engine, module) = cpu.kernel();
+    let smp = Smp::new(SmpParts {
+        shared: shared.clone(),
+        engine,
+        module,
+        memory,
+        cpus,
+        clock: shared.clock.clone(),
+        jit: next.jit,
+        budget: next.budget.clone(),
+        word0,
+        init_flag,
+        prof,
+        resume,
+    });
+    cpu.attach_smp(smp.clone());
+    smp
 }
 
 /// The CPU count asked: `Options::cpus`, or when that is 0 the snapshot's at a restore, else 1.
@@ -489,15 +670,16 @@ fn sum_jit_stats(first: &JitStats, rest: &[JitStats]) -> JitStats {
     s
 }
 
-/// The JIT line of `--stats`, in the format of `js/cli.ts` where both hosts have the number.
-fn jit_line(who: &str, on: bool, j: &JitStats) -> String {
+/// The JIT line of `--stats`, in the format of `js/cli.ts` where both hosts have the number;
+/// with `resets`, the machine's JIT resets at its end.
+fn jit_line(who: &str, on: bool, j: &JitStats, resets: Option<u64>) -> String {
     if !j.asked {
         return format!("[host] {who}: not in this kernel");
     }
     if !on {
         return format!("[host] {who}: off");
     }
-    format!(
+    let line = format!(
         "[host] {who}: {} compiled, {} live (max {}), {} freed, {} failed, {} ms compiling {} KiB (longest {} ms); {} refused",
         j.compiled,
         j.live,
@@ -508,7 +690,11 @@ fn jit_line(who: &str, on: bool, j: &JitStats) -> String {
         to_fixed(j.bytes, 1024, 0),
         to_fixed(j.max_compile_ns, 1_000_000, 2),
         j.refused
-    )
+    );
+    match resets {
+        Some(n) => format!("{line}, resets {n}"),
+        None => line,
+    }
 }
 
 /// The block line of `--stats`, as `js/cli.ts` prints it for a machine with disks.
@@ -553,6 +739,7 @@ struct Booted {
     kernel: PathBuf,
     shm: Option<Arc<ShmShared>>,
     cpus: u32,
+    next: NextCore,
 }
 
 /// Everything before the first task runs; an error is the reason of exit code 1.
@@ -727,8 +914,11 @@ fn boot(
         tuning: opts.jit_tuning,
         fma,
     };
-    // One budget for every CPU of the machine.
-    let budget = JitBudget::new(opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET) as usize);
+    // One budget for every CPU of the machine; its end resets the kernel's code when the kernel
+    // can resume one (`kw_resume`).
+    let limit = opts.jit_budget.unwrap_or(DEFAULT_JIT_BUDGET) as usize;
+    let resets = opts.jit_reset && module.get_export("kw_resume").is_some();
+    let budget = JitBudget::with_resets(limit, resets.then(|| shared.control.clone()));
     let jit = JitHost::new(jit_cfg, budget.clone());
     let net = NetDevice::new(opts.net.clone(), shared.control.clone(), thread_log(shared));
     // The kernel asks for kwshm by importing its init; without that import every request is ENODEV.
@@ -739,6 +929,11 @@ fn boot(
         ShmShared::new(cfg, driver, shared.control.clone(), thread_log(shared))
     });
     let hook = opts.shm.as_ref().is_some_and(|s| s.clock_hook);
+    let next = NextCore {
+        shared_memory: kind.shared,
+        jit: jit_cfg,
+        budget: budget.clone(),
+    };
     let mut cpu = Cpu::boot(
         CpuParts {
             shared: shared.clone(),
@@ -758,28 +953,9 @@ fn boot(
         restore.map_or(Begin::Start, Begin::Restore),
     )?;
     // `cpu_count` gives more than one only to a kernel with a shared memory.
-    let smp = match memory.filter(|_| cpus > 1) {
-        Some(memory) => {
-            let (word0, init_flag, prof) = cpu.smp_addresses();
-            let smp = Smp::new(SmpParts {
-                shared: shared.clone(),
-                engine,
-                module,
-                memory,
-                cpus,
-                clock: shared.clock.clone(),
-                jit: jit_cfg,
-                budget,
-                word0,
-                init_flag,
-                prof,
-                resume: restore.is_some(),
-            });
-            cpu.attach_smp(smp.clone());
-            Some(smp)
-        }
-        None => None,
-    };
+    let smp = memory
+        .filter(|_| cpus > 1)
+        .map(|memory| other_cpus(&mut cpu, shared, &next, memory, cpus, restore.is_some()));
     Ok(Booted {
         cpu,
         smp,
@@ -787,6 +963,7 @@ fn boot(
         kernel,
         shm,
         cpus,
+        next,
     })
 }
 
@@ -4092,9 +4269,10 @@ pub(crate) mod tests {
             bytes: 2_500_000,
         };
         assert_eq!(
-            jit_line("jit", true, &j),
+            jit_line("jit", true, &j, None),
             "[host] jit: 420 compiled, 300 live (max 310), 120 freed, 1 failed, 1235 ms compiling 2441 KiB (longest 9.88 ms); 7 refused"
         );
+        assert!(jit_line("jit", true, &j, Some(3)).ends_with("; 7 refused, resets 3"));
         // Halves round up, as JavaScript's toFixed rounds them.
         let j = JitStats {
             compile_ns: 2_500_000,
@@ -4102,7 +4280,7 @@ pub(crate) mod tests {
             bytes: 2560,
             ..j
         };
-        let line = jit_line("jit", true, &j);
+        let line = jit_line("jit", true, &j, None);
         assert!(
             line.contains(" 3 ms compiling 3 KiB (longest 0.13 ms);"),
             "{line}"
