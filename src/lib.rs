@@ -48,11 +48,12 @@ mod p9;
 #[allow(dead_code)] // used by the 9p rule tests (Task 4)
 mod p9test;
 mod release;
+#[cfg(test)]
+mod restoretest;
 mod shm;
 #[cfg(test)]
 mod shmtest;
 mod smp;
-#[allow(dead_code)] // the restore checks and the hold's clock lag: used by the restore and the hold
 mod snapshot;
 mod stream;
 mod tasks;

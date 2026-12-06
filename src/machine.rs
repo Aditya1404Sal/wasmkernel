@@ -15,7 +15,7 @@ use crate::block::{BlockHost, BlockStats, MAX_DISKS};
 use crate::chanloop::{self, ChanApi, ChanHandle, ChanLoop};
 use crate::clock::MachineClock;
 use crate::console::{Control, Exit, Output};
-use crate::cpu::{self, Cpu, CpuParts, Devices};
+use crate::cpu::{self, Begin, Cpu, CpuParts, Devices};
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
 use crate::images::Finder;
@@ -24,6 +24,7 @@ use crate::net::{Net, NetDevice, NetStats};
 use crate::release::Lookup;
 use crate::shm::{Shm, ShmDevice, ShmShared};
 use crate::smp::{self, Smp, SmpParts};
+use crate::snapshot::{self, Present, Snapshot};
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
@@ -116,8 +117,12 @@ pub struct Options {
     /// The kwshm device; None: no device, as Node's default.
     pub shm: Option<Shm>,
     /// The CPUs to run the kernel on: an SMP kernel takes up to 16, another kernel runs on one
-    /// (`Machine::cpus` tells what it got). 0 is 1.
+    /// (`Machine::cpus` tells what it got). 0 is not given (1 at a boot, the snapshot's at a restore).
     pub cpus: u32,
+    /// Restores this snapshot instead of booting: `cpus` 0 takes its count; `mem_mib`, `initrd`, `append` do not apply.
+    pub restore: Option<Arc<Snapshot>>,
+    /// At the JIT budget, restart the kernel's code from a copy of its memory (D3.11). Default true.
+    pub jit_reset: bool,
 }
 
 impl Options {
@@ -157,7 +162,9 @@ impl Default for Options {
             net: None,
             vsock: Some(Vsock::closed().with_env(|k| std::env::var(k).ok())),
             shm: None,
-            cpus: 1,
+            cpus: 0,
+            restore: None,
+            jit_reset: true,
         }
     }
 }
@@ -266,7 +273,9 @@ pub(crate) fn run_machine(
     let mut on_boot = Some(on_boot);
     let shared = Arc::new(Shared::new(control.clone(), out, log));
     // Before the kernel is read: listeners and forwards exist before it runs (M2).
-    let (exit, stats) = match start_channel(opts, &control, thread_log(&shared)) {
+    let chan =
+        check_restore(opts).and_then(|()| start_channel(opts, &control, thread_log(&shared)));
+    let (exit, stats) = match chan {
         Err(reason) => (Exit { code: 1, reason }, None),
         Ok(mut chan) => {
             let hook = opts.vsock.as_ref().is_some_and(|v| v.clock_hook);
@@ -368,6 +377,32 @@ fn boot_and_run(
         lines
     });
     (exit, lines)
+}
+
+/// The CPU count asked: `Options::cpus`, or when that is 0 the snapshot's at a restore, else 1.
+fn asked_cpus(opts: &Options) -> u32 {
+    match (opts.cpus, &opts.restore) {
+        (0, Some(s)) => s.cpus,
+        (0, None) => 1,
+        (n, _) => n,
+    }
+}
+
+fn refused(why: String) -> String {
+    format!("snapshot: {why}")
+}
+
+/// A restore's checks before anything starts (Node's `createKernelOn`): the CPU count asked,
+/// then the mounts.
+fn check_restore(opts: &Options) -> Result<(), String> {
+    let Some(s) = &opts.restore else {
+        return Ok(());
+    };
+    let given = opts.vsock.as_ref().map_or(&[][..], |v| &v.mounts);
+    let saved = s.devices.0.get("vsock").and_then(|v| v.get("mounts"));
+    snapshot::cpu_mismatch(s.cpus, asked_cpus(opts))
+        .or_else(|| snapshot::mount_mismatch(saved, given))
+        .map_or(Ok(()), |why| Err(refused(why)))
 }
 
 /// The guest channel of a machine: the CPU's queues, the API's end and the running thread.
@@ -575,8 +610,10 @@ fn boot(
         };
         format!("{}{hint}", cannot(&e))
     })?;
+    let restore = opts.restore.as_deref();
+    let asked = asked_cpus(opts);
     // As js/cli.ts: with more than one CPU, a UP kernel that carries the patch becomes the SMP one.
-    let bytes = derive_smp(bytes, opts.cpus, &log)?;
+    let bytes = derive_smp(bytes, asked, &log)?;
     let load::KernelFile {
         wasm,
         initrd: bundled_initrd,
@@ -584,8 +621,10 @@ fn boot(
         datadisk,
     } = load::read_kernel_file(bytes).map_err(|e| cannot(&e))?;
     let read = t.elapsed();
-    // Before the disks, so that a missing file makes no data disk (js/cli.ts:414).
+    // Before the disks, so that a missing file makes no data disk (js/cli.ts:414). A restore
+    // has no initrd.
     let initrd = match &opts.initrd {
+        _ if restore.is_some() => None,
         Initrd::Bundled => Some(bundled_initrd.ok_or_else(|| {
             format!("the kernel {path} has no bundled initramfs: pass --initrd FILE (or none)")
         })?),
@@ -594,10 +633,35 @@ fn boot(
             std::fs::read(f).map_err(|e| format!("cannot load the initrd {}: {e}", f.display()))?,
         ),
     };
+    // A restore checks the count the kernel grants before the disks, as Node's boot does.
+    let granted = match restore {
+        Some(s) => {
+            let kind = load::kernel_kind(&wasm).map_err(|e| cannot(&e))?;
+            let cpus = smp::cpu_count(asked, kind, &log);
+            if let Some(why) = snapshot::cpu_mismatch(s.cpus, cpus) {
+                return Err(refused(why));
+            }
+            Some(cpus)
+        }
+        None => None,
+    };
     // Before the compile, so a bad disk fails at once.
     let block = open_disks(opts, &mut find, &wasm, datadisk, shared)?;
+    if let Some(s) = restore {
+        let present = Present {
+            vsock: opts.vsock.is_some(),
+            shm: opts.shm.is_some(),
+            network: opts.net.is_some(),
+        };
+        let mac = opts.net.as_ref().map(|n| n.mac);
+        let why = snapshot::disk_mismatch(&s.disks, &block.states())
+            .or_else(|| snapshot::device_mismatch(&s.devices, &present, mac));
+        if let Some(why) = why {
+            return Err(refused(why));
+        }
+    }
     let kind = load::kernel_kind(&wasm).map_err(|e| cannot(&e))?;
-    let cpus = smp::cpu_count(opts.cpus, kind, &log);
+    let cpus = granted.unwrap_or_else(|| smp::cpu_count(asked, kind, &log));
     let t = Instant::now();
     let engine = wasmtime::Engine::new(&engine::config())
         .map_err(|e| format!("cannot set up wasmtime: {e:#}"))?;
@@ -620,7 +684,12 @@ fn boot(
     }
     drop(wasm);
     let compile = read + t.elapsed();
-    let pages = load::memory_pages(&module, opts.mem_mib).map_err(|e| cannot(&e))?;
+    // A restore's memory is the snapshot's size, whatever `mem_mib` says.
+    let pages = match restore {
+        Some(s) => load::check_pages(&module, s.memory_bytes() / 65_536),
+        None => load::memory_pages(&module, opts.mem_mib),
+    }
+    .map_err(|e| cannot(&e))?;
     let memory = kind
         .shared
         .then(|| wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(pages, pages)))
@@ -670,21 +739,24 @@ fn boot(
         ShmShared::new(cfg, driver, shared.control.clone(), thread_log(shared))
     });
     let hook = opts.shm.as_ref().is_some_and(|s| s.clock_hook);
-    let mut cpu = Cpu::boot(CpuParts {
-        shared: shared.clone(),
-        engine: engine.clone(),
-        module: module.clone(),
-        pages,
-        memory: memory.clone(),
-        wasi,
-        jit,
-        devices: Devices {
-            block,
-            net,
-            vsock,
-            shm: ShmDevice::new(shm.clone(), hook),
+    let mut cpu = Cpu::boot(
+        CpuParts {
+            shared: shared.clone(),
+            engine: engine.clone(),
+            module: module.clone(),
+            pages,
+            memory: memory.clone(),
+            wasi,
+            jit,
+            devices: Devices {
+                block,
+                net,
+                vsock,
+                shm: ShmDevice::new(shm.clone(), hook),
+            },
         },
-    })?;
+        restore.map_or(Begin::Start, Begin::Restore),
+    )?;
     // `cpu_count` gives more than one only to a kernel with a shared memory.
     let smp = match memory.filter(|_| cpus > 1) {
         Some(memory) => {
@@ -1019,6 +1091,8 @@ pub(crate) mod tests {
             vsock: None,
             shm: None,
             cpus: 1,
+            restore: None,
+            jit_reset: true,
         }
     }
 

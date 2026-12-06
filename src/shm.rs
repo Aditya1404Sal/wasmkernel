@@ -39,7 +39,6 @@ pub(crate) const REFRESH_FORCE: u32 = 1;
 pub(crate) const FLAG_WRITABLE: u32 = 1;
 pub(crate) const FLAG_GUEST: u32 = 2;
 /// The first serial of the exports a restore gives the host.
-#[allow(dead_code)] // used by restore_state, which the snapshot code calls
 const RESTORED_SERIAL: u64 = 1 << 40;
 
 /// The kwshm device's bounds and its clock hook's switch.
@@ -778,7 +777,6 @@ impl ShmShared {
 
     /// The restored kernel does not announce its exports again: take them, and the tag counter,
     /// from the state. The old exports end `Released`. Nothing changes when the state is bad.
-    #[allow(dead_code)] // used by the snapshot code
     pub(crate) fn restore_state(&self, v: &serde_json::Value) -> Result<(), String> {
         let list = v["exports"].as_array().ok_or("shm: no exports list")?;
         if list.len() > MAX_EXPORTS {
@@ -985,6 +983,16 @@ impl ShmDevice {
     /// Requests wait for the kernel (a snapshot refuses then).
     pub(crate) fn busy(&self) -> bool {
         self.shared.as_ref().is_some_and(|s| s.busy())
+    }
+
+    /// A restored kernel's exports and tag counter, from its snapshot; its driver had started.
+    pub(crate) fn restore(&mut self, state: &serde_json::Value) -> Result<(), String> {
+        let Some(sh) = &self.shared else {
+            return Ok(());
+        };
+        sh.restore_state(state)?;
+        self.probed = true;
+        Ok(())
     }
 
     /// What a snapshot keeps: None without the device, null before the driver's init, else

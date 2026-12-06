@@ -115,10 +115,9 @@ pub(crate) enum Entry {
     /// A secondary CPU's first task: `kw_secondary_entry(idle)`.
     Secondary(TypedFunc<i64, ()>, i64),
     /// CPU 0 of a restored kernel: `kw_resume`.
-    #[allow(dead_code)] // used by the restore path
     Resume(TypedFunc<(), ()>),
     /// Another CPU of a restored kernel: `kw_secondary_resume(idle)`.
-    #[allow(dead_code)] // used by the restore path
+    #[allow(dead_code)] // used by the restore of many cpus
     SecondaryResume(TypedFunc<i64, ()>, i64),
 }
 

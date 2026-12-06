@@ -16,10 +16,12 @@ use serde_json::{Map, Value};
 
 use crate::api::CancelToken;
 use crate::mem::GuestMem;
+use crate::mounts::{MountSpec, normalize_mount_path};
 
 pub(crate) const WASM_IRQ_SNAPSHOT: u32 = 1 << 8;
 pub(crate) const WASM_IRQ_DROP_CACHES: u32 = 1 << 11;
 pub const SNAPSHOT_COMMIT_TIMEOUT: Duration = Duration::from_millis(30_000);
+#[allow(dead_code)] // used by the hold
 pub(crate) const HOLD_CLOCK_LAG: Duration = Duration::from_millis(1_000);
 
 pub(crate) const CHUNK: usize = 65_536;
@@ -60,6 +62,20 @@ impl Snapshot {
     }
     pub fn ttys(&self) -> &[TtySession] {
         &self.ttys
+    }
+}
+
+/// The header's values only: the memory image can be gigabytes.
+impl fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("fingerprint", &self.fingerprint)
+            .field("cpus", &self.cpus)
+            .field("memory_bytes", &self.memory.memory_bytes)
+            .field("chunks", &self.memory.chunks.len())
+            .field("monotonic_ms", &self.monotonic_ms)
+            .field("disks", &self.disks)
+            .finish_non_exhaustive()
     }
 }
 
@@ -165,6 +181,31 @@ pub(crate) fn cpu_mismatch(saved: u32, cpus: u32) -> Option<String> {
         "the snapshot has {had} CPU{}, this machine has {cpus}",
         if had == 1 { "" } else { "s" }
     ))
+}
+
+/// Node's `snapshotMountMismatch`: every saved mount (`saved` is the vsock state's `mounts`)
+/// must be given at its path, with the same read-only flag; the others are mounted as at a boot.
+pub(crate) fn mount_mismatch(saved: Option<&Value>, given: &[MountSpec]) -> Option<String> {
+    let list = saved?.get("mounts")?.as_array()?;
+    for m in list {
+        let path = m.get("path").and_then(Value::as_str).unwrap_or_default();
+        let read_only = m.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
+        let at = |g: &&MountSpec| {
+            normalize_mount_path(&g.path).unwrap_or_else(|_| g.path.clone()) == path
+        };
+        let Some(g) = given.iter().find(at) else {
+            return Some(format!(
+                "the snapshot has a host file system at {path}, which this machine is not given (mounts)"
+            ));
+        };
+        if g.opts.read_only != read_only {
+            let not = if read_only { "" } else { "not " };
+            return Some(format!(
+                "the host file system at {path} is {not}read-only in the snapshot"
+            ));
+        }
+    }
+    None
 }
 
 pub(crate) fn disk_letter(i: usize) -> String {

@@ -160,7 +160,6 @@ impl NetDevice {
     }
 
     /// As `init` for a restored kernel, which never calls it again: the saved MAC, then the loop.
-    #[allow(dead_code)] // used by the snapshot code
     pub(crate) fn restore(&mut self, mac: [u8; 6]) {
         let Some(cfg) = &self.cfg else {
             return;

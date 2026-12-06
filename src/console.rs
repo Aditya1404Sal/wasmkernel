@@ -330,6 +330,33 @@ impl Control {
         self.lock().size as i32
     }
 
+    /// A restore's console size: the snapshot's when this one is unknown. True when this one
+    /// differs, which word 0 tells the kernel (so no earlier resize is raised again).
+    pub(crate) fn restore_size(&self, saved: i32) -> bool {
+        let mut s = self.lock();
+        let resized = s.size != 0 && s.size != saved as u32;
+        if s.size == 0 {
+            s.size = saved as u32;
+        }
+        s.resized = false;
+        s.resize_wake = false;
+        resized
+    }
+
+    /// The input a snapshot saved, ahead of any typed since: it was typed before.
+    pub(crate) fn restore_input(&self, bytes: &[u8]) {
+        let mut s = self.lock();
+        if bytes.is_empty() || s.stop.is_some() {
+            return;
+        }
+        for &b in bytes.iter().rev() {
+            s.input.push_front(b);
+        }
+        s.input_wake = true;
+        drop(s);
+        self.idle.notify_all();
+    }
+
     pub(crate) fn take_resize(&self) -> bool {
         let mut s = self.lock();
         s.resize_wake = false;

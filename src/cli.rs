@@ -971,7 +971,8 @@ mod tests {
             Parsed::Run(c) => c.opts.cpus,
             _ => panic!("{a:?}"),
         };
-        assert_eq!(cpus(&["k"]), 1);
+        // Not given: 1 at a boot, the snapshot's at a restore.
+        assert_eq!(cpus(&["k"]), 0);
         for n in [1, 2, 16, 32] {
             assert_eq!(cpus(&["k", "--cpus", &n.to_string()]), n);
         }

@@ -116,6 +116,15 @@ impl VsockDevice {
         s.init(guest_cid, rx_max)
     }
 
+    /// A restored kernel's driver never calls init again: the saved values, given to the
+    /// channel loop as init gives them (Node's `restoreState`).
+    pub(crate) fn restore(&mut self, guest_cid: u32, rx_max: u32) {
+        if let Some(s) = &self.shared {
+            self.probed = Some((guest_cid, rx_max));
+            s.init(guest_cid as i32, rx_max as i32);
+        }
+    }
+
     /// What a snapshot keeps (Node's `{guestCid, rxMax}`): None without the device, null before
     /// the driver's init.
     pub(crate) fn state(&self) -> Option<serde_json::Value> {

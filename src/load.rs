@@ -241,6 +241,11 @@ pub(crate) fn kernel_kind(wasm: &[u8]) -> Result<KernelKind, LoadError> {
 
 /// The pages of the memory to give the kernel: `mem_mib` MiB, within the import's limits and 65536 pages.
 pub(crate) fn memory_pages(module: &wasmtime::Module, mem_mib: u64) -> Result<u32, LoadError> {
+    check_pages(module, mem_mib.saturating_mul(16))
+}
+
+/// `pages` 64 KiB pages when the import's limits and 65536 pages allow them (a snapshot's size).
+pub(crate) fn check_pages(module: &wasmtime::Module, pages: u64) -> Result<u32, LoadError> {
     let ty = module
         .imports()
         .find_map(|i| i.ty().memory().cloned())
@@ -249,7 +254,6 @@ pub(crate) fn memory_pages(module: &wasmtime::Module, mem_mib: u64) -> Result<u3
         return Err(LoadError::Memory64);
     }
     let (min, max) = (ty.minimum(), ty.maximum().map_or(65536, |m| m.min(65536)));
-    let pages = mem_mib.saturating_mul(16);
     if pages < min || pages > max {
         return Err(LoadError::MemoryOutOfRange { pages, min, max });
     }

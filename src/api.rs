@@ -68,8 +68,8 @@ impl Drop for Inner {
 }
 
 impl Machine {
-    /// Returns once the kernel is loaded, compiled and instantiated; Err is the exit `run` would
-    /// have returned. `out` and `log` are called on the machine's threads and must not block.
+    /// Returns once the kernel is loaded, compiled and instantiated (with `Options::restore`, its
+    /// snapshot restored); Err is the exit `run` would have returned. `out` and `log` are called on the machine's threads and must not block.
     pub fn start(
         opts: Options,
         control: Arc<Control>,
@@ -134,8 +134,8 @@ impl Machine {
         self.0.exit.wait(Some(d)).map(ended)
     }
 
-    /// The CPUs the kernel runs on: `Options::cpus` within what the kernel takes (one without SMP,
-    /// at most 16), as the log's line about it says.
+    /// The CPUs the kernel runs on: `Options::cpus` (when 0, the snapshot's count at a restore)
+    /// within what the kernel takes (one without SMP, at most 16), as the log's line about it says.
     pub fn cpus(&self) -> u32 {
         self.0.cpus
     }

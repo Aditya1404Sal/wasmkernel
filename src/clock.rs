@@ -41,7 +41,6 @@ impl MachineClock {
     }
 
     /// Only before any CPU runs (S6).
-    #[allow(dead_code)] // used by the snapshot restore
     pub(crate) fn set_monotonic_ms(&self, ms: f64) {
         // A float to i64 cast saturates and maps NaN to 0.
         let want = (ms * 1e6) as i64;

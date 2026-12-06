@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Waker};
 
+use serde_json::Value;
+
 use wasmtime::{
     Caller, Engine, Instance, Linker, Memory, MemoryType, Module, SharedMemory, Store, Val,
     WasmBacktrace,
@@ -30,6 +32,7 @@ use crate::mem::{GuestMem, Ram};
 use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::shm::{IRQ_SHM, ShmDevice};
 use crate::smp::Smp;
+use crate::snapshot::{self, DeviceStates, MemImage, Snapshot};
 use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks};
 use crate::vsock::{IRQ_VSOCK, VsockDevice, VsockStats};
 use crate::wasi::{self, WasiState};
@@ -822,6 +825,14 @@ pub(crate) struct CpuParts {
     pub devices: Devices,
 }
 
+/// How CPU 0 begins: a boot at `_start`, or `kw_resume` over a snapshot's memory or a reset's copy.
+pub(crate) enum Begin<'a> {
+    Start,
+    Restore(&'a Snapshot),
+    #[allow(dead_code)] // used by the JIT reset
+    Reset(&'a MemImage),
+}
+
 /// One CPU: its Store, its kernel instance and its task stacks.
 pub(crate) struct Cpu {
     tasks: Tasks<HostState>,
@@ -859,9 +870,88 @@ fn link(
     Ok(())
 }
 
+/// CPU 0's start over `image` (a restore's steps 8 to 13 of D3.6 with `snap`): Node's checks,
+/// the image over the new instance's memory (`end`: its `_end`), and with `snap` word 0, the
+/// console, the clock, the devices and the input. Its entry is `kw_resume`.
+fn resume(
+    store: &mut Store<HostState>,
+    instance: &Instance,
+    end: u64,
+    snap: Option<&Snapshot>,
+    image: &MemImage,
+) -> Result<tasks::Entry, String> {
+    let h = store.data();
+    if !h.can_resume {
+        return Err("snapshot: this kernel cannot resume one (no kw_resume)".into());
+    }
+    if let Some(s) = snap
+        && s.fingerprint != h.cycle.fingerprint
+    {
+        return Err(format!(
+            "snapshot: saved by another kernel build (\"{}\", this one is \"{}\")",
+            s.fingerprint, h.cycle.fingerprint
+        ));
+    }
+    let (shared, irqs) = (h.shared.clone(), h.irqs.unwrap_or(0));
+    let ram = h.memory.clone().ok_or("the kernel has no memory")?;
+    let kw_resume = instance
+        .get_typed_func::<(), ()>(&mut *store, "kw_resume")
+        .map_err(|_| no_export("kw_resume", "a function () -> ()"))?;
+    let mut m = ram.view(&mut *store);
+    snapshot::restore_memory(&mut m, image, end).map_err(|e| format!("snapshot: {e}"))?;
+    let Some(s) = snap else {
+        return Ok(tasks::Entry::Resume(kw_resume));
+    };
+    // Requests raised before the snapshot are gone; another console size is raised.
+    let control = &shared.control;
+    let word = if control.restore_size(s.console_size) {
+        IRQ_CONSOLE
+    } else {
+        0
+    };
+    m.write_u32(irqs, word)
+        .map_err(|_| format!("the kernel's wasm_host_irqs at {irqs:#x} is outside its memory"))?;
+    shared.clock.set_monotonic_ms(s.monotonic_ms);
+    restore_devices(store.data_mut(), &s.devices)?;
+    control.restore_input(&s.input);
+    Ok(tasks::Entry::Resume(kw_resume))
+}
+
+/// Node's `restoreDevices` for this host's devices, in its order: the state the kernel told the
+/// old host, which a restored kernel does not tell again. A device saved as null had not started.
+fn restore_devices(h: &mut HostState, d: &DeviceStates) -> Result<(), String> {
+    let saved = |kind: &str| d.0.get(kind).filter(|v| v.is_object());
+    if let Some(v) = saved("vsock") {
+        let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as u32;
+        h.vsock.restore(num("guestCid"), num("rxMax"));
+        // Left for the channel thread's RestoreState: the saved `mounts` and the keep set.
+    }
+    if let Some(v) = saved("shm") {
+        h.shm.restore(v).map_err(|e| format!("snapshot: {e}"))?;
+    }
+    if let Some(v) = saved("network") {
+        let mac = v
+            .get("mac")
+            .and_then(mac_of)
+            .ok_or("snapshot: the network device's state has no MAC")?;
+        h.net.restore(mac);
+    }
+    Ok(())
+}
+
+/// Six bytes from a JSON array of six numbers below 256.
+fn mac_of(v: &Value) -> Option<[u8; 6]> {
+    let a = v.as_array().filter(|a| a.len() == 6)?;
+    let mut mac = [0; 6];
+    for (b, x) in mac.iter_mut().zip(a) {
+        *b = u8::try_from(x.as_u64()?).ok()?;
+    }
+    Some(mac)
+}
+
 impl Cpu {
     /// Makes CPU 0: the memory of `pages` pages, both import sets, the instance, the boot task.
-    pub(crate) fn boot(p: CpuParts) -> Result<Cpu, String> {
+    pub(crate) fn boot(p: CpuParts, begin: Begin<'_>) -> Result<Cpu, String> {
         let CpuParts {
             shared,
             engine,
@@ -916,9 +1006,15 @@ impl Cpu {
             .map_err(|e| format!("cannot link the kernel: {e:#}"))?;
         let instance = instantiate(&linker, &mut store, module)?;
 
-        let start = instance
-            .get_typed_func::<(), ()>(&mut store, "_start")
-            .map_err(|_| no_export("_start", "a function () -> ()"))?;
+        // A restored kernel never runs `_start` (Node's loadSnapshot).
+        let start = match begin {
+            Begin::Start => Some(
+                instance
+                    .get_typed_func::<(), ()>(&mut store, "_start")
+                    .map_err(|_| no_export("_start", "a function () -> ()"))?,
+            ),
+            Begin::Restore(_) | Begin::Reset(_) => None,
+        };
         let ret_from_fork = instance
             .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
             .map_err(|_| no_export("ret_from_fork", "a function (i64, i64) -> ()"))?;
@@ -952,8 +1048,14 @@ impl Cpu {
             load::check_initrd_fits(mem_bytes, initrd_len, end).map_err(|e| e.to_string())?;
         }
         store.data_mut().irqs = Some(irqs);
+        let entry = match (start, begin) {
+            (Some(start), _) => tasks::Entry::Start(start),
+            (None, Begin::Restore(s)) => resume(&mut store, &instance, end, Some(s), &s.memory)?,
+            (None, Begin::Reset(image)) => resume(&mut store, &instance, end, None, image)?,
+            (None, Begin::Start) => return Err(no_export("_start", "a function () -> ()")),
+        };
         Ok(Cpu {
-            tasks: Tasks::new(store, tasks::Entry::Start(start), ret_from_fork),
+            tasks: Tasks::new(store, entry, ret_from_fork),
             shared,
             prof,
         })
