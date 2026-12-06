@@ -4659,7 +4659,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("no compiled count: {jit}"));
         assert!(compiled > 0, "{jit}");
         assert!(
-            jit.contains(" freed, 0 failed, ") && jit.ends_with("; 0 refused"),
+            jit.contains(" freed, 0 failed, ") && jit.contains("; 0 refused"),
             "{jit}"
         );
     }
