@@ -514,6 +514,12 @@ fn reset(
     drop(smp);
     carry.add(cpu.counts(), &ends);
     let mut parts = cpu.into_parts();
+    // kwvsock resets every connection not kept: the channel's go on (S4: at most 2 s).
+    if !parts.devices.vsock.keep_all() {
+        shared.log_line(
+            "[host] jit reset: the guest channel did not answer; the guest resets its connections",
+        );
+    }
     next.budget.reset();
     if next.shared_memory {
         let pages = parts.pages;

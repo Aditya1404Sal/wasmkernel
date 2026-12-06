@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use sha2::Digest;
 
 use crate::api::{Command, Machine};
+use crate::chanloop::Request as ChanRequest;
 use crate::console::{Control, Exit};
 use crate::hostdir::HostDir;
 use crate::machine::tests::{Sink, kernel_options, lookup, wat};
@@ -234,6 +235,29 @@ fn a_reset_restarts_the_kernel_from_its_copy() {
         .unwrap();
     assert!(jit.ends_with("; 1 refused, resets 1"), "{log}");
     assert_eq!(resets(&log), 1, "{log}");
+}
+
+#[test]
+fn a_reset_whose_channel_does_not_answer_keeps_no_connection_and_runs_on() {
+    let setup = format!("{WANT} {GATE}");
+    let r = start(&reset_kernel("", &setup, POINT, EXIT_0), |o, _| {
+        o.vsock = Some(Vsock::closed())
+    });
+    r.wait_for("wanted\n");
+    // The loop's thread is held 3 s from the point on: the reset's KeepAll is not answered.
+    let api = r.m.chan().cloned().expect("the machine has its channel");
+    r.ctl.reset_probe().at_point = Some(Box::new(move || {
+        let _ = api.send(ChanRequest::Stall(Duration::from_secs(3)));
+    }));
+    r.ctl.push_input(b"g");
+    let exit = r.ended();
+    let (out, log) = (r.out.text(), r.log.text());
+    assert_eq!(code(&exit), halt(), "{out:?} {log}");
+    assert_eq!(out, "wanted\nbit8\nresumed word=2\n", "{log}");
+    let line =
+        "[host] jit reset: the guest channel did not answer; the guest resets its connections";
+    assert_eq!(log.matches(line).count(), 1, "{log}");
+    assert_eq!(resets(&log), 2, "the line and the reset's: {log}");
 }
 
 #[test]
@@ -888,7 +912,6 @@ fn queued_input_frames_and_packets_survive_a_reset() {
 }
 
 #[test]
-#[ignore] // needs Task 10's KeepAll
 fn a_reset_under_vsock_net_and_disk_traffic_loses_nothing() {
     let Some(ks) = kernels("base.cpio") else {
         return;

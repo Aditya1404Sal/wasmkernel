@@ -130,7 +130,6 @@ pub(crate) enum Request {
         done: Completer<Result<Vec<(u32, u32)>, String>>,
     },
     /// Every connection not closed, as (guest port, host port): what a JIT reset keeps.
-    #[allow(dead_code)] // used by the JIT reset
     KeepAll(Completer<Vec<(u32, u32)>>),
     /// Holds the loop thread for a while, as a loop that does not answer.
     #[cfg(test)]
@@ -591,7 +590,7 @@ impl ChanLoop {
                 given,
                 done,
             } => done.complete(self.restore_state(mounts.as_ref(), given, now)),
-            Request::KeepAll(done) => done.complete(self.host.established()),
+            Request::KeepAll(done) => done.complete(self.keep_all(now)),
             #[cfg(test)]
             Request::Stall(d) => thread::sleep(d),
             #[cfg(test)]
@@ -635,6 +634,13 @@ impl ChanLoop {
             mounts,
             ttys: ttys.collect(),
         })
+    }
+
+    /// A JIT reset: the guest packets still queued go first (the guest sent them before the
+    /// copy, so a connect it asked for is kept), then every connection not closed.
+    fn keep_all(&mut self, now: Instant) -> Vec<(u32, u32)> {
+        self.take_guest_packets(now);
+        self.host.established()
     }
 
     /// A restore (Node's `restoreMounts`, then `mountAll` of the rest): the kept pairs.
@@ -1903,5 +1909,46 @@ mod tests {
             *on.lock().unwrap(),
             ["close on fs-close", "drop on fs-close"]
         );
+    }
+
+    #[test]
+    fn keep_all_keeps_every_connection_and_the_guests_queued_asks() {
+        use crate::vsock::VsockDevice;
+        let mut r = rig();
+        let (c, w) = oneshot();
+        assert!(r.api.send(Request::Hold(7000, c)));
+        r.lp.turn(Some(SEC));
+        w.wait(Some(SEC)).expect("a result").expect("a listener");
+        let mut g = GuestSock::new(1000, 7000);
+        assert!(r.guest(g.request()));
+        let got = r.until(|p| !p.is_empty(), SEC);
+        g.take(&got[0]);
+        // A connect the guest asked for before the reset's copy still waits in the queue: a
+        // turn reads requests before guest packets, so the answer counts it only if taken first.
+        assert!(r.guest(GuestSock::new(1001, 7000).request()));
+        let (c, w) = oneshot();
+        assert!(r.api.send(Request::KeepAll(c)));
+        r.lp.turn(Some(SEC));
+        let mut pairs = w.wait(Some(SEC)).expect("a result").expect("pairs");
+        pairs.sort();
+        assert_eq!(pairs, [(1000, 7000), (1001, 7000)]);
+        // The device sets the keep set from the answer.
+        let dev = VsockDevice::new(Some(r.shared.clone()), false)
+            .with_channel(Some(r.api.clone()), Vec::new());
+        let asked = thread::spawn(move || dev.keep_all());
+        while !asked.is_finished() {
+            r.lp.turn(Some(Duration::from_millis(10)));
+        }
+        assert!(asked.join().unwrap(), "answered");
+        let keeps = |g, h| r.shared.keep.keeps(g, h);
+        assert!(keeps(1000, 7000) && keeps(1001, 7000));
+        assert!(!keeps(1002, 7000));
+        // A loop that does not answer within 2 s: the set is emptied.
+        let dev = VsockDevice::new(Some(r.shared.clone()), false)
+            .with_channel(Some(r.api.clone()), Vec::new());
+        let t = Instant::now();
+        assert!(!dev.keep_all(), "no answer");
+        assert!(t.elapsed() >= Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(!r.shared.keep.keeps(1000, 7000));
     }
 }

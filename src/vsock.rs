@@ -172,6 +172,18 @@ impl VsockDevice {
         }
     }
 
+    /// A JIT reset's keep set: every connection the host has not closed (`KeepAll`), so kwvsock
+    /// resets none. False when the channel did not answer: the set is then empty.
+    pub(crate) fn keep_all(&self) -> bool {
+        let Some(s) = self.shared.as_ref().filter(|_| self.has_channel()) else {
+            return true;
+        };
+        let pairs = self.ask(Request::KeepAll);
+        let answered = pairs.is_some();
+        s.keep.set(pairs.unwrap_or_default());
+        answered
+    }
+
     /// What keeps a snapshot now (Node's `blocker()`'s first part): packets queued either way.
     /// A guest packet the channel thread has not taken would be lost to a kept connection.
     pub(crate) fn blocker(&self) -> Option<&'static str> {
