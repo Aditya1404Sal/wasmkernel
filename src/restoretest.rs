@@ -173,14 +173,7 @@ fn restore_refuses_in_nodes_order() {
         o.cpus = 2;
     });
     assert_eq!(text, "snapshot: the snapshot has 1 CPU, this machine has 2");
-    let with_mount = |read_only: bool| {
-        let mut s = up();
-        let saved = json!({"next": 2, "mounts": [
-            {"path": "/mnt/a", "readOnly": read_only, "export": {}},
-        ]});
-        s.devices.0.get_mut("vsock").unwrap()["mounts"] = saved;
-        s
-    };
+    let with_mount = |read_only: bool| with_mounts(json!([saved_mount("/mnt/a", read_only)]));
     let text = refused(&good, with_mount(false), |o| {
         missing(o);
         o.cpus = 2;
@@ -268,6 +261,63 @@ fn restore_refuses_in_nodes_order() {
     assert_eq!(
         text,
         "snapshot: the snapshot has 2 CPUs, this machine has 1"
+    );
+}
+
+/// A quiet mount as Node saves it: its 9p connection (host port 564, guest port 4000), no fids.
+fn saved_mount(path: &str, read_only: bool) -> Value {
+    let conn = json!({"localPort": 564, "remotePort": 4000, "rxCnt": 0, "fwdCnt": 0,
+        "sentFwd": 0, "peerBufAlloc": 262_144, "peerFwdCnt": 0, "txCnt": 0});
+    let export = json!({"name": "fs1", "conn": conn, "msize": 131_072, "fids": []});
+    json!({"path": path, "readOnly": read_only, "export": export})
+}
+
+/// tiny-up with `mounts` saved in its vsock state.
+fn with_mounts(mounts: Value) -> Snapshot {
+    let mut s = up();
+    let saved = json!({"next": 2, "mounts": mounts});
+    s.devices.0.get_mut("vsock").unwrap()["mounts"] = saved;
+    s
+}
+
+/// Exits 100, plus 10 when the kernel keeps (4000, 564) and 1 when it keeps (4001, 564).
+const KEEP: &str = r#"
+    (call $exit (i32.add (i32.const 100) (i32.add
+      (i32.mul (i32.const 10) (call $keep (i32.const 4000) (i32.const 564)))
+      (call $keep (i32.const 4001) (i32.const 564)))))"#;
+const KEEP_IMPORT: &str =
+    r#"(import "unkernel" "wasm_driver_vsock_keep" (func $keep (param i32 i32) (result i32)))"#;
+
+#[test]
+fn a_restore_serves_the_saved_mounts_and_keeps_their_connections() {
+    let k = kernel("test-kernel", KEEP_IMPORT, Some(KEEP));
+    let given = |o: &mut Options| {
+        o.vsock.as_mut().unwrap().mounts = vec![mount("/mnt/a", false)];
+    };
+    let r = restore(
+        &k,
+        with_mounts(json!([saved_mount("/mnt/a", false)])),
+        given,
+    );
+    assert_eq!(r.exit.code, 110, "{:?} {:?}", r.exit, r.log);
+    // Without saved mounts the kernel keeps nothing, and the given mount is mounted at a boot.
+    let r = restore(&k, up(), given);
+    assert_eq!(r.exit.code, 100, "{:?} {:?}", r.exit, r.log);
+    // A saved mount this host cannot serve again ends the start with Node's text.
+    let mut bad = saved_mount("/mnt/a", false);
+    bad["export"]["conn"]["localPort"] = json!(-1);
+    let text = refused(&k, with_mounts(json!([bad])), given);
+    assert_eq!(
+        text,
+        "snapshot: host file systems: mounts[0].export.conn.localPort: not a number from 0 to 2^32 - 1"
+    );
+    let two = json!([saved_mount("/mnt/a", false), saved_mount("/mnt/b", false)]);
+    let text = refused(&k, with_mounts(two), |o| {
+        o.vsock.as_mut().unwrap().mounts = vec![mount("/mnt/a", false), mount("/mnt/b", false)];
+    });
+    assert_eq!(
+        text,
+        "snapshot: host file systems: vsock connection 564:4000 exists"
     );
 }
 

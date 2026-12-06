@@ -4,19 +4,22 @@
 //! The kwvsock device's two packet queues between the CPU thread and the channel thread, and the
 //! answers of its five imports. A lock is held for one queue operation, never across a wake.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use crate::chanloop::{ChanApi, Request};
 use crate::commands::CommandSpec;
 use crate::console::Control;
 use crate::limits::ChannelLimits;
 use crate::mem::GuestMem;
 use crate::mounts::MountSpec;
+use crate::stream::{Completer, oneshot};
 use crate::vsockhost::{HEADER, HostStats, MAX_PAYLOAD};
 use crate::wasiexec::WasiOptions;
 
@@ -27,6 +30,10 @@ const EAGAIN: i32 = 11;
 const EFAULT: i32 = 14;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
+/// How long CPU 0 waits for the channel thread's answer at a snapshot or a restore (S4).
+pub(crate) const CHANNEL_WAIT: Duration = Duration::from_secs(2);
+/// A snapshot or a restore whose channel thread did not answer within `CHANNEL_WAIT`.
+pub(crate) const NO_ANSWER: &str = "snapshot: the guest channel did not answer";
 
 /// A host TCP address whose connections go to a guest vsock port.
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +103,10 @@ pub(crate) struct VsockDevice {
     hook: bool,
     /// `(guest_cid, rx_max)` of the driver's init, which a snapshot keeps.
     probed: Option<(u32, u32)>,
+    /// The channel thread's API: a snapshot's `SaveState`, a restore's `RestoreState`.
+    chan: Option<ChanApi>,
+    /// A restore's given mounts, which its `RestoreState` takes.
+    given: Vec<MountSpec>,
 }
 
 impl VsockDevice {
@@ -104,7 +115,68 @@ impl VsockDevice {
             shared,
             hook: clock_hook,
             probed: None,
+            chan: None,
+            given: Vec::new(),
         }
+    }
+
+    /// The device with its channel thread's API and, at a restore, the given mounts.
+    pub(crate) fn with_channel(self, chan: Option<ChanApi>, given: Vec<MountSpec>) -> VsockDevice {
+        VsockDevice {
+            chan,
+            given,
+            ..self
+        }
+    }
+
+    /// Sends the request `make` builds to the channel thread and waits at most `CHANNEL_WAIT`
+    /// for its answer: None without the channel, or without an answer (S4).
+    pub(crate) fn ask<T>(&self, make: impl FnOnce(Completer<T>) -> Request) -> Option<T> {
+        let api = self.chan.as_ref()?;
+        let (done, answer) = oneshot();
+        if !api.try_send(make(done)) {
+            return None;
+        }
+        answer.take(Some(CHANNEL_WAIT))?.ok()
+    }
+
+    /// Has a channel thread to ask.
+    pub(crate) fn has_channel(&self) -> bool {
+        self.chan.is_some()
+    }
+
+    /// A restore's step 12 for the channel: the saved mounts served again on their connections,
+    /// the given ones the snapshot lacks mounted as at a boot, and the keep set filled.
+    pub(crate) fn restore_channel(
+        &mut self,
+        mounts: Option<serde_json::Value>,
+    ) -> Result<(), String> {
+        if !self.has_channel() {
+            return Ok(());
+        }
+        let given = std::mem::take(&mut self.given);
+        let asked = self.ask(|done| Request::RestoreState {
+            mounts,
+            given,
+            done,
+        });
+        match asked {
+            None => Err(NO_ANSWER.to_string()),
+            Some(Err(why)) => Err(format!("snapshot: host file systems: {why}")),
+            Some(Ok(pairs)) => {
+                if let Some(s) = &self.shared {
+                    s.keep.set(pairs);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// What keeps a snapshot now (Node's `blocker()`'s first part): packets queued either way.
+    /// A guest packet the channel thread has not taken would be lost to a kept connection.
+    pub(crate) fn blocker(&self) -> Option<&'static str> {
+        let s = self.shared.as_ref()?;
+        (s.rx_len() != 0 || s.guest_packets_waiting()).then_some("vsock packets")
     }
 
     /// 0; -ENODEV without the device, so the kernel registers no transport.
@@ -198,7 +270,24 @@ struct ToGuest {
     closed: bool,
 }
 
+/// The connections a restored kernel keeps, as (guest port, host port); it resets the others.
+#[derive(Default)]
+pub(crate) struct KeepSet(Mutex<HashSet<(u32, u32)>>);
+
+impl KeepSet {
+    /// Replaces the set.
+    pub(crate) fn set(&self, pairs: Vec<(u32, u32)>) {
+        *lock(&self.0) = pairs.into_iter().collect();
+    }
+
+    pub(crate) fn keeps(&self, guest: u32, host: u32) -> bool {
+        lock(&self.0).contains(&(guest, host))
+    }
+}
+
 pub(crate) struct VsockShared {
+    /// `wasm_driver_vsock_keep`'s answers: empty until a restore fills it.
+    pub(crate) keep: KeepSet,
     from_guest: Mutex<FromGuest>,
     to_guest: Mutex<ToGuest>,
     /// Bit 6 is owed: a packet came, or room after a refusal, since `take_irq`.
@@ -225,6 +314,7 @@ impl VsockShared {
         wake_loop: Box<dyn Fn() + Send + Sync>,
     ) -> Arc<VsockShared> {
         Arc::new(VsockShared {
+            keep: KeepSet::default(),
             from_guest: Mutex::new(FromGuest {
                 packets: VecDeque::new(),
                 bytes: 0,
@@ -378,9 +468,14 @@ impl VsockShared {
         }
     }
 
-    /// The keep set is empty until snapshots exist.
-    pub(crate) fn keep(&self, _guest_port: i32, _host_port: i32) -> i32 {
-        0
+    /// 1 for a connection the restore kept, else 0; ports are read as Node's `>>> 0`.
+    pub(crate) fn keep(&self, guest_port: i32, host_port: i32) -> i32 {
+        i32::from(self.keep.keeps(guest_port as u32, host_port as u32))
+    }
+
+    /// Guest packets the channel thread has not taken.
+    pub(crate) fn guest_packets_waiting(&self) -> bool {
+        !lock(&self.from_guest).packets.is_empty()
     }
 
     pub(crate) fn irq_pending(&self) -> bool {
@@ -746,10 +841,41 @@ mod tests {
     }
 
     #[test]
-    fn keep_answers_0() {
+    fn keep_answers_from_the_set() {
         let r = Rig::new(0);
-        assert_eq!(r.v.keep(1022, 49_152), 0);
+        assert_eq!(r.v.keep(4000, 564), 0, "nothing is kept before a restore");
         assert_eq!(r.v.keep(0, 0), 0);
+        r.v.keep.set(vec![(4000, 564), (u32::MAX, 7)]);
+        assert_eq!(r.v.keep(4000, 564), 1);
+        assert_eq!(r.v.keep(564, 4000), 0, "the guest's port comes first");
+        assert_eq!(r.v.keep(4001, 564), 0);
+        assert_eq!(r.v.keep(-1, 7), 1, "ports are read as u32, as Node's >>> 0");
+        // The import answers through the device; without the device it answers 0.
+        let d = VsockDevice::new(Some(r.v.clone()), false);
+        assert_eq!(d.keep(4000, 564), 1);
+        assert_eq!(VsockDevice::new(None, false).keep(4000, 564), 0);
+        r.v.keep.set(Vec::new());
+        assert_eq!(d.keep(4000, 564), 0, "a later set replaces the set");
+    }
+
+    #[test]
+    fn the_blocker_is_vsock_packets_while_a_packet_waits_either_way() {
+        let mut r = Rig::new(0);
+        let d = VsockDevice::new(Some(r.v.clone()), false);
+        assert_eq!(d.blocker(), None);
+        r.two_packets();
+        assert_eq!(d.blocker(), Some("vsock packets"), "packets for the guest");
+        while r.recv(0, 0) != 0 {}
+        assert_eq!(d.blocker(), None);
+        assert_eq!(r.send(0x1000, 0x2000, 0), 0);
+        assert_eq!(
+            d.blocker(),
+            Some("vsock packets"),
+            "a guest packet not taken"
+        );
+        assert_eq!(r.v.take_from_guest(1).len(), 1);
+        assert_eq!(d.blocker(), None);
+        assert_eq!(VsockDevice::new(None, false).blocker(), None);
     }
 
     #[test]

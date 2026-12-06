@@ -28,7 +28,7 @@ use crate::snapshot::{self, MemImage, Present, Snapshot};
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
-use crate::{engine, images, kpatch, kwsparse, load};
+use crate::{engine, images, kpatch, kwsparse, load, mounts};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
 /// bundle has a command line, or there are disks and no initramfs.
@@ -279,8 +279,14 @@ pub(crate) fn run_machine(
         Err(reason) => (Exit { code: 1, reason }, None),
         Ok(mut chan) => {
             let hook = opts.vsock.as_ref().is_some_and(|v| v.clock_hook);
-            let vsock = VsockDevice::new(chan.as_ref().map(|c| c.shared.clone()), hook);
             let api = chan.as_ref().map(|c| c.api.clone());
+            // A restore's given mounts go to the channel with the saved ones (D3.6 step 12).
+            let given = match (&opts.restore, &opts.vsock) {
+                (Some(_), Some(v)) => v.mounts.clone(),
+                _ => Vec::new(),
+            };
+            let vsock = VsockDevice::new(chan.as_ref().map(|c| c.shared.clone()), hook)
+                .with_channel(api.clone(), given);
             let mut shm = None;
             let booted = |s: Option<Arc<ShmShared>>, cpus: u32| {
                 shm = s.clone();
@@ -582,7 +588,7 @@ fn check_restore(opts: &Options) -> Result<(), String> {
     let given = opts.vsock.as_ref().map_or(&[][..], |v| &v.mounts);
     let saved = s.devices.0.get("vsock").and_then(|v| v.get("mounts"));
     snapshot::cpu_mismatch(s.cpus, asked_cpus(opts))
-        .or_else(|| snapshot::mount_mismatch(saved, given))
+        .or_else(|| mounts::mount_mismatch(saved, given))
         .map_or(Ok(()), |why| Err(refused(why)))
 }
 
@@ -614,7 +620,10 @@ pub(crate) fn start_channel(
             "[host] forwarding {addr} to the guest's 127.0.0.1:{g}"
         ));
     }
-    lp.boot_mounts(v.mounts.clone());
+    // A restore mounts them with the snapshot's at step 12 (`RestoreState`).
+    if opts.restore.is_none() {
+        lp.boot_mounts(v.mounts.clone());
+    }
     lp.boot_commands(v.commands.clone());
     if let Some(w) = &v.wasi {
         let core = WasiCore::new(w, log.clone())

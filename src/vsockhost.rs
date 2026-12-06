@@ -961,7 +961,6 @@ impl VsockHost {
 
     /// (guest port, host port) of every connection not closed: across a JIT reset the host's end
     /// goes on, so the kernel keeps them all.
-    #[allow(dead_code)] // used by the JIT reset's keep set (Request::KeepAll)
     pub(crate) fn established(&self) -> Vec<(u32, u32)> {
         self.by_ports
             .keys()

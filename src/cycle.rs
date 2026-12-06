@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use wasmtime::Caller;
 
 use crate::api::CancelToken;
+use crate::chanloop::{ChanState, Request as ChanRequest};
 use crate::console::{Control, Exit, ended_before_the_point};
 use crate::cpu::{self, HostState};
 use crate::machine::Shared;
@@ -23,9 +24,10 @@ use crate::mem::GuestMem;
 use crate::p9::panic_text;
 use crate::snapshot::{
     self, CommitFn, DeviceStates, HOLD_CLOCK_LAG, HoldDecision, MemImage, Snapshot, SnapshotError,
-    SnapshotOptions, TtySession, WASM_IRQ_DROP_CACHES, WASM_IRQ_SNAPSHOT,
+    SnapshotOptions, WASM_IRQ_DROP_CACHES, WASM_IRQ_SNAPSHOT,
 };
 use crate::stream::{Completer, Waiter, oneshot};
+use crate::vsock::NO_ANSWER;
 
 const EBUSY: i32 = 16;
 /// The bytes of the blocker's name the point reads, as Node's `cstr(blocker, 64)`.
@@ -147,17 +149,13 @@ fn raise_reset(c: &mut Caller<'_, HostState>) {
     h.cycle.raised = Some(Kind::Reset);
 }
 
-/// What the guest channel adds to a snapshot: the host file systems' state and the ttys.
-#[derive(Default)]
-struct ChanSave {
-    mounts: Option<Value>,
-    ttys: Vec<TtySession>,
-}
-
-/// The guest channel's part, or why it cannot be saved now. The channel thread is not asked
-/// yet, so a machine with vsock saves the device's own values only.
-fn channel_state(_h: &HostState) -> Result<ChanSave, String> {
-    Ok(ChanSave::default())
+/// The guest channel's part (the channel thread's `SaveState`), or why it cannot be saved now;
+/// None when the channel thread did not answer within `CHANNEL_WAIT`.
+fn channel_state(h: &HostState) -> Option<Result<ChanState, String>> {
+    if !h.vsock.has_channel() {
+        return Some(Ok(ChanState::default()));
+    }
+    h.vsock.ask(ChanRequest::SaveState)
 }
 
 /// `wasm_snapshot_point(result, blocker, free_map, free_bits)`, on CPU 0: the end of a cycle.
@@ -188,12 +186,16 @@ pub(crate) fn snapshot_point(
         finish(h, req, failed(text));
         return 0;
     }
-    let chan = channel_state(h);
+    let Some(chan) = channel_state(h) else {
+        finish(h, req, failed(NO_ANSWER.into()));
+        return -EBUSY;
+    };
     let shm = h.shm.state();
-    let vsock = match (h.vsock.rx_len() != 0, &chan) {
-        (true, _) => Some("vsock packets".to_string()),
-        (false, Err(why)) => Some(why.clone()),
-        (false, Ok(_)) => None,
+    // After the channel's answer: packets it queued while saving are still on the way.
+    let vsock = match (h.vsock.blocker(), &chan) {
+        (Some(b), _) => Some(b.to_string()),
+        (None, Err(why)) => Some(why.clone()),
+        (None, Ok(_)) => None,
     };
     let shm_busy = h.shm.busy() || matches!(shm, Some(Err(_)));
     let busy: Vec<String> = [
@@ -533,7 +535,7 @@ mod tests {
     use crate::api::Machine;
     use crate::console::Control;
     use crate::machine::tests::{Sink, kernel_options, lookup, wat};
-    use crate::machine::{DiskArg, Options};
+    use crate::machine::{DiskArg, Options, run_machine};
     use crate::net::{Net, NetBackendKind};
     use crate::netloop::Probe;
     use crate::netpolicy::Policy;
@@ -541,6 +543,8 @@ mod tests {
     use crate::nettest;
     use crate::testdir::TempDir;
     use crate::testhttp::{self, Reply, Server};
+    use crate::vsock::Vsock;
+    use std::sync::mpsc;
 
     const MIB: u64 = 1 << 20;
     const KW_RESUME: &str = r#"(func (export "kw_resume") unreachable)"#;
@@ -779,6 +783,44 @@ mod tests {
         let back = Snapshot::decode(&snap.encode()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(back.memory, snap.memory);
         assert_eq!(r.end().code, 124, "it runs on");
+    }
+
+    #[test]
+    fn save_state_answers_within_two_seconds_or_the_point_fails() {
+        let dir = TempDir::new();
+        let opts = Options {
+            vsock: Some(Vsock::closed()),
+            ..kernel_options(&dir, &point_kernel(POINT))
+        };
+        let (l, ctl, out) = (lookup(&opts), Control::new(), Sink::default());
+        let (tx, rx) = mpsc::channel();
+        let (c, o) = (ctl.clone(), Box::new(out.clone()));
+        let cpu = thread::spawn(move || {
+            run_machine(&opts, &l, c, o, Box::new(Sink::default()), move |b| {
+                let _ = tx.send(b.ok().and_then(|b| b.chan));
+            })
+        });
+        let api = rx.recv().unwrap().expect("the machine has its channel");
+        // The loop's thread is held 3 s: SaveState waits in its queue.
+        assert!(api.send(ChanRequest::Stall(Duration::from_secs(3))));
+        let t = Instant::now();
+        let text = failed(ctl.snapshot(SnapshotOptions::default()));
+        let waited = t.elapsed();
+        assert_eq!(text, "snapshot: the guest channel did not answer");
+        let bound = Duration::from_secs(2)..Duration::from_millis(2_900);
+        assert!(bound.contains(&waited), "{waited:?}");
+        // The point answered -EBUSY and the kernel runs on; once the loop answers, it saves.
+        while !out.text().contains("point=-16\nafter\n") {
+            assert!(t.elapsed() < Duration::from_secs(10), "{:?}", out.text());
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(1_200));
+        ok(ctl.snapshot(SnapshotOptions::default()));
+        ctl.stop(Exit {
+            code: 124,
+            reason: "test".into(),
+        });
+        assert_eq!(cpu.join().unwrap().code, 124);
     }
 
     #[test]

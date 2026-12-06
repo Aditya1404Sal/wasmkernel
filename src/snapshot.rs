@@ -16,7 +16,6 @@ use serde_json::{Map, Value};
 
 use crate::api::CancelToken;
 use crate::mem::GuestMem;
-use crate::mounts::{MountSpec, normalize_mount_path};
 
 pub(crate) const WASM_IRQ_SNAPSHOT: u32 = 1 << 8;
 pub(crate) const WASM_IRQ_DROP_CACHES: u32 = 1 << 11;
@@ -187,31 +186,6 @@ pub(crate) fn cpu_mismatch(saved: u32, cpus: u32) -> Option<String> {
         "the snapshot has {had} CPU{}, this machine has {cpus}",
         if had == 1 { "" } else { "s" }
     ))
-}
-
-/// Node's `snapshotMountMismatch`: every saved mount (`saved` is the vsock state's `mounts`)
-/// must be given at its path, with the same read-only flag; the others are mounted as at a boot.
-pub(crate) fn mount_mismatch(saved: Option<&Value>, given: &[MountSpec]) -> Option<String> {
-    let list = saved?.get("mounts")?.as_array()?;
-    for m in list {
-        let path = m.get("path").and_then(Value::as_str).unwrap_or_default();
-        let read_only = m.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
-        let at = |g: &&MountSpec| {
-            normalize_mount_path(&g.path).unwrap_or_else(|_| g.path.clone()) == path
-        };
-        let Some(g) = given.iter().find(at) else {
-            return Some(format!(
-                "the snapshot has a host file system at {path}, which this machine is not given (mounts)"
-            ));
-        };
-        if g.opts.read_only != read_only {
-            let not = if read_only { "" } else { "not " };
-            return Some(format!(
-                "the host file system at {path} is {not}read-only in the snapshot"
-            ));
-        }
-    }
-    None
 }
 
 pub(crate) fn disk_letter(i: usize) -> String {

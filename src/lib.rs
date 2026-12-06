@@ -6,6 +6,8 @@
 mod api;
 mod block;
 mod chanloop;
+#[cfg(test)]
+mod chansnaptest;
 mod clock;
 #[cfg(test)]
 mod cmdtest;

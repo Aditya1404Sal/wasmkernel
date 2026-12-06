@@ -449,7 +449,6 @@ struct Boot {
 }
 
 /// What a restore of the mounts gives (Node's `{keep, rest}`).
-#[allow(dead_code)] // used by the guest channel's restore (Request::RestoreState)
 pub(crate) struct Restored {
     /// The (guest port, host port) pairs of the adopted connections, which the kernel keeps.
     pub keep: Vec<(u32, u32)>,
@@ -459,7 +458,6 @@ pub(crate) struct Restored {
 
 /// Why the given mounts cannot resume `saved` (Node's snapshotMountMismatch): each saved mount
 /// path must be given, read-only as it was. Given mounts the snapshot lacks are no mismatch.
-#[allow(dead_code)] // used by the restore's checks (D3.6 step 2)
 pub(crate) fn mount_mismatch(saved: Option<&Value>, given: &[MountSpec]) -> Option<String> {
     let list = saved?.get("mounts")?.as_array()?;
     for m in list {
@@ -557,7 +555,6 @@ impl MountTable {
 
     /// At the snapshot point (Node's snapshotBusy and save): `{next, mounts:[{path, readOnly,
     /// export}]}`, None without a mount, or why the mounts cannot be saved now.
-    #[allow(dead_code)] // used by the guest channel's snapshot (Request::SaveState)
     pub(crate) fn save(&self, lp: &LoopParts) -> Result<Option<Value>, String> {
         self.save_on(lp.p9, lp.host)
     }
@@ -602,7 +599,6 @@ impl MountTable {
 
     /// A restore, before the kernel runs (Node's restore; `mount_mismatch` passed): each saved
     /// mount is served from its given file system on the connection the snapshot kept.
-    #[allow(dead_code)] // used by the guest channel's restore (Request::RestoreState)
     pub(crate) fn restore(
         &mut self,
         saved: Option<&Value>,

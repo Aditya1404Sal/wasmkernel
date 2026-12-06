@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mio::{Events, Poll, Token, Waker};
+use serde_json::Value;
 
 use crate::commands::{
     CMD_PORT, CommandCode, CommandDone, CommandError, CommandSpec, CommandTable,
@@ -29,9 +30,10 @@ use crate::fswork::{Closer, Pool, Results};
 use crate::guestrun::Op;
 use crate::limits::ChannelLimits;
 use crate::loopthread::LoopThread;
-use crate::mounts::{Gate, MountError, MountId, MountInfo, MountSpec, MountTable};
+use crate::mounts::{Gate, MountError, MountId, MountInfo, MountSpec, MountTable, Restored};
 use crate::netloop::lock;
 use crate::p9::{self, ExportId, ExportOpts, Note, P9Server, StatCounters};
+use crate::snapshot::TtySession;
 use crate::stream::{Completer, WakeFn};
 use crate::tty::{
     Cmd, Detachable, Ends, Mode, OpenSpec, Session, SessionCode, SessionError, aborted, kernel_gone,
@@ -116,6 +118,23 @@ pub(crate) enum Request {
     },
     /// The vsock counts.
     Stats(Completer<HostStats>),
+    /// At the snapshot point: the mounts and the detachable sessions, or why they cannot be
+    /// saved now (a 9p request in flight, a mount still being made).
+    SaveState(Completer<Result<ChanState, String>>),
+    /// A restore, before the kernel runs: the saved mounts served again on the connections they
+    /// had, the given mounts the snapshot lacks mounted as at a boot; the kept (guest port, host
+    /// port) pairs, or why the saved mounts cannot be served.
+    RestoreState {
+        mounts: Option<Value>,
+        given: Vec<MountSpec>,
+        done: Completer<Result<Vec<(u32, u32)>, String>>,
+    },
+    /// Every connection not closed, as (guest port, host port): what a JIT reset keeps.
+    #[allow(dead_code)] // used by the JIT reset
+    KeepAll(Completer<Vec<(u32, u32)>>),
+    /// Holds the loop thread for a while, as a loop that does not answer.
+    #[cfg(test)]
+    Stall(Duration),
     /// Listens on a host port, accepts and holds; the count of connections held.
     #[cfg(test)]
     Hold(u32, Completer<Arc<AtomicUsize>>),
@@ -124,6 +143,14 @@ pub(crate) enum Request {
     /// The opens that wait at the gate.
     #[cfg(test)]
     Gated(Completer<usize>),
+}
+
+/// What the guest channel adds to a snapshot: the host file systems' state (Node's
+/// `MountsSnapshot`, None without a mount) and the detachable sessions (the header's `ttys`).
+#[derive(Debug, Default)]
+pub(crate) struct ChanState {
+    pub mounts: Option<Value>,
+    pub ttys: Vec<TtySession>,
 }
 
 /// Whether an exec, spawn or connect may start.
@@ -173,6 +200,25 @@ impl ChanApi {
         q.push_back(r);
         drop(q);
         // The loop takes the whole queue each turn: only the first request needs a wake.
+        if first {
+            self.wake();
+        }
+        true
+    }
+
+    /// Queues `r` without waiting: false, and `r` dropped, once the loop has shut or while
+    /// `REQUESTS` wait. CPU 0's bounded asks (S4) go this way.
+    pub(crate) fn try_send(&self, r: Request) -> bool {
+        let a = &*self.0;
+        let mut q = lock(&a.queue);
+        if a.down.load(Acquire) || q.len() >= REQUESTS {
+            drop(q);
+            // `r` is dropped at the return, after the guard: its drop may run a hook.
+            return false;
+        }
+        let first = q.is_empty();
+        q.push_back(r);
+        drop(q);
         if first {
             self.wake();
         }
@@ -446,15 +492,7 @@ impl ChanLoop {
         self.pump_marked(now);
         self.pump_forwards(now);
         self.p9_results(now);
-        // One guest packet at a time, while the to-guest queue has room: a packet may need an
-        // answer, and its events reach their users before the next packet is read.
-        while self.pay(now) {
-            let Some(pkt) = self.shared.take_from_guest(1).pop() else {
-                break;
-            };
-            self.host.input(&pkt, now);
-            self.flush(now);
-        }
+        self.take_guest_packets(now);
         // A room wake is served by the pay above.
         self.shared.take_room();
         self.host.on_timer(now);
@@ -547,6 +585,15 @@ impl ChanLoop {
                 .raw
                 .connect(port, timeout, done, &mut self.host, &self.api, now),
             Request::Stats(done) => done.complete(self.host.stats()),
+            Request::SaveState(done) => done.complete(self.save_state(now)),
+            Request::RestoreState {
+                mounts,
+                given,
+                done,
+            } => done.complete(self.restore_state(mounts.as_ref(), given, now)),
+            Request::KeepAll(done) => done.complete(self.host.established()),
+            #[cfg(test)]
+            Request::Stall(d) => thread::sleep(d),
             #[cfg(test)]
             Request::Hold(port, done) => self.held.listen(&mut self.host, port, done),
             #[cfg(test)]
@@ -556,8 +603,54 @@ impl ChanLoop {
         }
     }
 
+    /// One guest packet at a time, while the to-guest queue has room: a packet may need an
+    /// answer, and its events reach their users before the next packet is read.
+    fn take_guest_packets(&mut self, now: Instant) {
+        while self.pay(now) {
+            let Some(pkt) = self.shared.take_from_guest(1).pop() else {
+                break;
+            };
+            self.host.input(&pkt, now);
+            self.flush(now);
+        }
+    }
+
+    /// At the snapshot point: the guest packets still queued are taken first, so a kept
+    /// connection's counters count them; then the mounts and the detachable sessions.
+    fn save_state(&mut self, now: Instant) -> Result<ChanState, String> {
+        self.take_guest_packets(now);
+        if self.shared.guest_packets_waiting() {
+            return Err("vsock packets".into());
+        }
+        let (table, _, lp) = self.parts();
+        let mounts = table.save(&lp)?;
+        let ttys = self.detachables().into_iter().map(|d| TtySession {
+            id: d.id,
+            pid: d.pid,
+            pts: d.pts,
+            cols: d.size.cols,
+            rows: d.size.rows,
+        });
+        Ok(ChanState {
+            mounts,
+            ttys: ttys.collect(),
+        })
+    }
+
+    /// A restore (Node's `restoreMounts`, then `mountAll` of the rest): the kept pairs.
+    fn restore_state(
+        &mut self,
+        saved: Option<&Value>,
+        given: Vec<MountSpec>,
+        now: Instant,
+    ) -> Result<Vec<(u32, u32)>, String> {
+        let (table, _, mut lp) = self.parts();
+        let Restored { keep, rest } = table.restore(saved, given, &mut lp, now)?;
+        self.boot_mounts(rest);
+        Ok(keep)
+    }
+
     /// The live detachable sessions, in the order they opened: what a snapshot lists.
-    #[allow(dead_code)] // used by item 6 (a snapshot's list)
     pub(crate) fn detachables(&self) -> Vec<Detachable> {
         let listed = |(&key, s): (&SessionKey, &Session)| Some((key, s.detachable()?));
         let mut live: Vec<_> = self.sessions.iter().filter_map(listed).collect();
@@ -1430,6 +1523,34 @@ mod tests {
         for w in &waiters {
             assert!(matches!(w.wait(Some(SEC)), Some(Ok(_))));
         }
+    }
+
+    #[test]
+    fn try_send_refuses_a_full_queue_at_once() {
+        let mut r = rig();
+        let mut waiters = Vec::new();
+        for _ in 0..REQUESTS - 1 {
+            let (c, w) = oneshot();
+            assert!(r.api.send(Request::Stats(c)));
+            waiters.push(w);
+        }
+        let (c, last) = oneshot();
+        assert!(r.api.try_send(Request::Stats(c)), "the last room");
+        let (c, refused) = oneshot::<HostStats>();
+        let t = Instant::now();
+        assert!(!r.api.try_send(Request::Stats(c)));
+        assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
+        assert_eq!(refused.peek(), Some(Err(Lost)), "dropped, not queued");
+        r.lp.turn(Some(SEC));
+        assert!(matches!(last.wait(Some(SEC)), Some(Ok(_))));
+        let (c, w) = oneshot();
+        assert!(r.api.try_send(Request::Stats(c)), "room again");
+        r.lp.turn(Some(SEC));
+        assert!(matches!(w.wait(Some(SEC)), Some(Ok(_))));
+        r.lp.shut("the kernel exited");
+        let (c, w) = oneshot::<HostStats>();
+        assert!(!r.api.try_send(Request::Stats(c)), "after the loop's end");
+        assert_eq!(w.peek(), Some(Err(Lost)));
     }
 
     /// A rig whose guest's device is up, as after the kernel's `init`.

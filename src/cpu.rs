@@ -962,8 +962,10 @@ fn restore_devices(h: &mut HostState, d: &DeviceStates) -> Result<(), String> {
     if let Some(v) = saved("vsock") {
         let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as u32;
         h.vsock.restore(num("guestCid"), num("rxMax"));
-        // Left for the channel thread's RestoreState: the saved `mounts` and the keep set.
     }
+    // Also without saved mounts: the given ones are then mounted as at a boot.
+    let mounts = saved("vsock").and_then(|v| v.get("mounts")).cloned();
+    h.vsock.restore_channel(mounts)?;
     if let Some(v) = saved("shm") {
         h.shm.restore(v).map_err(|e| format!("snapshot: {e}"))?;
     }
