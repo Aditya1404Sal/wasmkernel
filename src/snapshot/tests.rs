@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+use serde_json::json;
+
+use super::*;
+use crate::testdir::{NoWrites, TempDir};
+
+const UP: &[u8] = include_bytes!("fixtures/tiny-up.kwsnap");
+const SMP: &[u8] = include_bytes!("fixtures/tiny-smp.kwsnap");
+
+fn failed(r: Result<Snapshot, SnapshotError>) -> String {
+    match r {
+        Err(SnapshotError::Failed(t)) => t,
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("decoded"),
+    }
+}
+
+/// A file of `header` and `tail`, with the header length filled in.
+fn file(header: &str, tail: &[u8]) -> Vec<u8> {
+    let mut v = b"KWSNAP1\n".to_vec();
+    v.extend((header.len() as u32).to_le_bytes());
+    v.extend(header.as_bytes());
+    v.extend(tail);
+    v
+}
+
+fn header(extra: &str) -> String {
+    format!("{{\"version\":1,\"memoryBytes\":131072,\"inputBytes\":0,\"chunks\":0{extra}}}")
+}
+
+fn disk(name: &str, id: &str, generation: u64, stamp: Option<&str>) -> DiskState {
+    DiskState {
+        name: name.into(),
+        identity: id.into(),
+        generation,
+        stamp: stamp.map(Into::into),
+    }
+}
+
+#[test]
+fn decodes_nodes_tiny_up_file() {
+    let s = Snapshot::decode(UP).unwrap();
+    assert_eq!(s.cpus(), 1);
+    assert_eq!(s.memory_bytes(), 262144);
+    assert_eq!(s.memory.chunks, [1, 3]);
+    assert_eq!(s.memory.data[300], (300 % 251) as u8);
+    assert_eq!(s.input, b"ab");
+    assert_eq!(s.monotonic_ms, 1234.5);
+    assert_eq!(s.free_bytes(), 65536);
+    assert_eq!(s.devices.0["vsock"]["guestCid"], 3);
+    assert!(s.ttys().is_empty());
+}
+
+#[test]
+fn decodes_nodes_tiny_smp_file() {
+    let s = Snapshot::decode(SMP).unwrap();
+    assert_eq!(s.cpus(), 2);
+    assert_eq!(s.ttys().len(), 1);
+    assert_eq!(s.ttys()[0].id, "abc");
+    assert_eq!(s.disks()[0].generation, 3);
+    assert_eq!(
+        s.disks()[0].stamp.as_deref(),
+        Some("size=1048576 mtime=1700000000000000000")
+    );
+    assert!(s.devices.0["vsock"].is_null());
+    assert_eq!(s.devices.0["display"]["x"], 1);
+}
+
+#[test]
+fn a_round_trip_keeps_every_field_and_unknown_keys() {
+    for bytes in [UP, SMP] {
+        let mut a = Snapshot::decode(bytes).unwrap();
+        a.devices
+            .0
+            .insert("future".into(), json!({"k": [1, 2], "z": null}));
+        let out = a.encode();
+        let text = String::from_utf8_lossy(&out[12..80]).to_string();
+        assert!(
+            text.starts_with("{\"version\":1,\"fingerprint\":"),
+            "{text}"
+        );
+        let b = Snapshot::decode(&out).unwrap();
+        assert_eq!(a.fingerprint, b.fingerprint);
+        assert_eq!(a.cpus, b.cpus);
+        assert_eq!(a.free_bytes, b.free_bytes);
+        assert_eq!(a.monotonic_ms, b.monotonic_ms);
+        assert_eq!(a.console_size, b.console_size);
+        assert_eq!(a.input, b.input);
+        assert_eq!(a.disks, b.disks);
+        assert_eq!(a.devices, b.devices);
+        assert_eq!(a.ttys, b.ttys);
+        assert_eq!(a.memory, b.memory);
+    }
+}
+
+#[test]
+fn encode_writes_only_non_zero_chunks_ascending() {
+    let mut s = Snapshot::decode(UP).unwrap();
+    let mut data = vec![7u8; CHUNK];
+    data.extend(vec![0u8; CHUNK]);
+    data.extend(vec![9u8; CHUNK]);
+    s.memory = MemImage {
+        memory_bytes: 262144,
+        chunks: vec![3, 2, 1],
+        data,
+    };
+    // chunk 3 holds 7s, chunk 2 is all zero, chunk 1 holds 9s.
+    let out = s.encode();
+    assert_eq!(s.encoded_len(), out.len() as u64);
+    let d = Snapshot::decode(&out).unwrap();
+    assert_eq!(d.memory.chunks, [1, 3]);
+    assert_eq!(d.memory.data[0], 9);
+    assert_eq!(d.memory.data[CHUNK], 7);
+    let mut w = Vec::new();
+    assert_eq!(s.write_to(&mut w).unwrap(), out.len() as u64);
+    assert_eq!(w, out);
+}
+
+#[test]
+fn refusals_have_their_texts() {
+    assert_eq!(
+        failed(Snapshot::decode(b"nope")),
+        "not an unkernel snapshot"
+    );
+    assert_eq!(failed(Snapshot::decode(b"")), "not an unkernel snapshot");
+    assert_eq!(
+        failed(Snapshot::decode(b"KWSNAP1\n")),
+        "snapshot: the file is cut short"
+    );
+    let mut long = b"KWSNAP1\n".to_vec();
+    long.extend(1000u32.to_le_bytes());
+    long.extend(b"{}");
+    assert_eq!(
+        failed(Snapshot::decode(&long)),
+        "snapshot: the file is cut short"
+    );
+    assert_eq!(
+        failed(Snapshot::decode(&file("{\"version\":2}", b""))),
+        "unsupported snapshot version 2"
+    );
+    assert!(
+        failed(Snapshot::decode(&file("not json", b"")))
+            .starts_with("snapshot: the header is not JSON (")
+    );
+    assert_eq!(
+        failed(Snapshot::decode(&file(
+            &header(",\"memoryBytes\":100"),
+            b""
+        ))),
+        "snapshot: memoryBytes 100 is not a multiple of 64 KiB"
+    );
+    assert_eq!(
+        failed(Snapshot::decode(&file(
+            &header(",\"memoryBytes\":4295032832"),
+            b""
+        ))),
+        "snapshot: memoryBytes 4295032832 is above 4 GiB"
+    );
+    let mut rec = 5u32.to_le_bytes().to_vec();
+    rec.extend(vec![1u8; CHUNK]);
+    assert_eq!(
+        failed(Snapshot::decode(&file(&header(",\"chunks\":1"), &rec))),
+        "snapshot: chunk 5 is past the memory's end (2 chunks)"
+    );
+    assert_eq!(
+        failed(Snapshot::decode(&file(
+            &header(",\"chunks\":1"),
+            &rec[..100]
+        ))),
+        "snapshot: the file is cut short"
+    );
+    assert_eq!(
+        failed(Snapshot::decode(&file(&header(",\"memory64\":true"), b""))),
+        "snapshot: a 64-bit memory; this host runs 32-bit kernels"
+    );
+}
+
+#[test]
+fn the_cpu_rule_follows_node() {
+    for (extra, want) in [
+        ("", 1),
+        (",\"cpus\":0", 1),
+        (",\"cpus\":1.5", 1),
+        (",\"cpus\":\"2\"", 1),
+        (",\"cpus\":3", 3),
+    ] {
+        let s = Snapshot::decode(&file(&header(extra), b"")).unwrap();
+        assert_eq!(s.cpus(), want, "{extra}");
+    }
+    assert_eq!(cpu_mismatch(1, 1), None);
+    assert_eq!(
+        cpu_mismatch(1, 2).as_deref(),
+        Some("the snapshot has 1 CPU, this machine has 2")
+    );
+    assert_eq!(
+        cpu_mismatch(2, 1).as_deref(),
+        Some("the snapshot has 2 CPUs, this machine has 1")
+    );
+    assert_eq!(cpu_mismatch(20, 16), None);
+}
+
+#[test]
+fn disk_mismatch_texts_follow_node() {
+    let a = disk("a.img", "ia", 1, Some("s1"));
+    let b = disk("b.img", "ib", 2, None);
+    let ok = |d: &DiskState| Ok(d.clone());
+    assert_eq!(disk_mismatch(std::slice::from_ref(&a), &[ok(&a)]), None);
+    assert_eq!(
+        disk_mismatch(&[a.clone(), b.clone()], &[ok(&a)]).as_deref(),
+        Some("disk wdb (b.img) is missing: the snapshot has 2 disk(s), 1 given")
+    );
+    assert_eq!(
+        disk_mismatch(std::slice::from_ref(&a), &[ok(&a), ok(&b)]).as_deref(),
+        Some("disk wdb was not in the snapshot: it has 1 disk(s), 2 given")
+    );
+    let other = disk("c.img", "ic", 1, Some("s1"));
+    assert_eq!(
+        disk_mismatch(std::slice::from_ref(&a), &[ok(&other)]).as_deref(),
+        Some("disk wda (c.img) is not the disk of the snapshot (a.img)")
+    );
+    let newer = DiskState {
+        generation: 4,
+        ..a.clone()
+    };
+    assert_eq!(
+        disk_mismatch(std::slice::from_ref(&a), &[ok(&newer)]).as_deref(),
+        Some("disk wda (a.img) was written after the snapshot (generation 4, the snapshot has 1)")
+    );
+    let stamped = DiskState {
+        stamp: None,
+        ..a.clone()
+    };
+    assert_eq!(
+        disk_mismatch(std::slice::from_ref(&a), &[ok(&stamped)]).as_deref(),
+        Some("disk wda (a.img) was changed by another program after the snapshot (s1, now -)")
+    );
+    assert_eq!(
+        disk_mismatch(std::slice::from_ref(&a), &[Err("why".into())]).as_deref(),
+        Some("disk wda: why")
+    );
+}
+
+#[test]
+fn device_mismatch_texts_follow_node() {
+    let none = Present {
+        vsock: false,
+        shm: false,
+        network: false,
+    };
+    let vsock = Present {
+        vsock: true,
+        shm: false,
+        network: false,
+    };
+    let mut saved = DeviceStates::default();
+    assert_eq!(device_mismatch(&saved, &none, None), None);
+    assert_eq!(
+        device_mismatch(&saved, &vsock, None).as_deref(),
+        Some("the snapshot has no vsock device, but this machine is given one")
+    );
+    saved.0.insert("vsock".into(), json!({"guestCid": 3}));
+    assert_eq!(
+        device_mismatch(&saved, &none, None).as_deref(),
+        Some("the snapshot has a vsock device, which this machine is not given")
+    );
+    saved.0.insert("vsock".into(), Value::Null);
+    assert_eq!(device_mismatch(&saved, &vsock, None), None);
+    saved.0.insert("display".into(), json!({}));
+    assert_eq!(
+        device_mismatch(&saved, &vsock, None).as_deref(),
+        Some("the snapshot has a display device, which this machine is not given")
+    );
+    saved.0.remove("display");
+    let net = Present {
+        vsock: true,
+        network: true,
+        shm: false,
+    };
+    saved
+        .0
+        .insert("network".into(), json!({"mac": [2, 0, 0, 0, 0, 1]}));
+    assert_eq!(device_mismatch(&saved, &net, None), None);
+    assert_eq!(
+        device_mismatch(&saved, &net, Some([2, 0, 0, 0, 0, 1])),
+        None
+    );
+    assert_eq!(
+        device_mismatch(&saved, &net, Some([2, 0, 0, 0, 0, 9])).as_deref(),
+        Some("the network device has another MAC than in the snapshot")
+    );
+}
+
+/// A memory of `chunks` chunks whose every byte is `fill`.
+fn filled(chunks: usize, fill: u8) -> Vec<u8> {
+    vec![fill; chunks * CHUNK]
+}
+
+#[test]
+fn copy_memory_leaves_out_free_pages() {
+    let mut bytes = filled(4, 5);
+    let mem = GuestMem::new(&mut bytes);
+    let mut map = vec![0u8; 8];
+    map[2] = 0xff; // chunk 1 holds pages 16..32: pages 16 to 23 here
+    map[3] = 0x00;
+    map[4] = 0xff; // chunk 2: pages 32..48, all
+    map[5] = 0xff;
+    // Chunk 1 is pages 16..32: bits of bytes 2 and 3. Chunk 2 is pages 32..48: bytes 4 and 5.
+    let (img, free) = copy_memory(&mem, Some(&map), 64);
+    assert_eq!(img.chunks, [0, 1, 3]);
+    assert_eq!(free, 24 * 4096);
+    let c1 = &img.data[CHUNK..2 * CHUNK];
+    assert!(c1[..32768].iter().all(|&b| b == 0));
+    assert!(c1[32768..].iter().all(|&b| b == 5));
+    let (img, free) = copy_memory(&mem, Some(&map), 32);
+    assert_eq!(img.chunks, [0, 1, 2, 3]);
+    assert_eq!(free, 8 * 4096);
+    let (img, free) = copy_memory(&mem, None, 0);
+    assert_eq!((img.chunks.len(), free), (4, 0));
+}
+
+#[test]
+fn restore_memory_zeroes_data_below_the_end_only() {
+    let mut bytes = filled(4, 0);
+    bytes[..CHUNK].fill(1);
+    bytes[3 * CHUNK..].fill(2);
+    let image = MemImage {
+        memory_bytes: 4 * CHUNK as u64,
+        chunks: vec![1],
+        data: vec![8; CHUNK],
+    };
+    let mut mem = GuestMem::new(&mut bytes);
+    restore_memory(&mut mem, &image, 131072).unwrap();
+    assert!(bytes[..CHUNK].iter().all(|&b| b == 0));
+    assert!(bytes[CHUNK..2 * CHUNK].iter().all(|&b| b == 8));
+    assert!(bytes[3 * CHUNK..].iter().all(|&b| b == 2));
+    let mut small = filled(2, 0);
+    let mut mem = GuestMem::new(&mut small);
+    assert!(restore_memory(&mut mem, &image, 0).is_err());
+}
+
+#[test]
+fn write_file_replaces_atomically() {
+    let dir = TempDir::new();
+    let path = dir.0.join("a.kwsnap");
+    std::fs::write(&path, b"old").unwrap();
+    let s = Snapshot::decode(SMP).unwrap();
+    let n = s.write_file(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), s.encode());
+    assert_eq!(n, s.encoded_len());
+    assert_eq!(Snapshot::read_file(&path).unwrap().cpus, 2);
+    assert!(Snapshot::read_file(&dir.0.join("none")).is_err());
+    let sub = dir.0.join("ro");
+    std::fs::create_dir(&sub).unwrap();
+    if let Some(_lock) = NoWrites::new(&sub) {
+        assert!(s.write_file(&sub.join("b.kwsnap")).is_err());
+    }
+    assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 3); // cache, a.kwsnap, ro
+}
+
+#[test]
+fn no_truncation_or_flip_of_a_fixture_panics() {
+    let n = SMP.len();
+    for len in (0..2048.min(n)).chain((2048..n).step_by(4096)) {
+        let _ = Snapshot::decode(&SMP[..len]);
+    }
+    let mut v = SMP.to_vec();
+    for i in 0..2048 {
+        v[i] ^= 0xff;
+        let _ = Snapshot::decode(&v);
+        v[i] ^= 0xff;
+    }
+}
+
+#[test]
+fn nodes_real_files_round_trip() {
+    let Some(dir) = std::env::var_os("UNKERNEL_TEST_NODE_SNAPSHOTS") else {
+        eprintln!("skipped: set UNKERNEL_TEST_NODE_SNAPSHOTS");
+        return;
+    };
+    for (name, cpus) in [("up-console.kwsnap", 1), ("smp2-console.kwsnap", 2)] {
+        let bytes = std::fs::read(std::path::Path::new(&dir).join(name)).unwrap();
+        let s = Snapshot::decode(&bytes).unwrap();
+        assert_eq!((s.cpus(), s.memory_bytes()), (cpus, 512 << 20));
+        let again = s.encode();
+        assert_eq!(again.len(), bytes.len(), "{name}");
+        assert_eq!(Snapshot::decode(&again).unwrap().memory, s.memory);
+    }
+}

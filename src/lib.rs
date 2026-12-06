@@ -50,6 +50,8 @@ mod shm;
 #[cfg(test)]
 mod shmtest;
 mod smp;
+#[allow(dead_code)] // used by item 6's save and restore (Tasks 2 to 14)
+mod snapshot;
 mod stream;
 mod tasks;
 #[cfg(test)]
@@ -103,6 +105,7 @@ pub use mounts::{
 pub use net::{Net, NetBackendKind};
 pub use netpolicy::{Kind, Policy, Range};
 pub use shm::{Shm, ShmClose, ShmCode, ShmError, ShmFile, ShmInfo, ShmOrigin, ShmStats};
+pub use snapshot::{DiskState, Snapshot, SnapshotError, TtySession};
 pub use tty::{End, Output, SessionCode, SessionError, Size, Stage, User};
 pub use vsock::{ForwardSpec, Vsock};
 pub use vsockapi::{VsockClose, VsockListener, VsockStats, VsockStream};
