@@ -213,6 +213,24 @@ Where this host differs from js/cli.ts:
   process exits: "[host] CPU N did not stop within 100 ms; left running".
 - A kernel that is not SMP, or whose memory is not shared, runs on one CPU
   with a line. A bundle's SMP patch that fails ends the boot with exit 1.
+- A restore that a check refuses (CPUs, mounts, disks, devices, kernel
+  build) exits 1 with "[host] kernel exited: snapshot: ... (code 1)"
+  (js/cli.ts: "[host] boot failed: BootError: snapshot: ..." and a stack). A
+  snapshot file that cannot be read exits 1 with "[host] cannot load the
+  snapshot FILE: ..." and Rust's io text ("No such file or directory (os
+  error 2)", js/cli.ts: "ENOENT: ..."). A cut-short or corrupt file gives a
+  "snapshot: ..." text, and a 64-bit memory snapshot is refused.
+- The network's MAC is always compared at a restore (js/cli.ts compares one
+  only when it is given); the default MAC is js/cli.ts's, so its files cross
+  both ways. A save with --mount works at any number of CPUs (js/cli.ts
+  refuses it with SMP, which runs in a worker).
+- The exit waits for the queued saves once the machine has ended, also
+  after a --timeout; the 2 s grace exit (a kernel that reaches no stop point)
+  does not wait.
+  The MiB of the "[host] snapshot:" line round half to even (js/cli.ts: up).
+- Past the JIT budget the host resets the kernel's code on its own (see
+  --jit-budget); each reset prints the guest's line "random: crng reseeded
+  due to virtual machine fork" and one "[host] jit reset:" line.
 
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
 it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown),
