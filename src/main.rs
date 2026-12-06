@@ -8,12 +8,14 @@ mod cli;
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 use std::{process, thread};
 
 use cli::{Parsed, Step};
-use unkernel_wasmtime::{Control, Exit, SyncEnd, run};
+use unkernel_wasmtime::{Control, Exit, Snapshot, SnapshotOptions, SyncEnd, run};
 
 /// How long a stop waits for the kernel to reach a stop point.
 const GRACE: Duration = Duration::from_secs(2);
@@ -34,6 +36,8 @@ const SIGNALS: [libc::c_int; 5] = [
 static SAVED: Mutex<Option<libc::termios>> = Mutex::new(None);
 /// The machine's control, for the stops of the helper threads.
 static CONTROL: OnceLock<Arc<Control>> = OnceLock::new();
+/// The snapshots queued and not yet written; the exit waits for them to reach 0.
+static PENDING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 fn main() {
     let args: Result<Vec<String>, _> = std::env::args_os()
@@ -51,6 +55,11 @@ fn main() {
     };
     let steps = cli.input.as_deref().map(cli::parse_input_script);
     let steps = steps.transpose().unwrap_or_else(|m| refuse(&m));
+    // As js/cli.ts: read before anything else starts.
+    let restore = cli
+        .restore
+        .as_deref()
+        .map(|p| load_snapshot(p, &cli.opts.cwd));
 
     // Before any thread exists, so that every thread inherits the mask.
     let signals = block_signals();
@@ -99,6 +108,22 @@ fn main() {
     }
 
     let mut opts = cli.opts;
+    if let Some(s) = restore {
+        if cli.distro_from_snapshot {
+            opts.distro = cli::restore_distro(&s, |p| Path::new(p).exists());
+        }
+        // Not given at a restore: the snapshot's count.
+        let cpus = if opts.cpus == 0 { s.cpus() } else { opts.cpus };
+        if let Some(w) = cli::cpus_warning(
+            cpus,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        ) {
+            say(&w);
+        }
+        let file = cli.restore.as_deref().unwrap_or(Path::new(""));
+        say(&cli::restoring_line(&cli::rel_typed(file, &opts.cwd), &s));
+        opts.restore = Some(s);
+    }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     if let Some(w) = cli::cpus_warning(opts.cpus, threads) {
         say(&w);
@@ -117,10 +142,26 @@ fn main() {
         let log = io::LineWriter::new(Fd(2));
         run(&opts, control, Box::new(Stdout), Box::new(log))
     }));
-    finish(&exit.unwrap_or_else(|_| Exit {
+    let exit = exit.unwrap_or_else(|_| Exit {
         code: 255,
         reason: "host error: a panic".into(),
-    }))
+    });
+    // A {suspend=FILE} stops the kernel before its file is written (js/cli.ts).
+    wait_for_snapshots();
+    finish(&exit)
+}
+
+/// js/cli.ts's `--restore FILE` read: `[host] cannot load the snapshot REL: MSG`, exit 1.
+fn load_snapshot(path: &Path, cwd: &Path) -> Arc<Snapshot> {
+    let read = std::fs::read(path).map_err(|e| e.to_string());
+    let snap = read.and_then(|b| Snapshot::decode(&b).map_err(|e| e.to_string()));
+    match snap {
+        Ok(s) => Arc::new(s),
+        Err(m) => fail(&format!(
+            "cannot load the snapshot {}: {m}",
+            cli::rel_typed(path, cwd)
+        )),
+    }
 }
 
 /// A refused command line: one line and code 255, before anything has started.
@@ -204,12 +245,78 @@ fn play(control: &Arc<Control>, delay: f64, steps: Vec<Step>) {
         return;
     }
     thread::sleep(secs(delay));
+    let mut queue = None;
     for s in steps {
         match s {
             Step::Send(b) => control.push_input(&b),
             Step::Wait(t) => thread::sleep(secs(t)),
             Step::Sync => sync(control),
+            Step::Save(f) => enqueue(control, &mut queue, f, false),
+            Step::Suspend(f) => enqueue(control, &mut queue, f, true),
         }
+    }
+}
+
+/// `{save=FILE}` and `{suspend=FILE}`: queued for the one `snapshot` thread, so the script goes on.
+fn enqueue(
+    control: &Arc<Control>,
+    queue: &mut Option<Sender<(PathBuf, bool)>>,
+    file: PathBuf,
+    stop: bool,
+) {
+    let tx = queue.get_or_insert_with(|| {
+        let (tx, rx) = mpsc::channel();
+        let control = control.clone();
+        spawn("snapshot", move || take_snapshots(&control, rx));
+        tx
+    });
+    *PENDING.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    let _ = tx.send((file, stop));
+}
+
+/// Takes the queued snapshots one after another, each written before the next starts.
+fn take_snapshots(control: &Control, rx: Receiver<(PathBuf, bool)>) {
+    /// However the thread ends, nothing is left to wait for.
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            *PENDING.0.lock().unwrap_or_else(PoisonError::into_inner) = 0;
+            PENDING.1.notify_all();
+        }
+    }
+    let _done = Done;
+    for (file, stop) in rx {
+        write_snapshot(control, &file, stop);
+        let mut n = PENDING.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *n = n.saturating_sub(1);
+        PENDING.1.notify_all();
+    }
+}
+
+/// One snapshot and its file, with js/cli.ts's line.
+fn write_snapshot(control: &Control, file: &Path, stop: bool) {
+    let t = Instant::now();
+    let failed = |e: &dyn std::fmt::Display| say(&format!("\n[host] snapshot failed: {e}"));
+    let snap = match control.snapshot(SnapshotOptions {
+        stop,
+        ..SnapshotOptions::default()
+    }) {
+        Ok(s) => s,
+        Err(e) => return failed(&e),
+    };
+    let copied = t.elapsed();
+    let t = Instant::now();
+    match snap.write_file(file) {
+        Ok(n) => say(&cli::snapshot_line(file, n, &snap, copied, t.elapsed())),
+        Err(e) => failed(&e),
+    }
+}
+
+/// Waits until every queued snapshot is written (or given up).
+fn wait_for_snapshots() {
+    let mut n = PENDING.0.lock().unwrap_or_else(PoisonError::into_inner);
+    while *n > 0 {
+        n = PENDING.1.wait(n).unwrap_or_else(PoisonError::into_inner);
     }
 }
 

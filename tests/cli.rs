@@ -1053,3 +1053,311 @@ fn cpus_above_the_host_threads_warns() {
     let d = wait(host(&dir, &a).spawn().unwrap(), Duration::from_secs(30));
     assert!(!d.err.contains("warning"), "{d:?}");
 }
+
+/// The host in `dir` as its current folder, so that the snapshot files are named relative to it.
+fn host_in(dir: &TempDir, args: &[&str]) -> Command {
+    let mut c = host(dir, args);
+    c.current_dir(&dir.0);
+    c
+}
+
+fn real_kernel() -> Option<std::ffi::OsString> {
+    let k = std::env::var_os("UNKERNEL_TEST_KERNEL");
+    if k.is_none() {
+        eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+    }
+    k
+}
+
+/// `--distro none --no-net` on the real kernel, with `extra` flags and `input` typed at the console.
+fn real_run(dir: &TempDir, k: &std::ffi::OsStr, extra: &[&str], input: &str) -> Done {
+    let child = host_in(dir, &["--distro", "none", "--no-net", "--timeout", "120"])
+        .args(extra)
+        .args(["--input", input, "--kernel"])
+        .arg(k)
+        .spawn()
+        .unwrap();
+    wait(child, Duration::from_secs(300))
+}
+
+fn host_lines(d: &Done) -> Vec<&str> {
+    d.err.lines().filter(|l| l.starts_with("[host]")).collect()
+}
+
+#[test]
+fn help_lists_restore_and_the_tokens() {
+    let dir = TempDir::new();
+    let d = wait(
+        host(&dir, &["--help"]).spawn().unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    for s in [
+        "[--restore FILE]",
+        "{save=FILE} in --input saves the running machine to FILE",
+        "{suspend=FILE} saves it and stops it",
+        "--restore FILE resumes one instead of booting",
+    ] {
+        assert!(d.out.contains(s), "{s}");
+    }
+    assert!(
+        !d.out.contains("saved snapshots ({save}, --restore)"),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn a_missing_or_corrupt_restore_file_exits_1_with_nodes_line() {
+    let dir = TempDir::new();
+    let d = wait(
+        host_in(&dir, &["k.wasm", "--restore", "x.kwsnap"])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(1), "{d:?}");
+    let line = d.err.lines().next().unwrap();
+    assert!(
+        line.starts_with("[host] cannot load the snapshot x.kwsnap: ")
+            && line.contains("No such file or directory"),
+        "{d:?}"
+    );
+    assert_eq!(d.err.lines().count(), 1, "{d:?}");
+    fs::write(dir.0.join("bad.kwsnap"), b"not a snapshot at all").unwrap();
+    let d = wait(
+        host_in(&dir, &["k.wasm", "--restore", "bad.kwsnap"])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(1), "{d:?}");
+    assert_eq!(
+        d.err,
+        "[host] cannot load the snapshot bad.kwsnap: not an unkernel snapshot\n"
+    );
+}
+
+/// `[host] snapshot: FILE, X.X MiB of Y MiB (F MiB free left out, parked and copied in T ms,
+/// written in W ms)`, as Node prints it.
+fn is_snapshot_line(l: &str, file: &str, mem: u32) -> bool {
+    let Some(rest) = l.strip_prefix(&format!("[host] snapshot: {file}, ")) else {
+        return false;
+    };
+    let Some((size, rest)) = rest.split_once(&format!(" MiB of {mem} MiB (")) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((whole, frac)) = size.split_once('.') else {
+        return false;
+    };
+    let Some(rest) = rest.split_once(" MiB free left out, parked and copied in ") else {
+        return false;
+    };
+    let (free, rest) = rest;
+    let Some((t, rest)) = rest.split_once(" ms, written in ") else {
+        return false;
+    };
+    let Some(w) = rest.strip_suffix(" ms)") else {
+        return false;
+    };
+    digits(whole) && digits(frac) && frac.len() == 1 && [free, t, w].iter().all(|s| digits(s))
+}
+
+#[test]
+fn suspend_then_restore() {
+    let Some(k) = real_kernel() else { return };
+    let dir = TempDir::new();
+    let one = real_run(
+        &dir,
+        &k,
+        &["--mem", "512"],
+        r"{4}(while :; do sleep 1; done) & echo armed\n{2}{suspend=a.kwsnap}",
+    );
+    let lines = host_lines(&one);
+    eprintln!("[test] run 1: {lines:#?}");
+    assert_eq!(one.status.code(), Some(0), "{one:?}");
+    assert!(one.out.contains("armed"), "{one:?}");
+    let at = lines
+        .iter()
+        .position(|l| is_snapshot_line(l, "a.kwsnap", 512))
+        .unwrap_or_else(|| panic!("{one:?}"));
+    assert!(
+        one.err.starts_with("\n[host] snapshot: a.kwsnap, "),
+        "{one:?}"
+    );
+    assert_eq!(
+        lines.last(),
+        Some(&"[host] kernel exited: stopped after a snapshot (code 0)"),
+        "{one:?}"
+    );
+    assert!(at + 1 == lines.len() - 1, "{lines:?}");
+    let two = real_run(
+        &dir,
+        &k,
+        &["--restore", "a.kwsnap"],
+        r"{2}echo got-kept\n{1}jobs\n{2}poweroff -f\n",
+    );
+    let lines = host_lines(&two);
+    eprintln!("[test] run 2: {lines:#?}");
+    assert_eq!(two.status.code(), Some(0), "{two:?}");
+    assert!(
+        lines.contains(&"[host] restoring a.kwsnap (512 MiB)"),
+        "{two:?}"
+    );
+    assert!(two.out.contains("got-kept"), "{two:?}");
+    assert!(two.out.contains("Running"), "{two:?}");
+}
+
+#[test]
+fn save_runs_on_and_saves_queue_in_order() {
+    let Some(k) = real_kernel() else { return };
+    let dir = TempDir::new();
+    let d = real_run(
+        &dir,
+        &k,
+        &["--mem", "512"],
+        r"{4}{save=a.kwsnap}{save=b.kwsnap}echo after-saves\n{2}poweroff -f\n",
+    );
+    let lines = host_lines(&d);
+    eprintln!("[test] {lines:#?}");
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    let a = lines
+        .iter()
+        .position(|l| is_snapshot_line(l, "a.kwsnap", 512));
+    let b = lines
+        .iter()
+        .position(|l| is_snapshot_line(l, "b.kwsnap", 512));
+    let (a, b) = (a.expect("a"), b.expect("b"));
+    assert!(a < b, "{lines:?}");
+    assert!(d.out.contains("after-saves"), "{d:?}");
+    assert!(dir.0.join("a.kwsnap").is_file() && dir.0.join("b.kwsnap").is_file());
+    let exit = lines
+        .iter()
+        .position(|l| l.starts_with("[host] kernel exited"));
+    assert!(b < exit.unwrap(), "{lines:?}");
+}
+
+#[test]
+fn a_failed_save_prints_nodes_line() {
+    let Some(k) = real_kernel() else { return };
+    let dir = TempDir::new();
+    let d = real_run(
+        &dir,
+        &k,
+        &["--mem", "512"],
+        r"{4}{save=nowhere/a.kwsnap}echo still-here\n{2}poweroff -f\n",
+    );
+    let lines = host_lines(&d);
+    eprintln!("[test] {lines:#?}");
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(
+        d.err.contains("\n[host] snapshot failed: ") && d.err.contains("No such file or directory"),
+        "{d:?}"
+    );
+    assert!(d.out.contains("still-here"), "{d:?}");
+}
+
+#[test]
+fn mem_initrd_and_append_are_ignored_on_a_restore() {
+    let Some(k) = real_kernel() else { return };
+    let dir = TempDir::new();
+    let one = real_run(
+        &dir,
+        &k,
+        &["--mem", "512"],
+        r"{4}echo up\n{2}{suspend=a.kwsnap}",
+    );
+    assert_eq!(one.status.code(), Some(0), "{one:?}");
+    let two = real_run(
+        &dir,
+        &k,
+        &[
+            "--restore",
+            "a.kwsnap",
+            "--mem",
+            "128",
+            "--initrd",
+            "none",
+            "--append",
+            "console=hvc0 rdinit=/nonexistent",
+        ],
+        r"{2}echo got-kept\n{2}poweroff -f\n",
+    );
+    eprintln!("[test] {:#?}", host_lines(&two));
+    assert_eq!(two.status.code(), Some(0), "{two:?}");
+    assert!(
+        host_lines(&two).contains(&"[host] restoring a.kwsnap (512 MiB)"),
+        "{two:?}"
+    );
+    assert!(two.out.contains("got-kept"), "{two:?}");
+}
+
+#[test]
+fn cpus_defaults_to_the_snapshots_and_another_count_is_refused() {
+    let Some(k) = real_kernel() else { return };
+    let Some(smp) = std::env::var_os("UNKERNEL_TEST_SMP_KERNEL") else {
+        eprintln!("skipped: set UNKERNEL_TEST_SMP_KERNEL");
+        return;
+    };
+    let dir = TempDir::new();
+    let one = real_run(
+        &dir,
+        &smp,
+        &["--mem", "512", "--cpus", "2"],
+        r"{6}echo smp-up\n{2}{suspend=s.kwsnap}",
+    );
+    assert_eq!(one.status.code(), Some(0), "{one:?}");
+    let two = real_run(
+        &dir,
+        &smp,
+        &["--restore", "s.kwsnap"],
+        r"{2}echo got-smp-2\n{2}poweroff -f\n",
+    );
+    eprintln!("[test] {:#?}", host_lines(&two));
+    assert_eq!(two.status.code(), Some(0), "{two:?}");
+    assert!(
+        host_lines(&two).contains(&"[host] restoring s.kwsnap (512 MiB, 2 CPUs)"),
+        "{two:?}"
+    );
+    assert!(two.out.contains("got-smp-2"), "{two:?}");
+    let three = real_run(&dir, &smp, &["--restore", "s.kwsnap", "--cpus", "1"], "");
+    assert_eq!(three.status.code(), Some(1), "{three:?}");
+    assert!(
+        three
+            .err
+            .contains("snapshot: the snapshot has 2 CPUs, this machine has 1"),
+        "{three:?}"
+    );
+    let _ = k;
+}
+
+#[test]
+fn the_exit_waits_for_the_file() {
+    let Some(k) = real_kernel() else { return };
+    let dir = TempDir::new();
+    let d = real_run(
+        &dir,
+        &k,
+        &["--mem", "2048"],
+        r"{4}mkdir -p /mnt/t\nmount -t tmpfs -o size=400m tmpfs /mnt/t\nyes abcdefghijklmnopqrstuvwxyz | head -c 314572800 > /mnt/t/big\necho filled\n{40}{suspend=big.kwsnap}",
+    );
+    let lines = host_lines(&d);
+    eprintln!("[test] {lines:#?}");
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(d.out.contains("filled"), "{d:?}");
+    let snap = lines
+        .iter()
+        .position(|l| l.starts_with("[host] snapshot: big.kwsnap, "))
+        .unwrap_or_else(|| panic!("{d:?}"));
+    let exit = lines
+        .iter()
+        .position(|l| l.starts_with("[host] kernel exited: stopped after a snapshot"))
+        .unwrap_or_else(|| panic!("{d:?}"));
+    assert!(snap < exit, "{lines:?}");
+    let s = unkernel_wasmtime::Snapshot::read_file(&dir.0.join("big.kwsnap")).unwrap();
+    assert_eq!(s.memory_bytes(), 2048 << 20);
+    assert!(
+        fs::metadata(dir.0.join("big.kwsnap")).unwrap().len() > 300 << 20,
+        "the file is smaller than its tmpfs file"
+    );
+}

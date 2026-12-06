@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use unkernel_wasmtime::{
     DataArg, Distro, ForwardSpec, HostDir, Initrd, MountOptions, MountSpec, Net, NetBackendKind,
-    Options, Shm, Vsock, WasiOptions, disk_of, is_name, normalize_mount_path,
+    Options, Shm, Snapshot, Vsock, WasiOptions, disk_of, is_name, normalize_mount_path,
 };
 
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm]
@@ -21,7 +21,8 @@ pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kern
        [--no-net | --net-wisp URL] [--net-mtu N]
        [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--shm] [--wasi]
-       [--cpus N] [--no-jit] [--stats] [--jit-budget N] [--no-jit-reset] [--help]
+       [--cpus N] [--no-jit] [--stats] [--jit-budget N] [--no-jit-reset]
+       [--restore FILE] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU by default,
 with the console on stdio. With no arguments it boots Alpine; Ctrl-] quits.
@@ -213,8 +214,24 @@ Where this host differs from js/cli.ts:
 - A kernel that is not SMP, or whose memory is not shared, runs on one CPU
   with a line. A bundle's SMP patch that fails ends the boot with exit 1.
 
-The other flags of js/cli.ts (Tailscale, display, sound, saved snapshots ({save}, --restore),
-...) are not in this host yet.
+Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
+it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown),
+and --restore FILE resumes one instead of booting, with the same kernel (the
+snapshot carries the memory size; --mem, --initrd and --append do not apply)
+and the same devices (--shm, --no-vsock and --no-net as when it was saved), on
+as many CPUs (--cpus defaults to the snapshot's; another count is refused).
+--mount directories survive, with the guest's open files on them: pass the same
+--mount options again. Other vsock sessions (--forward connections) and the
+guest's TCP connections do not survive a restore: the guest's ends are reset.
+Disks are not copied: pass the same --disk and --data images, unchanged; the
+distro image is the one the snapshot names unless --distro is given. A restore
+refuses a disk that was written after the snapshot (by the guest running on
+after {save}, a later boot, or another program), and the first write after a
+restore makes the snapshot unrestorable. A writable image FILE gets a
+FILE.kwsnap with its write generation when a snapshot first includes it.
+
+The other flags of js/cli.ts (Tailscale, display, sound, ...) are not in this
+host yet.
 "#;
 
 /// What `main` runs: the boot options and what the CLI does around the boot.
@@ -229,6 +246,10 @@ pub(crate) struct Cli {
     pub size: Option<(u16, u16)>,
     /// The `--mount` flags, in order; `open_mounts` turns them into boot mounts.
     pub mounts: Vec<MountArg>,
+    /// `--restore FILE`; `main` reads it before anything else.
+    pub restore: Option<PathBuf>,
+    /// A restore without `--distro`: the distro is the snapshot's (`restore_distro`).
+    pub distro_from_snapshot: bool,
 }
 
 /// One `--mount HOSTDIR:GUESTPATH[:ro|:rw]`.
@@ -252,6 +273,10 @@ pub(crate) enum Step {
     Wait(f64),
     /// `{sync}`: ask the guest to sync, and log the time to the block flush.
     Sync,
+    /// `{save=FILE}`: save a snapshot and run on.
+    Save(PathBuf),
+    /// `{suspend=FILE}`: save a snapshot and stop.
+    Suspend(PathBuf),
 }
 
 /// Flags of js/cli.ts that this host does not have yet.
@@ -262,7 +287,6 @@ const NOT_YET: &[&str] = &[
     "profile-hz",
     "profile-insns",
     "profile-root",
-    "restore",
     "sound",
     "sound-wav",
     "tailscale",
@@ -277,9 +301,10 @@ const NOT_YET: &[&str] = &[
 ];
 
 /// The `{NAME=...}` tokens of js/cli.ts's `--input` that this host does not have yet.
-const NOT_YET_TOKENS: &[&str] = &[
-    "fb", "save", "suspend", "key", "rel", "btn", "wheel", "abs", "abtn", "awheel",
-];
+const NOT_YET_TOKENS: &[&str] = &["fb", "key", "rel", "btn", "wheel", "abs", "abtn", "awheel"];
+
+/// The tokens that take a snapshot.
+const SNAPSHOT_TOKENS: &[&str] = &["save", "suspend"];
 
 /// js/cli.ts's warning for more CPUs than host threads, with `std::thread::available_parallelism()`.
 pub(crate) fn cpus_warning(cpus: u32, threads: usize) -> Option<String> {
@@ -451,7 +476,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut no_net, mut mtu, mut wisp, mut no_vsock) = (false, None, None, false);
     let (mut forwards, mut mounts) = (Vec::new(), Vec::<MountArg>::new());
     let (mut shm, mut wasi) = (false, false);
-    let mut cpus = None;
+    let (mut cpus, mut restore) = (None, None);
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
@@ -525,6 +550,10 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                     .ok_or_else(|| format!("--jit-budget N: a whole number, not {v:?}"))?;
                 once(&mut budget, n, a)?;
             }
+            "--restore" => match value("FILE")? {
+                "" => return Err("--restore needs a FILE".into()),
+                v => once(&mut restore, PathBuf::from(v), a)?,
+            },
             "--snapshot" => snapshot = true,
             "--no-jit" => jit = false,
             "--no-jit-reset" => jit_reset = false,
@@ -596,8 +625,9 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let data = data.map(|file| DataArg { file, template });
     // Alpine, unless the boot is a custom one (js/cli.ts:327-330).
     let custom = initrd.is_some() || append.is_some() || !disks.is_empty();
-    let distro_is_default = distro.is_none() && !custom;
-    let distro = distro.unwrap_or(if custom {
+    let distro_from_snapshot = restore.is_some() && distro.is_none();
+    let distro_is_default = distro.is_none() && !custom && restore.is_none();
+    let distro = distro.unwrap_or(if custom || restore.is_some() {
         Distro::None
     } else {
         Distro::Name("alpine".into())
@@ -652,7 +682,56 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         input_delay: delay.unwrap_or(0.0),
         size,
         mounts,
+        restore,
+        distro_from_snapshot,
     })
+}
+
+/// A restore's default distro (js/cli.ts:330): the image the snapshot names, when its first disk
+/// is a distro, else none.
+pub(crate) fn restore_distro(s: &Snapshot, exists: impl Fn(&str) -> bool) -> Distro {
+    match s.disks().first() {
+        Some(d) if d.identity.starts_with("distro ") => distro_of(&d.name, exists),
+        _ => Distro::None,
+    }
+}
+
+/// `rel` of a path as typed: resolved against `cwd` first.
+pub(crate) fn rel_typed(p: &Path, cwd: &Path) -> String {
+    rel(&resolve(&p.to_string_lossy(), cwd), cwd)
+}
+
+/// js/cli.ts's snapshot line for a saved file: `FILE` as typed, sizes in MiB.
+pub(crate) fn snapshot_line(
+    file: &Path,
+    bytes: u64,
+    s: &Snapshot,
+    copied: Duration,
+    written: Duration,
+) -> String {
+    const MIB: f64 = 1_048_576.0;
+    format!(
+        "\n[host] snapshot: {}, {:.1} MiB of {} MiB ({:.0} MiB free left out, parked and copied in {:.0} ms, written in {:.0} ms)",
+        file.display(),
+        bytes as f64 / MIB,
+        s.memory_bytes() as f64 / MIB,
+        s.free_bytes() as f64 / MIB,
+        copied.as_secs_f64() * 1e3,
+        written.as_secs_f64() * 1e3,
+    )
+}
+
+/// js/cli.ts's line for a restore: the CPUs only when there is more than one.
+pub(crate) fn restoring_line(file: &str, s: &Snapshot) -> String {
+    let cpus = if s.cpus() > 1 {
+        format!(", {} CPUs", s.cpus())
+    } else {
+        String::new()
+    };
+    format!(
+        "[host] restoring {file} ({} MiB{cpus})",
+        s.memory_bytes() as f64 / 1_048_576.0
+    )
 }
 
 /// The `{...}` token of js/cli.ts's `--input` split at the start of `b`: (its text, its length).
@@ -667,12 +746,13 @@ fn token_at(b: &[u8]) -> Option<(&[u8], usize)> {
     let named = t == b"sync"
         || NOT_YET_TOKENS
             .iter()
+            .chain(SNAPSHOT_TOKENS)
             .any(|n| t.len() > n.len() + 1 && t.starts_with(n.as_bytes()) && t[n.len()] == b'=');
     (pause || named).then_some((t, end + 1))
 }
 
-/// `\n` is a newline, `^C` byte 3, `{N}` a pause of N seconds, `{sync}` a sync; js/cli.ts's
-/// other tokens are refused.
+/// `\n` is a newline, `^C` byte 3, `{N}` a pause of N seconds, `{sync}` a sync, `{save=FILE}`
+/// and `{suspend=FILE}` snapshots; js/cli.ts's other tokens are refused.
 pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
     // In js/cli.ts's order: \n and ^C first, then the tokens.
     let s = s.replace("\\n", "\n").replace("^C", "\x03");
@@ -690,13 +770,17 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
         let t = String::from_utf8_lossy(t);
         if t == "sync" {
             steps.push(Step::Sync);
+        } else if let Some(f) = t.strip_prefix("save=") {
+            steps.push(Step::Save(PathBuf::from(f)));
+        } else if let Some(f) = t.strip_prefix("suspend=") {
+            steps.push(Step::Suspend(PathBuf::from(f)));
         } else if t.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
             let s = seconds(&t)
                 .ok_or_else(|| format!("--input: the pause {{{t}}} is not a number of seconds"))?;
             steps.push(Step::Wait(s));
         } else {
             return Err(format!(
-                "--input: {{{t}}} is not in this host yet (it has \\n, ^C, {{N}} and {{sync}})"
+                "--input: {{{t}}} is not in this host yet (it has \\n, ^C, {{N}}, {{sync}}, {{save=FILE}} and {{suspend=FILE}})"
             ));
         }
         i += len;
@@ -1240,7 +1324,6 @@ mod tests {
             (&["k", "--display"], "--display"),
             (&["k", "--sound"], "--sound"),
             (&["k", "--worker"], "--worker"),
-            (&["k", "--restore", "f"], "--restore"),
             (&["k", "--profile", "f"], "--profile"),
             (&["k", "--frobnicate"], "--frobnicate"),
             (&["k", "--mem"], "--mem"),
@@ -1366,24 +1449,62 @@ mod tests {
             ])
         );
         assert_eq!(parse_input_script("{sync}"), Ok(vec![Step::Sync]));
+        assert_eq!(
+            parse_input_script(r"{save=a.kwsnap}x{suspend=../b c}"),
+            Ok(vec![
+                Step::Save("a.kwsnap".into()),
+                Step::Send(b"x".to_vec()),
+                Step::Suspend("../b c".into())
+            ])
+        );
+        // No file: not a token, as in js/cli.ts.
+        assert_eq!(
+            parse_input_script("{save=}"),
+            Ok(vec![Step::Send(b"{save=}".to_vec())])
+        );
         // Not a token: literal text, as in js/cli.ts.
         assert_eq!(
             parse_input_script("a{b}c{sync=1}{Sync}"),
             Ok(vec![Step::Send(b"a{b}c{sync=1}{Sync}".to_vec())])
         );
-        for t in [
-            "{fb=x.ppm}",
-            "{save=f}",
-            "{suspend=f}",
-            "{key=a}",
-            "{rel=1,2}",
-        ] {
+        for t in ["{fb=x.ppm}", "{key=a}", "{rel=1,2}"] {
             assert!(
                 parse_input_script(t)
                     .unwrap_err()
                     .contains(&t[1..t.len() - 1].split('=').next().unwrap().to_string())
             );
         }
+    }
+
+    #[test]
+    fn restore_flag() {
+        let Parsed::Run(c) = p(&["k", "--restore", "a.kwsnap"]) else {
+            panic!()
+        };
+        assert_eq!(c.restore, Some(PathBuf::from("a.kwsnap")));
+        // The snapshot's distro, until --distro or no restore.
+        assert!(c.distro_from_snapshot);
+        assert!(!c.opts.distro_is_default);
+        assert_eq!(c.opts.cpus, 0);
+        let Parsed::Run(c) = p(&["k", "--restore", "a", "--distro", "none"]) else {
+            panic!()
+        };
+        assert!(!c.distro_from_snapshot);
+        let Parsed::Run(c) = p(&["k"]) else { panic!() };
+        assert_eq!((c.restore, c.distro_from_snapshot), (None, false));
+        assert!(refused(&["k", "--restore", "a", "--restore", "b"]).contains("twice"));
+        assert!(refused(&["k", "--restore", ""]).contains("--restore"));
+        assert!(refused(&["k", "--restore"]).contains("--restore needs a value"));
+    }
+
+    #[test]
+    fn rel_names_a_file_as_js_does() {
+        let cwd = Path::new("/w/x");
+        assert_eq!(rel_typed(Path::new("a.kwsnap"), cwd), "a.kwsnap");
+        assert_eq!(rel_typed(Path::new("../a"), cwd), "../a");
+        assert_eq!(rel_typed(Path::new("/w/x/d/a"), cwd), "d/a");
+        assert_eq!(rel_typed(Path::new("/q/a"), cwd), "../../q/a");
+        assert_eq!(rel_typed(Path::new("/w/x"), cwd), "/w/x");
     }
 
     #[test]
