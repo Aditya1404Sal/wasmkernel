@@ -1583,7 +1583,8 @@ mod tests {
     use crate::fetch::FetchCode;
     use crate::limits::{ChannelLimits, MIN_QUEUE};
     use crate::machine::tests::{
-        Sink, idle_kernel, kernel_options, lookup, options, run, tiny, wat, yielding_kernel,
+        CLOCK_LOOP, DONE, START_1, Sink, idle_kernel, kernel_options, lookup, options, run,
+        smp_kernel, tiny, wat, yielding_kernel,
     };
     use crate::testdir::TempDir;
     use crate::tty::{
@@ -1654,6 +1655,23 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         assert_eq!(e, test_stop());
         assert_eq!(m.wait(), e);
+    }
+
+    #[test]
+    fn machine_wait_returns_after_every_cpu_ended() {
+        let dir = TempDir::new();
+        // CPU 1 reads its clock until the machine ends; CPU 0 exits 7 once CPU 1 runs.
+        let cpu0 = format!("{START_1} (call $wait0 (i32.const {DONE})) (call $exit (i32.const 7))");
+        let cpu1 = format!("(call $raise0 (i32.const {DONE})) {CLOCK_LOOP}");
+        let mut opts = kernel_options(&dir, &wat(&smp_kernel(&cpu0, &cpu1)));
+        opts.cpus = 2;
+        let (m, _, sink) = start(&opts);
+        let m = m.expect("the machine starts");
+        assert_eq!(m.cpus(), 2);
+        let e = m.wait();
+        assert_eq!((e.code, e.reason.as_str()), (7, "halt"));
+        // The end joins every CPU before the exit is given, or logs the ones it left.
+        assert!(!sink.text().contains("did not stop"), "{}", sink.text());
     }
 
     #[test]

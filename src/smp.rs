@@ -10,20 +10,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use wasmtime::{Engine, Module, SharedMemory};
+use wasmtime::{Engine, Module, SharedMemory, Store};
 
 use crate::console::{Control, Exit};
 use crate::cpu::{self, Counts, Cpu};
 use crate::jit::{JitBudget, JitConfig};
 use crate::load::KernelKind;
 use crate::machine::Shared;
-use crate::mem::GuestMem;
+use crate::mem::{GuestMem, Ram};
 
 /// NR_CPUS of the SMP kernel (`js/core/cpu.ts` MAX_CPUS): a kernel asked for more gets this many.
 pub(crate) const MAX_CPUS: u32 = 16;
 /// KW_IPI_STOP (kernel asm/irq.h): the stop IPI, which the kernel takes even with interrupts off.
-#[allow(dead_code)] // raised on CPU 0's word when another CPU ends the machine (Task 8)
 pub(crate) const IPI_STOP: u32 = 1 << 26;
+/// KW_IPI_KICK: no handler; it ends a blocking wait, and an idle CPU takes it as an interrupt.
+const IPI_KICK: u32 = 1 << 27;
 /// `kw_prof`'s version that holds the interrupt words.
 const PROF_VERSION: u32 = 2;
 /// Where `kw_prof`'s `irq_word[NR_CPUS]` starts.
@@ -32,6 +33,8 @@ const PROF_WORDS: u64 = 56;
 const ENOSYS: i32 = -38;
 /// How long the end waits for the other CPUs.
 const END_WAIT: Duration = Duration::from_secs(2);
+/// How long it waits after a guest panic, which parks them where no notify reaches (D7, B).
+const PANIC_WAIT: Duration = Duration::from_millis(100);
 /// How much longer the end waits for `irq0`.
 const WATCH_WAIT: Duration = Duration::from_millis(100);
 
@@ -208,8 +211,9 @@ impl Smp {
         (word.is_multiple_of(4) && word.checked_add(4)? <= m.len()).then_some(word)
     }
 
-    /// A fatal of CPU `cpu`, as `js/core/kernel.ts`'s `fatal` of the message that CPU posts.
-    fn fatal(&self, cpu: u32, why: &str) {
+    /// A fatal of CPU `cpu`, as `js/core/kernel.ts`'s `fatal` of the message that CPU posts:
+    /// the exit when it is the machine's.
+    fn fatal(&self, cpu: u32, why: &str) -> Option<Exit> {
         let shared = &self.parts.shared;
         let why = format!("CPU {cpu}: {why}");
         shared.log_line(&format!("[host] fatal: {why}"));
@@ -217,22 +221,54 @@ impl Smp {
             code: 255,
             reason: why,
         };
-        if cpu::record(shared, exit.clone()) {
-            shared.control.stop(exit);
-        }
+        cpu::record(shared, exit.clone()).then_some(exit)
     }
 
-    /// Ends the other CPUs after CPU 0's run returned: they stop at their next stop point, and
-    /// a CPU waiting on its word is woken every 1 ms; 2 s at most. Their ends, by CPU.
-    pub(crate) fn end(&self) -> Vec<CpuEnd> {
+    /// Another CPU's run ended before CPU 0's (`js/core/cpu.ts` stopCpu0): stops the machine
+    /// with `recorded` when that CPU recorded the exit, then raises the stop IPI on CPU 0's word,
+    /// which CPU 0 takes even while it spins with interrupts off, for a CPU that is gone.
+    fn stop_cpu0(&self, recorded: Option<Exit>) {
+        let p = &self.parts;
+        if let Some(exit) = recorded {
+            p.shared.control.stop(exit);
+        }
+        if self.ending() || p.word0 == 0 {
+            return;
+        }
+        // A view of its own: this CPU's Store may be gone (a fatal before its run).
+        let (ram, mut store) = (Ram::Shared(p.memory.clone()), Store::new(&p.engine, ()));
+        self.raise(&ram.view(&mut store), p.word0, IPI_STOP);
+    }
+
+    /// Raises `bits` in the interrupt word at `word` and wakes all its waiters, as the kernel's
+    /// `kw_irq_raise` does: CPU 0's word has the watcher's wait too.
+    fn raise(&self, m: &GuestMem, word: u64, bits: u32) {
+        let _ = m.or_u32(word, bits);
+        let _ = self.parts.memory.atomic_notify(word, u32::MAX);
+    }
+
+    /// Ends the other CPUs after CPU 0's run returned: they stop at their next stop point (their
+    /// clock among them), and every 1 ms each CPU's word gets a kick and a notify; 2 s at most,
+    /// 100 ms after a guest panic (`panicked`). Their ends, by CPU; one line per CPU left.
+    pub(crate) fn end(&self, panicked: bool) -> Vec<CpuEnd> {
         self.ending.store(true, Ordering::SeqCst);
-        let deadline = Instant::now() + END_WAIT;
-        let words: Vec<u64> = lock(&self.words).iter().flatten().copied().collect();
+        let (wait, said) = match panicked {
+            true => (PANIC_WAIT, "100 ms"),
+            false => (END_WAIT, "2 s"),
+        };
+        let deadline = Instant::now() + wait;
+        let words = lock(&self.words).clone();
         let mut running = std::mem::take(&mut *lock(&self.threads));
         let mut ends = Vec::new();
+        let p = &self.parts;
+        let (ram, mut store) = (Ram::Shared(p.memory.clone()), Store::new(&p.engine, ()));
+        let m = ram.view(&mut store);
         loop {
-            for &w in &words {
-                let _ = self.parts.memory.atomic_notify(w, u32::MAX);
+            for (cpu, _) in &running {
+                // An idle CPU with no timer armed reads its clock only to take an interrupt.
+                if let Some(w) = words[*cpu as usize] {
+                    self.raise(&m, w, IPI_KICK);
+                }
             }
             let (done, rest): (Vec<_>, Vec<_>) =
                 running.into_iter().partition(|(_, t)| t.is_finished());
@@ -244,23 +280,18 @@ impl Smp {
             thread::sleep(Duration::from_millis(1));
         }
         for (cpu, _) in running {
-            self.parts.shared.log_line(&format!(
-                "[host] CPU {cpu} did not stop within 2 s; left running"
+            p.shared.log_line(&format!(
+                "[host] CPU {cpu} did not stop within {said}; left running"
             ));
         }
         self.watching.store(false, Ordering::Relaxed);
-        if let Some(irq0) = lock(&self.watcher).take() {
-            let p = &self.parts;
-            if !close_watcher(
-                &p.shared.control,
-                &p.memory,
-                p.word0,
-                irq0,
-                deadline + WATCH_WAIT,
-            ) {
-                p.shared
-                    .log_line("[host] the interrupt watcher did not stop; left running");
-            }
+        let irq0 = lock(&self.watcher).take();
+        let until = deadline + WATCH_WAIT;
+        if let Some(t) = irq0
+            && !close_watcher(&p.shared.control, &p.memory, p.word0, t, until)
+        {
+            p.shared
+                .log_line("[host] the interrupt watcher did not stop; left running");
         }
         ends.sort_by_key(|e| e.cpu);
         ends
@@ -314,13 +345,15 @@ fn run_secondary(smp: Arc<Smp>, cpu: u32, idle: i64) -> CpuEnd {
     if smp.ending() {
         return end;
     }
-    match Cpu::secondary(&smp, cpu, idle) {
+    let recorded = match Cpu::secondary(&smp, cpu, idle) {
         Ok(mut c) => {
-            c.run_secondary();
+            let recorded = c.run_secondary();
             end.counts = c.counts();
+            recorded
         }
         Err(why) => smp.fatal(cpu, &why),
-    }
+    };
+    smp.stop_cpu0(recorded);
     end
 }
 

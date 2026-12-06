@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::block::{BlockHost, BlockStats, MAX_DISKS};
 use crate::chanloop::{self, ChanApi, ChanHandle, ChanLoop};
 use crate::console::{Control, Exit, Output};
-use crate::cpu::{Cpu, CpuParts, Devices};
+use crate::cpu::{self, Cpu, CpuParts, Devices};
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
 use crate::http::{HttpConfig, HttpDisk};
 use crate::images::Finder;
@@ -327,7 +327,8 @@ fn boot_and_run(
     let ran = Instant::now();
     let exit = cpu.run();
     let ran = ran.elapsed();
-    let ends = smp.as_ref().map(|s| s.end()).unwrap_or_default();
+    let panicked = exit.code == cpu::EXIT_PANIC;
+    let ends = smp.as_ref().map(|s| s.end(panicked)).unwrap_or_default();
     let c = cpu.counts();
     let name = kernel.file_name().unwrap_or(kernel.as_os_str());
     let stats = format!(
@@ -1183,9 +1184,20 @@ pub(crate) mod tests {
     }
 
     /// Runs `UNKERNEL_TEST_SMP_KERNEL` on `cpus` CPUs with `initramfs/<cpio>` from beside
-    /// `UNKERNEL_TEST_KERNEL`'s bundle and the command line `append`, stopped after 900 s: the
-    /// console text and the exit. Without them, None and the skip line.
-    fn run_real_smp(cpus: u32, cpio: &str, append: &str) -> Option<(String, Exit)> {
+    /// `UNKERNEL_TEST_KERNEL`'s bundle and the command line `append`, stopped after 900 s.
+    /// Without them, None and the skip line.
+    fn run_real_smp(cpus: u32, cpio: &str, append: &str) -> Option<Run> {
+        run_real_smp_stopped(cpus, cpio, append, 900, "the test gave up")
+    }
+
+    /// `run_real_smp`, stopped with 124 and `reason` `secs` after the start, as `--timeout` does.
+    fn run_real_smp_stopped(
+        cpus: u32,
+        cpio: &str,
+        append: &str,
+        secs: u64,
+        reason: &str,
+    ) -> Option<Run> {
         let (Some(k), Some(smp)) = (
             std::env::var_os("UNKERNEL_TEST_KERNEL"),
             std::env::var_os("UNKERNEL_TEST_SMP_KERNEL"),
@@ -1213,42 +1225,40 @@ pub(crate) mod tests {
         let control = Control::new();
         let (out, log) = (Sink::default(), Sink::default());
         let (giver, (done, ran)) = (control.clone(), std::sync::mpsc::channel::<()>());
+        let reason = reason.to_string();
         let guard = thread::spawn(move || {
             let gave_up = Err(std::sync::mpsc::RecvTimeoutError::Timeout);
-            if ran.recv_timeout(Duration::from_secs(900)) == gave_up {
-                giver.stop(Exit {
-                    code: 124,
-                    reason: "the test gave up".into(),
-                });
+            if giver.wait_started() && ran.recv_timeout(Duration::from_secs(secs)) == gave_up {
+                giver.stop(Exit { code: 124, reason });
             }
         });
         let exit = run(&opts, control, Box::new(out.clone()), Box::new(log.clone()));
         drop(done);
         guard.join().unwrap();
-        let text = out.text();
-        eprintln!("{text}\n[test] log:\n{}[test] exit: {exit:?}", log.text());
-        Some((text, exit))
+        let (out, log) = (out.text(), log.text());
+        eprintln!("{out}\n[test] log:\n{log}[test] exit: {exit:?}");
+        Some(Run { exit, out, log })
     }
 
     const KWTEST: &str = "console=hvc0 rdinit=/usr/bin/kwtest";
 
     #[test]
     fn kwtest_passes_on_the_smp_kernel_on_one_cpu() {
-        let Some((text, exit)) = run_real_smp(1, "base-test.cpio", KWTEST) else {
+        let Some(r) = run_real_smp(1, "base-test.cpio", KWTEST) else {
             return;
         };
-        assert!(text.contains("kwtest: 0 failure(s)"), "{text}");
-        assert_eq!(exit.code, 0, "{exit:?}");
+        assert!(r.out.contains("kwtest: 0 failure(s)"), "{r:?}");
+        assert_eq!(r.exit.code, 0, "{r:?}");
     }
 
     #[test]
     fn kwtest_passes_on_2_and_4_cpus() {
         for cpus in [2, 4] {
-            let Some((text, exit)) = run_real_smp(cpus, "base-test.cpio", KWTEST) else {
+            let Some(r) = run_real_smp(cpus, "base-test.cpio", KWTEST) else {
                 return;
             };
-            assert!(text.contains("kwtest: 0 failure(s)"), "{cpus} CPUs: {text}");
-            assert_eq!(exit.code, 0, "{cpus} CPUs: {exit:?}");
+            assert!(r.out.contains("kwtest: 0 failure(s)"), "{cpus} CPUs: {r:?}");
+            assert_eq!(r.exit.code, 0, "{cpus} CPUs: {r:?}");
         }
     }
 
@@ -1256,11 +1266,11 @@ pub(crate) mod tests {
     fn kwtest_smp_checks_pass_5_times_on_2_cpus() {
         let append = format!("{KWTEST} -- smp");
         for run in 1..=5 {
-            let Some((text, exit)) = run_real_smp(2, "base-test.cpio", &append) else {
+            let Some(r) = run_real_smp(2, "base-test.cpio", &append) else {
                 return;
             };
-            assert!(text.contains("kwtest: 0 failure(s)"), "run {run}: {text}");
-            assert_eq!(exit.code, 0, "run {run}: {exit:?}");
+            assert!(r.out.contains("kwtest: 0 failure(s)"), "run {run}: {r:?}");
+            assert_eq!(r.exit.code, 0, "run {run}: {r:?}");
         }
     }
 
@@ -1268,22 +1278,77 @@ pub(crate) mod tests {
     fn nproc_is_the_cpu_count() {
         let append = r#"console=hvc0 rdinit=/bin/sh -- -c "nproc; poweroff -f""#;
         for cpus in [2, 4] {
-            let Some((text, exit)) = run_real_smp(cpus, "base.cpio", append) else {
+            let Some(r) = run_real_smp(cpus, "base.cpio", append) else {
                 return;
             };
             let want = cpus.to_string();
             assert!(
-                text.lines().any(|l| l.trim() == want),
-                "{cpus} CPUs: {text}"
+                r.out.lines().any(|l| l.trim() == want),
+                "{cpus} CPUs: {r:?}"
             );
-            assert_eq!(exit.code, 0, "{cpus} CPUs: {exit:?}");
+            assert_eq!(r.exit.code, 0, "{cpus} CPUs: {r:?}");
+            assert_every_cpu_stopped(&r);
+        }
+    }
+
+    /// Shell lines that put the shell into a cgroup of CPU `cpu` alone: the initramfs's busybox
+    /// has no taskset. `/usr/bin/kwtest cpu` then says where its children run.
+    fn on_cpu(cpu: u32) -> String {
+        format!(
+            "mkdir -p /mnt/c{cpu}; echo {cpu} > /mnt/c{cpu}/cpuset.cpus; echo $$ > /mnt/c{cpu}/cgroup.procs"
+        )
+    }
+
+    const CPUSETS: &str = "mount -t cgroup2 none /mnt; echo +cpuset > /mnt/cgroup.subtree_control";
+
+    #[test]
+    fn poweroff_from_cpu_1_exits_0() {
+        let pin = on_cpu(1);
+        let append = format!(
+            r#"console=hvc0 rdinit=/bin/sh -- -c "{CPUSETS}; {pin}; /usr/bin/kwtest cpu; echo on-cpu-$?; poweroff -f""#
+        );
+        for cpus in [2, 4] {
+            let Some(r) = run_real_smp(cpus, "base-test.cpio", &append) else {
+                return;
+            };
+            assert!(r.out.contains("on-cpu-1"), "{cpus} CPUs: {r:?}");
+            assert_eq!(r.exit.code, 0, "{cpus} CPUs: {r:?}");
+            assert_every_cpu_stopped(&r);
+        }
+    }
+
+    #[test]
+    fn a_timeout_with_busy_cpus_exits_124() {
+        // A busy loop on CPU 0 and one on CPU 1; at 4 CPUs the others idle.
+        let busy = |cpu: u32| {
+            let pin = on_cpu(cpu);
+            format!(
+                "sh -c '{pin}; /usr/bin/kwtest cpu; echo busy-on-cpu-$?; while :; do :; done' &"
+            )
+        };
+        let (b0, b1) = (busy(0), busy(1));
+        let append =
+            format!(r#"console=hvc0 rdinit=/bin/sh -- -c "{CPUSETS}; {b0} {b1} sleep 1000""#);
+        for cpus in [2, 4] {
+            let Some(r) =
+                run_real_smp_stopped(cpus, "base-test.cpio", &append, 10, "timeout after 10s")
+            else {
+                return;
+            };
+            for cpu in [0, 1] {
+                let line = format!("busy-on-cpu-{cpu}");
+                assert!(r.out.contains(&line), "{cpus} CPUs: {r:?}");
+            }
+            let got = (r.exit.code, r.exit.reason.as_str());
+            assert_eq!(got, (124, "timeout after 10s"), "{cpus} CPUs: {r:?}");
+            assert_every_cpu_stopped(&r);
         }
     }
 
     /// The store that marks the data as initialised, first in `smp_kernel`'s `_start`.
     const INIT_FLAG_2: &str = "(i32.atomic.store (i32.const 2048) (i32.const 2))";
     /// Starts CPU 1 with the idle argument 0, else exit 10.
-    const START_1: &str = r#"
+    pub(crate) const START_1: &str = r#"
         (if (i32.ne (call $start (i32.const 1) (i64.const 0)) (i32.const 0))
           (then (call $exit (i32.const 10))))"#;
     /// CPU 0 tries to start CPU 1 (it cannot on one CPU) and exits 0.
@@ -1291,15 +1356,20 @@ pub(crate) mod tests {
         (drop (call $start (i32.const 1) (i64.const 0)))
         (call $exit (i32.const 0))"#;
     /// The bit the test kernels' CPUs raise in CPU 0's word to say they are done.
-    const DONE: u32 = 1 << 16;
+    pub(crate) const DONE: u32 = 1 << 16;
+    /// Another CPU reads its clock until the machine ends, as an idle CPU does between waits.
+    pub(crate) const CLOCK_LOOP: &str = r#"
+        (loop $clock
+          (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 1608)))
+          (br $clock))"#;
 
     /// A many-CPU kernel: a shared memory, the SMP imports, `__wasm_init_memory_flag` at 2048
     /// (set to 2 first in `_start`), `kw_prof` at 3072 (version 2, CPU N's word at 1024 + 64 N,
     /// so CPU 0's is `wasm_host_irqs`). `_start` runs `cpu0`; `kw_secondary_entry(idle)` runs
     /// `secondary`, then waits on CPU 1's word and yields, until the machine ends.
     /// `ret_from_fork` switches back to its parent and dies. Text: "idle=" at 256, "\n" at 261,
-    /// "line from cpu 0\n" at 262, "line from cpu 1\n" at 278.
-    fn smp_kernel(cpu0: &str, secondary: &str) -> String {
+    /// "line from cpu 0\n" at 262, "line from cpu 1\n" at 278, "no stop bit\n" at 294.
+    pub(crate) fn smp_kernel(cpu0: &str, secondary: &str) -> String {
         format!(
             r#"(module
               (import "env" "memory" (memory 1 65536 shared))
@@ -1307,7 +1377,9 @@ pub(crate) mod tests {
               (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
               (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
               (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
               (import "unkernel" "wasm_switch_to" (func $switch (param i64 i64 i32 i32) (result i64)))
+              (import "unkernel" "kw_host_jit_compile" (func $compile (param i64 i64 i32 i32) (result i32)))
               (import "unkernel" "wasm_cpu_count" (func $count (result i32)))
               (import "unkernel" "wasm_cpu_start" (func $start (param i32 i64) (result i32)))
               (import "unkernel" "wasm_init_flag" (func $flag (result i64)))
@@ -1317,7 +1389,7 @@ pub(crate) mod tests {
               (global (export "__wasm_init_memory_flag") i32 (i32.const 2048))
               (global (export "kw_prof") i32 (i32.const 3072))
               (global (export "_end") i32 (i32.const 8192))
-              (data (i32.const 256) "idle=\0aline from cpu 0\0aline from cpu 1\0a")
+              (data (i32.const 256) "idle=\0aline from cpu 0\0aline from cpu 1\0ano stop bit\0a")
               (func $print (param $iov i32) (param $p i32) (param $n i32)
                 (i32.store (local.get $iov) (local.get $p))
                 (i32.store offset=4 (local.get $iov) (local.get $n))
@@ -1350,6 +1422,18 @@ pub(crate) mod tests {
                     (br_if $wait (i32.ne (memory.atomic.wait32 (i32.const 1024) (i32.const 0)
                       (i64.const 5000000000)) (i32.const 2)))
                     (call $exit (i32.const 4)))))
+              ;; CPU 0 spins in wasm, with no stop point, until `bit` is up in its word: 1; after 5 s
+              ;; of its clock (no stop point on CPU 0), 0.
+              (func $spin0 (param $bit i32) (result i32) (local $end i64)
+                (local.set $end (i64.add (call $now0) (i64.const 5000000000)))
+                (loop $spin
+                  (if (i32.and (i32.atomic.load (i32.const 1024)) (local.get $bit))
+                    (then (return (i32.const 1))))
+                  (br_if $spin (i64.lt_u (call $now0) (local.get $end))))
+                (i32.const 0))
+              (func $now0 (result i64)
+                (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 1600)))
+                (i64.load (i32.const 1600)))
               (func $raise0 (param $bit i32)
                 (drop (i32.atomic.rmw.or (i32.const 1024) (local.get $bit)))
                 (drop (memory.atomic.notify (i32.const 1024) (i32.const 1))))
@@ -1446,7 +1530,7 @@ pub(crate) mod tests {
             "",
         );
         let (mut b, log, _dir) = boot_smp(&wat(&k), 2);
-        assert!(b.smp.as_ref().unwrap().end().is_empty());
+        assert!(b.smp.as_ref().unwrap().end(false).is_empty());
         let exit = b.cpu.run();
         assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
     }
@@ -1738,7 +1822,7 @@ pub(crate) mod tests {
         let (mut b, log, _dir) = boot_smp(&wat(&smp_kernel(&cpu0, &cpu1)), 2);
         let exit = b.cpu.run();
         assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
-        let ends = b.smp.as_ref().unwrap().end();
+        let ends = b.smp.as_ref().unwrap().end(false);
         assert_eq!(ends.len(), 1, "{}", log.text());
         assert_eq!((ends[0].cpu, ends[0].counts.switches), (1, 2));
         assert!(!log.text().contains("did not stop"), "{}", log.text());
@@ -1765,6 +1849,132 @@ pub(crate) mod tests {
         let took = t.elapsed();
         assert_eq!((r.exit.code, r.log.as_str()), (0, ""), "{r:?}");
         assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// CPU 0 spins with no stop point for the stop bit (5 s at most, then "no stop bit"), then
+    /// yields: only the stop bit gets it to a stop point.
+    fn spin_for_the_stop_bit() -> String {
+        let stop = smp::IPI_STOP;
+        format!(
+            r#"(if (i32.eqz (call $spin0 (i32.const {stop})))
+              (then (call $print (i32.const 512) (i32.const 294) (i32.const 12))))
+            (drop (call $yield))
+            (call $exit (i32.const 3))"#
+        )
+    }
+
+    #[test]
+    fn a_secondary_exit_raises_the_stop_bit_on_cpu_0_and_ends_the_machine() {
+        let cpu0 = format!("{START_1} {}", spin_for_the_stop_bit());
+        let r = run_smp(2, &cpu0, "(call $exit (i32.const 7))");
+        let got = (r.exit.code, r.exit.reason.as_str(), r.out.as_str());
+        assert_eq!((got, r.log.as_str()), ((7, "halt", ""), ""), "{r:?}");
+    }
+
+    #[test]
+    fn a_secondary_idle_without_a_timeout_ends_at_the_machine_end() {
+        let cpu0 = format!("{START_1} (call $wait0 (i32.const {DONE})) (call $exit (i32.const 0))");
+        // CPU 1 waits on its word with no timeout, then reads its clock, as an idle CPU does.
+        let cpu1 = format!(
+            r#"(call $raise0 (i32.const {DONE}))
+               (loop $idle
+                 (drop (memory.atomic.wait32 (i32.const 1088) (i32.const 0) (i64.const -1)))
+                 (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 1608)))
+                 (br $idle))"#
+        );
+        let (mut b, log, _dir) = boot_smp(&wat(&smp_kernel(&cpu0, &cpu1)), 2);
+        let exit = b.cpu.run();
+        assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
+        let t = Instant::now();
+        let ends = b.smp.as_ref().unwrap().end(false);
+        let cpus: Vec<u32> = ends.iter().map(|e| e.cpu).collect();
+        assert_eq!((cpus, log.text()), (vec![1], String::new()));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_secondary_idle_with_no_timer_ends_at_the_machine_end() {
+        let cpu0 = format!("{START_1} (call $wait0 (i32.const {DONE})) (call $exit (i32.const 0))");
+        // The kernel's idle with no timer armed: it waits while its word is 0 and reads its
+        // clock only to take what is pending there, so a notify alone leaves it waiting.
+        let cpu1 = format!(
+            r#"(call $raise0 (i32.const {DONE}))
+               (loop $idle
+                 (if (i32.eqz (i32.atomic.load (i32.const 1088)))
+                   (then (drop (memory.atomic.wait32 (i32.const 1088) (i32.const 0) (i64.const -1))))
+                   (else
+                     (drop (i32.atomic.rmw.xchg (i32.const 1088) (i32.const 0)))
+                     (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 1608)))))
+                 (br $idle))"#
+        );
+        let (mut b, log, _dir) = boot_smp(&wat(&smp_kernel(&cpu0, &cpu1)), 2);
+        let exit = b.cpu.run();
+        assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
+        let ends = b.smp.as_ref().unwrap().end(false);
+        let cpus: Vec<u32> = ends.iter().map(|e| e.cpu).collect();
+        assert_eq!((cpus, log.text()), (vec![1], String::new()));
+    }
+
+    #[test]
+    fn a_stop_ends_a_secondary_spinning_on_the_clock() {
+        // CPU 0 spins once CPU 1 runs, so the stop reaches CPU 1's clock alone; CPU 1's end
+        // then raises the stop bit on CPU 0.
+        let cpu0 = format!(
+            r#"{START_1}
+            (call $wait0 (i32.const {DONE}))
+            (call $print (i32.const 512) (i32.const 262) (i32.const 16))
+            {}"#,
+            spin_for_the_stop_bit()
+        );
+        let cpu1 = format!("(call $raise0 (i32.const {DONE})) {CLOCK_LOOP}");
+        let (control, out) = (Control::new(), Sink::default());
+        let stopper = thread::spawn({
+            let (control, out) = (control.clone(), out.clone());
+            move || {
+                let t = Instant::now();
+                while !out.text().contains("line from cpu 0") && t.elapsed().as_secs() < 10 {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                control.stop(Exit {
+                    code: 124,
+                    reason: "timeout after 1s".into(),
+                });
+            }
+        });
+        let k = wat(&smp_kernel(&cpu0, &cpu1));
+        let (exit, log) = run_with(&k, control, Box::new(out.clone()), |o, _| o.cpus = 2);
+        stopper.join().unwrap();
+        let want = (124, "line from cpu 0\n".to_string(), String::new());
+        assert_eq!((exit.code, out.text(), log), want, "{exit:?}");
+    }
+
+    #[test]
+    fn a_cpu_parked_outside_its_word_is_left_with_one_line() {
+        // As kw_ipi_stop parks the others after a panic: a wait on a private address (D7, B).
+        let cpu0 =
+            format!("{START_1} (call $wait0 (i32.const {DONE})) (call $exit (i32.const 253))");
+        let cpu1 = format!(
+            r#"(call $raise0 (i32.const {DONE}))
+               (loop $park
+                 (drop (memory.atomic.wait32 (i32.const 1344) (i32.const 0) (i64.const -1)))
+                 (br $park))"#
+        );
+        let r = run_smp(2, &cpu0, &cpu1);
+        assert_eq!(r.exit.code, 253, "{r:?}");
+        let line = "[host] CPU 1 did not stop within 100 ms; left running\n";
+        assert_eq!(r.log, format!("[host] kernel panic: \n{line}"), "{r:?}");
+    }
+
+    #[test]
+    fn a_secondarys_jit_lines_name_its_cpu() {
+        let cpu0 = format!("{START_1} (call $wait0 (i32.const {DONE})) (call $exit (i32.const 0))");
+        let cpu1 = format!(
+            r#"(drop (call $compile (i64.const 0) (i64.const 0) (i32.const 3) (i32.const 0)))
+               (call $raise0 (i32.const {DONE}))"#
+        );
+        let r = run_smp(2, &cpu0, &cpu1);
+        let line = "CPU 1: [host] jit: compile into slot 3 failed: bad module length 0\n";
+        assert_eq!((r.exit.code, r.log.as_str()), (0, line), "{r:?}");
     }
 
     #[test]

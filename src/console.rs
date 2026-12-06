@@ -108,6 +108,8 @@ pub struct Control {
     flush: Condvar,
     /// A new idle period, or the watch's close: for the `irq0` thread.
     watch: Condvar,
+    /// `stop` was called: read without the lock at the other CPUs' stop points.
+    stopping: AtomicBool,
 }
 
 impl Control {
@@ -140,6 +142,7 @@ impl Control {
             start: Condvar::new(),
             flush: Condvar::new(),
             watch: Condvar::new(),
+            stopping: AtomicBool::new(false),
         })
     }
 
@@ -183,6 +186,8 @@ impl Control {
         if s.stop.is_none() {
             s.stop = Some(exit);
         }
+        // Under the lock: one who sees it and then locks finds the stop.
+        self.stopping.store(true, Ordering::Relaxed);
         drop(s);
         self.idle.notify_all();
         self.room.notify_all();
@@ -267,6 +272,11 @@ impl Control {
     pub(crate) fn wake_shm(&self) {
         self.lock().shm_wake = true;
         self.idle.notify_all();
+    }
+
+    /// `stop` was called; no lock, for the hot stop points.
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
     }
 
     /// The first stop that was asked for.
@@ -589,6 +599,21 @@ mod tests {
         ctl.stop(exit(124, "timeout"));
         ctl.stop(exit(0, "user quit"));
         assert_eq!(ctl.stop_requested(), Some(exit(124, "timeout")));
+    }
+
+    #[test]
+    fn stopping_is_set_by_stop_and_needs_no_lock() {
+        let ctl = Control::new();
+        assert!(!ctl.stopping());
+        ctl.stop(exit(124, "timeout"));
+        // Another thread holds the lock: the answer still comes.
+        let held = ctl.lock();
+        let (c, (tx, rx)) = (ctl.clone(), mpsc::channel());
+        thread::spawn(move || {
+            let _ = tx.send(c.stopping());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        drop(held);
     }
 
     #[test]

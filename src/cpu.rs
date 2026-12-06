@@ -39,7 +39,7 @@ const IRQ_CONSOLE: u32 = 1 << 1;
 /// Bit 4: the host asks the kernel to sync (`js/core/kernel.ts` IRQ_SYNC); the kernel clears it.
 const IRQ_SYNC: u32 = 1 << 4;
 /// The `proc_exit` code of a kernel panic (`js/core/wasi.ts` EXIT_PANIC).
-const EXIT_PANIC: i32 = 253;
+pub(crate) const EXIT_PANIC: i32 = 253;
 
 /// The error an import returns to end the machine. The exit is already recorded in `Shared`.
 #[derive(Debug)]
@@ -100,18 +100,25 @@ impl HasJit for HostState {
 }
 
 impl HostState {
-    /// Writes the JIT's held lines to the log: the JIT's imports cannot reach it.
+    /// Writes the JIT's held lines to the log: the JIT's imports cannot reach it. Another CPU's
+    /// lines start with `CPU N: `, as `js/core/cpu.ts` posts them.
     fn write_jit_log(&mut self) {
         for line in self.jit.take_log() {
-            self.shared.log_line(&line);
+            match self.cpu {
+                0 => self.shared.log_line(&line),
+                n => self.shared.log_line(&format!("CPU {n}: {line}")),
+            }
         }
     }
 
     /// A stop point (`.agents/rust.md`, Loading, imports, exit): ends the machine when a stop
-    /// was requested, and this CPU once the machine is ending.
+    /// was requested, and this CPU once the machine is ending. Two loads unless it ends.
     fn check_stop(&self) -> wasmtime::Result<()> {
-        if let Some(stop) = self.shared.control.stop_requested() {
-            self.shared.exit_once(stop);
+        let control = &self.shared.control;
+        if control.stopping() {
+            if let Some(stop) = control.stop_requested() {
+                self.shared.exit_once(stop);
+            }
             return Err(ExitNow.into());
         }
         if self.smp.as_ref().is_some_and(|s| s.ending()) {
@@ -239,11 +246,19 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
     linker.func_wrap(
         W,
         "clock_time_get",
-        |mut c: Caller<'_, HostState>, id: i32, _precision: i64, out: i32| {
+        |mut c: Caller<'_, HostState>,
+         id: i32,
+         _precision: i64,
+         out: i32|
+         -> wasmtime::Result<i32> {
+            // The other CPUs read the clock between their waits: a stop point there (D3.8).
+            if c.data().cpu != 0 {
+                c.data().check_stop()?;
+            }
             let (mut m, h) = guest(&mut c);
             let r = wasi::clock_time_get(&mut m, &h.wasi, id as u32, out as u32);
             if h.cpu != 0 {
-                return r;
+                return Ok(r);
             }
             // The kernel reads the clock at every slice end, before it looks at its bits (M4).
             if h.vsock.hook_pending() && h.vsock.take_irq() {
@@ -252,7 +267,7 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
             if h.shm.hook_pending() && h.shm.serve(&mut m) {
                 set_irqs(&m, h.irqs, IRQ_SHM, 0);
             }
-            r
+            Ok(r)
         },
     )?;
     linker.func_wrap(
@@ -936,8 +951,7 @@ impl Cpu {
         })
     }
 
-    /// Runs another CPU's tasks until it ends. When its end is the machine's exit, it stops the
-    /// machine and returns that exit.
+    /// Runs another CPU's tasks until it ends: the machine's exit when this CPU recorded it.
     pub(crate) fn run_secondary(&mut self) -> Option<Exit> {
         let stop = self.tasks.run();
         let mut cx = self.tasks.store();
@@ -946,11 +960,7 @@ impl Cpu {
         if let Some(exit) = exit_of(&self.shared, h.cpu, stop) {
             h.end_with(exit);
         }
-        let recorded = h.recorded.take();
-        if let Some(exit) = &recorded {
-            self.shared.control.stop(exit.clone());
-        }
-        recorded
+        h.recorded.take()
     }
 
     pub(crate) fn counts(&mut self) -> Counts {
