@@ -397,6 +397,11 @@ fn restores_nodes_up_mount_file() {
     ) else {
         return;
     };
+    // The fixture's saved file handles name macOS inodes; elsewhere Node too answers ESTALE.
+    if !cfg!(target_os = "macos") {
+        println!("skipped: up-mount.kwsnap was made on macOS");
+        return;
+    }
     let snap = Snapshot::read_file(&set.join("up-mount.kwsnap")).unwrap();
     let dir = TempDir::new();
     let given = vec![host_mount("/mnt/h", &set.join("up-mount"), true)];
