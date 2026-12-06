@@ -88,6 +88,8 @@ pub(crate) struct SmpParts {
     pub init_flag: u64,
     /// The address of `kw_prof`, None without that export.
     pub prof: Option<u64>,
+    /// A restored kernel: it starts its other CPUs only to resume them (`kw_secondary_resume`).
+    pub resume: bool,
 }
 
 /// What a CPU other than 0 leaves when its thread ends.
@@ -139,7 +141,8 @@ impl Smp {
     }
 
     /// `wasm_cpu_start(cpu, idle)` on CPU 0, whose memory `m` is: 0 once CPU `cpu`'s thread
-    /// runs, else -38. The thread builds the CPU; its failures end the machine.
+    /// runs, else -38, also past a snapshot's copy (discard). The thread builds the CPU; its
+    /// failures end the machine.
     pub(crate) fn start(self: &Arc<Self>, m: &GuestMem, cpu: i32, idle: i64) -> i32 {
         let Some(n) = u32::try_from(cpu)
             .ok()
@@ -147,7 +150,7 @@ impl Smp {
         else {
             return ENOSYS;
         };
-        if self.ending() {
+        if self.ending() || self.parts.shared.discard.load(Ordering::Relaxed) {
             return ENOSYS;
         }
         let log = |line: &str| self.parts.shared.log_line(line);

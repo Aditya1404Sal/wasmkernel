@@ -774,7 +774,10 @@ fn a_resume_without_a_task_is_a_host_error() {
 
 #[test]
 fn start_that_returns_is_reported() {
-    assert!(matches!(run_export("returns_at_once"), Stop::Returned));
+    assert!(matches!(
+        run_export("returns_at_once"),
+        Stop::Returned { entry: true }
+    ));
 }
 
 #[test]
@@ -892,7 +895,7 @@ fn a_secondary_entry_gets_its_idle_argument() {
         .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
         .unwrap();
     let mut tasks = Tasks::new(store, Entry::Secondary(entry, 1234), ret_from_fork);
-    assert!(matches!(tasks.run(), Stop::Returned));
+    assert!(matches!(tasks.run(), Stop::Returned { entry: false }));
     // the idle task saw its argument; the task it started saw it as the one that switched
     assert_eq!(tasks.store().data().seen, [(1234, 0), (2, 1234)]);
     assert_eq!(tasks.parked(), 1);
@@ -981,7 +984,7 @@ fn a_resume_entry_runs_like_a_start() {
     let mut tasks = notes_tasks(|store, i| {
         Entry::Resume(i.get_typed_func::<(), ()>(&mut *store, "resume").unwrap())
     });
-    assert!(matches!(tasks.run(), Stop::Returned));
+    assert!(matches!(tasks.run(), Stop::Returned { entry: false }));
     assert_eq!(tasks.store().data().seen, [(7, 0), (2, 1)]);
     assert_eq!(tasks.parked(), 1);
 }
@@ -994,7 +997,7 @@ fn a_secondary_resume_entry_gets_its_idle_argument() {
             .unwrap();
         Entry::SecondaryResume(f, 4321)
     });
-    assert!(matches!(tasks.run(), Stop::Returned));
+    assert!(matches!(tasks.run(), Stop::Returned { entry: false }));
     assert_eq!(tasks.store().data().seen, [(4321, 0), (2, 4321)]);
 }
 

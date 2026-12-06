@@ -9,7 +9,8 @@
 //! future on the one Store, polled by hand with a no-op waker:
 //!
 //! 1. The first task is a `call_async` of the CPU's [`Entry`]: `_start` on CPU 0,
-//!    `kw_secondary_entry(idle)` on the others.
+//!    `kw_secondary_entry(idle)` on the others (`kw_resume`, `kw_secondary_resume(idle)` at a
+//!    restore).
 //! 2. `wasm_switch_to` asks `HasSwitch::before_switch` first; an error from it ends the task's
 //!    call, with no switch. Then it records the request in the Store's data and returns
 //!    `Pending` once.
@@ -117,7 +118,6 @@ pub(crate) enum Entry {
     /// CPU 0 of a restored kernel: `kw_resume`.
     Resume(TypedFunc<(), ()>),
     /// Another CPU of a restored kernel: `kw_secondary_resume(idle)`.
-    #[allow(dead_code)] // used by the restore of many cpus
     SecondaryResume(TypedFunc<i64, ()>, i64),
 }
 
@@ -215,14 +215,14 @@ impl std::error::Error for HostError {}
 pub(crate) enum Stop {
     /// A task's call ended with an error: a trap, or an error an import returned.
     Error(wasmtime::Error),
-    /// The entry or `ret_from_fork` returned.
-    Returned,
+    /// A task returned: the CPU's entry (`entry`), or `ret_from_fork`.
+    Returned { entry: bool },
     /// A switch to a task with no stack; a suspension outside `wasm_switch_to`; `run` after a stop.
     Protocol(&'static str),
 }
 
 /// One task: a `call_async` on the shared Store. It starts when it is first polled.
-type Task = Pin<Box<dyn Future<Output = wasmtime::Result<()>>>>;
+type Task = Pin<Box<dyn Future<Output = wasmtime::Result<bool>>>>;
 
 /// One CPU's Store and its task stacks. See the module documentation for the rules.
 pub(crate) struct Tasks<T: 'static> {
@@ -250,10 +250,10 @@ impl<T: HasSwitch + 'static> Tasks<T> {
     ) -> Self {
         let store = NonNull::from(Box::leak(Box::new(store)));
         let first = match entry {
-            Entry::Start(start) => Self::task(store, start, ()),
-            Entry::Secondary(secondary, idle) => Self::task(store, secondary, idle),
-            Entry::Resume(resume) => Self::task(store, resume, ()),
-            Entry::SecondaryResume(resume, idle) => Self::task(store, resume, idle),
+            Entry::Start(start) => Self::task(store, start, (), true),
+            Entry::Secondary(secondary, idle) => Self::task(store, secondary, idle, true),
+            Entry::Resume(resume) => Self::task(store, resume, (), true),
+            Entry::SecondaryResume(resume, idle) => Self::task(store, resume, idle, true),
         };
         Tasks {
             running: Some(first),
@@ -266,8 +266,9 @@ impl<T: HasSwitch + 'static> Tasks<T> {
         }
     }
 
-    /// Makes the future of a task that calls `func`. Nothing runs before its first poll.
-    fn task<P>(store: NonNull<Store<T>>, func: TypedFunc<P, ()>, params: P) -> Task
+    /// Makes the future of a task that calls `func`, the CPU's entry when `entry`; it ends with
+    /// `entry`. Nothing runs before its first poll.
+    fn task<P>(store: NonNull<Store<T>>, func: TypedFunc<P, ()>, params: P, entry: bool) -> Task
     where
         P: WasmParams + Sync + 'static,
     {
@@ -275,7 +276,7 @@ impl<T: HasSwitch + 'static> Tasks<T> {
             // SAFETY: the Store outlives this future (R5, R6). The reference is used only while the
             // future is polled or dropped, one at a time on one thread (R1, R2); the known gap.
             let store = unsafe { &mut *store.as_ptr() };
-            func.call_async(store, params).await
+            func.call_async(store, params).await.map(|()| entry)
         })
     }
 
@@ -289,7 +290,7 @@ impl<T: HasSwitch + 'static> Tasks<T> {
             };
             // R2: the only poll of the module, and `task` is in neither `running` nor `parked`.
             match task.as_mut().poll(&mut cx) {
-                Poll::Ready(Ok(())) => return Stop::Returned,
+                Poll::Ready(Ok(entry)) => return Stop::Returned { entry },
                 Poll::Ready(Err(e)) => return Stop::Error(e),
                 Poll::Pending => {}
             }
@@ -318,7 +319,7 @@ impl<T: HasSwitch + 'static> Tasks<T> {
                 // A task that starts again on a fresh stack never resumes its old one.
                 drop(self.parked.remove(&switch.next));
                 let params = (switch.prev, switch.next);
-                Self::task(self.store, self.ret_from_fork.clone(), params)
+                Self::task(self.store, self.ret_from_fork.clone(), params, false)
             } else {
                 let Some(next) = self.parked.remove(&switch.next) else {
                     return Stop::Protocol("switch to a task with no stack");

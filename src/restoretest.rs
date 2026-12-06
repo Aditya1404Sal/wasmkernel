@@ -142,7 +142,7 @@ fn refused(wasm: &[u8], snap: Snapshot, tune: impl FnOnce(&mut Options)) -> Stri
     r.exit.reason
 }
 
-fn null_net(mac: [u8; 6]) -> Net {
+pub(crate) fn null_net(mac: [u8; 6]) -> Net {
     Net {
         backend: NetBackendKind::Null(Probe::default()),
         policy: Policy::open(),
@@ -380,7 +380,7 @@ fn the_devices_take_their_saved_state() {
 
 // Real kernels.
 
-fn var(name: &str) -> Option<PathBuf> {
+pub(crate) fn var(name: &str) -> Option<PathBuf> {
     let v = std::env::var_os(name);
     if v.is_none() {
         eprintln!("skipped: set {name}");
@@ -389,7 +389,7 @@ fn var(name: &str) -> Option<PathBuf> {
 }
 
 /// Types `line` every 500 ms until `want` is in `out`, for up to `limit`.
-fn type_until(ctl: &Control, out: &Sink, line: &str, want: &str, limit: Duration) {
+pub(crate) fn type_until(ctl: &Control, out: &Sink, line: &str, want: &str, limit: Duration) {
     let t = Instant::now();
     while !out.text().contains(want) {
         assert!(
@@ -403,7 +403,7 @@ fn type_until(ctl: &Control, out: &Sink, line: &str, want: &str, limit: Duration
 }
 
 /// The real kernel with the CLI's vsock device, restoring `restore` when given.
-fn real(kernel: &Path, dir: &TempDir, restore: Option<Arc<Snapshot>>) -> Options {
+pub(crate) fn real(kernel: &Path, dir: &TempDir, restore: Option<Arc<Snapshot>>) -> Options {
     Options {
         kernel: Some(kernel.to_path_buf()),
         cache_dir: Some(dir.cache()),
@@ -413,14 +413,14 @@ fn real(kernel: &Path, dir: &TempDir, restore: Option<Arc<Snapshot>>) -> Options
     }
 }
 
-struct Started {
-    m: Machine,
-    ctl: Arc<Control>,
-    out: Sink,
-    log: Sink,
+pub(crate) struct Started {
+    pub(crate) m: Machine,
+    pub(crate) ctl: Arc<Control>,
+    pub(crate) out: Sink,
+    pub(crate) log: Sink,
 }
 
-fn start(opts: Options) -> Started {
+pub(crate) fn start(opts: Options) -> Started {
     let (ctl, out, log) = (Control::new(), Sink::default(), Sink::default());
     let l = lookup(&opts);
     let (o, g) = (Box::new(out.clone()), Box::new(log.clone()));
@@ -429,7 +429,7 @@ fn start(opts: Options) -> Started {
     Started { m, ctl, out, log }
 }
 
-const LIMIT: Duration = Duration::from_secs(180);
+pub(crate) const LIMIT: Duration = Duration::from_secs(180);
 
 /// The guest's uptime in seconds: `n` makes the marks, which the typed line's echo lacks.
 fn uptime(s: &Started, n: u32) -> f64 {
@@ -444,14 +444,14 @@ fn uptime(s: &Started, n: u32) -> f64 {
 }
 
 /// Our own snapshot of the real kernel and the guest's uptime right before it.
-struct Own {
-    snap: Arc<Snapshot>,
+pub(crate) struct Own {
+    pub(crate) snap: Arc<Snapshot>,
     uptime: f64,
 }
 
 /// A snapshot of the real kernel saved with `X=kept` and a background loop, written to a file
 /// and read back; also written to `UNKERNEL_TEST_SNAPSHOT_OUT` when that is set (for Node).
-fn own_snapshot() -> Option<&'static Own> {
+pub(crate) fn own_snapshot() -> Option<&'static Own> {
     static OWN: OnceLock<Option<Own>> = OnceLock::new();
     OWN.get_or_init(|| {
         let k = var("UNKERNEL_TEST_KERNEL")?;

@@ -740,7 +740,8 @@ fn instantiate(
 
 /// The exit that a stop of CPU `cpu`'s tasks makes, with its log line; None when an import
 /// recorded one. Another CPU's reasons start with `CPU N: `, and its trap line is Node's.
-fn exit_of(shared: &Shared, cpu: u32, stop: Stop) -> Option<Exit> {
+/// `entry` names the CPU's first task, for Node's text when it returns.
+fn exit_of(shared: &Shared, cpu: u32, entry: &str, stop: Stop) -> Option<Exit> {
     let on_cpu = |why: &str| match cpu {
         0 => why.to_string(),
         n => format!("CPU {n}: {why}"),
@@ -767,10 +768,19 @@ fn exit_of(shared: &Shared, cpu: u32, stop: Stop) -> Option<Exit> {
                 Some(Exit { code: 254, reason })
             }
         },
-        Stop::Returned if cpu == 0 => Some(fatal(on_cpu("_start or ret_from_fork returned"))),
-        Stop::Returned => Some(fatal(on_cpu(
-            "kw_secondary_entry or ret_from_fork returned",
-        ))),
+        Stop::Returned { entry: first } => {
+            let why = match first {
+                true => format!("{entry} returned"),
+                false => "task returned from ret_from_fork".into(),
+            };
+            if cpu == 0 {
+                return Some(fatal(why));
+            }
+            // Node's other CPUs post it as a trap (`js/core/cpu.ts`).
+            let reason = on_cpu(&why);
+            shared.log_line(&format!("[host] wasm trap: {reason}"));
+            Some(Exit { code: 254, reason })
+        }
         Stop::Protocol(why) => Some(fatal(on_cpu(why))),
     }
 }
@@ -839,6 +849,8 @@ pub(crate) struct Cpu {
     shared: Arc<Shared>,
     /// The address of `kw_prof` (CPU 0 only), None without that export.
     prof: Option<u64>,
+    /// The export its first task calls.
+    entry: &'static str,
 }
 
 /// The imports of a CPU: every CPU's, the SMP ones when the kernel imports them, CPU 0's or the
@@ -1048,22 +1060,29 @@ impl Cpu {
             load::check_initrd_fits(mem_bytes, initrd_len, end).map_err(|e| e.to_string())?;
         }
         store.data_mut().irqs = Some(irqs);
-        let entry = match (start, begin) {
-            (Some(start), _) => tasks::Entry::Start(start),
-            (None, Begin::Restore(s)) => resume(&mut store, &instance, end, Some(s), &s.memory)?,
-            (None, Begin::Reset(image)) => resume(&mut store, &instance, end, None, image)?,
+        let (entry, name) = match (start, begin) {
+            (Some(start), _) => (tasks::Entry::Start(start), "_start"),
+            (None, Begin::Restore(s)) => (
+                resume(&mut store, &instance, end, Some(s), &s.memory)?,
+                "kw_resume",
+            ),
+            (None, Begin::Reset(image)) => (
+                resume(&mut store, &instance, end, None, image)?,
+                "kw_resume",
+            ),
             (None, Begin::Start) => return Err(no_export("_start", "a function () -> ()")),
         };
         Ok(Cpu {
             tasks: Tasks::new(store, entry, ret_from_fork),
             shared,
             prof,
+            entry: name,
         })
     }
 
     /// Makes CPU `cpu` of `smp`, on that CPU's thread (rule T1): no devices, the instance on the
-    /// shared memory, and `kw_secondary_entry(idle)` as its first task. An error is the text of
-    /// the CPU's fatal, without the `CPU N: `.
+    /// shared memory, and `kw_secondary_entry(idle)` as its first task, `kw_secondary_resume(idle)`
+    /// on a restored kernel. An error is the text of the CPU's fatal, without the `CPU N: `.
     pub(crate) fn secondary(smp: &Arc<Smp>, cpu: u32, idle: i64) -> Result<Cpu, String> {
         let p = &smp.parts;
         let ram = Ram::Shared(p.memory.clone());
@@ -1109,9 +1128,17 @@ impl Cpu {
         link(&mut linker, &store, &p.module, &ram, cpu)
             .map_err(|e| format!("cannot link the kernel: {e:#}"))?;
         let instance = instantiate(&linker, &mut store, &p.module)?;
-        let entry = instance
-            .get_typed_func::<i64, ()>(&mut store, "kw_secondary_entry")
-            .map_err(|_| "this kernel has no kw_secondary_entry export".to_string())?;
+        let name = match p.resume {
+            true => "kw_secondary_resume",
+            false => "kw_secondary_entry",
+        };
+        let func = instance
+            .get_typed_func::<i64, ()>(&mut store, name)
+            .map_err(|_| format!("this kernel has no {name} export"))?;
+        let entry = match p.resume {
+            true => tasks::Entry::SecondaryResume(func, idle),
+            false => tasks::Entry::Secondary(func, idle),
+        };
         let ret_from_fork = instance
             .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
             .map_err(|_| no_export("ret_from_fork", "a function (i64, i64) -> ()"))?;
@@ -1120,9 +1147,10 @@ impl Cpu {
             .ok_or_else(|| no_export("__indirect_function_table", "a table"))?;
         store.data_mut().jit.attach(ram, table);
         Ok(Cpu {
-            tasks: Tasks::new(store, tasks::Entry::Secondary(entry, idle), ret_from_fork),
+            tasks: Tasks::new(store, entry, ret_from_fork),
             shared: p.shared.clone(),
             prof: None,
+            entry: name,
         })
     }
 
@@ -1142,7 +1170,7 @@ impl Cpu {
     pub(crate) fn run(&mut self) -> Exit {
         let stop = self.tasks.run();
         self.tasks.store().data_mut().write_jit_log();
-        if let Some(exit) = exit_of(&self.shared, 0, stop) {
+        if let Some(exit) = exit_of(&self.shared, 0, self.entry, stop) {
             record(&self.shared, exit);
         }
         let exit = self.shared.exited().unwrap_or_else(|| Exit {
@@ -1156,10 +1184,11 @@ impl Cpu {
     /// Runs another CPU's tasks until it ends: the machine's exit when this CPU recorded it.
     pub(crate) fn run_secondary(&mut self) -> Option<Exit> {
         let stop = self.tasks.run();
+        let entry = self.entry;
         let mut cx = self.tasks.store();
         let h = cx.data_mut();
         h.write_jit_log();
-        if let Some(exit) = exit_of(&self.shared, h.cpu, stop) {
+        if let Some(exit) = exit_of(&self.shared, h.cpu, entry, stop) {
             h.end_with(exit);
         }
         h.recorded.take()
@@ -1196,10 +1225,15 @@ mod tests {
             wasmtime::Error::new(HostError(why)),
             wasmtime::Error::new(HostError(why)).context("a wasm backtrace"),
         ] {
-            let exit = exit_of(&shared, 0, Stop::Error(e));
+            let exit = exit_of(&shared, 0, "_start", Stop::Error(e));
             assert_eq!(exit.map(|e| (e.code, e.reason)), Some((255, why.into())));
         }
-        let trap = exit_of(&shared, 0, Stop::Error(wasmtime::Error::msg("boom")));
+        let trap = exit_of(
+            &shared,
+            0,
+            "_start",
+            Stop::Error(wasmtime::Error::msg("boom")),
+        );
         assert_eq!(trap.map(|e| e.code), Some(254));
     }
 

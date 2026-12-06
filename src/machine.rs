@@ -773,6 +773,7 @@ fn boot(
                 word0,
                 init_flag,
                 prof,
+                resume: restore.is_some(),
             });
             cpu.attach_smp(smp.clone());
             Some(smp)
@@ -1614,6 +1615,39 @@ pub(crate) mod tests {
         assert!(b.smp.as_ref().unwrap().end(false).is_empty());
         let exit = b.cpu.run();
         assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
+    }
+
+    #[test]
+    fn cpu_start_in_discard_answers_enosys() {
+        use crate::smpsnaptest::snap_kernel;
+        // CPU 1 is started only past a stop snapshot's copy; 0x1B04 keeps the answer.
+        let cpu0 = "(i32.store (i32.const 0x1B04) (i32.const 7)) (call $run)";
+        let start = "(i32.store (i32.const 0x1B04) (call $start (i32.const 1) (i64.const 4321)))";
+        let (mut b, log, _dir) = boot_smp(&wat(&snap_kernel(cpu0, start)), 2);
+        let smp = b.smp.clone().unwrap();
+        let ctl = smp.parts.shared.control.clone();
+        ctl.mark_started();
+        let asker = thread::spawn(move || {
+            let stop = crate::snapshot::SnapshotOptions {
+                stop: true,
+                ..Default::default()
+            };
+            ctl.snapshot(stop).map(|s| s.cpus())
+        });
+        let exit = b.cpu.run();
+        let ends = smp.end(false);
+        assert_eq!(asker.join().unwrap().ok(), Some(2), "{}", log.text());
+        assert_eq!(
+            (exit.code, exit.reason.as_str()),
+            (0, "stopped after a snapshot")
+        );
+        let (ram, mut store) = (
+            crate::mem::Ram::Shared(smp.parts.memory.clone()),
+            wasmtime::Store::new(&smp.parts.engine, ()),
+        );
+        let answer = ram.view(&mut store).load_u32(0x1B04).map(|v| v as i32);
+        assert_eq!(answer, Ok(-38), "{}", log.text());
+        assert!(ends.is_empty(), "{}", log.text());
     }
 
     /// The reason and the log line of a fatal on CPU 1, as `js/core/cpu.ts` and

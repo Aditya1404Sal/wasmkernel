@@ -54,6 +54,8 @@ mod shm;
 #[cfg(test)]
 mod shmtest;
 mod smp;
+#[cfg(test)]
+mod smpsnaptest;
 mod snapshot;
 mod stream;
 mod tasks;
