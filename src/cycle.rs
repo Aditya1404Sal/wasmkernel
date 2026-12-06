@@ -39,18 +39,61 @@ pub(crate) type Answer = Result<Arc<Snapshot>, SnapshotError>;
 /// One `Control::snapshot` call: its options and its answer.
 pub(crate) struct Request {
     pub(crate) opts: SnapshotOptions,
-    done: Completer<Answer>,
+    done: Option<Completer<Answer>>,
 }
 
 impl Request {
     pub(crate) fn new(opts: SnapshotOptions) -> (Request, Waiter<Answer>) {
         let (done, answer) = oneshot();
+        let done = Some(done);
         (Request { opts, done }, answer)
     }
 
     pub(crate) fn fail(self, text: String) {
-        self.done.complete(Err(SnapshotError::Failed(text)));
+        self.answer(Err(SnapshotError::Failed(text)));
     }
+
+    fn answer(mut self, answer: Answer) {
+        if let Some(done) = self.done.take() {
+            done.complete(answer);
+        }
+    }
+}
+
+/// A request ends on CPU 0 (or its thread after the machine): a commit or hold it still holds was
+/// never called, and what it captured is the embedder's, so it is dropped on a thread of its own.
+impl Drop for Request {
+    fn drop(&mut self) {
+        let owned = (self.opts.commit.take(), self.opts.hold.take());
+        if owned.0.is_some() || owned.1.is_some() {
+            let b = thread::Builder::new().name("snapshot-drop".into());
+            let _ = hand_over(b, owned, drop);
+        }
+    }
+}
+
+/// Starts `work` on the thread `b` makes and gives it `owned` once that thread runs. If it
+/// cannot start, `owned` is leaked: it is never dropped on the calling (CPU) thread.
+fn hand_over<T: Send + 'static>(
+    b: thread::Builder,
+    owned: T,
+    work: impl FnOnce(T) + Send + 'static,
+) -> std::io::Result<()> {
+    let (give, take) = mpsc::channel();
+    let spawned = b.spawn(move || {
+        if let Ok(owned) = take.recv() {
+            work(owned);
+        }
+    });
+    if let Err(e) = spawned {
+        std::mem::forget(owned);
+        return Err(e);
+    }
+    // The thread waits for it first, so a refused send means it died: leak that too.
+    if let Err(back) = give.send(owned) {
+        std::mem::forget(back.0);
+    }
+    Ok(())
 }
 
 /// The cycle CPU 0 raised.
@@ -98,7 +141,7 @@ pub(crate) struct Cycle {
 /// Answers `req`; the snapshot in progress ends first, so its caller may ask for another.
 fn finish(h: &HostState, req: Request, answer: Answer) {
     h.shared.control.snapshot_ended();
-    req.done.complete(answer);
+    req.answer(answer);
 }
 
 fn failed(text: String) -> Answer {
@@ -369,20 +412,19 @@ fn commit_and_hold(
     let hold = opts.hold.take();
     let holds = hold.is_some();
     let (s, c, t) = (snap.clone(), commit_token.clone(), hold_token.clone());
-    let spawned = thread::Builder::new()
-        .name("snapshot-commit".into())
-        .spawn(move || {
-            let committed = caught(|| commit(s.clone(), c)).and_then(|r| r);
-            let stored = committed.is_ok();
-            // The hold runs only when CPU 0 took the commit's answer and asks for it.
-            if tx.send(Told::Committed(committed)).is_ok()
-                && stored
-                && let Some(hold) = hold
-                && hold_now.recv().is_ok()
-            {
-                let _ = tx.send(Told::Held(caught(|| hold(s, t))));
-            }
-        });
+    let b = thread::Builder::new().name("snapshot-commit".into());
+    let spawned = hand_over(b, (commit, hold), move |(commit, hold)| {
+        let committed = caught(|| commit(s.clone(), c)).and_then(|r| r);
+        let stored = committed.is_ok();
+        // The hold runs only when CPU 0 took the commit's answer and asks for it.
+        if tx.send(Told::Committed(committed)).is_ok()
+            && stored
+            && let Some(hold) = hold
+            && hold_now.recv().is_ok()
+        {
+            let _ = tx.send(Told::Held(caught(|| hold(s, t))));
+        }
+    });
     if let Err(e) = spawned {
         let why = format!("cannot start the commit thread: {e}");
         return Held::NotCommitted(why, false);
@@ -972,6 +1014,144 @@ mod tests {
         let exit = r.m.wait();
         assert_eq!((exit.code, exit.reason.as_str()), (3, "halt"));
         assert_eq!(text, ended_text(&exit.reason));
+    }
+
+    /// Records the name of the thread that drops it.
+    struct DroppedOn(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Drop for DroppedOn {
+        fn drop(&mut self) {
+            let name = thread::current().name().unwrap_or("").to_string();
+            self.0.lock().unwrap().push(name);
+        }
+    }
+
+    /// A commit and a hold that are never called, each holding a `DroppedOn` on `seen`.
+    fn never_called(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> SnapshotOptions {
+        let (c, h) = (DroppedOn(seen.clone()), DroppedOn(seen.clone()));
+        SnapshotOptions {
+            commit: Some(Box::new(move |_, _| {
+                let _c = &c;
+                Err("never called".into())
+            })),
+            hold: Some(Box::new(move |_, _| {
+                let _h = &h;
+                HoldDecision::Stop
+            })),
+            ..SnapshotOptions::default()
+        }
+    }
+
+    /// Refuses `never_called`'s request on `k` with `want`; the threads that dropped its two
+    /// closures (within 5 s).
+    fn refused_closures_dropped_on(
+        k: &[u8],
+        tune: impl FnOnce(&mut Options, &TempDir),
+        want: &str,
+    ) -> Vec<String> {
+        let r = start(k, tune);
+        let seen = Arc::default();
+        let text = failed(r.m.snapshot(never_called(&seen)));
+        assert!(text.starts_with(want), "{text:?}");
+        let t = Instant::now();
+        while seen.lock().unwrap().len() < 2 && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        r.end();
+        seen.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_refused_requests_closures_are_not_dropped_on_a_cpu_thread() {
+        let in_flight = || {
+            let defs = format!("{KW_RESUME} {REQ}");
+            let k = kernel(SUBMIT, &defs, PENDING_READ, "(call $answer (call $snap))");
+            let s = Server::new(testhttp::img(512 << 10), &[(1, Reply::Hold)]);
+            let disk = |o: &mut Options, _: &TempDir| {
+                o.disks = vec![DiskArg {
+                    path: s.url(),
+                    read_only: true,
+                }]
+            };
+            let names = refused_closures_dropped_on(&k, disk, "snapshot: block requests in flight");
+            s.release();
+            names
+        };
+        let park = "(call $answer (call $point (i32.const -16) (i64.const 0x1970) (i64.const 0) (i64.const 0)))";
+        // Spins about a second without an import, so CPU 0 never takes the request, then exits.
+        let spin = r#"(func $spin (local $n i32)
+              (local.set $n (i32.const 1000000000))
+              (loop $l
+                (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                (br_if $l (local.get $n))))"#;
+        let cases = [
+            ("in flight", in_flight()),
+            (
+                "a park failure",
+                refused_closures_dropped_on(&point_kernel(park), |_, _| {}, "snapshot: errno 16"),
+            ),
+            (
+                "no kw_resume",
+                refused_closures_dropped_on(
+                    &kernel("", "", "", SAY_BIT8_POINT),
+                    |_, _| {},
+                    "snapshot: this kernel cannot resume one",
+                ),
+            ),
+            (
+                "the kernel ends at the raise",
+                refused_closures_dropped_on(
+                    &point_kernel("(call $exit (i32.const 3))"),
+                    |_, _| {},
+                    "snapshot: the kernel ended before its consistent point",
+                ),
+            ),
+            (
+                "the kernel ends before taking it",
+                refused_closures_dropped_on(
+                    &kernel(
+                        "",
+                        &format!("{KW_RESUME} {spin}"),
+                        "(call $spin) (call $exit (i32.const 3))",
+                        "",
+                    ),
+                    |_, _| {},
+                    "snapshot: the kernel ended before its consistent point",
+                ),
+            ),
+        ];
+        let on_a_cpu =
+            |names: &[String]| names.len() != 2 || names.iter().any(|n| n.starts_with("cpu"));
+        let bad: Vec<_> = cases.iter().filter(|(_, n)| on_a_cpu(n)).collect();
+        assert!(
+            bad.is_empty(),
+            "dropped on a CPU thread or not at all: {bad:?}"
+        );
+        for (what, names) in cases {
+            assert_eq!(names, ["snapshot-drop", "snapshot-drop"], "{what}");
+        }
+    }
+
+    #[test]
+    fn what_a_thread_that_cannot_start_would_get_is_leaked_not_dropped_here() {
+        let seen = Arc::default();
+        // A stack this size cannot be mapped: the spawn fails.
+        let b = thread::Builder::new().stack_size(usize::MAX / 2);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = ran.clone();
+        let work = move |_: DroppedOn| r.store(true, Ordering::Relaxed);
+        assert!(hand_over(b, DroppedOn(Arc::clone(&seen)), work).is_err());
+        thread::sleep(Duration::from_millis(100));
+        assert!(!ran.load(Ordering::Relaxed));
+        assert_eq!(*seen.lock().unwrap(), Vec::<String>::new(), "leaked");
+        // A thread that starts gets it.
+        let b = thread::Builder::new().name("taker".into());
+        hand_over(b, DroppedOn(Arc::clone(&seen)), drop).unwrap();
+        let t = Instant::now();
+        while seen.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*seen.lock().unwrap(), ["taker"]);
     }
 
     #[test]
