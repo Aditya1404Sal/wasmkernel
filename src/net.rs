@@ -84,6 +84,8 @@ pub(crate) struct NetDevice {
     control: Arc<Control>,
     log: Log,
     running: Option<(Arc<NetShared>, LoopHandle)>,
+    /// The MAC the guest's driver got: set by `init` or `restore`.
+    mac: Option<[u8; 6]>,
 }
 
 impl NetDevice {
@@ -93,6 +95,7 @@ impl NetDevice {
             control,
             log,
             running: None,
+            mac: None,
         }
     }
 
@@ -115,6 +118,7 @@ impl NetDevice {
                 }
             }
         }
+        self.mac = Some(cfg.mac);
         0
     }
 
@@ -138,6 +142,37 @@ impl NetDevice {
     /// A frame came since the last call: the guest's bit 2.
     pub(crate) fn take_irq(&self) -> bool {
         self.shared().is_some_and(NetShared::take_irq)
+    }
+
+    /// The MAC the driver was given, or None before its init.
+    #[allow(dead_code)] // used by the snapshot code
+    pub(crate) fn state(&self) -> Option<[u8; 6]> {
+        self.mac
+    }
+
+    /// Frames wait for the guest.
+    #[allow(dead_code)] // used by the snapshot code
+    pub(crate) fn rx_pending(&self) -> bool {
+        self.rx_len() > 0
+    }
+
+    /// As `init` for a restored kernel, which never calls it again: the saved MAC, then the loop.
+    #[allow(dead_code)] // used by the snapshot code
+    pub(crate) fn restore(&mut self, mac: [u8; 6]) {
+        let Some(cfg) = &self.cfg else {
+            return;
+        };
+        if self.running.is_none() {
+            let cfg = Net { mac, ..cfg.clone() };
+            match start_loop(&cfg, &self.control, &self.log) {
+                Ok(r) => self.running = Some(r),
+                Err(e) => {
+                    (self.log)(&format!("[host] net: cannot start the network: {e}"));
+                    return;
+                }
+            }
+        }
+        self.mac = Some(mac);
     }
 
     /// None without a network; zeros before `init`.
@@ -444,6 +479,71 @@ mod tests {
         assert_eq!((dev.rx_len(), dev.recv(&mut m, 0x1000, 60)), (0, 0));
         assert!(!dev.take_irq());
         assert_eq!(dev.stats(), Some(NetStats::default()));
+    }
+
+    fn null_net(mac: [u8; 6]) -> Net {
+        let mut net = Net::cli(NetBackendKind::Null(Probe::default()), None);
+        net.mac = mac;
+        net
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(5), "never: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn net_state_is_none_before_init_and_the_mac_after() {
+        let mut bytes = vec![0u8; MEM];
+        let mut m = GuestMem::new(&mut bytes);
+        let log: Log = Arc::new(|_: &str| {});
+        let none = NetDevice::new(None, Control::new(), log.clone());
+        assert_eq!(none.state(), None);
+        let mac = [2, 3, 4, 5, 6, 7];
+        let mut dev = NetDevice::new(Some(null_net(mac)), Control::new(), log);
+        assert_eq!(dev.state(), None, "the driver has not started");
+        assert_eq!(dev.init(&mut m, 0x1000), 0);
+        assert_eq!(dev.state(), Some(mac));
+    }
+
+    #[test]
+    fn net_restore_starts_the_loop() {
+        let mut bytes = vec![0u8; MEM];
+        let mut m = GuestMem::new(&mut bytes);
+        let log: Log = Arc::new(|_: &str| {});
+        let mut dev = NetDevice::new(Some(null_net(DEFAULT_MAC)), Control::new(), log);
+        let mac = [2, 0, 0, 0, 0, 9];
+        dev.restore(mac);
+        assert_eq!(dev.state(), Some(mac), "the saved mac, not the option's");
+        let ask = crate::nettest::arp_request(std::net::Ipv4Addr::new(10, 0, 2, 2));
+        bytes_to(&mut m, 0x2000, &ask);
+        assert_eq!(dev.send(&m, 0x2000, ask.len() as i64), ask.len() as i64);
+        until("the stack answers", || dev.rx_pending());
+    }
+
+    fn bytes_to(m: &mut GuestMem, at: u64, b: &[u8]) {
+        m.get_mut(at, b.len() as u64).unwrap().copy_from_slice(b);
+    }
+
+    #[test]
+    fn rx_pending_follows_the_queue() {
+        let mut bytes = vec![0u8; MEM];
+        let mut m = GuestMem::new(&mut bytes);
+        let log: Log = Arc::new(|_: &str| {});
+        let mut dev = NetDevice::new(Some(null_net(DEFAULT_MAC)), Control::new(), log);
+        assert!(!dev.rx_pending(), "before init");
+        dev.restore(DEFAULT_MAC);
+        assert!(!dev.rx_pending());
+        let ask = crate::nettest::arp_request(std::net::Ipv4Addr::new(10, 0, 2, 2));
+        bytes_to(&mut m, 0x2000, &ask);
+        dev.send(&m, 0x2000, ask.len() as i64);
+        until("a frame is queued", || dev.rx_pending());
+        let n = dev.rx_len();
+        assert_eq!(dev.recv(&mut m, 0x3000, 2048), n);
+        assert!(!dev.rx_pending(), "drained");
     }
 
     #[test]

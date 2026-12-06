@@ -38,6 +38,9 @@ pub(crate) const REFRESH_FORCE: u32 = 1;
 /// `wasm_driver_shm_attach` flags.
 pub(crate) const FLAG_WRITABLE: u32 = 1;
 pub(crate) const FLAG_GUEST: u32 = 2;
+/// The first serial of the exports a restore gives the host.
+#[allow(dead_code)] // used by restore_state, which the snapshot code calls
+const RESTORED_SERIAL: u64 = 1 << 40;
 
 /// The kwshm device's bounds and its clock hook's switch.
 #[derive(Clone, Debug, PartialEq)]
@@ -242,6 +245,8 @@ struct State {
     /// Exports whose late answer needs a CLOSE (at most `cap`).
     owed_closes: VecDeque<u32>,
     exports: HashMap<u32, (u64, ExportInfo)>,
+    /// The page runs of each export, for a snapshot and for a device that was not there.
+    runs: HashMap<u32, Vec<Run>>,
     /// The live handles of each export (at most the embedder's own).
     handles: HashMap<u32, Vec<Weak<HandleState>>>,
     next_tag: u32,
@@ -337,6 +342,7 @@ impl ShmShared {
                 lost: VecDeque::new(),
                 owed_closes: VecDeque::new(),
                 exports: HashMap::new(),
+                runs: HashMap::new(),
                 handles: HashMap::new(),
                 next_tag: 1,
                 next_seq: 0,
@@ -579,6 +585,7 @@ impl ShmShared {
             st.lost.clear();
             st.owed_closes.clear();
             st.exports.clear();
+            st.runs.clear();
             (
                 std::mem::take(&mut st.pending),
                 std::mem::take(&mut st.jobs),
@@ -650,10 +657,11 @@ impl ShmShared {
         self.submitted(true);
     }
 
-    fn set_export(&self, id: u32, serial: u64, info: ExportInfo) {
+    fn set_export(&self, id: u32, serial: u64, info: ExportInfo, runs: Vec<Run>) {
         let mut st = self.lock();
         if !st.closed {
             st.exports.insert(id, (serial, info));
+            st.runs.insert(id, runs);
         }
     }
 
@@ -662,6 +670,7 @@ impl ShmShared {
         let handles = {
             let mut st = self.lock();
             st.exports.remove(&id);
+            st.runs.remove(&id);
             st.handles.remove(&id)
         };
         for h in handles.into_iter().flatten().filter_map(|w| w.upgrade()) {
@@ -734,6 +743,121 @@ impl ShmShared {
         }
     }
 
+    /// Requests queued or waiting for the kernel's answer (a snapshot refuses then).
+    #[allow(dead_code)] // used by the snapshot code
+    pub(crate) fn busy(&self) -> bool {
+        let st = self.lock();
+        !st.reqs.is_empty() || !st.pending.is_empty()
+    }
+
+    /// Node's `{exports:[{info, runOff, runAddr, runLen}], nextTag}`; Err(`shm requests`) while
+    /// a request is pending.
+    #[allow(dead_code)] // used by the snapshot code
+    pub(crate) fn save_state(&self) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let st = self.lock();
+        if !st.reqs.is_empty() || !st.pending.is_empty() {
+            return Err("shm requests".into());
+        }
+        let mut ids: Vec<u32> = st.exports.keys().copied().collect();
+        ids.sort_unstable();
+        let exports: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let (_, i) = &st.exports[id];
+                let runs = st.runs.get(id).map_or(&[][..], |r| r.as_slice());
+                json!({
+                    "info": {"id": i.id, "size": i.size, "pages": i.pages, "writable": i.writable,
+                             "guest": i.guest, "generation": i.generation},
+                    "runOff": runs.iter().map(|r| r.off).collect::<Vec<_>>(),
+                    "runAddr": runs.iter().map(|r| r.addr).collect::<Vec<_>>(),
+                    "runLen": runs.iter().map(|r| r.len).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Ok(json!({"exports": exports, "nextTag": st.next_tag}))
+    }
+
+    /// The restored kernel does not announce its exports again: take them, and the tag counter,
+    /// from the state. The old exports end `Released`. Nothing changes when the state is bad.
+    #[allow(dead_code)] // used by the snapshot code
+    pub(crate) fn restore_state(&self, v: &serde_json::Value) -> Result<(), String> {
+        let list = v["exports"].as_array().ok_or("shm: no exports list")?;
+        if list.len() > MAX_EXPORTS {
+            return Err(format!(
+                "shm: {} exports are past {MAX_EXPORTS}",
+                list.len()
+            ));
+        }
+        let mut exports = HashMap::new();
+        let mut runs = HashMap::new();
+        for (n, e) in list.iter().enumerate() {
+            let num = |x: &serde_json::Value, what: &str| {
+                x.as_u64()
+                    .ok_or_else(|| format!("shm: export {n}: bad {what}"))
+            };
+            let i = &e["info"];
+            let id = u32::try_from(num(&i["id"], "id")?).map_err(|_| "shm: bad id")?;
+            let pages = u32::try_from(num(&i["pages"], "pages")?).map_err(|_| "shm: bad pages")?;
+            let gen_ = u32::try_from(num(&i["generation"], "generation")?)
+                .map_err(|_| "shm: bad generation")?;
+            let info = ExportInfo {
+                id,
+                size: num(&i["size"], "size")?,
+                pages,
+                generation: gen_,
+                writable: i["writable"].as_bool().ok_or("shm: bad writable")?,
+                guest: i["guest"].as_bool().ok_or("shm: bad guest")?,
+            };
+            let col = |k: &str| -> Result<Vec<u64>, String> {
+                e[k].as_array()
+                    .ok_or_else(|| format!("shm: export {id}: no {k}"))?
+                    .iter()
+                    .map(|x| num(x, k))
+                    .collect()
+            };
+            let (off, addr, len) = (col("runOff")?, col("runAddr")?, col("runLen")?);
+            if off.len() != addr.len() || off.len() != len.len() {
+                return Err(format!("shm: export {id}: the runs differ in length"));
+            }
+            let r = (0..off.len())
+                .map(|k| Run {
+                    off: off[k],
+                    addr: addr[k],
+                    len: len[k],
+                })
+                .collect();
+            // A restored export gets a serial no live attach has had.
+            let serial = RESTORED_SERIAL + n as u64;
+            if exports.insert(id, (serial, info)).is_some() {
+                return Err(format!("shm: export {id} twice"));
+            }
+            runs.insert(id, r);
+        }
+        let next_tag = v["nextTag"].as_u64().unwrap_or(0) as u32;
+        let handles = {
+            let mut st = self.lock();
+            if st.closed {
+                return Err("shm: the kernel exited".into());
+            }
+            st.exports = exports;
+            st.runs = runs;
+            st.next_tag = next_tag.max(1);
+            std::mem::take(&mut st.handles)
+        };
+        for h in handles.into_values().flatten().filter_map(|w| w.upgrade()) {
+            h.released();
+        }
+        Ok(())
+    }
+
+    /// The description and page runs of export `id` when it is the one `serial` names.
+    fn export_runs(&self, id: u32, serial: u64) -> Option<(ExportInfo, Vec<Run>)> {
+        let st = self.lock();
+        let (s, info) = st.exports.get(&id)?;
+        (*s == serial).then(|| (info.clone(), st.runs.get(&id).cloned().unwrap_or_default()))
+    }
+
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         self.lock().queued()
@@ -746,6 +870,7 @@ impl ShmShared {
 }
 
 /// A run of consecutive pages of an export: its offset in the export, its address, its length.
+#[derive(Clone)]
 struct Run {
     off: u64,
     addr: u64,
@@ -922,6 +1047,7 @@ impl ShmDevice {
             |e| e.serial,
         );
         let writable = flags as u32 & FLAG_WRITABLE != 0;
+        let shared_runs = runs.clone();
         self.exports.insert(
             id,
             Export {
@@ -940,15 +1066,15 @@ impl ShmDevice {
             writable,
             guest: flags as u32 & FLAG_GUEST != 0,
         };
-        sh.set_export(id, serial, info);
+        sh.set_export(id, serial, info, shared_runs);
     }
 
     /// Forgets the runs before it returns; the kernel frees the pages after.
     pub(crate) fn detach(&mut self, id: i32) {
         let id = id as u32;
-        if self.exports.remove(&id).is_some()
-            && let Some(sh) = &self.shared
-        {
+        // A restored export is only in the shared state, so it goes whether or not this device has it.
+        self.exports.remove(&id);
+        if let Some(sh) = &self.shared {
             sh.remove_export(id);
         }
     }
@@ -969,6 +1095,7 @@ impl ShmDevice {
         };
         sh.attn.store(false, Release);
         while let Some(job) = sh.take_job() {
+            self.adopt(&sh, &job);
             let r = self.copy(m, &job);
             job.done.complete(r);
         }
@@ -978,6 +1105,27 @@ impl ShmDevice {
     /// The hook is on and a job or a raise waits: one atomic load.
     pub(crate) fn hook_pending(&self) -> bool {
         self.hook && self.shared.as_ref().is_some_and(|s| s.attn.load(Acquire))
+    }
+
+    /// A restored export is known to the host only: take its runs when the job names it.
+    fn adopt(&mut self, sh: &ShmShared, job: &Job) {
+        if self
+            .exports
+            .get(&job.id)
+            .is_some_and(|e| e.serial == job.serial)
+        {
+            return;
+        }
+        if let Some((info, runs)) = sh.export_runs(job.id, job.serial) {
+            let export = Export {
+                serial: job.serial,
+                size: info.size,
+                writable: info.writable,
+                runs,
+                refused: false,
+            };
+            self.exports.insert(job.id, export);
+        }
     }
 
     fn copy(&self, m: &mut GuestMem, job: &Job) -> Result<Vec<u8>, ShmError> {
@@ -2286,5 +2434,77 @@ mod tests {
             h.join().unwrap();
         }
         sh.close();
+    }
+
+    #[test]
+    fn shm_state_has_nodes_shape_and_round_trips() {
+        let mut d = dev(Duration::from_secs(10));
+        let sh = d.rig.sh.clone();
+        // Two exports: pages 0x10000 and 0x11000 are consecutive, 0x20000 is apart.
+        d.put_pages(0x1000, &[0x10000, 0x11000, 0x20000]);
+        d.attach(5, 1, 1, 3 * 4096 - 7, 0x1000, 3);
+        d.put_pages(0x1100, &[0x30000]);
+        d.attach(9, 2, 4, 100, 0x1100, 1);
+        d.mem[0x10000..0x10000 + 5].copy_from_slice(b"hello");
+        d.mem[0x30000..0x30000 + 5].copy_from_slice(b"guest");
+        let v = sh.save_state().unwrap();
+        assert_eq!(v["nextTag"], 1);
+        let mut ex: Vec<_> = v["exports"].as_array().unwrap().clone();
+        ex.sort_by_key(|e| e["info"]["id"].as_u64());
+        assert_eq!(
+            ex[0],
+            serde_json::json!({"info": {"id": 5, "size": 3 * 4096 - 7, "pages": 3,
+                "writable": true, "guest": false, "generation": 1},
+                "runOff": [0, 8192], "runAddr": [0x10000, 0x20000], "runLen": [8192, 4096]})
+        );
+        assert_eq!(
+            ex[1],
+            serde_json::json!({"info": {"id": 9, "size": 100, "pages": 1,
+                "writable": false, "guest": true, "generation": 4},
+                "runOff": [0], "runAddr": [0x30000], "runLen": [4096]})
+        );
+        // A new host (no kernel announcements) takes the exports from the state.
+        let r2 = rig(Duration::from_secs(10));
+        r2.sh.restore_state(&v).unwrap();
+        assert_eq!(r2.sh.stats(), sh.stats());
+        for id in [5, 9] {
+            let (_, a) = sh.export(id).unwrap();
+            let (_, b) = r2.sh.export(id).unwrap();
+            assert_eq!(a, b);
+            ShmFile::attach(&r2.sh, id, "open", None).unwrap();
+        }
+        assert_eq!(
+            r2.sh.save_state().unwrap()["exports"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // Its device, on the same memory, reads the restored export's pages.
+        let mut dev2 = ShmDevice::new(Some(r2.sh.clone()), true);
+        let (serial, _) = r2.sh.export(5).unwrap();
+        let h = read(&r2.sh, 5, serial, 0, 5);
+        let t = Instant::now();
+        while !h.is_finished() {
+            dev2.serve(&mut GuestMem::new(&mut d.mem));
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the read never ended"
+            );
+            thread::sleep(MS);
+        }
+        assert_eq!(h.join().unwrap().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn shm_save_refuses_while_a_request_is_pending() {
+        let d = dev(Duration::from_secs(10));
+        let sh = d.rig.sh.clone();
+        assert!(!sh.busy());
+        let h = open(&sh, "x");
+        until("queued", || sh.busy());
+        assert!(sh.save_state().is_err());
+        sh.close();
+        drop(h.join());
     }
 }
