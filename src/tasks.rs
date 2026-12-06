@@ -114,6 +114,12 @@ pub(crate) enum Entry {
     Start(TypedFunc<(), ()>),
     /// A secondary CPU's first task: `kw_secondary_entry(idle)`.
     Secondary(TypedFunc<i64, ()>, i64),
+    /// CPU 0 of a restored kernel: `kw_resume`.
+    #[allow(dead_code)] // used by the restore path
+    Resume(TypedFunc<(), ()>),
+    /// Another CPU of a restored kernel: `kw_secondary_resume(idle)`.
+    #[allow(dead_code)] // used by the restore path
+    SecondaryResume(TypedFunc<i64, ()>, i64),
 }
 
 /// How many `wasm_stack_drop` calls may wait for one switch.
@@ -247,6 +253,8 @@ impl<T: HasSwitch + 'static> Tasks<T> {
         let first = match entry {
             Entry::Start(start) => Self::task(store, start, ()),
             Entry::Secondary(secondary, idle) => Self::task(store, secondary, idle),
+            Entry::Resume(resume) => Self::task(store, resume, ()),
+            Entry::SecondaryResume(resume, idle) => Self::task(store, resume, idle),
         };
         Tasks {
             running: Some(first),
@@ -335,6 +343,21 @@ impl<T: HasSwitch + 'static> Tasks<T> {
     /// Uses the switch state between two polls; the Store borrow ends inside (R4).
     fn with_switch<R>(&mut self, f: impl FnOnce(&mut SwitchState) -> R) -> R {
         f(self.store().data_mut().switch())
+    }
+
+    /// Drops every task (running and parked) first, then the Store, and returns its data (R5's
+    /// order). Only between runs: after a stop, or before the first `run`.
+    #[allow(dead_code)] // used by the jit reset
+    pub(crate) fn into_data(mut self) -> T {
+        self.running = None;
+        drop(std::mem::take(&mut self.parked));
+        let store = self.store;
+        // `Drop` would free the Store a second time, and the tasks are already gone.
+        std::mem::forget(self);
+        // SAFETY: the `Box` that `new` leaked, taken back once; `self` is forgotten, and no task
+        // future is left to use the Store (R5, R6).
+        let store = unsafe { Box::from_raw(store.as_ptr()) };
+        (*store).into_data()
     }
 
     /// How many tasks are suspended now.

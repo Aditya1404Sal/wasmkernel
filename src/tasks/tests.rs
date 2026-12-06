@@ -937,3 +937,104 @@ fn stress_with_stack_drops_agrees_with_the_model() {
         assert_eq!(r.stacks_after_drop, 0);
     }
 }
+
+const NOTES_WAT: &str = r#"(module
+    (import "unkernel" "wasm_switch_to" (func $switch (param i64 i64 i32 i32) (result i64)))
+    (import "test" "note" (func $note (param i64 i64)))
+    (func (export "resume")
+      (call $note (i64.const 7) (i64.const 0))
+      (drop (call $switch (i64.const 1) (i64.const 2) (i32.const 1) (i32.const 0))))
+    (func (export "secondary_resume") (param $idle i64)
+      (call $note (local.get $idle) (i64.const 0))
+      (drop (call $switch (local.get $idle) (i64.const 2) (i32.const 1) (i32.const 0))))
+    (func (export "ret_from_fork") (param $prev i64) (param $next i64)
+      (call $note (local.get $next) (local.get $prev))))"#;
+
+/// A `Tasks` over `NOTES_WAT`; `entry` makes the first task from the instance.
+fn notes_tasks(entry: impl FnOnce(&mut Store<Notes>, &Instance) -> Entry) -> Tasks<Notes> {
+    let engine = Engine::new(&engine::config()).unwrap();
+    let module = Module::new(&engine, NOTES_WAT).unwrap();
+    let mut linker = Linker::new(&engine);
+    add_switch_import(&mut linker).unwrap();
+    linker
+        .func_wrap(
+            "test",
+            "note",
+            |mut c: Caller<'_, Notes>, me: i64, from: i64| c.data_mut().seen.push((me, from)),
+        )
+        .unwrap();
+    let notes = Notes {
+        switch: SwitchState::default(),
+        seen: Vec::new(),
+    };
+    let mut store = Store::new(&engine, notes);
+    let instance = ready(linker.instantiate_async(&mut store, &module)).unwrap();
+    let ret_from_fork = instance
+        .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
+        .unwrap();
+    let entry = entry(&mut store, &instance);
+    Tasks::new(store, entry, ret_from_fork)
+}
+
+#[test]
+fn a_resume_entry_runs_like_a_start() {
+    let mut tasks = notes_tasks(|store, i| {
+        Entry::Resume(i.get_typed_func::<(), ()>(&mut *store, "resume").unwrap())
+    });
+    assert!(matches!(tasks.run(), Stop::Returned));
+    assert_eq!(tasks.store().data().seen, [(7, 0), (2, 1)]);
+    assert_eq!(tasks.parked(), 1);
+}
+
+#[test]
+fn a_secondary_resume_entry_gets_its_idle_argument() {
+    let mut tasks = notes_tasks(|store, i| {
+        let f = i
+            .get_typed_func::<i64, ()>(&mut *store, "secondary_resume")
+            .unwrap();
+        Entry::SecondaryResume(f, 4321)
+    });
+    assert!(matches!(tasks.run(), Stop::Returned));
+    assert_eq!(tasks.store().data().seen, [(4321, 0), (2, 4321)]);
+}
+
+/// Stops a model run after `script`, parks three tasks, and returns the data through `into_data`.
+fn take_back(script: &'static [Step], run_first: bool) -> (Model, usize, Arc<AtomicUsize>) {
+    let limit = Limit {
+        switches: script.len() as u64,
+        min_tasks: 0,
+        max_depth: 50,
+    };
+    let model = Model::new(Seed(13), limit, Inject::Script(script));
+    let live = model.live_stacks.clone();
+    let mut tasks = boot(model, "_start");
+    if run_first {
+        assert!(matches!(tasks.run(), Stop::Error(e) if e.is::<Done>()));
+    }
+    let parked = tasks.parked();
+    // Fibers still alive here: the model's counter sees their stacks.
+    let during = live.load(Ordering::Relaxed);
+    assert!(during >= parked);
+    (tasks.into_data(), parked, live)
+}
+
+#[test]
+fn into_data_drops_the_tasks_before_it_returns_the_data() {
+    // 1 starts 2, 3 and 4 in turn: three tasks are parked when the model stops.
+    const THREE: &[Step] = &[Step::new(2), Step::new(3), Step::new(4)];
+    let (model, parked, live) = take_back(THREE, true);
+    assert_eq!(parked, 3);
+    // Every fiber stack was freed by the time `into_data` returned, and the data is the model.
+    assert_eq!(live.load(Ordering::Relaxed), 0);
+    assert_eq!(model.switches, 3);
+    assert!(Arc::ptr_eq(&model.live_stacks, &live));
+}
+
+#[test]
+fn into_data_of_a_tasks_that_never_ran() {
+    const NONE: &[Step] = &[];
+    let (model, parked, live) = take_back(NONE, false);
+    assert_eq!(parked, 0);
+    assert_eq!(model.switches, 0);
+    assert_eq!(live.load(Ordering::Relaxed), 0);
+}
