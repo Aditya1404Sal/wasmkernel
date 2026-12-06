@@ -147,8 +147,11 @@ impl Machine {
     }
 
     /// Saves the machine at the kernel's consistent point (Node's `snapshot()`); with
-    /// `opts.stop` it never runs after the copy. Blocks until the snapshot ends: never call it
-    /// from `out` or `log`, which run on the machine's threads.
+    /// `opts.stop` it never runs after the copy. With `opts.commit` the kernel waits at the point
+    /// while the commit stores the snapshot on a thread of its own (`snapshot-commit`): stored,
+    /// the machine stops there (or `opts.hold` decides); else it runs on and this returns
+    /// `SnapshotError::NotCommitted`. Blocks until the snapshot ends: never call it from `out`
+    /// or `log`, which run on the machine's threads.
     pub fn snapshot(&self, opts: SnapshotOptions) -> Result<Arc<Snapshot>, SnapshotError> {
         self.0.control.snapshot(opts)
     }

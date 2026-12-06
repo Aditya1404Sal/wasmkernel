@@ -21,6 +21,8 @@ mod forward;
 mod fs;
 mod fswork;
 mod guestrun;
+#[cfg(test)]
+mod holdtest;
 mod hostdir;
 mod http;
 mod images;

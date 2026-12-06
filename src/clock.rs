@@ -50,7 +50,6 @@ impl MachineClock {
     }
 
     /// Only while every CPU is held (S6); adds.
-    #[allow(dead_code)] // used by the hold's continue
     pub(crate) fn advance(&self, d: Duration) {
         let ns = i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
         let _ = self

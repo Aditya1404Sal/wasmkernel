@@ -5,18 +5,25 @@
 //! point (`wasm_snapshot_point`), where the host checks the devices, seals the disks and copies
 //! the memory. A snapshot the machine stops at puts every CPU in discard mode.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 use wasmtime::Caller;
 
-use crate::console::{Exit, ended_before_the_point};
+use crate::api::CancelToken;
+use crate::console::{Control, Exit, ended_before_the_point};
 use crate::cpu::{self, HostState};
+use crate::machine::Shared;
 use crate::mem::GuestMem;
+use crate::p9::panic_text;
 use crate::snapshot::{
-    self, DeviceStates, Snapshot, SnapshotError, SnapshotOptions, TtySession, WASM_IRQ_DROP_CACHES,
-    WASM_IRQ_SNAPSHOT,
+    self, CommitFn, DeviceStates, HOLD_CLOCK_LAG, HoldDecision, Snapshot, SnapshotError,
+    SnapshotOptions, TtySession, WASM_IRQ_DROP_CACHES, WASM_IRQ_SNAPSHOT,
 };
 use crate::stream::{Completer, Waiter, oneshot};
 
@@ -124,7 +131,7 @@ pub(crate) fn snapshot_point(
     if h.discarding() {
         return -EBUSY;
     }
-    let Some(Kind::User(req)) = h.cycle.raised.take() else {
+    let Some(Kind::User(mut req)) = h.cycle.raised.take() else {
         return -EBUSY;
     };
     if result != 0 {
@@ -184,6 +191,9 @@ pub(crate) fn snapshot_point(
         ttys: chan.ttys,
         memory,
     };
+    if let Some(commit) = req.opts.commit.take() {
+        return hold_for_commit(h, req, Arc::new(snap), commit);
+    }
     if req.opts.stop {
         stop_here(h);
     }
@@ -200,6 +210,193 @@ fn stop_here(h: &mut HostState) {
     };
     h.shared.control.stop(exit.clone());
     h.end_with(exit);
+}
+
+/// How often CPU 0 looks for a stop request while it waits for a commit or a hold.
+const HOLD_TICK: Duration = Duration::from_millis(10);
+
+/// What the `snapshot-commit` thread tells CPU 0.
+enum Told {
+    Committed(Result<(), String>),
+    Held(Result<HoldDecision, String>),
+}
+
+/// How a wait at the point ended.
+enum Waited {
+    Told(Told),
+    TimedOut,
+    Stopped,
+    /// The thread ended without a word.
+    Gone,
+}
+
+/// How a held snapshot ends (D3.10).
+enum Held {
+    /// Given up before it was stored: why, and whether the commit timed out.
+    NotCommitted(String, bool),
+    Continue,
+    Stop,
+}
+
+/// `snapshot({ commit })` at the point: CPU 0 waits here while the `snapshot-commit` thread runs
+/// the commit and then the hold; the kernel stops here or runs on, with answer 0 either way.
+fn hold_for_commit(
+    h: &mut HostState,
+    mut req: Request,
+    snap: Arc<Snapshot>,
+    commit: CommitFn,
+) -> i32 {
+    let control = h.shared.control.clone();
+    control.set_held(true);
+    let (wall, mono) = (SystemTime::now(), Instant::now());
+    let held = commit_and_hold(&h.shared, &mut req.opts, &snap, commit);
+    control.set_held(false);
+    let answer = match held {
+        Held::Continue => {
+            leave_hold(&h.shared, wall, mono);
+            Ok(snap)
+        }
+        Held::Stop => {
+            stop_here(h);
+            Ok(snap)
+        }
+        Held::NotCommitted(why, timed_out) => {
+            let now = match control.stop_requested() {
+                Some(stop) => {
+                    h.shared.discard.store(true, Ordering::Relaxed);
+                    let ended = format!("the kernel has ended ({})", stop.reason);
+                    h.end_with(stop);
+                    ended
+                }
+                None => {
+                    leave_hold(&h.shared, wall, mono);
+                    "the kernel runs on".into()
+                }
+            };
+            Err(SnapshotError::NotCommitted {
+                message: format!("snapshot: not committed ({why}); {now}"),
+                timed_out,
+            })
+        }
+    };
+    finish(h, req, answer);
+    0
+}
+
+/// Runs the commit, then the hold, on the `snapshot-commit` thread, and waits for their words:
+/// the commit within `commit_timeout` of awake time, both until a stop request.
+fn commit_and_hold(
+    shared: &Shared,
+    opts: &mut SnapshotOptions,
+    snap: &Arc<Snapshot>,
+    commit: CommitFn,
+) -> Held {
+    let control = &shared.control;
+    let (tx, rx) = mpsc::channel();
+    let (go, hold_now) = mpsc::channel::<()>();
+    let (commit_token, hold_token) = (CancelToken::new(), CancelToken::new());
+    let hold = opts.hold.take();
+    let holds = hold.is_some();
+    let (s, c, t) = (snap.clone(), commit_token.clone(), hold_token.clone());
+    let spawned = thread::Builder::new()
+        .name("snapshot-commit".into())
+        .spawn(move || {
+            let committed = caught(|| commit(s.clone(), c)).and_then(|r| r);
+            let stored = committed.is_ok();
+            // The hold runs only when CPU 0 took the commit's answer and asks for it.
+            if tx.send(Told::Committed(committed)).is_ok()
+                && stored
+                && let Some(hold) = hold
+                && hold_now.recv().is_ok()
+            {
+                let _ = tx.send(Told::Held(caught(|| hold(s, t))));
+            }
+        });
+    if let Err(e) = spawned {
+        let why = format!("cannot start the commit thread: {e}");
+        return Held::NotCommitted(why, false);
+    }
+    let given_up = |why: String, timed_out: bool| {
+        commit_token.cancel();
+        Held::NotCommitted(why, timed_out)
+    };
+    let deadline = Instant::now().checked_add(opts.commit_timeout);
+    match wait_at_point(&rx, control, deadline) {
+        Waited::Told(Told::Committed(Ok(()))) => {}
+        Waited::Told(Told::Committed(Err(why))) => return given_up(why, false),
+        Waited::TimedOut => {
+            let ms = opts.commit_timeout.as_millis();
+            return given_up(format!("the commit did not finish within {ms} ms"), true);
+        }
+        Waited::Stopped => {
+            return given_up("the commit did not finish before the stop".into(), false);
+        }
+        Waited::Gone | Waited::Told(Told::Held(_)) => {
+            return given_up("the commit thread ended without an answer".into(), false);
+        }
+    }
+    if !holds || control.stopping() {
+        return Held::Stop;
+    }
+    let _ = go.send(());
+    let decision = match wait_at_point(&rx, control, None) {
+        Waited::Told(Told::Held(Ok(d))) => d,
+        Waited::Told(Told::Held(Err(why))) => {
+            shared.log_line(&format!(
+                "[host] snapshot: the hold failed ({why}); stopping at the snapshot"
+            ));
+            HoldDecision::Stop
+        }
+        _ => HoldDecision::Stop,
+    };
+    if decision == HoldDecision::Continue && !control.stopping() {
+        return Held::Continue;
+    }
+    hold_token.cancel();
+    Held::Stop
+}
+
+/// An embedder's closure; its panic is an Err with the panic's message.
+fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(f)).map_err(|p| panic_text(&*p))
+}
+
+/// CPU 0 waits at the point for the thread's word, until `deadline` or a stop request.
+fn wait_at_point(rx: &Receiver<Told>, control: &Control, deadline: Option<Instant>) -> Waited {
+    loop {
+        let tick = deadline.map_or(HOLD_TICK, |d| {
+            d.saturating_duration_since(Instant::now()).min(HOLD_TICK)
+        });
+        match rx.recv_timeout(tick) {
+            Ok(told) => return Waited::Told(told),
+            Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if control.stopping() {
+            return Waited::Stopped;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Waited::TimedOut;
+        }
+    }
+}
+
+/// The kernel runs on from a hold that began at `wall` and `mono`.
+fn leave_hold(shared: &Shared, wall: SystemTime, mono: Instant) {
+    let wall = SystemTime::now().duration_since(wall).unwrap_or_default();
+    catch_up(shared, wall, mono.elapsed());
+}
+
+/// Node's `#leaveHold`: the guest's clock moves on by how far the wall clock ran ahead of the
+/// monotonic one over the hold, past `HOLD_CLOCK_LAG`.
+pub(crate) fn catch_up(shared: &Shared, wall: Duration, mono: Duration) -> Option<Duration> {
+    let lag = wall.checked_sub(mono).filter(|lag| *lag > HOLD_CLOCK_LAG)?;
+    shared.clock.advance(lag);
+    shared.log_line(&format!(
+        "[host] snapshot: the host's monotonic clock fell {:.1} s behind its wall clock while the kernel waited; the guest's moves on by that",
+        lag.as_secs_f64()
+    ));
+    Some(lag)
 }
 
 /// Node's free map: `ceil(bits / 8)` bytes at `at`, cut at the memory's end; None without bits.

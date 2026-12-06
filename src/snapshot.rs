@@ -21,7 +21,6 @@ use crate::mounts::{MountSpec, normalize_mount_path};
 pub(crate) const WASM_IRQ_SNAPSHOT: u32 = 1 << 8;
 pub(crate) const WASM_IRQ_DROP_CACHES: u32 = 1 << 11;
 pub const SNAPSHOT_COMMIT_TIMEOUT: Duration = Duration::from_millis(30_000);
-#[allow(dead_code)] // used by the hold
 pub(crate) const HOLD_CLOCK_LAG: Duration = Duration::from_millis(1_000);
 
 pub(crate) const CHUNK: usize = 65_536;
@@ -109,9 +108,13 @@ pub(crate) struct MemImage {
     pub(crate) data: Vec<u8>,
 }
 
-/// Stores a snapshot while the kernel waits at its consistent point; Err gives up on it.
+/// Stores a snapshot while the kernel waits at its consistent point; Err or a panic gives up on
+/// it. The token is cancelled when the snapshot is given up (an Err, a panic, the timeout or a
+/// stop): remove what was stored, since it will not be resumed as the machine's state.
 pub type CommitFn = Box<dyn FnOnce(Arc<Snapshot>, CancelToken) -> Result<(), String> + Send>;
-/// Decides, after a commit, whether the kernel stops at the snapshot or runs on.
+/// Decides, after a commit, whether the kernel stops at the snapshot or runs on; a panic is a
+/// stop. No timeout applies; the token is cancelled when the machine stops there, a stop
+/// request meanwhile included.
 pub type HoldFn = Box<dyn FnOnce(Arc<Snapshot>, CancelToken) -> HoldDecision + Send>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,9 +129,11 @@ pub struct SnapshotOptions {
     pub stop: bool,
     /// Sync and drop the guest's file caches first; None is `stop || commit`.
     pub drop_caches: Option<bool>,
+    /// Runs on the `snapshot-commit` thread, never on a CPU thread; implies `stop` once stored.
     pub commit: Option<CommitFn>,
+    /// Awake time the commit may take (default 30 s); the thread of one past it is left.
     pub commit_timeout: Duration,
-    /// Needs `commit`.
+    /// Needs `commit`; runs after it on the same thread.
     pub hold: Option<HoldFn>,
 }
 
@@ -148,7 +153,8 @@ impl Default for SnapshotOptions {
 pub enum SnapshotError {
     /// Refused, or failed before or at the consistent point; the text is Node's.
     Failed(String),
-    /// Given up after the copy; the text says whether the kernel runs on.
+    /// Given up after the copy (the commit failed, panicked or timed out, or a stop came); the
+    /// text says whether the kernel runs on or has ended.
     NotCommitted { message: String, timed_out: bool },
 }
 

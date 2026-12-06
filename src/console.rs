@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::cycle::Request;
+use crate::cycle::{Answer, Request};
 use crate::snapshot::{Snapshot, SnapshotError, SnapshotOptions};
+use crate::stream::Waiter;
 
 /// Console input bytes that wait for the kernel at most.
 const INPUT_MAX: usize = 1 << 20;
@@ -66,6 +67,8 @@ struct State {
     snapshot: Option<Request>,
     /// A snapshot is queued, raised or at its point: another is refused.
     snapshot_busy: bool,
+    /// CPU 0 waits at a snapshot's point for its commit or hold.
+    held: bool,
     /// Each persistent disk, and the raise of bit 4 that its last flush came after (0: none).
     persistent: Vec<(usize, u64)>,
     /// The raises of bit 4 so far.
@@ -143,6 +146,7 @@ impl Control {
                 snapshot_wake: false,
                 snapshot: None,
                 snapshot_busy: false,
+                held: false,
                 persistent: Vec::new(),
                 raised: 0,
                 sync_irq: None,
@@ -264,6 +268,22 @@ impl Control {
     /// Saves the machine at the kernel's consistent point (`Machine::snapshot`). Blocks until the
     /// snapshot ends; never call it on a CPU thread.
     pub fn snapshot(&self, opts: SnapshotOptions) -> Result<Arc<Snapshot>, SnapshotError> {
+        match self.request_snapshot(opts)?.take(None) {
+            Some(Ok(r)) => r,
+            // CPU 0 went away with the request: the machine has ended.
+            _ => {
+                let why = self.stop_requested().map(|e| e.reason);
+                let why = why.unwrap_or_else(|| "the machine is gone".into());
+                Err(SnapshotError::Failed(ended_before_the_point(&why)))
+            }
+        }
+    }
+
+    /// Queues a snapshot for CPU 0, or refuses it in Node's order; the answer's slot.
+    pub(crate) fn request_snapshot(
+        &self,
+        opts: SnapshotOptions,
+    ) -> Result<Waiter<Answer>, SnapshotError> {
         let refuse = |text: &str| Err(SnapshotError::Failed(text.into()));
         let answer = {
             let mut s = self.lock();
@@ -276,9 +296,6 @@ impl Control {
             if opts.hold.is_some() && opts.commit.is_none() {
                 return refuse("snapshot: hold must be a function, and needs commit");
             }
-            if opts.commit.is_some() {
-                return refuse("snapshot: commit is not supported yet");
-            }
             let (req, answer) = Request::new(opts);
             s.snapshot = Some(req);
             s.snapshot_busy = true;
@@ -287,15 +304,12 @@ impl Control {
             answer
         };
         self.idle.notify_all();
-        match answer.take(None) {
-            Some(Ok(r)) => r,
-            // CPU 0 went away with the request: the machine has ended.
-            _ => {
-                let why = self.stop_requested().map(|e| e.reason);
-                let why = why.unwrap_or_else(|| "the machine is gone".into());
-                refuse(&ended_before_the_point(&why))
-            }
-        }
+        Ok(answer)
+    }
+
+    /// CPU 0 waits at a snapshot's point for its commit or hold: the disks are sealed.
+    pub(crate) fn set_held(&self, held: bool) {
+        self.lock().held = held;
     }
 
     /// The queued request, for CPU 0's raise: one atomic load when there is none.
@@ -409,6 +423,10 @@ impl Control {
         }
         if s.stop.is_some() {
             return Err(SyncEnd::Stopped);
+        }
+        // Held at a snapshot's point: the disks were sealed there and nothing has run since.
+        if s.held {
+            return Ok(t.elapsed());
         }
         // A flush counts when it comes after the next raise: one running at the call does not.
         let mark = s.raised + 1;
