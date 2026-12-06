@@ -196,8 +196,18 @@ Where this host differs from js/cli.ts:
   thread), so one slow call does not hold up the others.
 - The host also raises the vsock interrupt when the guest reads the clock;
   UNKERNEL_VSOCK_CLOCK_HOOK=0 turns that off.
+- --cpus 0 and --cpus 33 exit 255 (js/cli.ts: 1); --cpus takes decimal digits
+  only; --smp is refused (js/cli.ts ignores flags it does not know); --cpus
+  does not imply --worker (there is no worker mode). The warning for more
+  CPUs than host threads names std::thread::available_parallelism().
+- The JIT budget (--jit-budget) is for the whole machine, not per CPU.
+- The other CPUs end at stop points (also their clock reads), not by
+  terminating a worker. After a kernel panic they stay parked until the
+  process exits: "[host] CPU N did not stop within 100 ms; left running".
+- A kernel that is not SMP, or whose memory is not shared, runs on one CPU
+  with a line. A bundle's SMP patch that fails ends the boot with exit 1.
 
-The other flags of js/cli.ts (Tailscale, display, sound, saved snapshots ({save}, --restore), more CPUs,
+The other flags of js/cli.ts (Tailscale, display, sound, saved snapshots ({save}, --restore),
 ...) are not in this host yet.
 "#;
 
