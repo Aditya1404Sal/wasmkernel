@@ -1,0 +1,44 @@
+{
+  "note": "name and identity have the temp folder as <DIR>; a stamp is size=N mtime=<NS> (the mtime is checked by shape)",
+  "fileDiskWritable": {
+    "opened": {
+      "name": "<DIR>/d.img",
+      "identity": "file uid=00112233445566778899aabbccddeeff size=1048576",
+      "gen": 3,
+      "stamp": "size=1048576 mtime=<NS>"
+    },
+    "sealed": {
+      "name": "<DIR>/d.img",
+      "identity": "file uid=00112233445566778899aabbccddeeff size=1048576",
+      "gen": 3,
+      "stamp": "size=1048576 mtime=<NS>"
+    },
+    "after one write": {
+      "name": "<DIR>/d.img",
+      "identity": "file uid=00112233445566778899aabbccddeeff size=1048576",
+      "gen": 4,
+      "stamp": "size=1048576 mtime=<NS>"
+    },
+    "sealed again": {
+      "name": "<DIR>/d.img",
+      "identity": "file uid=00112233445566778899aabbccddeeff size=1048576",
+      "gen": 4,
+      "stamp": "size=1048576 mtime=<NS>"
+    }
+  },
+  "sidecarAfter": {
+    "uid": "00112233445566778899aabbccddeeff",
+    "gen": 4
+  },
+  "fileDiskReadOnly": {
+    "name": "<DIR>/d.img",
+    "identity": "file-ro size=1048576",
+    "gen": 0,
+    "stamp": "size=1048576 mtime=<NS>"
+  },
+  "overlayUnwritten": {
+    "name": "<DIR>/d.img size=1048576 mtime=<NS>",
+    "identity": "base <DIR>/d.img size=1048576 mtime=<NS>",
+    "gen": 0
+  }
+}

@@ -6,8 +6,13 @@
 
 use std::path::{Path, PathBuf};
 
+use std::io;
+use std::sync::Arc;
+
+use crate::disk::{Completions, Disk, ReadDone, Ticket};
 use crate::machine::Distro;
 use crate::release::{Lookup, Release, release, release_distro, release_kernel};
+use crate::snapshot::DiskState;
 
 /// The default kernel of a source checkout.
 pub(crate) const CHECKOUT_KERNEL: &str = "vendor/build/bundle/unkernel.wasm";
@@ -138,6 +143,99 @@ pub(crate) fn probe(head: &[u8]) -> Option<(Fs, String)> {
         return Some((Fs::Ext4, label(&head[SB + 0x78..SB + 0x88])));
     }
     None
+}
+
+/// cyrb53 of `bytes` as 14 hex digits (js/core/distro.ts:103).
+pub(crate) fn hash53(bytes: &[u8]) -> String {
+    let (mut h1, mut h2) = (0xdead_beef_u32, 0x41c6_ce57_u32);
+    for &c in bytes {
+        h1 = (h1 ^ u32::from(c)).wrapping_mul(2_654_435_761);
+        h2 = (h2 ^ u32::from(c)).wrapping_mul(1_597_334_677);
+    }
+    h1 = (h1 ^ h1 >> 16).wrapping_mul(2_246_822_507) ^ (h2 ^ h2 >> 13).wrapping_mul(3_266_489_909);
+    h2 = (h2 ^ h2 >> 16).wrapping_mul(2_246_822_507) ^ (h1 ^ h1 >> 13).wrapping_mul(3_266_489_909);
+    format!("{:014x}", u64::from(h2 & 0x1f_ffff) << 32 | u64::from(h1))
+}
+
+/// The file system UUID in the head's superblock: erofs at +48, ext4 at +0x68.
+pub(crate) fn fs_uuid(head: &[u8], fs: &str) -> Option<[u8; 16]> {
+    let at = SB
+        + match fs {
+            "erofs" => 48,
+            "ext4" => 0x68,
+            _ => return None,
+        };
+    head.get(at..at + 16)?.try_into().ok()
+}
+
+/// `inner` as a distro disk: read-only, with Node's content identity.
+#[allow(dead_code)] // used by the snapshot wiring
+pub(crate) fn distro_disk(
+    mut inner: Box<dyn Disk>,
+    done: &Arc<Completions>,
+) -> Result<Box<dyn Disk>, String> {
+    let mut head = vec![0; inner.size().min(HEAD) as usize];
+    match inner.read(0, &mut head, Ticket(0), done) {
+        Ok(ReadDone::Now) => {}
+        Ok(ReadDone::Later) => return Err("the distro image's head is not here yet".into()),
+        Err(e) => return Err(format!("cannot read the distro image: {e}")),
+    }
+    let (fs, label) =
+        probe(&head).ok_or("the distro image is neither an erofs nor an ext4 image")?;
+    let fs = if fs == Fs::Erofs { "erofs" } else { "ext4" };
+    let uuid: String = fs_uuid(&head, fs)
+        .unwrap_or_default()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let identity = format!(
+        "distro {fs} size={} uuid={uuid} label={label} head={}",
+        inner.size(),
+        hash53(&head)
+    );
+    Ok(Box::new(DistroDisk { inner, identity }))
+}
+
+/// A distro image: its disk, read-only, with Node's content identity (js/core/distro.ts).
+struct DistroDisk {
+    inner: Box<dyn Disk>,
+    #[allow(dead_code)] // used by the snapshot wiring
+    identity: String,
+}
+
+impl Disk for DistroDisk {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn flags(&self) -> u32 {
+        self.inner.flags()
+    }
+    fn read(
+        &mut self,
+        off: u64,
+        buf: &mut [u8],
+        t: Ticket,
+        done: &Arc<Completions>,
+    ) -> io::Result<ReadDone> {
+        self.inner.read(off, buf, t, done)
+    }
+    fn write(&mut self, _off: u64, _data: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("the distro image is read-only"))
+    }
+    fn snapshot_state(&self) -> Result<DiskState, String> {
+        let inner = self.inner.snapshot_state().ok();
+        Ok(DiskState {
+            name: inner
+                .as_ref()
+                .map_or("the distro image".into(), |s| s.name.clone()),
+            identity: self.identity.clone(),
+            generation: 0,
+            stamp: inner.and_then(|s| s.stamp.or(Some(s.identity))),
+        })
+    }
+    fn snapshot_seal(&mut self) -> Result<DiskState, String> {
+        self.snapshot_state()
+    }
 }
 
 /// Refuses a head that is neither erofs nor ext4; another label than `kwroot` is one warning.
@@ -485,5 +583,79 @@ pub(crate) mod tests {
             names(&dir.cache().join(url_tag(&s.origin()))),
             ["page.json"]
         );
+    }
+
+    #[test]
+    fn hash53_equals_nodes() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("snapshot/fixtures/hash53.json")).unwrap();
+        let inputs: [(&str, Vec<u8>); 4] = [
+            ("empty", vec![]),
+            ("a", b"a".to_vec()),
+            (
+                "i&255 x65536",
+                (0..65536).map(|i| (i & 255) as u8).collect(),
+            ),
+            (
+                "(i*7)&255 x100000",
+                (0..100_000).map(|i| ((i * 7) & 255) as u8).collect(),
+            ),
+        ];
+        for (name, bytes) in inputs {
+            let row = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["input"] == name)
+                .unwrap();
+            assert_eq!(hash53(&bytes), row["hash53"].as_str().unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn fs_uuid_is_at_the_superblock() {
+        let mut e = head(Fs::Erofs, "kwroot");
+        e[1024 + 48..1024 + 64].copy_from_slice(&[7; 16]);
+        assert_eq!(fs_uuid(&e, "erofs"), Some([7; 16]));
+        let mut x = head(Fs::Ext4, "kwroot");
+        x[1024 + 0x68..1024 + 0x78].copy_from_slice(&[9; 16]);
+        assert_eq!(fs_uuid(&x, "ext4"), Some([9; 16]));
+        assert_eq!(fs_uuid(&e[..1080], "erofs"), None);
+        assert_eq!(fs_uuid(&e, "xfs"), None);
+    }
+
+    #[test]
+    fn distro_identities_equal_nodes() {
+        let (Ok(dir), Ok(snaps)) = (
+            std::env::var("UNKERNEL_TEST_IMAGES"),
+            std::env::var("UNKERNEL_TEST_NODE_SNAPSHOTS"),
+        ) else {
+            eprintln!("skipped: set UNKERNEL_TEST_IMAGES and UNKERNEL_TEST_NODE_SNAPSHOTS");
+            return;
+        };
+        let text = fs::read_to_string(Path::new(&snaps).join("images.json")).unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let done = crate::disk::Completions::new(crate::console::Control::new());
+        for (name, row) in rows.as_object().unwrap() {
+            let path = Path::new(&dir).join(name);
+            let Ok(file) = crate::disk::FileDisk::open(&path, true) else {
+                eprintln!("skipped {name}: not in {dir}");
+                continue;
+            };
+            let want = &row["state"];
+            let stamp = want["stamp"].as_str().unwrap();
+            let now = file.snapshot_state().unwrap().stamp.unwrap();
+            if now != stamp {
+                eprintln!("skipped {name}: its mtime is not the recorded one ({now}, {stamp})");
+                continue;
+            }
+            let mut d = distro_disk(Box::new(file), &done).unwrap();
+            let got = d.snapshot_state().unwrap();
+            assert_eq!(got.identity, want["identity"].as_str().unwrap(), "{name}");
+            assert_eq!(got.stamp.as_deref(), Some(stamp), "{name}");
+            assert_eq!(got.generation, 0, "{name}");
+            assert_eq!(got.name, want["name"].as_str().unwrap(), "{name}");
+            assert_eq!(d.snapshot_seal(), Ok(got), "{name}");
+        }
     }
 }

@@ -16,6 +16,7 @@ use ureq::http::Response;
 
 use crate::disk::{Completions, Disk, F_RO, Log, ReadDone, SECTOR, Ticket};
 use crate::images;
+use crate::snapshot::DiskState;
 
 pub(crate) const CHUNK: u64 = 256 << 10;
 /// The chunks of a lazy run and of a read-ahead window at most (4 MiB); not a bound of the
@@ -565,6 +566,7 @@ impl Inner {
 pub(crate) struct HttpDisk {
     inner: Arc<Inner>,
     head: Arc<[u8]>,
+    #[allow(dead_code)] // used by the snapshot wiring
     identity: String,
 }
 
@@ -674,7 +676,7 @@ impl HttpDisk {
     }
 
     /// `URL SIZE VALIDATOR`, Node's name for this base.
-    #[allow(dead_code)] // names the base in a snapshot, which this host does not have yet
+    #[allow(dead_code)] // used by the snapshot wiring
     pub(crate) fn identity(&self) -> &str {
         &self.identity
     }
@@ -692,6 +694,23 @@ impl Disk for HttpDisk {
 
     fn flags(&self) -> u32 {
         F_RO
+    }
+
+    fn snapshot_state(&self) -> Result<DiskState, String> {
+        Ok(DiskState {
+            name: self.identity.clone(),
+            identity: format!("base {}", self.identity),
+            generation: 0,
+            stamp: None,
+        })
+    }
+
+    fn snapshot_seal(&mut self) -> Result<DiskState, String> {
+        self.snapshot_state()
+    }
+
+    fn base_identity(&self) -> Option<String> {
+        Some(self.identity.clone())
     }
 
     fn read(
@@ -934,6 +953,15 @@ mod tests {
         assert_eq!(r, ReadDone::Now);
         assert_eq!(buf, slice(&s, 0, 4096));
         assert_eq!(d.identity(), format!("{} 1048576 \"img\"", s.url()));
+        let id = d.identity().to_string();
+        let want = DiskState {
+            name: id.clone(),
+            identity: format!("base {id}"),
+            generation: 0,
+            stamp: None,
+        };
+        assert_eq!(d.snapshot_state(), Ok(want));
+        assert_eq!(d.base_identity(), Some(id));
         assert_eq!(d.head(), slice(&s, 0, C as usize));
         assert_eq!((d.size(), d.flags()), (1 << 20, F_RO));
         assert!(d.write(0, &[0; 512]).is_err());

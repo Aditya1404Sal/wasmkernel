@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::console::Control;
+use crate::snapshot::DiskState;
 use crate::tmpfile::{Temp, suffixed};
 
 pub(crate) const SECTOR: u64 = 512;
@@ -63,6 +64,22 @@ pub(crate) trait Disk: Send {
     }
     fn write_zeroes(&mut self, _off: u64, _len: u64) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Which disk this is and its write generation now (Node's `snapshotState`).
+    #[allow(dead_code)] // used by the snapshot wiring
+    fn snapshot_state(&self) -> Result<DiskState, String> {
+        Err("it does not support snapshots".into())
+    }
+    /// Makes the content durable at a snapshot's consistent point; the next write starts a
+    /// new generation (Node's `snapshotSeal`).
+    #[allow(dead_code)] // used by the snapshot wiring
+    fn snapshot_seal(&mut self) -> Result<DiskState, String> {
+        Err("it does not support snapshots".into())
+    }
+    /// What an overlay over this disk records as its base: Node's `DiskBase.identity`.
+    #[allow(dead_code)] // used by the snapshot wiring
+    fn base_identity(&self) -> Option<String> {
+        None
     }
 }
 
@@ -118,6 +135,9 @@ pub(crate) trait Pio: Send {
     fn write_at(&self, b: &[u8], off: u64) -> io::Result<usize>;
     fn sync_data(&self) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
+    /// `size=<bytes> mtime=<ns>`: changes when anything writes the file.
+    #[allow(dead_code)] // used by the snapshot wiring
+    fn stamp(&self) -> io::Result<String>;
 }
 
 impl Pio for File {
@@ -134,6 +154,26 @@ impl Pio for File {
     fn len(&self) -> io::Result<u64> {
         Ok(self.metadata()?.len())
     }
+    fn stamp(&self) -> io::Result<String> {
+        use std::os::unix::fs::MetadataExt;
+        let m = self.metadata()?;
+        let ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
+        Ok(format!("size={} mtime={ns}", m.len()))
+    }
+}
+
+/// 16 random bytes as 32 lowercase hex digits.
+#[allow(dead_code)] // used by the snapshot wiring
+fn new_uid() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    // SAFETY: `b` is valid for writes of its 16 bytes, under getentropy's 256.
+    if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } != 0 {
+        return Err(format!(
+            "no random bytes for its id: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 /// The largest `gen` of a `.kwsnap`: Node's safe integers.
@@ -290,6 +330,53 @@ impl<F: Pio> Disk for FileDisk<F> {
     fn flush(&mut self) -> io::Result<()> {
         self.io.sync_data()
     }
+
+    fn snapshot_state(&self) -> Result<DiskState, String> {
+        let stamp = self
+            .io
+            .stamp()
+            .map_err(|e| format!("cannot stat its file: {e}"))?;
+        let name = self.path.display().to_string();
+        Ok(if self.read_only {
+            DiskState {
+                name,
+                identity: format!("file-ro size={}", self.size),
+                generation: 0,
+                stamp: Some(stamp),
+            }
+        } else {
+            let uid = self.uid.as_deref().unwrap_or("-");
+            DiskState {
+                name,
+                identity: format!("file uid={uid} size={}", self.size),
+                generation: self.generation,
+                stamp: Some(stamp),
+            }
+        })
+    }
+
+    /// Syncs the image and stores the generation in the sidecar (made now if needed).
+    fn snapshot_seal(&mut self) -> Result<DiskState, String> {
+        if !self.read_only {
+            self.io
+                .sync_data()
+                .map_err(|e| format!("cannot sync its file: {e}"))?;
+            let uid = match &self.uid {
+                Some(u) => u.clone(),
+                None => new_uid()?,
+            };
+            write_sidecar(&self.path, &uid, self.generation)
+                .map_err(|e| format!("cannot write its {}.kwsnap: {e}", self.path.display()))?;
+            self.uid = Some(uid);
+            self.sealed = true;
+        }
+        self.snapshot_state()
+    }
+
+    fn base_identity(&self) -> Option<String> {
+        let stamp = self.io.stamp().ok()?;
+        Some(format!("{} {stamp}", self.path.display()))
+    }
 }
 
 const BLOCK: u64 = 4096;
@@ -428,6 +515,27 @@ impl Disk for Overlay {
         self.put(off, len, None);
         Ok(())
     }
+
+    fn snapshot_state(&self) -> Result<DiskState, String> {
+        let base = self.base.base_identity();
+        let name = base.as_deref().unwrap_or("an in-memory disk");
+        if !self.blocks.is_empty() {
+            return Err(format!(
+                "{name} keeps its writes in memory only, and a snapshot does not save them"
+            ));
+        }
+        let base = base.ok_or("its base image has no identity to check on restore")?;
+        Ok(DiskState {
+            name: base.clone(),
+            identity: format!("base {base}"),
+            generation: 0,
+            stamp: None,
+        })
+    }
+
+    fn snapshot_seal(&mut self) -> Result<DiskState, String> {
+        self.snapshot_state()
+    }
 }
 
 #[cfg(test)]
@@ -483,6 +591,9 @@ mod tests {
         }
         fn len(&self) -> io::Result<u64> {
             Pio::len(&self.f)
+        }
+        fn stamp(&self) -> io::Result<String> {
+            Pio::stamp(&self.f)
         }
     }
 
@@ -877,5 +988,177 @@ mod tests {
         assert_eq!(read(&mut d, 0, 16384), want);
         assert_eq!(read(&mut d, 16384, 4096), bytes[16384..20480]);
         assert_eq!(d.memory(), 12288);
+    }
+
+    /// Node's `identities.json`.
+    fn nodes() -> serde_json::Value {
+        serde_json::from_str(include_str!("snapshot/fixtures/identities.json")).unwrap()
+    }
+
+    /// `want` (a row of `identities.json`) with `<DIR>` the folder, equal to `got` but for the
+    /// mtime digits that stand for `<NS>`.
+    fn same_as_node(got: &DiskState, want: &serde_json::Value, dir: &TempDir) {
+        let text = |k: &str| {
+            want[k]
+                .as_str()
+                .map(|t| t.replace("<DIR>", &dir.0.display().to_string()))
+        };
+        let shaped = |got: &str, want: &str| {
+            let (pre, post) = want.split_once("<NS>").unwrap_or((want, ""));
+            let mid = got.strip_prefix(pre).and_then(|g| g.strip_suffix(post));
+            if want.contains("<NS>") {
+                mid.is_some_and(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+            } else {
+                got == want
+            }
+        };
+        assert!(shaped(&got.name, &text("name").unwrap()), "{}", got.name);
+        assert!(
+            shaped(&got.identity, &text("identity").unwrap()),
+            "{} is not {}",
+            got.identity,
+            want["identity"]
+        );
+        assert_eq!(got.generation, want["gen"].as_u64().unwrap());
+        match (&got.stamp, text("stamp")) {
+            (Some(g), Some(w)) => assert!(shaped(g, &w), "{g} is not {w}"),
+            (None, None) => {}
+            (g, w) => panic!("stamp {g:?} is not {w:?}"),
+        }
+    }
+
+    /// The disk Task 0 made: 1 MiB of zeros, a sidecar with Node's uid and generation 3.
+    fn nodes_file(dir: &TempDir) -> PathBuf {
+        let p = image(dir, "d.img", &vec![0; 1 << 20]);
+        let uid = nodes()["fileDiskWritable"]["opened"]["identity"]
+            .as_str()
+            .unwrap()
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .trim_start_matches("uid=")
+            .to_string();
+        fs::write(
+            dir.0.join("d.img.kwsnap"),
+            format!("{{\"uid\":\"{uid}\",\"gen\":3}}\n"),
+        )
+        .unwrap();
+        p
+    }
+
+    #[test]
+    fn identities_equal_nodes() {
+        let (dir, n) = (TempDir::new(), nodes());
+        let p = nodes_file(&dir);
+        let mut d = FileDisk::open(&p, false).unwrap();
+        let w = &n["fileDiskWritable"];
+        same_as_node(&d.snapshot_state().unwrap(), &w["opened"], &dir);
+        same_as_node(&d.snapshot_seal().unwrap(), &w["sealed"], &dir);
+        d.write(0, &[1; 512]).unwrap();
+        same_as_node(&d.snapshot_state().unwrap(), &w["after one write"], &dir);
+        same_as_node(&d.snapshot_seal().unwrap(), &w["sealed again"], &dir);
+        assert_eq!(sidecar(&p), n["sidecarAfter"]);
+        let st = d.snapshot_state().unwrap();
+        let (_, mtime) = st.stamp.as_ref().unwrap().split_once(" mtime=").unwrap();
+        assert!(!mtime.is_empty() && mtime.bytes().all(|b| b.is_ascii_digit()));
+        assert!(st.stamp.unwrap().starts_with("size=1048576 mtime="));
+        let ro = FileDisk::open(&p, true).unwrap();
+        same_as_node(&ro.snapshot_state().unwrap(), &n["fileDiskReadOnly"], &dir);
+        let ov = Overlay::new(Box::new(ro));
+        same_as_node(&ov.snapshot_state().unwrap(), &n["overlayUnwritten"], &dir);
+    }
+
+    #[test]
+    fn a_seal_makes_a_uid_and_the_next_write_starts_a_generation() {
+        let dir = TempDir::new();
+        let p = image(&dir, "d.img", &[0; 4096]);
+        let mut d = FileDisk::open(&p, false).unwrap();
+        assert!(
+            d.snapshot_state()
+                .unwrap()
+                .identity
+                .starts_with("file uid=- ")
+        );
+        let s = d.snapshot_seal().unwrap();
+        let uid = s.identity.strip_prefix("file uid=").unwrap();
+        let uid = uid.split(' ').next().unwrap();
+        assert!(uid.len() == 32 && uid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(s.generation, 0);
+        assert_eq!(sidecar(&p), serde_json::json!({"uid": uid, "gen": 0}));
+        // The next write stores its generation before the data.
+        drop(d);
+        let mut d = FileDisk::with_io(Short::new(&p, 0), p.clone(), false).unwrap();
+        assert!(d.write(0, &[1; 512]).is_err());
+        assert_eq!(sidecar(&p), serde_json::json!({"uid": uid, "gen": 1}));
+        assert_eq!(fs::read(&p).unwrap(), [0; 4096]);
+    }
+
+    #[test]
+    fn a_touched_image_is_changed_by_another_program() {
+        let dir = TempDir::new();
+        let p = image(&dir, "d.img", &[0; 4096]);
+        let d = FileDisk::open(&p, true).unwrap();
+        let saved = d.snapshot_state().unwrap();
+        let f = OpenOptions::new().write(true).open(&p).unwrap();
+        let later =
+            fs::metadata(&p).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+        f.set_modified(later).unwrap();
+        let now = d.snapshot_state().unwrap();
+        assert_ne!(now.stamp, saved.stamp);
+        let why = crate::snapshot::disk_mismatch(&[saved], &[Ok(now)]).unwrap();
+        assert!(
+            why.contains(") was changed by another program after the snapshot ("),
+            "{why}"
+        );
+    }
+
+    /// A disk with no identity, as a base.
+    struct Bare;
+
+    impl Disk for Bare {
+        fn size(&self) -> u64 {
+            4096
+        }
+        fn flags(&self) -> u32 {
+            F_RO
+        }
+        fn read(
+            &mut self,
+            _: u64,
+            buf: &mut [u8],
+            _: Ticket,
+            _: &Arc<Completions>,
+        ) -> io::Result<ReadDone> {
+            buf.fill(0);
+            Ok(ReadDone::Now)
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[test]
+    fn a_written_overlay_refuses_with_nodes_text() {
+        let dir = TempDir::new();
+        let p = image(&dir, "d.img", &[0; 4096]);
+        let mut ov = Overlay::new(Box::new(FileDisk::open(&p, true).unwrap()));
+        let base = ov.snapshot_state().unwrap().name;
+        ov.write(0, &[1; 512]).unwrap();
+        assert_eq!(
+            ov.snapshot_state(),
+            Err(format!(
+                "{base} keeps its writes in memory only, and a snapshot does not save them"
+            ))
+        );
+        assert_eq!(ov.snapshot_seal(), ov.snapshot_state());
+    }
+
+    #[test]
+    fn an_overlay_over_a_base_without_identity_refuses() {
+        let ov = Overlay::new(Box::new(Bare));
+        assert_eq!(
+            ov.snapshot_state(),
+            Err("its base image has no identity to check on restore".into())
+        );
     }
 }

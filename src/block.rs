@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::disk::{Completions, Disk, F_DISCARD, F_RO, F_WRITE_ZEROES, ReadDone, SECTOR, Ticket};
 use crate::mem::{Fault, GuestMem};
+use crate::snapshot::DiskState;
 
 pub const MAX_DISKS: usize = 16;
 /// The bit of `wasm_host_irqs` that says a pending request can be reaped.
@@ -195,6 +196,31 @@ impl BlockHost {
         0
     }
 
+    /// What a snapshot records about each disk, in order.
+    #[allow(dead_code)] // used by the snapshot wiring
+    pub(crate) fn states(&self) -> Vec<Result<DiskState, String>> {
+        self.disks.iter().map(|d| d.snapshot_state()).collect()
+    }
+
+    /// Seals every disk in order; Err names the disk: "disk wdX: why".
+    #[allow(dead_code)] // used by the snapshot wiring
+    pub(crate) fn seal(&mut self) -> Result<Vec<DiskState>, String> {
+        let mut sealed = Vec::with_capacity(self.disks.len());
+        for (i, d) in self.disks.iter_mut().enumerate() {
+            let state = d
+                .snapshot_seal()
+                .map_err(|why| format!("disk wd{}: {why}", char::from(b'a' + i as u8)))?;
+            sealed.push(state);
+        }
+        Ok(sealed)
+    }
+
+    /// A request in flight, or done and not reaped.
+    #[allow(dead_code)] // used by the snapshot wiring
+    pub(crate) fn busy(&self) -> bool {
+        !self.pending.is_empty() || self.done.any()
+    }
+
     /// A pending request can be reaped.
     pub(crate) fn ready(&self) -> bool {
         !self.pending.is_empty() && self.done.any()
@@ -328,6 +354,8 @@ mod tests {
         /// Every request fails; a read after its `Later` answers.
         fail: bool,
         persistent: bool,
+        /// Refuses snapshots, as a disk that has no support does.
+        nosnap: bool,
         /// The ticket of every read, in order.
         asked: Arc<Mutex<Vec<Ticket>>>,
     }
@@ -386,6 +414,20 @@ mod tests {
             self.result()?;
             self.bytes[off as usize..(off + len) as usize].fill(0);
             Ok(())
+        }
+        fn snapshot_state(&self) -> Result<DiskState, String> {
+            match self.nosnap {
+                true => Err("it keeps its writes to itself".into()),
+                false => Ok(DiskState {
+                    name: "mem".into(),
+                    identity: "mem".into(),
+                    generation: 0,
+                    stamp: None,
+                }),
+            }
+        }
+        fn snapshot_seal(&mut self) -> Result<DiskState, String> {
+            self.snapshot_state()
         }
     }
 
@@ -805,5 +847,40 @@ mod tests {
             panic!("17 disks were taken");
         };
         assert!(e.contains("16"), "{e}");
+    }
+
+    #[test]
+    fn busy_is_true_while_a_read_is_pending_or_done_unreaped() {
+        let mut slow = Mem::new(4096, F_FLUSH);
+        slow.later = 1;
+        let (mut h, _, done) = host(vec![slow]);
+        let mut b = vec![0u8; 64 << 10];
+        let mut m = GuestMem::new(&mut b);
+        assert!(!h.busy());
+        req(&mut m, 0x1000, 0, OP_READ, 0, 512, &[(0x8000, 512)]);
+        assert_eq!(h.submit(&mut m, 0x1000, &quiet), 1);
+        assert!(h.busy(), "in flight");
+        done.ready(Ticket(0));
+        assert!(h.busy(), "done and not reaped");
+        assert_eq!(h.reap(&mut m, &quiet), 0x1000);
+        assert!(!h.busy());
+    }
+
+    #[test]
+    fn seal_names_the_failing_disk() {
+        let refuses = Mem {
+            nosnap: true,
+            ..Mem::new(512, F_FLUSH)
+        };
+        let (mut h, ..) = host(vec![Mem::new(512, F_FLUSH), refuses]);
+        let states = h.states();
+        assert!(states[0].is_ok());
+        assert_eq!(states[1], Err("it keeps its writes to itself".into()));
+        assert_eq!(
+            h.seal(),
+            Err("disk wdb: it keeps its writes to itself".into())
+        );
+        let (mut ok, ..) = host(vec![Mem::new(512, F_FLUSH), Mem::new(512, F_FLUSH)]);
+        assert_eq!(ok.seal().unwrap().len(), 2);
     }
 }

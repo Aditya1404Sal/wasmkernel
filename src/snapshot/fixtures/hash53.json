@@ -1,0 +1,22 @@
+[
+  {
+    "input": "empty",
+    "length": 0,
+    "hash53": "0bdcb81aee8d83"
+  },
+  {
+    "input": "a",
+    "length": 1,
+    "hash53": "1c2ba782c97901"
+  },
+  {
+    "input": "i&255 x65536",
+    "length": 65536,
+    "hash53": "0cd7a347f6e1e7"
+  },
+  {
+    "input": "(i*7)&255 x100000",
+    "length": 100000,
+    "hash53": "16811b49e37439"
+  }
+]
