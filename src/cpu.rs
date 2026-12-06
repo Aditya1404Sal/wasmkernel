@@ -876,7 +876,7 @@ impl Cpu {
             shm,
         } = Devices::absent();
         // CPU 0's clock and nothing else: the other WASI calls are CPU 0's.
-        let mut wasi = WasiState::new("", None, p.t0);
+        let mut wasi = WasiState::new("", None, p.clock.clone());
         wasi.args.clear();
         let state = HostState {
             switch: SwitchState::default(),

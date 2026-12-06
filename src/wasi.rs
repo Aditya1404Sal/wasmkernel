@@ -6,8 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::clock::MachineClock;
 use crate::console::{Control, Output};
 use crate::mem::{EFAULT, Fault, GuestMem};
 
@@ -44,7 +45,7 @@ const OFLAGS_TRUNC: u32 = 8;
 pub(crate) struct WasiState {
     pub args: Vec<Vec<u8>>,
     pub initrd: Option<Arc<[u8]>>,
-    pub t0: Instant,
+    pub clock: MachineClock,
     /// The idle waits of `poll_oneoff` (calls with nothing ready), for `--stats`.
     pub idles: u64,
     /// Open initrd fds and their read positions.
@@ -52,7 +53,7 @@ pub(crate) struct WasiState {
 }
 
 impl WasiState {
-    pub(crate) fn new(cmdline: &str, initrd: Option<Arc<[u8]>>, t0: Instant) -> Self {
+    pub(crate) fn new(cmdline: &str, initrd: Option<Arc<[u8]>>, clock: MachineClock) -> Self {
         let mut args = vec![b"vmlinux".to_vec()];
         if !cmdline.is_empty() {
             args.push(cmdline.as_bytes().to_vec());
@@ -60,7 +61,7 @@ impl WasiState {
         Self {
             args,
             initrd,
-            t0,
+            clock,
             idles: 0,
             files: BTreeMap::new(),
         }
@@ -72,7 +73,7 @@ impl WasiState {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
         } else {
-            self.t0.elapsed()
+            Duration::from_nanos(self.clock.monotonic_ns())
         };
         u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
     }
@@ -121,7 +122,7 @@ pub(crate) fn args_get(m: &mut GuestMem, st: &WasiState, argv: u32, buf: u32) ->
     ESUCCESS
 }
 
-/// Id 0 is the wall clock; ids 1 to 3 are one monotonic clock from `t0`.
+/// Id 0 is the wall clock; ids 1 to 3 are the machine's monotonic clock.
 pub(crate) fn clock_time_get(m: &mut GuestMem, st: &WasiState, id: u32, out: u32) -> i32 {
     if id > 3 {
         return EINVAL;
@@ -497,6 +498,7 @@ pub(crate) fn poll_oneoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::MachineClock;
     use crate::console::{Control, Exit, Output};
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
@@ -508,7 +510,7 @@ mod tests {
     }
 
     fn state(cmdline: &str, initrd: Option<&[u8]>) -> WasiState {
-        WasiState::new(cmdline, initrd.map(Arc::from), Instant::now())
+        WasiState::new(cmdline, initrd.map(Arc::from), MachineClock::new())
     }
 
     fn iov(m: &mut GuestMem, at: u32, ptr: u32, len: u32) {
@@ -608,8 +610,9 @@ mod tests {
     fn clocks() {
         let mut b = mem();
         let mut m = GuestMem::new(&mut b);
-        let t0 = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
-        let st = WasiState::new("", None, t0);
+        let clock = MachineClock::new();
+        clock.set_monotonic_ms(5000.0);
+        let st = WasiState::new("", None, clock);
         let mut last = 0;
         for _ in 0..3 {
             for id in 1..=3 {
@@ -619,7 +622,10 @@ mod tests {
                 last = v;
             }
         }
-        assert!(last >= 5_000_000_000, "the monotonic clock starts at t0");
+        assert!(
+            last >= 5_000_000_000,
+            "the monotonic clock starts at the set value"
+        );
 
         assert_eq!(clock_time_get(&mut m, &st, 0, 8), ESUCCESS);
         let wall = SystemTime::now()

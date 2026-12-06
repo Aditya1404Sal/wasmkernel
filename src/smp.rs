@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use wasmtime::{Engine, Module, SharedMemory, Store};
 
+use crate::clock::MachineClock;
 use crate::console::{Control, Exit};
 use crate::cpu::{self, Counts, Cpu};
 use crate::jit::{JitBudget, JitConfig};
@@ -78,7 +79,7 @@ pub(crate) struct SmpParts {
     pub module: Module,
     pub memory: SharedMemory,
     pub cpus: u32,
-    pub t0: Instant,
+    pub clock: MachineClock,
     pub jit: JitConfig,
     pub budget: Arc<JitBudget>,
     /// CPU 0's interrupt word, `wasm_host_irqs`.

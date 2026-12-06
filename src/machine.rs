@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::block::{BlockHost, BlockStats, MAX_DISKS};
 use crate::chanloop::{self, ChanApi, ChanHandle, ChanLoop};
+use crate::clock::MachineClock;
 use crate::console::{Control, Exit, Output};
 use crate::cpu::{self, Cpu, CpuParts, Devices};
 use crate::disk::{Completions, Disk, FileDisk, Log, Overlay, Ticket};
@@ -164,7 +165,7 @@ impl Default for Options {
 pub(crate) struct Shared {
     pub control: Arc<Control>,
     pub output: Output,
-    pub t0: Instant,
+    pub clock: MachineClock,
     exit: Mutex<Option<Exit>>,
     log: Mutex<Box<dyn Write + Send>>,
 }
@@ -182,7 +183,7 @@ impl Shared {
         Self {
             control,
             output: Output::new(out),
-            t0: Instant::now(),
+            clock: MachineClock::new(),
             exit: Mutex::new(None),
             log: Mutex::new(log),
         }
@@ -643,7 +644,7 @@ fn boot(
         cmdline.push_str(" kw.user=");
         cmdline.push_str(user);
     }
-    let wasi = WasiState::new(&cmdline, initrd, shared.t0);
+    let wasi = WasiState::new(&cmdline, initrd, shared.clock.clone());
     // Before the kernel starts: the probe is a Store of its own, never run inside an import.
     let fma = opts.jit && jit::fma_fused(&engine);
     let jit_cfg = JitConfig {
@@ -688,7 +689,7 @@ fn boot(
                 module,
                 memory,
                 cpus,
-                t0: shared.t0,
+                clock: shared.clock.clone(),
                 jit: jit_cfg,
                 budget,
                 word0,
