@@ -744,7 +744,6 @@ impl ShmShared {
     }
 
     /// Requests queued or waiting for the kernel's answer (a snapshot refuses then).
-    #[allow(dead_code)] // used by the snapshot code
     pub(crate) fn busy(&self) -> bool {
         let st = self.lock();
         !st.reqs.is_empty() || !st.pending.is_empty()
@@ -752,7 +751,6 @@ impl ShmShared {
 
     /// Node's `{exports:[{info, runOff, runAddr, runLen}], nextTag}`; Err(`shm requests`) while
     /// a request is pending.
-    #[allow(dead_code)] // used by the snapshot code
     pub(crate) fn save_state(&self) -> Result<serde_json::Value, String> {
         use serde_json::json;
         let st = self.lock();
@@ -951,6 +949,8 @@ fn walk(
 pub(crate) struct ShmDevice {
     shared: Option<Arc<ShmShared>>,
     hook: bool,
+    /// The kernel asked for the device (`wasm_driver_shm_init`).
+    probed: bool,
     exports: HashMap<u32, Export>,
     next_serial: u64,
     bad_buffer_logged: bool,
@@ -962,6 +962,7 @@ impl ShmDevice {
         ShmDevice {
             shared,
             hook: clock_hook,
+            probed: false,
             exports: HashMap::new(),
             next_serial: 1,
             bad_buffer_logged: false,
@@ -971,6 +972,7 @@ impl ShmDevice {
 
     /// -ENODEV without the device, -EINVAL for another request size, else 0.
     pub(crate) fn init(&mut self, req_size: i32) -> i32 {
+        self.probed = true;
         if self.shared.is_none() {
             -19
         } else if req_size as u32 as usize != REQ_SIZE {
@@ -978,6 +980,21 @@ impl ShmDevice {
         } else {
             0
         }
+    }
+
+    /// Requests wait for the kernel (a snapshot refuses then).
+    pub(crate) fn busy(&self) -> bool {
+        self.shared.as_ref().is_some_and(|s| s.busy())
+    }
+
+    /// What a snapshot keeps: None without the device, null before the driver's init, else
+    /// Node's state, or Err(`shm requests`) while one waits.
+    pub(crate) fn state(&self) -> Option<Result<serde_json::Value, String>> {
+        let shared = self.shared.as_ref()?;
+        Some(match self.probed {
+            true => shared.save_state(),
+            false => Ok(serde_json::Value::Null),
+        })
     }
 
     /// Copies the next request, cut to `max`, to `buf`: its size, or 0 for none. A `buf` outside

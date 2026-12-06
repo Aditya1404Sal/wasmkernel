@@ -10,6 +10,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Waker};
 
 use wasmtime::{
@@ -19,6 +20,7 @@ use wasmtime::{
 
 use crate::block::{BlockHost, BlockStats, IRQ_BLOCK};
 use crate::console::{Control, Exit};
+use crate::cycle::{self, Cycle};
 use crate::devices::{self, HasMemory};
 use crate::disk::Completions;
 use crate::jit::{self, HasJit, JitHost, JitStats};
@@ -40,6 +42,10 @@ const IRQ_CONSOLE: u32 = 1 << 1;
 const IRQ_SYNC: u32 = 1 << 4;
 /// The `proc_exit` code of a kernel panic (`js/core/wasi.ts` EXIT_PANIC).
 pub(crate) const EXIT_PANIC: i32 = 253;
+// Linux errnos of the device imports' answers in discard mode.
+const EIO: i32 = 5;
+const EAGAIN: i32 = 11;
+const ENODEV: i32 = 19;
 
 /// The error an import returns to end the machine. The exit is already recorded in `Shared`.
 #[derive(Debug)]
@@ -75,6 +81,10 @@ pub(crate) struct HostState {
     pub smp: Option<Arc<Smp>>,
     /// The machine's exit, when this CPU recorded it.
     pub recorded: Option<Exit>,
+    /// CPU 0's snapshot cycle.
+    pub cycle: Cycle,
+    /// The kernel exports `kw_resume`, so a snapshot of it can be restored.
+    pub can_resume: bool,
 }
 
 impl HasSwitch for HostState {
@@ -96,6 +106,10 @@ impl HasMemory for HostState {
 impl HasJit for HostState {
     fn jit(&mut self) -> &mut JitHost {
         &mut self.jit
+    }
+
+    fn discarding(&self) -> bool {
+        HostState::discarding(self)
     }
 }
 
@@ -121,14 +135,20 @@ impl HostState {
             }
             return Err(ExitNow.into());
         }
-        if self.smp.as_ref().is_some_and(|s| s.ending()) {
+        if self.discarding() || self.smp.as_ref().is_some_and(|s| s.ending()) {
             return Err(ExitNow.into());
         }
         Ok(())
     }
 
+    /// Past a snapshot's copy the machine does not run beyond (`Shared::discard`): the imports
+    /// give inert answers until this CPU's next stop point ends it.
+    pub(crate) fn discarding(&self) -> bool {
+        self.shared.discard.load(Ordering::Relaxed)
+    }
+
     /// Records `exit` as the machine's exit (`record`), and remembers it when it is.
-    fn end_with(&mut self, exit: Exit) {
+    pub(crate) fn end_with(&mut self, exit: Exit) {
         if record(&self.shared, exit.clone()) {
             self.recorded = Some(exit);
         }
@@ -154,7 +174,7 @@ pub(crate) fn record(shared: &Shared, exit: Exit) -> bool {
 }
 
 /// The guest memory and the Store data. Before the memory exists every access is a fault.
-fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostState) {
+pub(crate) fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostState) {
     let (base, len) = match &c.data().memory {
         Some(Ram::Plain(m)) => {
             let m = *m;
@@ -175,11 +195,12 @@ fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostSta
 /// Raises the console interrupt when input waits or the window was resized, the block
 /// interrupt when a pending request can be reaped, the network, vsock and shm interrupts once per
 /// new batch (the shm copy jobs run here), and raises or clears the sync bit as a sync asks; only from an import.
-/// Only CPU 0 has devices.
+/// Only CPU 0 has devices; it also raises a snapshot request (`cycle::raise`).
 fn device_irqs(c: &mut Caller<'_, HostState>) {
-    if c.data().cpu != 0 {
+    if c.data().cpu != 0 || c.data().discarding() {
         return;
     }
+    cycle::raise(c);
     let (mut m, h) = guest(c);
     let ctl = &h.shared.control;
     let (mut bits, mut clear) = (0, 0);
@@ -208,7 +229,7 @@ fn device_irqs(c: &mut Caller<'_, HostState>) {
 
 /// Sets `bits` and clears `clear` in the interrupt word at `at`, atomically: other CPUs set
 /// their IPI bits in the same word.
-fn set_irqs(m: &GuestMem, at: Option<u64>, bits: u32, clear: u32) {
+pub(crate) fn set_irqs(m: &GuestMem, at: Option<u64>, bits: u32, clear: u32) {
     let Some(at) = at else { return };
     if bits != 0 {
         let _ = m.or_u32(at, bits);
@@ -257,7 +278,7 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
             }
             let (mut m, h) = guest(&mut c);
             let r = wasi::clock_time_get(&mut m, &h.wasi, id as u32, out as u32);
-            if h.cpu != 0 {
+            if h.cpu != 0 || h.discarding() {
                 return Ok(r);
             }
             // The kernel reads the clock at every slice end, before it looks at its bits (M4).
@@ -283,6 +304,10 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
         "fd_write",
         |mut c: Caller<'_, HostState>, fd: i32, iovs: i32, n: i32, nwritten: i32| {
             let (mut m, h) = guest(&mut c);
+            if h.discarding() {
+                let (fd, iovs, n, nwritten) = (fd as u32, iovs as u32, n as u32, nwritten as u32);
+                return wasi::fd_write_dropped(&mut m, fd, iovs, n, nwritten);
+            }
             let out = &h.shared.output;
             let r = wasi::fd_write(
                 &mut m,
@@ -363,6 +388,9 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
         "fd_read",
         |mut c: Caller<'_, HostState>, fd: i32, iovs: i32, n: i32, nread: i32| {
             let (mut m, h) = guest(&mut c);
+            if h.discarding() {
+                return wasi::EAGAIN;
+            }
             let ctl = &h.shared.control;
             wasi::fd_read(
                 &mut m,
@@ -481,6 +509,9 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
         "wasm_driver_block_submit",
         |mut c: Caller<'_, HostState>, req: i64| {
             let (mut m, h) = guest(&mut c);
+            if h.discarding() {
+                return -EIO;
+            }
             h.block
                 .submit(&mut m, req as u64, &|l| h.shared.log_line(l))
         },
@@ -490,7 +521,17 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
         "wasm_driver_block_reap",
         |mut c: Caller<'_, HostState>| {
             let (mut m, h) = guest(&mut c);
+            if h.discarding() {
+                return 0;
+            }
             h.block.reap(&mut m, &|l| h.shared.log_line(l)) as i64
+        },
+    )?;
+    linker.func_wrap(
+        U,
+        "wasm_snapshot_point",
+        |c: Caller<'_, HostState>, result: i32, blocker: i64, free_map: i64, free_bits: i64| {
+            cycle::snapshot_point(c, result, blocker, free_map, free_bits)
         },
     )?;
     add_net_imports(linker)?;
@@ -504,8 +545,12 @@ fn add_vsock_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.func_wrap(
         U,
         "wasm_driver_vsock_init",
-        |c: Caller<'_, HostState>, guest_cid: i32, rx_max: i32| {
-            c.data().vsock.init(guest_cid, rx_max)
+        |mut c: Caller<'_, HostState>, guest_cid: i32, rx_max: i32| {
+            let h = c.data_mut();
+            if h.discarding() {
+                return -ENODEV;
+            }
+            h.vsock.init(guest_cid, rx_max)
         },
     )?;
     linker.func_wrap(
@@ -513,17 +558,24 @@ fn add_vsock_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
         "wasm_driver_vsock_send",
         |mut c: Caller<'_, HostState>, hdr: i64, data: i64, len: i32| {
             let (m, h) = guest(&mut c);
+            if h.discarding() {
+                return -EAGAIN;
+            }
             h.vsock.send(&m, hdr as u64, data as u64, len)
         },
     )?;
     linker.func_wrap(U, "wasm_driver_vsock_rx_len", |c: Caller<'_, HostState>| {
-        c.data().vsock.rx_len()
+        let h = c.data();
+        if h.discarding() { 0 } else { h.vsock.rx_len() }
     })?;
     linker.func_wrap(
         U,
         "wasm_driver_vsock_recv",
         |mut c: Caller<'_, HostState>, buf: i64, max: i32| {
             let (mut m, h) = guest(&mut c);
+            if h.discarding() {
+                return 0;
+            }
             h.vsock.recv(&mut m, buf as u64, max)
         },
     )?;
@@ -542,13 +594,22 @@ fn add_shm_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.func_wrap(
         U,
         "wasm_driver_shm_init",
-        |mut c: Caller<'_, HostState>, req_size: i32| c.data_mut().shm.init(req_size),
+        |mut c: Caller<'_, HostState>, req_size: i32| {
+            let h = c.data_mut();
+            if h.discarding() {
+                return -ENODEV;
+            }
+            h.shm.init(req_size)
+        },
     )?;
     linker.func_wrap(
         U,
         "wasm_driver_shm_request",
         |mut c: Caller<'_, HostState>, buf: i64, max: i32| {
             let (mut m, h) = guest(&mut c);
+            if h.discarding() {
+                return 0;
+            }
             h.shm.request(&mut m, buf as u64, max)
         },
     )?;
@@ -563,18 +624,30 @@ fn add_shm_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
          pages: i64,
          npages: i32| {
             let (m, h) = guest(&mut c);
-            h.shm.attach(&m, id, flags, generation, size, pages, npages);
+            if !h.discarding() {
+                h.shm.attach(&m, id, flags, generation, size, pages, npages);
+            }
         },
     )?;
     linker.func_wrap(
         U,
         "wasm_driver_shm_detach",
-        |mut c: Caller<'_, HostState>, id: i32| c.data_mut().shm.detach(id),
+        |mut c: Caller<'_, HostState>, id: i32| {
+            let h = c.data_mut();
+            if !h.discarding() {
+                h.shm.detach(id);
+            }
+        },
     )?;
     linker.func_wrap(
         U,
         "wasm_driver_shm_reply",
-        |mut c: Caller<'_, HostState>, tag: i32, result: i32| c.data_mut().shm.reply(tag, result),
+        |mut c: Caller<'_, HostState>, tag: i32, result: i32| {
+            let h = c.data_mut();
+            if !h.discarding() {
+                h.shm.reply(tag, result);
+            }
+        },
     )?;
     Ok(())
 }
@@ -586,6 +659,9 @@ fn add_net_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
         "wasm_driver_net_init",
         |mut c: Caller<'_, HostState>, mac: i64| {
             let (mut m, h) = guest(&mut c);
+            if h.discarding() {
+                return -i64::from(ENODEV);
+            }
             h.net.init(&mut m, mac as u64)
         },
     )?;
@@ -594,17 +670,24 @@ fn add_net_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
         "wasm_driver_net_send",
         |mut c: Caller<'_, HostState>, buf: i64, len: i64| {
             let (m, h) = guest(&mut c);
+            if h.discarding() {
+                return len;
+            }
             h.net.send(&m, buf as u64, len)
         },
     )?;
     linker.func_wrap(U, "wasm_driver_net_rx_len", |c: Caller<'_, HostState>| {
-        c.data().net.rx_len()
+        let h = c.data();
+        if h.discarding() { 0 } else { h.net.rx_len() }
     })?;
     linker.func_wrap(
         U,
         "wasm_driver_net_recv",
         |mut c: Caller<'_, HostState>, buf: i64, max: i64| {
             let (mut m, h) = guest(&mut c);
+            if h.discarding() {
+                return 0;
+            }
             h.net.recv(&mut m, buf as u64, max)
         },
     )?;
@@ -813,6 +896,8 @@ impl Cpu {
             init_flag: 0,
             smp: None,
             recorded: None,
+            cycle: Cycle::default(),
+            can_resume: false,
         };
         let mut store = Store::new(engine, state);
         jit::limit_instances(&mut store);
@@ -850,6 +935,17 @@ impl Cpu {
         }
         let irqs = address(&instance, &mut store, "wasm_host_irqs")?;
         let end = address(&instance, &mut store, "_end")?;
+        let can_resume = instance.get_export(&mut store, "kw_resume").is_some();
+        let banner = address(&instance, &mut store, "linux_banner").ok();
+        let ram = store.data().memory.clone();
+        let fingerprint = match (banner, &ram) {
+            (Some(at), Some(ram)) => cycle::c_string(&ram.view(&mut store), at, 512)
+                .trim()
+                .to_string(),
+            _ => String::new(),
+        };
+        let h = store.data_mut();
+        (h.can_resume, h.cycle.fingerprint) = (can_resume, fingerprint);
         let prof = address(&instance, &mut store, "kw_prof").ok();
         let mem_bytes = u64::from(pages) * 65536;
         if initrd_len > 0 {
@@ -894,6 +990,8 @@ impl Cpu {
             init_flag: p.init_flag,
             smp: Some(smp.clone()),
             recorded: None,
+            cycle: Cycle::default(),
+            can_resume: false,
         };
         let mut store = Store::new(&p.engine, state);
         jit::limit_instances(&mut store);
@@ -945,10 +1043,12 @@ impl Cpu {
         if let Some(exit) = exit_of(&self.shared, 0, stop) {
             record(&self.shared, exit);
         }
-        self.shared.exited().unwrap_or_else(|| Exit {
+        let exit = self.shared.exited().unwrap_or_else(|| Exit {
             code: 255,
             reason: "the kernel ended without an exit".into(),
-        })
+        });
+        cycle::ended(self.tasks.store().data_mut(), &exit);
+        exit
     }
 
     /// Runs another CPU's tasks until it ends: the machine's exit when this CPU recorded it.

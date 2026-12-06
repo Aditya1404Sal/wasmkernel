@@ -94,6 +94,8 @@ impl Default for Vsock {
 pub(crate) struct VsockDevice {
     shared: Option<Arc<VsockShared>>,
     hook: bool,
+    /// `(guest_cid, rx_max)` of the driver's init, which a snapshot keeps.
+    probed: Option<(u32, u32)>,
 }
 
 impl VsockDevice {
@@ -101,14 +103,27 @@ impl VsockDevice {
         VsockDevice {
             shared,
             hook: clock_hook,
+            probed: None,
         }
     }
 
     /// 0; -ENODEV without the device, so the kernel registers no transport.
-    pub(crate) fn init(&self, guest_cid: i32, rx_max: i32) -> i32 {
-        self.shared
-            .as_ref()
-            .map_or(-ENODEV, |s| s.init(guest_cid, rx_max))
+    pub(crate) fn init(&mut self, guest_cid: i32, rx_max: i32) -> i32 {
+        let Some(s) = &self.shared else {
+            return -ENODEV;
+        };
+        self.probed = Some((guest_cid as u32, rx_max as u32));
+        s.init(guest_cid, rx_max)
+    }
+
+    /// What a snapshot keeps (Node's `{guestCid, rxMax}`): None without the device, null before
+    /// the driver's init.
+    pub(crate) fn state(&self) -> Option<serde_json::Value> {
+        self.shared.as_ref()?;
+        Some(match self.probed {
+            Some((cid, rx)) => serde_json::json!({"guestCid": cid, "rxMax": rx}),
+            None => serde_json::Value::Null,
+        })
     }
 
     pub(crate) fn send(&self, m: &GuestMem, hdr: u64, data: u64, len: i32) -> i32 {

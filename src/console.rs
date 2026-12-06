@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::cycle::Request;
+use crate::snapshot::{Snapshot, SnapshotError, SnapshotOptions};
+
 /// Console input bytes that wait for the kernel at most.
 const INPUT_MAX: usize = 1 << 20;
 /// The bytes of fd 2 kept as the panic text.
@@ -32,6 +35,7 @@ pub(crate) enum Wake {
     Net,
     Vsock,
     Shm,
+    Snapshot,
     Ipi,
 }
 
@@ -57,6 +61,11 @@ struct State {
     vsock_wake: bool,
     shm_wake: bool,
     sync_wake: bool,
+    snapshot_wake: bool,
+    /// The snapshot request CPU 0 has not taken yet.
+    snapshot: Option<Request>,
+    /// A snapshot is queued, raised or at its point: another is refused.
+    snapshot_busy: bool,
     /// Each persistent disk, and the raise of bit 4 that its last flush came after (0: none).
     persistent: Vec<(usize, u64)>,
     /// The raises of bit 4 so far.
@@ -90,6 +99,7 @@ impl State {
             (&mut self.vsock_wake, Wake::Vsock),
             (&mut self.shm_wake, Wake::Shm),
             (&mut self.sync_wake, Wake::Sync),
+            (&mut self.snapshot_wake, Wake::Snapshot),
         ];
         wakes
             .into_iter()
@@ -110,6 +120,8 @@ pub struct Control {
     watch: Condvar,
     /// `stop` was called: read without the lock at the other CPUs' stop points.
     stopping: AtomicBool,
+    /// A snapshot request waits for CPU 0: read without the lock at each `device_irqs`.
+    snapshot_queued: AtomicBool,
 }
 
 impl Control {
@@ -128,6 +140,9 @@ impl Control {
                 vsock_wake: false,
                 shm_wake: false,
                 sync_wake: false,
+                snapshot_wake: false,
+                snapshot: None,
+                snapshot_busy: false,
                 persistent: Vec::new(),
                 raised: 0,
                 sync_irq: None,
@@ -143,6 +158,7 @@ impl Control {
             flush: Condvar::new(),
             watch: Condvar::new(),
             stopping: AtomicBool::new(false),
+            snapshot_queued: AtomicBool::new(false),
         })
     }
 
@@ -238,6 +254,76 @@ impl Control {
 
     pub(crate) fn queued(&self) -> usize {
         self.lock().input.len()
+    }
+
+    /// The input that waits for the kernel, left in the queue.
+    pub(crate) fn queued_input(&self) -> Vec<u8> {
+        self.lock().input.iter().copied().collect()
+    }
+
+    /// Saves the machine at the kernel's consistent point (`Machine::snapshot`). Blocks until the
+    /// snapshot ends; never call it on a CPU thread.
+    pub fn snapshot(&self, opts: SnapshotOptions) -> Result<Arc<Snapshot>, SnapshotError> {
+        let refuse = |text: &str| Err(SnapshotError::Failed(text.into()));
+        let answer = {
+            let mut s = self.lock();
+            if !s.started || s.stop.is_some() {
+                return refuse("snapshot: the kernel is not running");
+            }
+            if s.snapshot_busy {
+                return refuse("snapshot: one is in progress");
+            }
+            if opts.hold.is_some() && opts.commit.is_none() {
+                return refuse("snapshot: hold must be a function, and needs commit");
+            }
+            if opts.commit.is_some() {
+                return refuse("snapshot: commit is not supported yet");
+            }
+            let (req, answer) = Request::new(opts);
+            s.snapshot = Some(req);
+            s.snapshot_busy = true;
+            s.snapshot_wake = true;
+            self.snapshot_queued.store(true, Ordering::Release);
+            answer
+        };
+        self.idle.notify_all();
+        match answer.take(None) {
+            Some(Ok(r)) => r,
+            // CPU 0 went away with the request: the machine has ended.
+            _ => {
+                let why = self.stop_requested().map(|e| e.reason);
+                let why = why.unwrap_or_else(|| "the machine is gone".into());
+                refuse(&ended_before_the_point(&why))
+            }
+        }
+    }
+
+    /// The queued request, for CPU 0's raise: one atomic load when there is none.
+    pub(crate) fn take_snapshot_request(&self) -> Option<Request> {
+        if !self.snapshot_queued.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut s = self.lock();
+        self.snapshot_queued.store(false, Ordering::Relaxed);
+        s.snapshot.take()
+    }
+
+    /// The snapshot in progress has its answer: another may start.
+    pub(crate) fn snapshot_ended(&self) {
+        self.lock().snapshot_busy = false;
+    }
+
+    /// The machine has ended with `exit`: a request CPU 0 never took fails.
+    pub(crate) fn end_snapshots(&self, exit: &Exit) {
+        let req = {
+            let mut s = self.lock();
+            self.snapshot_queued.store(false, Ordering::Relaxed);
+            s.snapshot_busy = false;
+            s.snapshot.take()
+        };
+        if let Some(req) = req {
+            req.fail(ended_before_the_point(&exit.reason));
+        }
     }
 
     pub(crate) fn size_word(&self) -> i32 {
@@ -443,6 +529,11 @@ impl Control {
         self.lock().watch_closed = true;
         self.watch.notify_all();
     }
+}
+
+/// Node's text for a snapshot whose machine ended with `reason` before the point.
+pub(crate) fn ended_before_the_point(reason: &str) -> String {
+    format!("snapshot: the kernel ended before its consistent point ({reason})")
 }
 
 /// The kernel's console output: fd 1 goes to the sink, fd 2 is kept as the panic text.
@@ -797,6 +888,61 @@ mod tests {
         ctl.flushed(0);
         ctl.stop(exit(0, "halt"));
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_snapshot_request_is_taken_once_and_refuses_another_until_it_ends() {
+        let failed = |t: &str| Some(SnapshotError::Failed(t.into()));
+        let ctl = Control::new();
+        ctl.mark_started();
+        let asking = |ctl: &Arc<Control>| {
+            let c = ctl.clone();
+            thread::spawn(move || c.snapshot(SnapshotOptions::default()).err())
+        };
+        let first = asking(&ctl);
+        let t = Instant::now();
+        while ctl.lock().snapshot.is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5), "never queued");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ctl.wait_idle(Some(Duration::from_secs(5))), Wake::Snapshot);
+        let busy = "snapshot: one is in progress";
+        assert_eq!(ctl.snapshot(SnapshotOptions::default()).err(), failed(busy));
+        let req = ctl.take_snapshot_request().expect("the request");
+        assert!(ctl.take_snapshot_request().is_none(), "taken once");
+        // Taken, it is still in progress until its answer.
+        assert_eq!(ctl.snapshot(SnapshotOptions::default()).err(), failed(busy));
+        ctl.snapshot_ended();
+        req.fail("snapshot: errno 16".into());
+        assert_eq!(first.join().unwrap(), failed("snapshot: errno 16"));
+        // A hold needs a commit.
+        let hold = SnapshotOptions {
+            hold: Some(Box::new(|_, _| crate::snapshot::HoldDecision::Stop)),
+            ..SnapshotOptions::default()
+        };
+        let text = "snapshot: hold must be a function, and needs commit";
+        assert_eq!(ctl.snapshot(hold).err(), failed(text));
+        // The machine's end fails a request CPU 0 never took.
+        let second = asking(&ctl);
+        while ctl.lock().snapshot.is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let end = exit(0, "halt");
+        ctl.stop(end.clone());
+        ctl.end_snapshots(&end);
+        let text = "snapshot: the kernel ended before its consistent point (halt)";
+        assert_eq!(second.join().unwrap(), failed(text));
+        let text = "snapshot: the kernel is not running";
+        assert_eq!(ctl.snapshot(SnapshotOptions::default()).err(), failed(text));
+    }
+
+    #[test]
+    fn queued_input_is_a_copy() {
+        let ctl = Control::new();
+        ctl.push_input(b"ab");
+        assert_eq!(ctl.queued_input(), b"ab");
+        assert_eq!(ctl.read_input(8), b"ab");
+        assert!(ctl.queued_input().is_empty());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use std::fmt::Display;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -166,6 +167,9 @@ pub(crate) struct Shared {
     pub control: Arc<Control>,
     pub output: Output,
     pub clock: MachineClock,
+    /// Past a snapshot's copy that the machine must not run beyond: every CPU's run until its
+    /// next stop point is thrown away (discard mode).
+    pub discard: AtomicBool,
     exit: Mutex<Option<Exit>>,
     log: Mutex<Box<dyn Write + Send>>,
 }
@@ -184,6 +188,7 @@ impl Shared {
             control,
             output: Output::new(out),
             clock: MachineClock::new(),
+            discard: AtomicBool::new(false),
             exit: Mutex::new(None),
             log: Mutex::new(log),
         }
@@ -295,6 +300,7 @@ pub(crate) fn run_machine(
     }
     // The machine is over: a thread blocked in push_input returns, later input is dropped.
     control.stop(exit.clone());
+    control.end_snapshots(&exit);
     // A failed start is told once the machine is over, its channel thread ended.
     if let Some(f) = on_boot.take() {
         f(Err(&exit));
@@ -729,7 +735,7 @@ fn open_disks(
         Arc::new(move |l: &str| shared.log_line(l))
     };
     if let Distro::Url(url) = &opts.distro {
-        open.push(open_distro_url(url, &http_log)?);
+        open.push(open_distro_url(url, &done, &http_log)?);
     } else if let Some((file, shown)) =
         images::distro_file(&opts.distro, opts.distro_is_default, find, kernel, &log)?
     {
@@ -769,16 +775,16 @@ fn open_distro(
     disk.read(0, &mut head, Ticket(0), done)
         .map_err(|e| format!("cannot read the distro {shown}: {e}"))?;
     images::check_distro(&head, shown, log)?;
-    Ok(Box::new(disk))
+    images::distro_disk(Box::new(disk), done)
 }
 
 /// A distro URL: strict and without an overlay, checked by the probe's chunk 0.
-fn open_distro_url(url: &str, log: &Log) -> Result<Box<dyn Disk>, String> {
+fn open_distro_url(url: &str, done: &Arc<Completions>, log: &Log) -> Result<Box<dyn Disk>, String> {
     // Its errors start with the URL.
     let disk = HttpDisk::open(url, true, &HttpConfig::default(), log.clone())
         .map_err(|e| format!("cannot open the distro {e}"))?;
     images::check_distro(disk.head(), url, &**log)?;
-    Ok(Box::new(disk))
+    images::distro_disk(Box::new(disk), done)
 }
 
 /// With `snapshot`, a writable file is opened read-only under an in-memory overlay. A URL is

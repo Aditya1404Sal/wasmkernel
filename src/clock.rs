@@ -36,7 +36,6 @@ impl MachineClock {
         u64::try_from(ns).unwrap_or(0)
     }
 
-    #[allow(dead_code)] // used by the snapshot save
     pub(crate) fn monotonic_ms(&self) -> f64 {
         self.monotonic_ns() as f64 / 1e6
     }

@@ -175,6 +175,22 @@ pub(crate) fn fd_write(
     n: u32,
     nwritten: u32,
 ) -> i32 {
+    write_to(m, Some(out), fd, iovs, n, nwritten)
+}
+
+/// `fd_write` that drops the bytes and answers as if they went out (discard mode).
+pub(crate) fn fd_write_dropped(m: &mut GuestMem, fd: u32, iovs: u32, n: u32, nwritten: u32) -> i32 {
+    write_to(m, None, fd, iovs, n, nwritten)
+}
+
+fn write_to(
+    m: &mut GuestMem,
+    out: Option<&Output>,
+    fd: u32,
+    iovs: u32,
+    n: u32,
+    nwritten: u32,
+) -> i32 {
     if fd != 1 && fd != 2 {
         return EBADF;
     }
@@ -190,7 +206,9 @@ pub(crate) fn fd_write(
             let Ok(data) = m.get(p, len.into()) else {
                 return EFAULT;
             };
-            out.write(fd, data);
+            if let Some(out) = out {
+                out.write(fd, data);
+            }
         }
     }
     errno(m.write_u32(nwritten.into(), total))

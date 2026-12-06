@@ -23,6 +23,7 @@ use crate::machine::{Options, run_machine};
 use crate::mounts::{Mount, MountCode, MountError, MountOptions, MountSpec, normalize_mount_path};
 use crate::release::Lookup;
 use crate::shm::{ShmError, ShmFile, ShmOp, ShmShared, ShmStats};
+use crate::snapshot::{Snapshot, SnapshotError, SnapshotOptions};
 use crate::stream::{
     Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, WrittenCount, oneshot, pipe,
 };
@@ -143,6 +144,13 @@ impl Machine {
     pub fn stop(&self, exit: Exit) -> Exit {
         self.0.control.stop(exit);
         self.wait()
+    }
+
+    /// Saves the machine at the kernel's consistent point (Node's `snapshot()`); with
+    /// `opts.stop` it never runs after the copy. Blocks until the snapshot ends: never call it
+    /// from `out` or `log`, which run on the machine's threads.
+    pub fn snapshot(&self, opts: SnapshotOptions) -> Result<Arc<Snapshot>, SnapshotError> {
+        self.0.control.snapshot(opts)
     }
 
     /// Runs `cmd` on pipes to its end: its stdin bytes, then end of file, with both streams

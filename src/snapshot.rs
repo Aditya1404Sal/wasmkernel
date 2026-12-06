@@ -9,10 +9,12 @@ mod file;
 mod tests;
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 
+use crate::api::CancelToken;
 use crate::mem::GuestMem;
 
 pub(crate) const WASM_IRQ_SNAPSHOT: u32 = 1 << 8;
@@ -91,6 +93,41 @@ pub(crate) struct MemImage {
     pub(crate) data: Vec<u8>,
 }
 
+/// Stores a snapshot while the kernel waits at its consistent point; Err gives up on it.
+pub type CommitFn = Box<dyn FnOnce(Arc<Snapshot>, CancelToken) -> Result<(), String> + Send>;
+/// Decides, after a commit, whether the kernel stops at the snapshot or runs on.
+pub type HoldFn = Box<dyn FnOnce(Arc<Snapshot>, CancelToken) -> HoldDecision + Send>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldDecision {
+    Stop,
+    Continue,
+}
+
+/// How `Machine::snapshot` takes its snapshot (Node's `SnapshotOptions`).
+pub struct SnapshotOptions {
+    /// The kernel never runs after the copy: the machine exits 0, "stopped after a snapshot".
+    pub stop: bool,
+    /// Sync and drop the guest's file caches first; None is `stop || commit`.
+    pub drop_caches: Option<bool>,
+    pub commit: Option<CommitFn>,
+    pub commit_timeout: Duration,
+    /// Needs `commit`.
+    pub hold: Option<HoldFn>,
+}
+
+impl Default for SnapshotOptions {
+    fn default() -> SnapshotOptions {
+        SnapshotOptions {
+            stop: false,
+            drop_caches: None,
+            commit: None,
+            commit_timeout: SNAPSHOT_COMMIT_TIMEOUT,
+            hold: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SnapshotError {
     /// Refused, or failed before or at the consistent point; the text is Node's.
@@ -130,7 +167,7 @@ pub(crate) fn cpu_mismatch(saved: u32, cpus: u32) -> Option<String> {
     ))
 }
 
-fn disk_letter(i: usize) -> String {
+pub(crate) fn disk_letter(i: usize) -> String {
     format!("wd{}", char::from(b'a'.wrapping_add(i.min(25) as u8)))
 }
 

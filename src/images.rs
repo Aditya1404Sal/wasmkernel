@@ -169,7 +169,6 @@ pub(crate) fn fs_uuid(head: &[u8], fs: &str) -> Option<[u8; 16]> {
 }
 
 /// `inner` as a distro disk: read-only, with Node's content identity.
-#[allow(dead_code)] // used by the snapshot wiring
 pub(crate) fn distro_disk(
     mut inner: Box<dyn Disk>,
     done: &Arc<Completions>,
@@ -199,7 +198,6 @@ pub(crate) fn distro_disk(
 /// A distro image: its disk, read-only, with Node's content identity (js/core/distro.ts).
 struct DistroDisk {
     inner: Box<dyn Disk>,
-    #[allow(dead_code)] // used by the snapshot wiring
     identity: String,
 }
 

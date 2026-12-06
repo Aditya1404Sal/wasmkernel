@@ -66,18 +66,15 @@ pub(crate) trait Disk: Send {
         Err(io::ErrorKind::Unsupported.into())
     }
     /// Which disk this is and its write generation now (Node's `snapshotState`).
-    #[allow(dead_code)] // used by the snapshot wiring
     fn snapshot_state(&self) -> Result<DiskState, String> {
         Err("it does not support snapshots".into())
     }
     /// Makes the content durable at a snapshot's consistent point; the next write starts a
     /// new generation (Node's `snapshotSeal`).
-    #[allow(dead_code)] // used by the snapshot wiring
     fn snapshot_seal(&mut self) -> Result<DiskState, String> {
         Err("it does not support snapshots".into())
     }
     /// What an overlay over this disk records as its base: Node's `DiskBase.identity`.
-    #[allow(dead_code)] // used by the snapshot wiring
     fn base_identity(&self) -> Option<String> {
         None
     }
@@ -136,7 +133,6 @@ pub(crate) trait Pio: Send {
     fn sync_data(&self) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
     /// `size=<bytes> mtime=<ns>`: changes when anything writes the file.
-    #[allow(dead_code)] // used by the snapshot wiring
     fn stamp(&self) -> io::Result<String>;
 }
 
@@ -163,7 +159,6 @@ impl Pio for File {
 }
 
 /// 16 random bytes as 32 lowercase hex digits.
-#[allow(dead_code)] // used by the snapshot wiring
 fn new_uid() -> Result<String, String> {
     let mut b = [0u8; 16];
     // SAFETY: `b` is valid for writes of its 16 bytes, under getentropy's 256.

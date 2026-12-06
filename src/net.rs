@@ -144,14 +144,17 @@ impl NetDevice {
         self.shared().is_some_and(NetShared::take_irq)
     }
 
+    /// The machine has a network.
+    pub(crate) fn present(&self) -> bool {
+        self.cfg.is_some()
+    }
+
     /// The MAC the driver was given, or None before its init.
-    #[allow(dead_code)] // used by the snapshot code
     pub(crate) fn state(&self) -> Option<[u8; 6]> {
         self.mac
     }
 
     /// Frames wait for the guest.
-    #[allow(dead_code)] // used by the snapshot code
     pub(crate) fn rx_pending(&self) -> bool {
         self.rx_len() > 0
     }

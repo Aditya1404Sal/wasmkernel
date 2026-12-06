@@ -197,13 +197,11 @@ impl BlockHost {
     }
 
     /// What a snapshot records about each disk, in order.
-    #[allow(dead_code)] // used by the snapshot wiring
     pub(crate) fn states(&self) -> Vec<Result<DiskState, String>> {
         self.disks.iter().map(|d| d.snapshot_state()).collect()
     }
 
     /// Seals every disk in order; Err names the disk: "disk wdX: why".
-    #[allow(dead_code)] // used by the snapshot wiring
     pub(crate) fn seal(&mut self) -> Result<Vec<DiskState>, String> {
         let mut sealed = Vec::with_capacity(self.disks.len());
         for (i, d) in self.disks.iter_mut().enumerate() {
@@ -216,7 +214,6 @@ impl BlockHost {
     }
 
     /// A request in flight, or done and not reaped.
-    #[allow(dead_code)] // used by the snapshot wiring
     pub(crate) fn busy(&self) -> bool {
         !self.pending.is_empty() || self.done.any()
     }

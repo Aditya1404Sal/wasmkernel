@@ -339,6 +339,10 @@ impl JitHost {
 /// Store data that holds a `JitHost`. `Send`, because wasmtime's async imports ask for it.
 pub(crate) trait HasJit: Send {
     fn jit(&mut self) -> &mut JitHost;
+    /// The machine is in a snapshot's discard mode: compiles are refused.
+    fn discarding(&self) -> bool {
+        false
+    }
 }
 
 /// Sets the Store's instance limit to the machine's budget plus 16. The limits on memories and
@@ -376,6 +380,9 @@ fn compile_import<T: HasJit + 'static>(
     len: u64,
     slot: i32,
 ) -> i32 {
+    if c.data().discarding() {
+        return -1;
+    }
     let j = c.data_mut().jit();
     if !j.budget.take() {
         if !j.budget.logged.swap(true, Ordering::SeqCst) {

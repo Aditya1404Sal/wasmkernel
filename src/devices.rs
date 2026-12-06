@@ -15,7 +15,6 @@ use crate::mem::Ram;
 // Linux errno values (the kernel's drivers read them), not WASI's.
 const ENOENT: i32 = 2;
 const ENODEV: i32 = 19;
-const EOPNOTSUPP: i32 = 95;
 
 /// Store data that knows the guest memory, for the stubs that write to it.
 pub(crate) trait HasMemory {
@@ -111,11 +110,6 @@ pub(crate) fn add_device_stubs<T: HasMemory + 'static>(
     )?;
     linker.func_wrap(U, "wasm_driver_virtio_interrupt", |_: i32| 0i32)?;
     linker.func_wrap(U, "wasm_driver_virtio_notify", |_: i32, _: i32| {})?;
-    linker.func_wrap(
-        U,
-        "wasm_snapshot_point",
-        |_: i32, _: i64, _: i64, _: i64| -EOPNOTSUPP,
-    )?;
     Ok(())
 }
 
@@ -218,7 +212,6 @@ mod tests {
       (import "unkernel" "wasm_driver_virtio_queue_set"
         (func $vq (param i32 i32 i32 i64 i64 i64) (result i32)))
       (import "unkernel" "wasm_driver_virtio_init" (func $vinit (param i32) (result i32)))
-      (import "unkernel" "wasm_snapshot_point" (func $snap (param i32 i64 i64 i64) (result i32)))
       (import "unkernel" "wasm_dump_stacktrace" (func $dump (param i64 i64)))
       (import "unkernel" "future_thing" (func $future (param i32) (result i32)))
       (memory (export "memory") 1)
@@ -227,8 +220,6 @@ mod tests {
       (func (export "virtio_queue_set") (result i32)
         (call $vq (i32.const 0) (i32.const 0) (i32.const 8) (i64.const 0) (i64.const 0) (i64.const 0)))
       (func (export "virtio_init") (result i32) (call $vinit (i32.const 0)))
-      (func (export "snapshot") (result i32)
-        (call $snap (i32.const 0) (i64.const 0) (i64.const 0) (i64.const 0)))
       (func (export "dump") (param i64 i64) (call $dump (local.get 0) (local.get 1)))
       (func (export "future") (result i32) (call $future (i32.const 1))))"#;
 
@@ -260,7 +251,6 @@ mod tests {
         };
         assert_eq!(call(&mut store, "virtio_queue_set").unwrap(), -2);
         assert_eq!(call(&mut store, "virtio_init").unwrap(), 0);
-        assert_eq!(call(&mut store, "snapshot").unwrap(), -95);
         let call64 = |store: &mut Store<Data>, name: &str| {
             inst.get_typed_func::<(), i64>(&mut *store, name)
                 .unwrap()

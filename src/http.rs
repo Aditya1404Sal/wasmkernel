@@ -566,7 +566,6 @@ impl Inner {
 pub(crate) struct HttpDisk {
     inner: Arc<Inner>,
     head: Arc<[u8]>,
-    #[allow(dead_code)] // used by the snapshot wiring
     identity: String,
 }
 
@@ -676,7 +675,7 @@ impl HttpDisk {
     }
 
     /// `URL SIZE VALIDATOR`, Node's name for this base.
-    #[allow(dead_code)] // used by the snapshot wiring
+    #[cfg(test)]
     pub(crate) fn identity(&self) -> &str {
         &self.identity
     }
