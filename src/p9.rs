@@ -12,9 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde_json::{Map, Value};
+
 use crate::disk::Log;
 use crate::fs::{Errno, FileKind, Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags, FsSetAttr};
-use crate::vsockhost::{ConnId, ConnState, Event, Got, VsockCode, VsockError, VsockHost};
+use crate::vsockhost::{ConnId, ConnSave, ConnState, Event, Got, VsockCode, VsockError, VsockHost};
 
 pub(crate) const P9_PORT: u32 = 564;
 pub(crate) const VERSION: &str = "9P2000.L";
@@ -118,6 +120,11 @@ impl Assembler {
 
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.buf.extend(bytes);
+    }
+
+    /// Bytes of a frame not yet whole.
+    pub(crate) fn buffered(&self) -> usize {
+        self.buf.len()
     }
 
     /// The next whole frame; Err for a size under 7 or over max (the connection resets).
@@ -336,6 +343,8 @@ const PATH_OPS: [u8; 14] = [
 ];
 /// Path requests that remove or replace a name: they pass the path gate alone (Node's SWAP_OPS).
 const SWAP_OPS: [u8; 4] = [T_REMOVE, T_UNLINKAT, T_RENAME, T_RENAMEAT];
+/// The kind of a restore's reopen job: no 9p message has type 0.
+const REOPEN: u8 = 0;
 
 /// What names a directory apart from its path: the backend's (dev, ino); None without one.
 type DirId = Option<(u64, u64)>;
@@ -395,6 +404,231 @@ impl Release {
             fs: None,
             close: false,
         }
+    }
+}
+
+/// How a fid's file was opened and its qid.path then: a restore opens it again so and checks it
+/// is the same file (Node's Fid.open).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OpenHow {
+    pub read: bool,
+    pub write: bool,
+    pub append: bool,
+    pub ino: u64,
+}
+
+/// A fid as a snapshot keeps it (Node's P9FidSnapshot).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FidSave {
+    pub fid: u32,
+    pub path: String,
+    pub kind: FileKind,
+    /// An open regular file: reopened by path at a restore.
+    pub open: Option<OpenHow>,
+    /// The guest unlinked or replaced it while open, or it was stale: ESTALE after a restore.
+    pub orphan: bool,
+    /// The guest removed its path or a directory above it: path operations answer ESTALE.
+    pub gone: bool,
+    /// The listing a reader has open, so a readdir goes on where it was.
+    pub dir: Option<Vec<FsDirEntry>>,
+}
+
+/// An export's session as a snapshot keeps it (Node's P9ExportSnapshot).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExportSave {
+    pub name: String,
+    pub conn: ConnSave,
+    pub msize: u32,
+    pub fids: Vec<FidSave>,
+}
+
+impl ExportSave {
+    /// Node's JSON: `{name, conn, msize, fids}`, inode numbers as decimal strings.
+    pub(crate) fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("name".into(), self.name.clone().into());
+        m.insert("conn".into(), self.conn.to_json());
+        m.insert("msize".into(), self.msize.into());
+        let fids = self.fids.iter().map(FidSave::to_json).collect();
+        m.insert("fids".into(), Value::Array(fids));
+        Value::Object(m)
+    }
+
+    /// From Node's JSON, checked: a field missing or of another kind is an error naming it.
+    pub(crate) fn from_json(v: &Value) -> Result<ExportSave, String> {
+        let conn = v.get("conn").unwrap_or(&Value::Null);
+        let conn = ConnSave::from_json(conn).map_err(|e| format!("conn.{e}"))?;
+        let fids = json_field(v, "fids")?
+            .as_array()
+            .ok_or("fids: not a list")?
+            .iter()
+            .enumerate()
+            .map(|(i, f)| FidSave::from_json(f).map_err(|e| format!("fids[{i}].{e}")))
+            .collect::<Result<_, _>>()?;
+        Ok(ExportSave {
+            name: json_str(v, "name")?.to_string(),
+            conn,
+            msize: json_u32(v, "msize")?,
+            fids,
+        })
+    }
+}
+
+impl FidSave {
+    fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("fid".into(), self.fid.into());
+        m.insert("path".into(), self.path.clone().into());
+        m.insert("type".into(), kind_word(self.kind).into());
+        if let Some(o) = &self.open {
+            let mut how = Map::new();
+            how.insert("read".into(), o.read.into());
+            how.insert("write".into(), o.write.into());
+            how.insert("append".into(), o.append.into());
+            how.insert("ino".into(), o.ino.to_string().into());
+            m.insert("open".into(), Value::Object(how));
+        }
+        if self.orphan {
+            m.insert("orphan".into(), true.into());
+        }
+        if self.gone {
+            m.insert("gone".into(), true.into());
+        }
+        if let Some(list) = &self.dir {
+            let entry = |e: &FsDirEntry| {
+                let mut d = Map::new();
+                d.insert("name".into(), e.name.clone().into());
+                d.insert("type".into(), kind_word(e.kind).into());
+                if let Some(ino) = e.ino {
+                    d.insert("ino".into(), ino.to_string().into());
+                }
+                if let Some(dev) = e.dev {
+                    d.insert("dev".into(), dev.to_string().into());
+                }
+                Value::Object(d)
+            };
+            m.insert("dir".into(), Value::Array(list.iter().map(entry).collect()));
+        }
+        Value::Object(m)
+    }
+
+    fn from_json(v: &Value) -> Result<FidSave, String> {
+        let path = json_str(v, "path")?;
+        if !server_path(path) {
+            return Err(format!("path: {path:?} is not a path the server makes"));
+        }
+        let open = match v.get("open") {
+            None => None,
+            Some(o) => Some(open_how(o).map_err(|e| format!("open.{e}"))?),
+        };
+        let dir = match v.get("dir") {
+            None => None,
+            Some(list) => Some(
+                list.as_array()
+                    .ok_or("dir: not a list")?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| dir_entry(e).map_err(|e| format!("dir[{i}].{e}")))
+                    .collect::<Result<_, _>>()?,
+            ),
+        };
+        Ok(FidSave {
+            fid: json_u32(v, "fid")?,
+            path: path.to_string(),
+            kind: json_kind(v)?,
+            open,
+            orphan: json_flag(v, "orphan")?,
+            gone: json_flag(v, "gone")?,
+            dir,
+        })
+    }
+}
+
+fn open_how(v: &Value) -> Result<OpenHow, String> {
+    Ok(OpenHow {
+        read: json_bool(v, "read")?,
+        write: json_bool(v, "write")?,
+        append: json_bool(v, "append")?,
+        ino: json_decimal(v, "ino")?.ok_or("ino: missing")?,
+    })
+}
+
+fn dir_entry(v: &Value) -> Result<FsDirEntry, String> {
+    Ok(FsDirEntry {
+        name: json_str(v, "name")?.to_string(),
+        kind: json_kind(v)?,
+        ino: json_decimal(v, "ino")?,
+        dev: json_decimal(v, "dev")?,
+    })
+}
+
+/// Node's word for a file type.
+fn kind_word(k: FileKind) -> &'static str {
+    match k {
+        FileKind::File => "file",
+        FileKind::Dir => "dir",
+        FileKind::Symlink => "symlink",
+    }
+}
+
+fn json_kind(v: &Value) -> Result<FileKind, String> {
+    match json_str(v, "type")? {
+        "file" => Ok(FileKind::File),
+        "dir" => Ok(FileKind::Dir),
+        "symlink" => Ok(FileKind::Symlink),
+        t => Err(format!("type: {t:?} is not file, dir or symlink")),
+    }
+}
+
+/// "/" or "/a/b" with no empty, "." or ".." name: every path a walk or a create makes.
+fn server_path(p: &str) -> bool {
+    p == "/"
+        || p.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/')
+                .all(|n| !n.is_empty() && n != "." && n != ".." && !n.contains('\0'))
+        })
+}
+
+pub(crate) fn json_field<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
+    v.get(key).ok_or_else(|| format!("{key}: missing"))
+}
+
+pub(crate) fn json_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
+    json_field(v, key)?
+        .as_str()
+        .ok_or_else(|| format!("{key}: not a string"))
+}
+
+pub(crate) fn json_bool(v: &Value, key: &str) -> Result<bool, String> {
+    json_field(v, key)?
+        .as_bool()
+        .ok_or_else(|| format!("{key}: not true or false"))
+}
+
+pub(crate) fn json_u32(v: &Value, key: &str) -> Result<u32, String> {
+    json_field(v, key)?
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| format!("{key}: not a number from 0 to 2^32 - 1"))
+}
+
+/// A flag Node writes only when it is set (`orphan: true`).
+fn json_flag(v: &Value, key: &str) -> Result<bool, String> {
+    match v.get(key) {
+        None => Ok(false),
+        Some(_) => json_bool(v, key),
+    }
+}
+
+/// Node's bigint as its JSON holds it, a decimal string; None when absent.
+fn json_decimal(v: &Value, key: &str) -> Result<Option<u64>, String> {
+    match v.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_digit()) => s
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("{key}: {s:?} is not a decimal number below 2^64")),
+        Some(_) => Err(format!("{key}: not a decimal string")),
     }
 }
 
@@ -523,8 +757,30 @@ enum Work {
         file: Arc<dyn FsFile>,
     },
     Statfs,
+    /// A restore's fids: each one's directories looked up again and its open file reopened.
+    Reopen {
+        fids: Vec<Reopening>,
+    },
     #[cfg(test)]
     Call(Box<dyn FnOnce() + Send>),
+}
+
+/// A restored fid that the reopen job looks at.
+struct Reopening {
+    fid: u32,
+    stamp: u64,
+    path: String,
+    kind: FileKind,
+    open: Option<OpenHow>,
+}
+
+/// What the reopen job found for a fid: the directories on its path (None: one is gone or no
+/// directory now) and its file, opened again when it is the same file.
+struct Reopened {
+    fid: u32,
+    stamp: u64,
+    ids: Option<Vec<DirId>>,
+    file: Option<Arc<dyn FsFile>>,
 }
 
 /// Tsetattr's fields; the time "now" is read on the worker.
@@ -559,6 +815,7 @@ enum Outcome {
         stamp: u64,
         kind: FileKind,
         file: Option<Arc<dyn FsFile>>,
+        how: Option<OpenHow>,
         qid: Qid,
     },
     Create {
@@ -566,6 +823,7 @@ enum Outcome {
         stamp: u64,
         path: String,
         file: Arc<dyn FsFile>,
+        how: OpenHow,
         qid: Qid,
     },
     /// A remove or unlink: the name, and what it was.
@@ -588,6 +846,11 @@ enum Outcome {
         list: Vec<FsDirEntry>,
         offset: u64,
         count: u32,
+    },
+    /// A restore's reopen job, and the first panic of a backend call in it.
+    Reopened {
+        fids: Vec<Reopened>,
+        panic: Option<String>,
     },
 }
 
@@ -778,6 +1041,7 @@ impl Work {
                     return Err(FsError::new(Errno::Estale, format!("{path}: {now}")));
                 }
                 let mut file = None;
+                let mut opened_as = None;
                 if a.kind == FileKind::File {
                     let write = flags & O_ACCMODE != 0;
                     let how = FsOpenFlags {
@@ -791,12 +1055,19 @@ impl Work {
                         a = attr_of(&*opened, fs, &path)?;
                     }
                     file = Some(opened);
+                    opened_as = Some(OpenHow {
+                        read: how.read,
+                        write,
+                        append: how.append,
+                        ino: inode(&path, a.ino, a.dev),
+                    });
                 }
                 Outcome::Open {
                     fid,
                     stamp,
                     kind: a.kind,
                     file,
+                    how: opened_as,
                     qid: qid_of(&path, &a),
                 }
             }
@@ -807,8 +1078,8 @@ impl Work {
                 flags,
                 mode,
             } => {
-                let file = match fs.create(&path, mode & 0o7777) {
-                    Ok(f) => Arc::from(f),
+                let (file, read, append) = match fs.create(&path, mode & 0o7777) {
+                    Ok(f) => (Arc::from(f), true, false),
                     // The name exists now (the host made it after the guest's lookup): without
                     // O_EXCL it is opened, as on a local file system.
                     Err(e) if flags & O_EXCL == 0 && e.errno == Errno::Eexist => {
@@ -824,7 +1095,8 @@ impl Work {
                             truncate: flags & O_TRUNC != 0,
                             append: flags & O_APPEND != 0,
                         };
-                        writable(fs.open(&path, how)?, true, &path)?
+                        let file = writable(fs.open(&path, how)?, true, &path)?;
+                        (file, how.read, how.append)
                     }
                     Err(e) => return Err(e),
                 };
@@ -833,6 +1105,12 @@ impl Work {
                     fid,
                     stamp,
                     qid: qid_of(&path, &a),
+                    how: OpenHow {
+                        read,
+                        write: true,
+                        append,
+                        ino: inode(&path, a.ino, a.dev),
+                    },
                     path,
                     file,
                 }
@@ -971,6 +1249,25 @@ impl Work {
                     .u32(s.namelen.unwrap_or(255));
                 Outcome::Body(w)
             }
+            Work::Reopen { fids } => {
+                let mut seen = HashMap::new();
+                let mut panic = None;
+                let mut out = Vec::with_capacity(fids.len());
+                for r in fids {
+                    let ran = catch_unwind(AssertUnwindSafe(|| reopen(fs, &r, &mut seen)));
+                    let (ids, file) = ran.unwrap_or_else(|p| {
+                        panic.get_or_insert_with(|| panic_text(&*p));
+                        (None, None)
+                    });
+                    out.push(Reopened {
+                        fid: r.fid,
+                        stamp: r.stamp,
+                        ids,
+                        file,
+                    });
+                }
+                Outcome::Reopened { fids: out, panic }
+            }
             #[cfg(test)]
             Work::Call(f) => {
                 f();
@@ -978,6 +1275,60 @@ impl Work {
             }
         })
     }
+}
+
+/// Node's Session.restore for one fid: the directories on its path as they are now, then its
+/// file opened again by path, kept only if it is the file it was (the same qid.path).
+fn reopen(
+    fs: &dyn Fs,
+    r: &Reopening,
+    seen: &mut HashMap<String, Option<DirId>>,
+) -> (Option<Vec<DirId>>, Option<Arc<dyn FsFile>>) {
+    let mut ids = Vec::new();
+    for dir in dirs_on(&r.path, r.kind) {
+        let id = *seen.entry(dir).or_insert_with_key(|dir| {
+            let a = fs.getattr(dir).ok()?;
+            (a.kind == FileKind::Dir).then(|| dir_id(&a))
+        });
+        match id {
+            Some(id) => ids.push(id),
+            None => return (None, None),
+        }
+    }
+    let file = r.open.and_then(|o| {
+        let how = FsOpenFlags {
+            read: o.read,
+            write: o.write,
+            truncate: false,
+            append: o.append,
+        };
+        let file: Arc<dyn FsFile> = Arc::from(fs.open(&r.path, how).ok()?);
+        let a = attr_of(&*file, fs, &r.path).ok()?;
+        let same = a.kind == FileKind::File
+            && inode(&r.path, a.ino, a.dev) == o.ino
+            && (!o.write || file.caps().write);
+        same.then_some(file)
+    });
+    (Some(ids), file)
+}
+
+/// The directories on a fid's path from the root: down to its own (a directory) or its parent's.
+fn dirs_on(path: &str, kind: FileKind) -> Vec<String> {
+    let end = if kind == FileKind::Dir {
+        path.len()
+    } else {
+        path.rfind('/').unwrap_or(0)
+    };
+    let mut dirs = vec!["/".to_string()];
+    for (at, _) in path.match_indices('/').skip(1) {
+        if at < end {
+            dirs.push(path[..at].to_string());
+        }
+    }
+    if end > 0 && path != "/" {
+        dirs.push(path[..end].to_string());
+    }
+    dirs
 }
 
 impl SetFields {
@@ -1178,6 +1529,7 @@ fn msg_name(kind: u8) -> String {
         T_WRITE => "write",
         T_CLUNK => "clunk",
         T_REMOVE => "remove",
+        REOPEN => "restore",
         _ => return kind.to_string(),
     };
     name.to_string()
@@ -1243,6 +1595,12 @@ struct Fid {
     ids: Vec<DirId>,
     /// The guest removed or replaced its path or a directory above it (Node's pathGone).
     gone: bool,
+    /// How `file` was opened, and its qid.path then; a restore's pending reopen until it is done.
+    open: Option<OpenHow>,
+    /// The guest unlinked or replaced the open file's name: a restore cannot open it again.
+    orphan: bool,
+    /// Restored without its file: its file operations answer ESTALE.
+    stale: bool,
 }
 
 /// A request in the session's hands: holding a window slot, or dead and still on a worker.
@@ -1361,6 +1719,8 @@ struct Conn {
     /// A write failed: later replies are dropped.
     broken: bool,
     ended: bool,
+    /// A restore's reopen job (its seq, and when it times out): nothing is read until it is back.
+    restoring: Option<(u64, Option<Instant>)>,
 }
 
 impl Conn {
@@ -1381,6 +1741,7 @@ impl Conn {
             out_at: 0,
             broken: false,
             ended: false,
+            restoring: None,
         }
     }
 
@@ -1465,6 +1826,16 @@ impl Conn {
         }
     }
 
+    /// The guest unlinked `path` or put another file there: its open fids cannot be reopened by
+    /// name (Node's #orphan).
+    fn orphan(&mut self, path: &str) {
+        for f in self.fids.values_mut() {
+            if f.file.is_some() && f.path == path {
+                f.orphan = true;
+            }
+        }
+    }
+
     /// The guest removed `path` or put something else there: fids at or below it, and those that
     /// reached the directory `id` under another name, answer ESTALE for path operations.
     fn invalidate(&mut self, path: &str, id: DirId) {
@@ -1494,6 +1865,42 @@ impl Conn {
     fn drop_fids(&mut self) -> Vec<Arc<dyn FsFile>> {
         self.files = 0;
         self.fids.drain().filter_map(|(_, f)| f.file).collect()
+    }
+
+    /// One fid of a reopen job: its directories (none: its path went) and its file (none, or its
+    /// path went: stale). A file it cannot take goes to `gone`.
+    fn take_reopened(&mut self, r: Reopened, gone: &mut Vec<Arc<dyn FsFile>>) {
+        let Conn { fids, files, .. } = self;
+        let Some(f) = fids.get_mut(&r.fid).filter(|f| f.stamp == r.stamp) else {
+            gone.extend(r.file);
+            return;
+        };
+        match r.ids {
+            Some(ids) => f.ids = ids,
+            None => f.gone = true,
+        }
+        match r.file {
+            Some(file) if f.open.is_some() && !f.gone => {
+                f.file = Some(file);
+                *files += 1;
+            }
+            other => {
+                gone.extend(other);
+                if f.open.take().is_some() {
+                    f.stale = true;
+                }
+            }
+        }
+    }
+
+    /// A reopen job that failed or timed out: its fids lose their paths and their files.
+    fn reopen_failed(&mut self) {
+        for f in self.fids.values_mut() {
+            f.gone = true;
+            if f.file.is_none() && f.open.take().is_some() {
+                f.stale = true;
+            }
+        }
     }
 }
 
@@ -1584,6 +1991,191 @@ impl P9Server {
         self.exports.get(&id).is_some_and(|e| e.connected)
     }
 
+    /// The number the next export's name gets (fs1, fs2, ...).
+    pub(crate) fn next(&self) -> u32 {
+        self.next
+    }
+
+    /// A restore: names go on from `next` at least.
+    pub(crate) fn continue_from(&mut self, next: u32) {
+        self.next = self.next.max(next);
+    }
+
+    /// A file system the channel thread must not drop goes out as a Release.
+    pub(crate) fn let_go(&mut self, fs: Arc<dyn Fs>) {
+        self.notes.push(Note::Release(Release {
+            files: Vec::new(),
+            fs: Some(fs),
+            close: false,
+        }));
+    }
+
+    /// At the snapshot point: why `id` cannot be saved now (Node's exportBusy), or None.
+    pub(crate) fn export_busy(&self, id: ExportId, host: &VsockHost) -> Option<String> {
+        let bound = self
+            .exports
+            .get(&id)
+            .filter(|e| e.connected)
+            .and_then(|e| e.conn);
+        let Some((cid, c)) = bound.and_then(|cid| Some((cid, self.conns.get(&cid)?))) else {
+            return Some("not attached".into());
+        };
+        if c.ended || host.state(cid) == ConnState::Closed {
+            return Some("its connection ended".into());
+        }
+        // A flushed or timed-out request still on a worker is not waited for, as in Node.
+        let live = c.running.values().any(|r| !r.dead);
+        if live || !c.queue.is_empty() || c.asm.buffered() > 0 || c.restoring.is_some() {
+            return Some("a request in flight".into());
+        }
+        // Node's replies go into its vsock writer at once; here they wait in the session.
+        if !c.out.is_empty() {
+            return Some("its connection: data on the way".into());
+        }
+        host.save_conn(cid)
+            .err()
+            .map(|why| format!("its connection: {why}"))
+    }
+
+    /// At the snapshot point: the session of `id` and its connection (Node's saveExport); Err is
+    /// `export_busy`'s reason.
+    pub(crate) fn save_export(&self, id: ExportId, host: &VsockHost) -> Result<ExportSave, String> {
+        if let Some(why) = self.export_busy(id, host) {
+            return Err(why);
+        }
+        let attached = self.exports.get(&id).and_then(|e| {
+            let cid = e.conn?;
+            Some((e, cid, self.conns.get(&cid)?))
+        });
+        let Some((e, cid, c)) = attached else {
+            return Err("not attached".into());
+        };
+        let conn = host
+            .save_conn(cid)
+            .map_err(|why| format!("its connection: {why}"))?;
+        let mut fids: Vec<FidSave> = c.fids.iter().map(|(n, f)| f.save(*n)).collect();
+        fids.sort_by_key(|f| f.fid);
+        Ok(ExportSave {
+            name: e.name.to_string(),
+            conn,
+            msize: c.msize,
+            fids,
+        })
+    }
+
+    /// A restore, before the kernel runs (Node's restoreExport): serves `fs` under the saved name
+    /// on `conn`, which `VsockHost::adopt` took over, with the saved fids. Open files reopen by
+    /// path on a worker, and the connection reads nothing until they have. On an error `fs` goes
+    /// out as a Release.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_export(
+        &mut self,
+        host: &mut VsockHost,
+        fs: Arc<dyn Fs>,
+        opts: ExportOpts,
+        stats: Arc<StatCounters>,
+        saved: &ExportSave,
+        conn: ConnId,
+        now: Instant,
+    ) -> Result<(ExportId, String), String> {
+        self.now = Some(now);
+        let refused = if self.closed {
+            Some("the 9p server is closed".to_string())
+        } else if self.exports.values().any(|e| *e.name == *saved.name) {
+            Some(format!("export {} exists", saved.name))
+        } else if !self.listening {
+            host.listen(P9_PORT).err().map(|e| e.message)
+        } else {
+            None
+        };
+        if let Some(text) = refused {
+            self.let_go(fs);
+            return Err(text);
+        }
+        self.listening = true;
+        let id = self.restored_id(&saved.name);
+        let msize = saved.msize.clamp(MIN_MSIZE, MSIZE);
+        let mut c = Conn::new();
+        c.msize = msize;
+        c.asm.set_max(msize);
+        c.export = Some(id);
+        let mut todo = Vec::new();
+        for s in &saved.fids {
+            self.last_stamp += 1;
+            let stamp = self.last_stamp;
+            let mut f = Fid::new(stamp, s.path.clone(), s.kind, stamp, Vec::new());
+            f.dir = s.dir.clone();
+            f.gone = s.gone;
+            f.stale = s.orphan || (s.gone && s.open.is_some());
+            if !s.gone {
+                f.open = s.open.filter(|_| !s.orphan);
+                todo.push(Reopening {
+                    fid: s.fid,
+                    stamp,
+                    path: s.path.clone(),
+                    kind: s.kind,
+                    open: f.open,
+                });
+            }
+            c.fids.insert(s.fid, f);
+        }
+        let name: Arc<str> = saved.name.as_str().into();
+        if !todo.is_empty() {
+            self.last_seq += 1;
+            let seq = self.last_seq;
+            let at = (!opts.timeout.is_zero())
+                .then(|| now.checked_add(opts.timeout))
+                .flatten();
+            c.restoring = Some((seq, at));
+            let job = Job {
+                export: id,
+                name: name.clone(),
+                conn,
+                tag: NOTAG,
+                seq,
+                kind: REOPEN,
+                fs: fs.clone(),
+                work: Work::Reopen { fids: todo },
+            };
+            self.jobs.push((id, job));
+        }
+        self.exports.insert(
+            id,
+            Export {
+                name,
+                fs,
+                opts,
+                stats,
+                conn: Some(conn),
+                connected: true,
+            },
+        );
+        self.conns.insert(conn, c);
+        self.notes.push(Note::Connected(id, true));
+        self.drive(conn, host, now);
+        Ok((id, saved.name.clone()))
+    }
+
+    /// A restored export's id: "fsN" keeps N, and later names go on after it (Node's next).
+    fn restored_id(&mut self, name: &str) -> ExportId {
+        let n = name
+            .strip_prefix("fs")
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|d| d.parse::<u32>().ok());
+        if let Some(n) = n {
+            self.next = self.next.max(n.saturating_add(1));
+            if !self.exports.contains_key(&ExportId(n)) {
+                return ExportId(n);
+            }
+        }
+        let mut k = self.next;
+        while self.exports.contains_key(&ExportId(k)) && k < u32::MAX {
+            k += 1;
+        }
+        self.next = self.next.max(k.saturating_add(1));
+        ExportId(k)
+    }
+
     /// `Incoming(564)` accepts what waits; the events of its connections move them.
     pub(crate) fn on_event(&mut self, ev: &Event, host: &mut VsockHost, now: Instant) {
         self.now = Some(now);
@@ -1623,6 +2215,9 @@ impl P9Server {
         if let Some(e) = self.exports.get(&export) {
             e.stats.bytes_written.fetch_add(written, Relaxed);
         }
+        if kind == REOPEN {
+            return self.reopened(cid, seq, outcome, &name, host, now);
+        }
         let run = match self.conns.get_mut(&cid) {
             Some(c) if !c.ended => {
                 if c.by_tag.get(&tag) == Some(&seq) {
@@ -1657,7 +2252,8 @@ impl P9Server {
         self.now = Some(now);
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
         for cid in ids {
-            if self.expire(cid, now) {
+            let late = self.restore_late(cid, now);
+            if self.expire(cid, now) || late {
                 self.drive(cid, host, now);
             }
         }
@@ -1665,10 +2261,16 @@ impl P9Server {
 
     /// The earliest request timeout, for the loop's poll.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let restoring = |c: &Conn| c.restoring.and_then(|(_, at)| at);
         self.conns
             .values()
             .filter(|c| !c.ended)
-            .flat_map(|c| c.running.values().filter_map(|r| r.deadline))
+            .flat_map(|c| {
+                c.running
+                    .values()
+                    .filter_map(|r| r.deadline)
+                    .chain(restoring(c))
+            })
             .min()
     }
 
@@ -1678,6 +2280,58 @@ impl P9Server {
 
     pub(crate) fn take_notes(&mut self) -> Vec<Note> {
         std::mem::take(&mut self.notes)
+    }
+
+    /// A restore's reopen job came back: the fids take their directories and files, and the
+    /// connection starts reading. One that comes after its timeout lets its files go.
+    fn reopened(
+        &mut self,
+        cid: ConnId,
+        seq: u64,
+        outcome: Result<Outcome, FsError>,
+        name: &str,
+        host: &mut VsockHost,
+        now: Instant,
+    ) {
+        let ours = |c: &&mut Conn| !c.ended && c.restoring.is_some_and(|(s, _)| s == seq);
+        let Some(c) = self.conns.get_mut(&cid).filter(ours) else {
+            self.release(outcome_files(outcome));
+            return;
+        };
+        c.restoring = None;
+        let mut gone = Vec::new();
+        match outcome {
+            Ok(Outcome::Reopened { fids, panic }) => {
+                if let Some(text) = panic {
+                    (self.log)(&format!("[9p] {name}: restore: panic: {text}"));
+                }
+                for r in fids {
+                    c.take_reopened(r, &mut gone);
+                }
+            }
+            other => {
+                gone.extend(outcome_files(other));
+                c.reopen_failed();
+            }
+        }
+        self.release(gone);
+        self.drive(cid, host, now);
+    }
+
+    /// A reopen job past the export's timeout: its fids lose their paths and files, and the
+    /// connection starts reading; its late result lets its files go.
+    fn restore_late(&mut self, cid: ConnId, now: Instant) -> bool {
+        let due = |c: &&mut Conn| {
+            !c.ended
+                && c.restoring
+                    .is_some_and(|(_, at)| at.is_some_and(|at| at <= now))
+        };
+        let Some(c) = self.conns.get_mut(&cid).filter(due) else {
+            return false;
+        };
+        c.restoring = None;
+        c.reopen_failed();
+        true
     }
 
     /// Every export removed, every connection reset, the listener closed; `add` fails after.
@@ -2096,7 +2750,11 @@ impl P9Server {
             let Some(c) = self.conns.get_mut(&cid) else {
                 return moved;
             };
-            if c.ended || c.queue.len() >= QUEUE || c.out.len() >= MAX_REPLIES {
+            if c.ended
+                || c.restoring.is_some()
+                || c.queue.len() >= QUEUE
+                || c.out.len() >= MAX_REPLIES
+            {
                 return moved;
             }
             match c.asm.next() {
@@ -2325,6 +2983,7 @@ impl P9Server {
                 stamp,
                 kind,
                 file,
+                how,
                 qid,
             } => {
                 let Conn { fids, files, .. } = &mut *c;
@@ -2339,6 +2998,7 @@ impl P9Server {
                                 Some(old) => gone.push(old),
                                 None => *files += 1,
                             }
+                            f.open = how;
                         }
                         f.kind = kind;
                         f.dir = None;
@@ -2352,6 +3012,7 @@ impl P9Server {
                 stamp,
                 path,
                 file,
+                how,
                 qid,
             } => {
                 let Conn { fids, files, .. } = &mut *c;
@@ -2367,13 +3028,17 @@ impl P9Server {
                         }
                         f.path = path;
                         f.kind = FileKind::File;
+                        f.open = Some(how);
                     }
                     None => gone.push(file),
                 }
                 w.qid(&qid).u32(0);
             }
             // The marks are made whether or not the request was flushed: the name is gone.
-            Outcome::Removed { path, was } => c.invalidate(&path, dir_id(&was)),
+            Outcome::Removed { path, was } => {
+                c.orphan(&path);
+                c.invalidate(&path, dir_id(&was));
+            }
             Outcome::Renamed {
                 from,
                 to,
@@ -2388,6 +3053,7 @@ impl P9Server {
                         .as_ref()
                         .is_some_and(|o| o.ino == was.ino && o.dev == was.dev);
                 if !same {
+                    c.orphan(&to);
                     c.invalidate(&to, over.as_ref().and_then(dir_id));
                 }
                 c.renamed(&from, &to, dir_id(&was), &above);
@@ -2413,6 +3079,8 @@ impl P9Server {
                     f.dir = Some(all);
                 }
             }
+            // `done` takes these before a commit; one here lets its files go.
+            o @ Outcome::Reopened { .. } => gone.extend(outcome_files(Ok(o))),
         }
         self.release(gone);
         match refused {
@@ -2431,6 +3099,7 @@ impl P9Server {
             return Vec::new();
         }
         c.ended = true;
+        c.restoring = None;
         c.queue.clear();
         c.out.clear();
         c.out_at = 0;
@@ -2491,14 +3160,41 @@ impl Fid {
             chain,
             ids,
             gone: false,
+            open: None,
+            orphan: false,
+            stale: false,
         }
     }
+
+    /// The fid as a snapshot keeps it (Node's Session.save).
+    fn save(&self, fid: u32) -> FidSave {
+        let file = self.file.is_some();
+        FidSave {
+            fid,
+            path: self.path.clone(),
+            kind: self.kind,
+            open: self.open.filter(|_| file && !self.orphan),
+            orphan: (file && (self.orphan || self.open.is_none())) || self.stale,
+            gone: self.gone,
+            dir: self.dir.clone(),
+        }
+    }
+}
+
+/// ESTALE for a file operation on a fid restored without its file (Node's fileOf).
+fn not_reopened(f: &Fid) -> Result<(), FsError> {
+    if f.stale {
+        let text = format!("{}: the file open before the snapshot is gone", f.path);
+        return Err(FsError::new(Errno::Estale, text));
+    }
+    Ok(())
 }
 
 /// The files a result holds (an open or create whose fid is gone).
 fn outcome_files(o: Result<Outcome, FsError>) -> Vec<Arc<dyn FsFile>> {
     match o {
         Ok(Outcome::Open { file: Some(f), .. } | Outcome::Create { file: f, .. }) => vec![f],
+        Ok(Outcome::Reopened { fids, .. }) => fids.into_iter().filter_map(|r| r.file).collect(),
         _ => Vec::new(),
     }
 }
@@ -2663,6 +3359,7 @@ fn plan(
             let f = c.fid(r.u32()?)?;
             let name = name(&mut r)?;
             check_name(&name)?;
+            not_reopened(f)?;
             fresh(f)?;
             // Regular files only: a hard link to a symlink is one some hosts' link(2) follows.
             if f.kind != FileKind::File {
@@ -2729,6 +3426,7 @@ fn plan(
         T_GETATTR => {
             // An open file with getattr answers by its handle; else the path must still be there.
             let f = c.fid(r.u32()?)?;
+            not_reopened(f)?;
             if f.file.is_none() {
                 fresh(f)?;
             }
@@ -2749,6 +3447,7 @@ fn plan(
                 atime: (r.u64()?, r.u64()?),
                 mtime: (r.u64()?, r.u64()?),
             };
+            not_reopened(f)?;
             if f.file.is_none() {
                 fresh(f)?;
             }
@@ -2792,6 +3491,7 @@ fn plan(
             let f = c.fid(r.u32()?)?;
             let offset = r.u64()?;
             let count = r.u32()?.min(c.msize - (HDR as u32) - 4);
+            not_reopened(f)?;
             let Some(file) = &f.file else {
                 return Err(not_open(f));
             };
@@ -2806,6 +3506,7 @@ fn plan(
             let offset = r.u64()?;
             let count = r.u32()?;
             let data = r.bytes(count as usize)?.to_vec();
+            not_reopened(f)?;
             let Some(file) = &f.file else {
                 return Err(not_open(f));
             };
@@ -2820,6 +3521,7 @@ fn plan(
         T_FSYNC => {
             // A directory, or a fid not open: nothing to do on this side, in its turn.
             let f = c.fid(r.u32()?)?;
+            not_reopened(f)?;
             let work = f.file.clone().map(|file| Work::Fsync { file });
             return Ok(Plan::Ordered(f.chain, work));
         }
@@ -4709,5 +5411,307 @@ mod server_tests {
             assert_eq!(left, (0, 0, 0, (0, false, 0), 0), "{s:?}");
         }
         r.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::memfs::{MemFs, RmOptions};
+    use crate::p9test::{Enc, P9Client, P9Rig, RunMode, opts, rread};
+
+    const O_RDONLY: u32 = 0;
+    const O_RDWR: u32 = 2;
+    const ESTALE: u32 = 116;
+
+    fn mem(files: &[(&str, &str)]) -> MemFs {
+        let fs = MemFs::new();
+        for (path, data) in files {
+            fs.write_file(path, *data).unwrap();
+        }
+        fs
+    }
+
+    /// A rig serving `fs`, with a client attached (its root is fid 0).
+    fn served(fs: &MemFs) -> (P9Rig, ExportId, P9Client) {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let (id, c) = rig.mount(Arc::new(fs.clone()), opts());
+        (rig, id, c)
+    }
+
+    /// `saved` restored on a new host side over the same file system, its reopen job run.
+    fn restored(fs: &MemFs, saved: &ExportSave) -> (P9Rig, ExportId) {
+        P9Rig::restored(RunMode::Inline, Arc::new(fs.clone()), opts(), saved)
+    }
+
+    fn rm(fs: &MemFs, path: &str) {
+        let all = RmOptions {
+            recursive: true,
+            force: false,
+        };
+        fs.rm(path, all).unwrap();
+    }
+
+    #[test]
+    fn a_quiet_export_with_an_open_file_round_trips() {
+        let fs = mem(&[("/f.txt", "0123456789abcdefghij")]);
+        let (mut rig, id, mut c) = served(&fs);
+        let fid = c.open(&mut rig, "/f.txt", O_RDONLY).unwrap();
+        assert_eq!(c.read(&mut rig, fid, 0, 10).unwrap(), b"0123456789");
+        assert_eq!(rig.srv.export_busy(id, &rig.w.host), None, "quiet");
+        let saved = rig.save(id).expect("a quiet export saves");
+        assert_eq!(saved.name, "fs1");
+        assert_eq!(saved.msize, 131_072);
+        assert_eq!(saved.conn.remote_port, c.g.local);
+        let f = saved
+            .fids
+            .iter()
+            .find(|f| f.fid == fid)
+            .expect("the open fid");
+        let how = f.open.map(|o| (o.read, o.write, o.append));
+        assert_eq!(how, Some((true, false, false)));
+        assert!(!f.orphan && !f.gone);
+
+        let (mut rig2, id2) = restored(&fs, &saved);
+        assert!(rig2.srv.connected(id2));
+        assert_eq!(
+            c.read(&mut rig2, fid, 10, 10).unwrap(),
+            b"abcdefghij",
+            "the same fid reads on at the guest's offset"
+        );
+        assert!(!c.g.was_reset, "the connection was kept");
+        assert_eq!(
+            rig2.save(id2),
+            Ok(ExportSave {
+                conn: rig2.save(id2).unwrap().conn,
+                ..saved
+            })
+        );
+        let (_, name) = rig2.add(Arc::new(MemFs::new()), opts());
+        assert_eq!(name, "fs2", "names go on after the restored one");
+        assert!(rig2.logs.lock().unwrap().is_empty(), "{:?}", rig2.logs);
+    }
+
+    #[test]
+    fn a_file_deleted_on_the_host_answers_estale_after_the_restore() {
+        let fs = mem(&[("/gone.txt", "g"), ("/keep.txt", "k"), ("/orphan.txt", "o")]);
+        let (mut rig, id, mut c) = served(&fs);
+        let gone = c.open(&mut rig, "/gone.txt", O_RDWR).unwrap();
+        let keep = c.open(&mut rig, "/keep.txt", O_RDONLY).unwrap();
+        let orphan = c.open(&mut rig, "/orphan.txt", O_RDWR).unwrap();
+        let over = c.open(&mut rig, "/keep.txt", O_RDONLY).unwrap();
+        // Unlinked by the guest while open: its handle still reads, but a restore cannot reopen it.
+        c.unlinkat(&mut rig, 0, "orphan.txt", 0).unwrap();
+        assert_eq!(c.read(&mut rig, orphan, 0, 1).unwrap(), b"o");
+        // Replaced by the guest's rename: the same.
+        fs.write_file("/new.txt", "n").unwrap();
+        c.renameat(&mut rig, 0, "new.txt", 0, "keep.txt").unwrap();
+        assert_eq!(c.read(&mut rig, over, 0, 1).unwrap(), b"k");
+        let saved = rig.save(id).unwrap();
+        for fid in [orphan, over] {
+            let f = saved.fids.iter().find(|f| f.fid == fid).unwrap();
+            assert!(f.orphan && f.gone && f.open.is_none(), "{f:?}");
+        }
+
+        rm(&fs, "/gone.txt");
+        let (mut rig2, _) = restored(&fs, &saved);
+        assert_eq!(
+            c.read(&mut rig2, gone, 0, 1),
+            Err(ESTALE),
+            "deleted on the host"
+        );
+        assert_eq!(c.write(&mut rig2, gone, 0, b"x"), Err(ESTALE));
+        assert_eq!(c.getattr(&mut rig2, gone).err(), Some(ESTALE));
+        assert_eq!(c.fsync(&mut rig2, gone), Err(ESTALE));
+        assert_eq!(
+            c.read(&mut rig2, orphan, 0, 1),
+            Err(ESTALE),
+            "orphaned by the guest"
+        );
+        assert_eq!(c.getattr(&mut rig2, orphan).err(), Some(ESTALE));
+        assert_eq!(
+            c.read(&mut rig2, over, 0, 1),
+            Err(ESTALE),
+            "replaced by the guest"
+        );
+        assert_eq!(
+            c.clunk(&mut rig2, gone),
+            Ok(()),
+            "a stale fid is still clunked"
+        );
+        // The other fid at /keep.txt was not orphaned by the rename: it reopens the new file,
+        // which has another inode now, so it is stale too, as in Node.
+        assert_eq!(c.read(&mut rig2, keep, 0, 8), Err(ESTALE));
+        assert!(!fs.exists("/orphan.txt"));
+    }
+
+    #[test]
+    fn a_file_replaced_on_the_host_reopens_by_path() {
+        let fs = mem(&[("/r.txt", "old content"), ("/n.txt", "first")]);
+        let (mut rig, id, mut c) = served(&fs);
+        let r = c.open(&mut rig, "/r.txt", O_RDWR).unwrap();
+        let n = c.open(&mut rig, "/n.txt", O_RDONLY).unwrap();
+        let saved = rig.save(id).unwrap();
+        // The same file with new bytes; and another file under a name (a new inode).
+        fs.write_file("/r.txt", "new content").unwrap();
+        rm(&fs, "/n.txt");
+        fs.write_file("/n.txt", "another file").unwrap();
+
+        let (mut rig2, _) = restored(&fs, &saved);
+        assert_eq!(c.read(&mut rig2, r, 0, 64).unwrap(), b"new content");
+        assert_eq!(
+            c.write(&mut rig2, r, 11, b"!"),
+            Ok(1),
+            "reopened for writing"
+        );
+        assert_eq!(fs.read_file("/r.txt").unwrap(), b"new content!");
+        assert_eq!(
+            c.read(&mut rig2, n, 0, 64),
+            Err(ESTALE),
+            "another file under the name is not the one the guest had open"
+        );
+    }
+
+    #[test]
+    fn an_open_directory_listing_continues() {
+        let fs = mem(&[
+            ("/dir/a", "1"),
+            ("/dir/b", "2"),
+            ("/dir/c", "3"),
+            ("/dir/d", "4"),
+        ]);
+        let (mut rig, id, mut c) = served(&fs);
+        let dir = c.open(&mut rig, "/dir", O_RDONLY).unwrap();
+        let first = c.readdir(&mut rig, dir, 0, 70).unwrap();
+        assert_eq!(first.len(), 2, "part of the listing");
+        let saved = rig.save(id).unwrap();
+        let f = saved.fids.iter().find(|f| f.fid == dir).unwrap();
+        assert_eq!(
+            f.dir.as_ref().map(Vec::len),
+            Some(6),
+            "the listing a reader has open"
+        );
+        // The listing the guest is reading is the one it started: a new name waits for offset 0.
+        fs.write_file("/dir/e", "5").unwrap();
+
+        let (mut rig2, _) = restored(&fs, &saved);
+        let at = first.last().unwrap().offset;
+        let rest = c.readdir(&mut rig2, dir, at, 8192).unwrap();
+        let names: Vec<String> = first.iter().chain(&rest).map(|e| e.name.clone()).collect();
+        assert_eq!(names, [".", "..", "a", "b", "c", "d"]);
+        assert_eq!(c.readdir_all(&mut rig2, dir, 8192).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn paths_that_went_stay_stale_after_the_restore() {
+        let fs = mem(&[("/sw/f", "1"), ("/was/x", "2"), ("/stay/y", "3")]);
+        let (mut rig, id, mut c) = served(&fs);
+        let in_sw = c.walk(&mut rig, 0, &["sw", "f"]).unwrap().1.unwrap();
+        let was = c.walk(&mut rig, 0, &["was"]).unwrap().1.unwrap();
+        let stay = c.walk(&mut rig, 0, &["stay"]).unwrap().1.unwrap();
+        // The guest removes a directory it holds a fid on, and makes it again.
+        c.unlinkat(&mut rig, was, "x", 0).unwrap();
+        c.unlinkat(&mut rig, 0, "was", 0x200).unwrap();
+        c.mkdir(&mut rig, 0, "was").unwrap();
+        assert_eq!(c.walk(&mut rig, was, &[] as &[&str]).err(), Some(ESTALE));
+        let saved = rig.save(id).unwrap();
+        assert!(saved.fids.iter().any(|f| f.fid == was && f.gone));
+        // While suspended, a directory on a fid's path becomes a file on the host.
+        rm(&fs, "/sw");
+        fs.write_file("/sw", "a file now").unwrap();
+
+        let (mut rig2, _) = restored(&fs, &saved);
+        let none: &[&str] = &[];
+        assert_eq!(
+            c.walk(&mut rig2, was, none).err(),
+            Some(ESTALE),
+            "removed by the guest"
+        );
+        assert_eq!(c.mkdir(&mut rig2, was, "x").err(), Some(ESTALE));
+        assert_eq!(
+            c.walk(&mut rig2, in_sw, none).err(),
+            Some(ESTALE),
+            "no directory on its path"
+        );
+        assert_eq!(c.walk(&mut rig2, stay, &["y"]).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn requests_wait_for_the_reopen_and_a_late_one_leaves_its_fids_stale() {
+        // A session saved with an open file and a directory fid; the guest as it was then.
+        let saved_session = || {
+            let fs = mem(&[("/f", "abc"), ("/d/g", "x")]);
+            let (mut rig, id, mut c) = served(&fs);
+            let f = c.open(&mut rig, "/f", O_RDONLY).unwrap();
+            let d = c.walk(&mut rig, 0, &["d"]).unwrap().1.unwrap();
+            let saved = rig.save(id).unwrap();
+            let (rig2, id2) = P9Rig::restored(RunMode::Held, Arc::new(fs), opts(), &saved);
+            (rig2, id2, c, f, d)
+        };
+
+        // A reopen that comes back: the request sent meanwhile waits for it.
+        let (mut rig, id, mut c, f, _) = saved_session();
+        assert_eq!(rig.held.len(), 1, "one reopen job");
+        assert_eq!(
+            rig.srv.export_busy(id, &rig.w.host).as_deref(),
+            Some("a request in flight")
+        );
+        c.send(&mut rig, T_READ, Enc::new().u32(f).u64(1).u32(8), 7);
+        assert!(
+            c.replies(&mut rig).is_empty(),
+            "nothing is read before the reopen"
+        );
+        rig.run(0);
+        rig.run(0);
+        let got = c.replies(&mut rig);
+        assert_eq!(got.len(), 1);
+        assert_eq!(rread(got[0].1.as_ref().unwrap()), b"bc");
+
+        // One that does not answer within the request timeout: its fids lose their paths and
+        // files, and its late result lets its file go.
+        let (mut rig, _, mut c, f, d) = saved_session();
+        c.send(&mut rig, T_READ, Enc::new().u32(f).u64(0).u32(8), 8);
+        rig.advance(Duration::from_secs(29));
+        assert!(c.replies(&mut rig).is_empty());
+        rig.advance(Duration::from_secs(1));
+        assert_eq!(c.replies(&mut rig)[0].1, Err(ESTALE));
+        assert_eq!(c.walk(&mut rig, d, &["g"]).err(), Some(ESTALE));
+        let before = rig.released.len();
+        rig.run(0);
+        let freed: usize = rig.released[before..].iter().map(|r| r.files.len()).sum();
+        assert_eq!(freed, 1, "the late reopen's file went to the Closer");
+        assert_eq!(c.read(&mut rig, f, 0, 8), Err(ESTALE));
+    }
+
+    #[test]
+    fn a_busy_export_refuses_with_nodes_texts() {
+        let fs = mem(&[("/f", "x")]);
+        let mut rig = P9Rig::new(RunMode::Held);
+        let (id, _) = rig.add(Arc::new(fs.clone()), opts());
+        assert_eq!(
+            rig.srv.export_busy(id, &rig.w.host).as_deref(),
+            Some("not attached")
+        );
+        assert_eq!(rig.save(id), Err("not attached".to_string()));
+        let mut c = rig.client();
+        let name = "fs1";
+        let attach = Enc::new().u32(0).u32(NOFID).str("root").str(name).u32(0);
+        c.send(&mut rig, T_ATTACH, attach, 1);
+        let busy = |rig: &P9Rig| rig.srv.export_busy(id, &rig.w.host);
+        assert_eq!(busy(&rig).as_deref(), Some("a request in flight"));
+        rig.run(0);
+        assert_eq!(c.replies(&mut rig).len(), 1);
+        assert_eq!(busy(&rig), None);
+        // A reply that waits for the guest's credit is data on the way.
+        c.reading = false;
+        c.g.buf_alloc = 0;
+        c.send(&mut rig, T_STATFS, Enc::new().u32(0), 2);
+        rig.run(0);
+        assert_eq!(
+            busy(&rig).as_deref(),
+            Some("its connection: data on the way")
+        );
+        c.end(&mut rig);
+        assert_eq!(busy(&rig).as_deref(), Some("not attached"));
     }
 }

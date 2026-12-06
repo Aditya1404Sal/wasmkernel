@@ -15,14 +15,20 @@ use std::sync::atomic::{
 };
 use std::time::{Duration, Instant};
 
+use serde_json::{Map, Value};
+
 use crate::chanloop::{ChanApi, LoopParts, Request};
 use crate::disk::Log;
 use crate::fs::Fs;
 use crate::guestrun::{ExecOutcome, GuestRuns, Op, RunId};
 use crate::limits::ChannelLimits;
-use crate::p9::{ExportId, ExportOpts, P9_PORT, Release as Released, StatCounters};
+use crate::p9::{
+    ExportId, ExportOpts, ExportSave, P9_PORT, P9Server, Release as Released, StatCounters,
+    json_bool, json_field, json_str, json_u32,
+};
 use crate::stream::{Completer, oneshot};
 use crate::tty::{End, Output, SessionCode, SessionError};
+use crate::vsockhost::VsockHost;
 
 /// The guest's tools as one program.
 pub(crate) const KWBOX: &str = "/usr/bin/kwbox";
@@ -433,12 +439,85 @@ struct Entry {
     state: State,
     boot: bool,
     done: Option<Completer<Result<MountInfo, MountError>>>,
+    read_only: bool,
 }
 
 /// The machine's own mounts while they run: how many have not finished, and how each failed.
 struct Boot {
     pending: usize,
     failed: BTreeMap<u32, MountError>,
+}
+
+/// What a restore of the mounts gives (Node's `{keep, rest}`).
+#[allow(dead_code)] // used by the guest channel's restore (Request::RestoreState)
+pub(crate) struct Restored {
+    /// The (guest port, host port) pairs of the adopted connections, which the kernel keeps.
+    pub keep: Vec<(u32, u32)>,
+    /// The given mounts the snapshot did not have, to mount as at a boot.
+    pub rest: Vec<MountSpec>,
+}
+
+/// Why the given mounts cannot resume `saved` (Node's snapshotMountMismatch): each saved mount
+/// path must be given, read-only as it was. Given mounts the snapshot lacks are no mismatch.
+#[allow(dead_code)] // used by the restore's checks (D3.6 step 2)
+pub(crate) fn mount_mismatch(saved: Option<&Value>, given: &[MountSpec]) -> Option<String> {
+    let list = saved?.get("mounts")?.as_array()?;
+    for m in list {
+        let path = m.get("path").and_then(Value::as_str).unwrap_or_default();
+        let read_only = m.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
+        let Some(g) = given.iter().find(|g| given_path(g) == path) else {
+            return Some(not_given(path));
+        };
+        if g.opts.read_only != read_only {
+            return Some(other_read_only(path, read_only));
+        }
+    }
+    None
+}
+
+fn not_given(path: &str) -> String {
+    format!(
+        "the snapshot has a host file system at {path}, which this machine is not given (mounts)"
+    )
+}
+
+fn other_read_only(path: &str, saved: bool) -> String {
+    let not = if saved { "" } else { "not " };
+    format!("the host file system at {path} is {not}read-only in the snapshot")
+}
+
+/// A given mount's path as the table keeps it, normalized (as given when it is no mount path).
+fn given_path(g: &MountSpec) -> String {
+    normalize_mount_path(&g.path).unwrap_or_else(|_| g.path.clone())
+}
+
+/// One mount as a snapshot keeps it (Node's MountsSnapshot entry).
+struct MountSave {
+    path: String,
+    read_only: bool,
+    export: ExportSave,
+}
+
+/// Node's MountsSnapshot, checked: its `next` and its mounts.
+fn parse_mounts(v: &Value) -> Result<(u32, Vec<MountSave>), String> {
+    let next = json_u32(v, "next")?;
+    let list = json_field(v, "mounts")?
+        .as_array()
+        .ok_or("mounts: not a list")?;
+    let one = |m: &Value| -> Result<MountSave, String> {
+        let export = json_field(m, "export")?;
+        Ok(MountSave {
+            path: json_str(m, "path")?.to_string(),
+            read_only: json_bool(m, "readOnly")?,
+            export: ExportSave::from_json(export).map_err(|e| format!("export.{e}"))?,
+        })
+    };
+    let mounts = list
+        .iter()
+        .enumerate()
+        .map(|(i, m)| one(m).map_err(|e| format!("mounts[{i}].{e}")))
+        .collect::<Result<_, _>>()?;
+    Ok((next, mounts))
 }
 
 /// The mounts of one machine, on the channel loop: by path in the order they were made.
@@ -454,11 +533,16 @@ pub(crate) struct MountTable {
     /// The boot set's first failure, until the gate gives it.
     failure: Option<MountError>,
     down: bool,
+    /// The limits' fid and open-file caps, for the exports a restore serves.
+    p9_fids: usize,
+    p9_open_files: usize,
 }
 
 impl MountTable {
     pub(crate) fn new(limits: &ChannelLimits, log: Log, api: ChanApi) -> MountTable {
         MountTable {
+            p9_fids: limits.p9_fids,
+            p9_open_files: limits.p9_open_files,
             log,
             limit: limits.mounts,
             next: 1,
@@ -469,6 +553,170 @@ impl MountTable {
             failure: None,
             down: false,
         }
+    }
+
+    /// At the snapshot point (Node's snapshotBusy and save): `{next, mounts:[{path, readOnly,
+    /// export}]}`, None without a mount, or why the mounts cannot be saved now.
+    #[allow(dead_code)] // used by the guest channel's snapshot (Request::SaveState)
+    pub(crate) fn save(&self, lp: &LoopParts) -> Result<Option<Value>, String> {
+        self.save_on(lp.p9, lp.host)
+    }
+
+    /// `save` on the server and the vsock end themselves.
+    pub(crate) fn save_on(&self, p9: &P9Server, host: &VsockHost) -> Result<Option<Value>, String> {
+        if self.boot.is_some() {
+            return Err("createKernel's mounts are still being mounted".into());
+        }
+        for e in &self.entries {
+            let path = &e.info.path;
+            match &e.state {
+                State::Mounted => {}
+                State::Mounting { .. } => return Err(format!("{path} is being mounted")),
+                State::Unmounting(_) | State::Gone(_) => {
+                    return Err(format!("{path} is being unmounted"));
+                }
+            }
+        }
+        let mut mounts = Vec::new();
+        for e in &self.entries {
+            let path = &e.info.path;
+            let export = p9
+                .save_export(e.export, host)
+                .map_err(|why| format!("host file system {path}: {why}"))?;
+            // A mount of the options keeps the path as given; Node saves it normalized.
+            let path = normalize_mount_path(path).unwrap_or_else(|_| path.clone());
+            let mut m = Map::new();
+            m.insert("path".into(), path.into());
+            m.insert("readOnly".into(), e.read_only.into());
+            m.insert("export".into(), export.to_json());
+            mounts.push(Value::Object(m));
+        }
+        if mounts.is_empty() {
+            return Ok(None);
+        }
+        let mut v = Map::new();
+        v.insert("next".into(), p9.next().into());
+        v.insert("mounts".into(), Value::Array(mounts));
+        Ok(Some(Value::Object(v)))
+    }
+
+    /// A restore, before the kernel runs (Node's restore; `mount_mismatch` passed): each saved
+    /// mount is served from its given file system on the connection the snapshot kept.
+    #[allow(dead_code)] // used by the guest channel's restore (Request::RestoreState)
+    pub(crate) fn restore(
+        &mut self,
+        saved: Option<&Value>,
+        given: Vec<MountSpec>,
+        lp: &mut LoopParts,
+        now: Instant,
+    ) -> Result<Restored, String> {
+        let r = self.restore_on(saved, given, lp.p9, lp.host, now)?;
+        if !r.keep.is_empty() {
+            // Starts the Closer as add_export does, so a stuck call of these exports is logged.
+            lp.let_go(Released {
+                files: Vec::new(),
+                fs: None,
+                close: false,
+            });
+        }
+        Ok(r)
+    }
+
+    /// `restore` on the server and the vsock end themselves; a file system it lets go leaves
+    /// through the server's notes.
+    pub(crate) fn restore_on(
+        &mut self,
+        saved: Option<&Value>,
+        given: Vec<MountSpec>,
+        p9: &mut P9Server,
+        host: &mut VsockHost,
+        now: Instant,
+    ) -> Result<Restored, String> {
+        let mut given: Vec<Option<MountSpec>> = given.into_iter().map(Some).collect();
+        let r = self.restore_given(saved, &mut given, p9, host, now);
+        let rest = given.into_iter().flatten();
+        match r {
+            Ok(keep) => Ok(Restored {
+                keep,
+                rest: rest.collect(),
+            }),
+            Err(e) => {
+                for g in rest {
+                    p9.let_go(g.fs);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Each saved mount served again from the given file system at its path, which it takes out
+    /// of `given`; the kept (guest port, host port) pairs.
+    fn restore_given(
+        &mut self,
+        saved: Option<&Value>,
+        given: &mut [Option<MountSpec>],
+        p9: &mut P9Server,
+        host: &mut VsockHost,
+        now: Instant,
+    ) -> Result<Vec<(u32, u32)>, String> {
+        let mut keep = Vec::new();
+        let Some(v) = saved else {
+            return Ok(keep);
+        };
+        let (next, mounts) = parse_mounts(v)?;
+        if mounts.is_empty() {
+            return Ok(keep);
+        }
+        p9.continue_from(next);
+        for m in mounts {
+            let at = given
+                .iter()
+                .position(|g| g.as_ref().is_some_and(|g| given_path(g) == m.path));
+            let Some(g) = at.and_then(|i| given[i].take()) else {
+                return Err(not_given(&m.path));
+            };
+            if g.opts.read_only != m.read_only {
+                p9.let_go(g.fs);
+                return Err(other_read_only(&m.path, m.read_only));
+            }
+            let conn = match host.adopt(&m.export.conn) {
+                Ok(conn) => conn,
+                Err(e) => {
+                    p9.let_go(g.fs);
+                    return Err(e.message);
+                }
+            };
+            // The kernel's socket: guest port (the connection's remote end), host port.
+            keep.push((m.export.conn.remote_port, m.export.conn.local_port));
+            let opts = ExportOpts {
+                read_only: m.read_only,
+                timeout: g.opts.request_timeout,
+                fids: self.p9_fids,
+                open_files: self.p9_open_files,
+            };
+            let stats = Arc::new(StatCounters::default());
+            let (export, _) =
+                p9.restore_export(host, g.fs, opts, stats.clone(), &m.export, conn, now)?;
+            let id = MountId(self.next);
+            self.next = self.next.saturating_add(1);
+            let shared = Arc::new(MountShared {
+                mounted: AtomicBool::new(true),
+                stats,
+            });
+            self.entries.push(Entry {
+                info: MountInfo {
+                    id,
+                    path: m.path,
+                    shared,
+                },
+                export,
+                state: State::Mounted,
+                boot: false,
+                done: None,
+                read_only: m.read_only,
+            });
+        }
+        Ok(keep)
     }
 
     /// Serves `spec` and starts kw9p for it; `done` hears of the result (a boot mount has none).
@@ -496,6 +744,7 @@ impl MountTable {
         match self.start(&spec, timeout, lp, now) {
             Ok((export, run, stats)) => {
                 let path = spec.path.clone();
+                let read_only = spec.opts.read_only;
                 let shared = Arc::new(MountShared {
                     mounted: AtomicBool::new(false),
                     stats,
@@ -509,6 +758,7 @@ impl MountTable {
                     state: State::Mounting { run, timeout },
                     boot,
                     done,
+                    read_only,
                 });
             }
             Err(e) => {
@@ -1115,5 +1365,212 @@ mod tests {
         assert_eq!(text(&m.exec(&cat).expect("cat")), "good");
         assert!(m.mounts()[0].mounted());
         stop(&m);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::chanloop::ChanLoop;
+    use crate::console::Control;
+    use crate::memfs::{MemFs, RmOptions};
+    use crate::p9test::{P9Client, P9Rig, RunMode};
+    use crate::vsockhost::CONN_KEYS;
+    use crate::vsocktest::{GuestSock, kept_log};
+
+    /// What Node's MountTable.save gives for one mount at /mnt/h, made by
+    /// unkernel-cmp/item6/tools/task5/dump-export.ts: an open file, a file the guest unlinked
+    /// while open, a fid deep in the tree and a directory listing being read.
+    const NODE_MOUNTS: &str = r#"{"next":2,"mounts":[{"path":"/mnt/h","readOnly":false,"export":{"name":"fs1","conn":{"localPort":564,"remotePort":4000,"rxCnt":278,"fwdCnt":278,"sentFwd":278,"peerBufAlloc":1048576,"peerFwdCnt":296,"txCnt":311},"msize":131072,"fids":[{"fid":0,"path":"/","type":"dir"},{"fid":1,"path":"/keep.txt","type":"file","open":{"read":true,"write":true,"append":false,"ino":"2"}},{"fid":2,"path":"/orphan.txt","type":"file","orphan":true,"gone":true},{"fid":3,"path":"/sub/deep/f","type":"file"},{"fid":4,"path":"/dir","type":"dir","dir":[{"name":".","type":"dir"},{"name":"..","type":"dir"},{"name":"a","type":"file","ino":"5"},{"name":"b","type":"file","ino":"6"},{"name":"c","type":"file","ino":"7"},{"name":"d","type":"file","ino":"8"}]}]}}]}"#;
+
+    /// The file system Node's file was saved over, its inode numbers as in Node's MemoryFs.
+    fn node_fs() -> MemFs {
+        let fs = MemFs::new();
+        fs.write_file("/keep.txt", "kept").unwrap();
+        fs.write_file("/orphan.txt", "o").unwrap();
+        for (name, data) in [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4")] {
+            fs.write_file(&format!("/dir/{name}"), data).unwrap();
+        }
+        fs.write_file("/sub/deep/f", "x").unwrap();
+        fs.rm("/orphan.txt", RmOptions::default()).unwrap();
+        fs
+    }
+
+    fn spec(path: &str, read_only: bool, fs: Arc<dyn Fs>) -> MountSpec {
+        MountSpec {
+            path: path.to_string(),
+            fs,
+            opts: MountOptions {
+                read_only,
+                ..MountOptions::default()
+            },
+        }
+    }
+
+    fn mem_spec(path: &str, read_only: bool) -> MountSpec {
+        spec(path, read_only, Arc::new(MemFs::new()))
+    }
+
+    /// A table on a loop of its own (kept alive with it); the tests drive its server by hand.
+    fn table() -> (MountTable, ChanLoop) {
+        let limits = ChannelLimits::closed();
+        let (log, _) = kept_log();
+        let (lp, _, api) = ChanLoop::new(&limits, Control::new(), log.clone()).unwrap();
+        (MountTable::new(&limits.clamped(), log, api), lp)
+    }
+
+    fn keys(v: &Value) -> BTreeSet<String> {
+        v.as_object().expect("an object").keys().cloned().collect()
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn mount_mismatch_follows_node() {
+        let saved = json!({"next": 3, "mounts": [
+            {"path": "/mnt/a", "readOnly": false, "export": {}},
+            {"path": "/mnt/b", "readOnly": true, "export": {}},
+        ]});
+        let given = [mem_spec("/mnt/a", false), mem_spec("/mnt/b", true)];
+        assert_eq!(mount_mismatch(Some(&saved), &given), None);
+        let more = [
+            mem_spec("/mnt/c", false),
+            mem_spec("/mnt/a/", false),
+            mem_spec("/mnt/b", true),
+        ];
+        assert_eq!(
+            mount_mismatch(Some(&saved), &more),
+            None,
+            "extra mounts are mounted as at a boot; paths compare normalized"
+        );
+        assert_eq!(
+            mount_mismatch(Some(&saved), &[mem_spec("/mnt/b", true)]).as_deref(),
+            Some(
+                "the snapshot has a host file system at /mnt/a, which this machine is not given (mounts)"
+            )
+        );
+        assert_eq!(
+            mount_mismatch(
+                Some(&saved),
+                &[mem_spec("/mnt/a", true), mem_spec("/mnt/b", true)]
+            )
+            .as_deref(),
+            Some("the host file system at /mnt/a is not read-only in the snapshot")
+        );
+        assert_eq!(
+            mount_mismatch(
+                Some(&saved),
+                &[mem_spec("/mnt/a", false), mem_spec("/mnt/b", false)]
+            )
+            .as_deref(),
+            Some("the host file system at /mnt/b is read-only in the snapshot")
+        );
+        assert_eq!(mount_mismatch(None, &[]), None);
+        assert_eq!(mount_mismatch(None, &[mem_spec("/mnt/c", false)]), None);
+    }
+
+    #[test]
+    fn the_saved_json_has_nodes_keys() {
+        let node: Value = serde_json::from_str(NODE_MOUNTS).unwrap();
+        let fs = node_fs();
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let (mut t, _lp) = table();
+        let given = vec![
+            mem_spec("/mnt/x", false),
+            spec("/mnt/h", false, Arc::new(fs.clone())),
+        ];
+        let r = t
+            .restore_on(Some(&node), given, &mut rig.srv, &mut rig.w.host, rig.w.now)
+            .expect("Node's mounts restore here");
+        rig.settle();
+        assert_eq!(r.keep, [(4000, 564)], "(guest port, host port)");
+        let rest: Vec<&str> = r.rest.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(rest, ["/mnt/x"]);
+        let list = t.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, "/mnt/h");
+        assert!(list[0].shared.mounted.load(Acquire));
+
+        let again = t
+            .save_on(&rig.srv, &rig.w.host)
+            .expect("quiet")
+            .expect("a mount");
+        assert_eq!(again, node, "Node's file saves here as it was");
+        let m = &again["mounts"][0];
+        assert_eq!(keys(m), set(&["path", "readOnly", "export"]));
+        assert_eq!(keys(&m["export"]), set(&["name", "conn", "msize", "fids"]));
+        assert_eq!(keys(&m["export"]["conn"]), set(&CONN_KEYS));
+        let fid_keys = set(&["fid", "path", "type", "open", "orphan", "gone", "dir"]);
+        for f in m["export"]["fids"].as_array().unwrap() {
+            assert!(keys(f).is_subset(&fid_keys), "{f}");
+        }
+        let open = &m["export"]["fids"][1]["open"];
+        assert_eq!(keys(open), set(&["read", "write", "append", "ino"]));
+        assert_eq!(open["ino"], "2", "a decimal string, as Node's bigint");
+        for e in m["export"]["fids"][4]["dir"].as_array().unwrap() {
+            assert!(
+                keys(e).is_subset(&set(&["name", "type", "ino", "dev"])),
+                "{e}"
+            );
+        }
+        assert_eq!(t.save_on(&rig.srv, &rig.w.host), Ok(Some(node)));
+
+        // Node's guest goes on: its socket's counters are the other side of the saved ones.
+        let conn = &again["mounts"][0]["export"]["conn"];
+        let n = |k: &str| conn[k].as_u64().unwrap() as u32;
+        let mut g = GuestSock::new(4000, 564);
+        g.established = true;
+        g.buf_alloc = n("peerBufAlloc");
+        g.tx_cnt = n("rxCnt");
+        g.fwd_cnt = n("peerFwdCnt");
+        g.peer_buf_alloc = 262_144;
+        g.peer_fwd_cnt = n("sentFwd");
+        let mut c = P9Client::new(g);
+        assert_eq!(
+            c.read(&mut rig, 1, 0, 64).unwrap(),
+            b"kept",
+            "Node's open file"
+        );
+        assert_eq!(c.write(&mut rig, 1, 4, b"+more"), Ok(5));
+        assert_eq!(fs.read_file("/keep.txt").unwrap(), b"kept+more");
+        assert_eq!(c.read(&mut rig, 2, 0, 1), Err(116), "Node's orphan");
+        let rest = c.readdir(&mut rig, 4, 2, 8192).unwrap();
+        let names: Vec<&str> = rest.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"], "Node's listing goes on");
+        assert!(c.walk(&mut rig, 3, &[] as &[&str]).is_ok());
+        assert!(!c.g.was_reset);
+    }
+
+    #[test]
+    fn a_table_without_mounts_saves_none_and_restores_nothing() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let (mut t, _lp) = table();
+        assert_eq!(t.save_on(&rig.srv, &rig.w.host), Ok(None));
+        let given = vec![mem_spec("/mnt/x", true)];
+        let r = t
+            .restore_on(None, given, &mut rig.srv, &mut rig.w.host, rig.w.now)
+            .unwrap();
+        assert!(r.keep.is_empty());
+        assert_eq!(r.rest.len(), 1);
+        let bad = json!({"next": 2, "mounts": [{"path": "/mnt/x", "readOnly": true, "export": {"name": "fs1"}}]});
+        let given = vec![mem_spec("/mnt/x", true)];
+        let e = t
+            .restore_on(Some(&bad), given, &mut rig.srv, &mut rig.w.host, rig.w.now)
+            .err()
+            .expect("a cut-short export is refused");
+        assert!(e.starts_with("mounts[0].export.conn"), "{e}");
+        rig.settle();
+        assert_eq!(
+            rig.released.len(),
+            1,
+            "the given file system went to the Closer"
+        );
+        assert!(t.list().is_empty());
     }
 }

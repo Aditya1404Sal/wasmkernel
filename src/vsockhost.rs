@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use serde_json::{Map, Value};
+
 use crate::disk::Log;
 use crate::limits::ChannelLimits;
 
@@ -190,6 +192,99 @@ pub(crate) enum ConnState {
     Established,
     Closing,
     Closed,
+}
+
+impl ConnState {
+    /// Node's word for the state.
+    fn word(self) -> &'static str {
+        match self {
+            ConnState::Connecting => "connecting",
+            ConnState::Established => "established",
+            ConnState::Closing => "closing",
+            ConnState::Closed => "closed",
+        }
+    }
+}
+
+/// A connection a snapshot keeps: its ports and credit counters (Node's VsockConnSnapshot).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ConnSave {
+    pub local_port: u32,
+    pub remote_port: u32,
+    pub rx_cnt: u32,
+    pub fwd_cnt: u32,
+    pub sent_fwd: u32,
+    pub peer_buf_alloc: u32,
+    pub peer_fwd_cnt: u32,
+    pub tx_cnt: u32,
+}
+
+/// Node's keys of a saved connection, in its order.
+pub(crate) const CONN_KEYS: [&str; 8] = [
+    "localPort",
+    "remotePort",
+    "rxCnt",
+    "fwdCnt",
+    "sentFwd",
+    "peerBufAlloc",
+    "peerFwdCnt",
+    "txCnt",
+];
+
+impl ConnSave {
+    fn values(&self) -> [u32; 8] {
+        [
+            self.local_port,
+            self.remote_port,
+            self.rx_cnt,
+            self.fwd_cnt,
+            self.sent_fwd,
+            self.peer_buf_alloc,
+            self.peer_fwd_cnt,
+            self.tx_cnt,
+        ]
+    }
+
+    /// Node's JSON: the eight counters under its keys.
+    pub(crate) fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        for (k, v) in CONN_KEYS.iter().zip(self.values()) {
+            m.insert((*k).to_string(), v.into());
+        }
+        Value::Object(m)
+    }
+
+    /// From Node's JSON; each of the eight must be a whole number below 2^32.
+    pub(crate) fn from_json(v: &Value) -> Result<ConnSave, String> {
+        let mut n = [0u32; 8];
+        for (k, slot) in CONN_KEYS.iter().zip(&mut n) {
+            *slot = v
+                .get(k)
+                .and_then(Value::as_u64)
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| format!("{k}: not a number from 0 to 2^32 - 1"))?;
+        }
+        let [
+            local_port,
+            remote_port,
+            rx_cnt,
+            fwd_cnt,
+            sent_fwd,
+            peer_buf_alloc,
+            peer_fwd_cnt,
+            tx_cnt,
+        ] = n;
+        Ok(ConnSave {
+            local_port,
+            remote_port,
+            rx_cnt,
+            fwd_cnt,
+            sent_fwd,
+            peer_buf_alloc,
+            peer_fwd_cnt,
+            tx_cnt,
+        })
+    }
 }
 
 /// Node's VsockStats; `open` is the connection cap's count (`conn_count`).
@@ -810,6 +905,68 @@ impl VsockHost {
             })
             .count();
         self.by_ports.len() + owing
+    }
+
+    /// A snapshot keeps `id`: its counters, or why not now (Node's saveState): "the connection is
+    /// S", "data on the way" or "a shutdown on the way".
+    pub(crate) fn save_conn(&self, id: ConnId) -> Result<ConnSave, String> {
+        let Some(c) = self.held(id) else {
+            return Err("the connection is closed".into());
+        };
+        if c.state != ConnState::Established {
+            return Err(format!("the connection is {}", c.state.word()));
+        }
+        // Node's pending writes are here a stalled or starved writer; an owed packet is one
+        // Node would have queued for the guest already.
+        let owed = c.owed & !bit(OP_SHUTDOWN) != 0;
+        if !c.rx.is_empty() || c.stalled || self.starved.contains(&id) || owed {
+            return Err("data on the way".into());
+        }
+        if c.shut_sent != 0 || c.peer_shut_send || c.peer_shut_rcv {
+            return Err("a shutdown on the way".into());
+        }
+        Ok(ConnSave {
+            local_port: c.local,
+            remote_port: c.remote,
+            rx_cnt: c.rx_cnt,
+            fwd_cnt: c.fwd_cnt,
+            sent_fwd: c.sent_fwd,
+            peer_buf_alloc: c.peer_buf_alloc,
+            peer_fwd_cnt: c.peer_fwd_cnt,
+            tx_cnt: c.tx_cnt,
+        })
+    }
+
+    /// A restore, before the kernel runs: takes over a connection the snapshot kept, established
+    /// with its counters (Node's adopt).
+    pub(crate) fn adopt(&mut self, s: &ConnSave) -> Result<ConnId, VsockError> {
+        self.check_up()?;
+        if self.by_ports.contains_key(&(s.local_port, s.remote_port)) {
+            return Err(VsockError::new(
+                VsockCode::Eaddrinuse,
+                format!("vsock connection {}:{} exists", s.local_port, s.remote_port),
+            ));
+        }
+        let id = self.add_conn(s.local_port, s.remote_port, ConnState::Established);
+        if let Some(c) = self.conns.get_mut(&id) {
+            c.rx_cnt = s.rx_cnt;
+            c.fwd_cnt = s.fwd_cnt;
+            c.sent_fwd = s.sent_fwd;
+            c.peer_buf_alloc = s.peer_buf_alloc;
+            c.peer_fwd_cnt = s.peer_fwd_cnt;
+            c.tx_cnt = s.tx_cnt;
+        }
+        Ok(id)
+    }
+
+    /// (guest port, host port) of every connection not closed: across a JIT reset the host's end
+    /// goes on, so the kernel keeps them all.
+    #[allow(dead_code)] // used by the JIT reset's keep set (Request::KeepAll)
+    pub(crate) fn established(&self) -> Vec<(u32, u32)> {
+        self.by_ports
+            .keys()
+            .map(|&(local, remote)| (remote, local))
+            .collect()
     }
 
     /// The record of `id` while its user holds it.
@@ -2499,5 +2656,146 @@ mod tests {
     #[test]
     fn random_packets_never_panic_and_stay_within_the_caps() {
         fuzz(FUZZ_SEED.unwrap_or_else(Rng::seed), 200_000);
+    }
+
+    #[test]
+    fn a_busy_connection_refuses_with_nodes_texts() {
+        let busy = |w: &Wire, id| w.host.save_conn(id).unwrap_err();
+        let (mut w, mut g, id) = accepted_on_7();
+        assert!(w.host.save_conn(id).is_ok(), "quiet");
+        // Bytes from the guest that the host has not read.
+        assert!(w.raw(&g.data(b"abc")).is_empty());
+        assert_eq!(busy(&w, id), "data on the way");
+        assert_eq!(read_len(&mut w, id, 3), 3);
+        assert!(w.host.save_conn(id).is_ok());
+        // A write that waits for the budget of the queue to the guest.
+        w.host.set_budget(0, w.now);
+        assert_eq!(w.host.write(id, b"x", w.now), Ok(0));
+        assert_eq!(busy(&w, id), "data on the way");
+        w.host.set_budget(1 << 30, w.now);
+        assert_eq!(w.host.write(id, b"x", w.now), Ok(1));
+        assert!(w.host.save_conn(id).is_ok());
+        assert_eq!(ops(&w.sent()), [OP_RW]);
+        // The guest's end of file, and the host's.
+        assert!(w.raw(&g.pkt(OP_SHUTDOWN, SHUT_SEND, &[])).is_empty());
+        assert_eq!(busy(&w, id), "a shutdown on the way");
+        w.events();
+        let mut g2 = GuestSock::new(1001, 7);
+        let id2 = w.accepted(&mut g2);
+        w.host.shutdown_write(id2, w.now);
+        assert_eq!(busy(&w, id2), "a shutdown on the way");
+        w.host.close(id2, w.now);
+        assert_eq!(busy(&w, id2), "the connection is closing");
+
+        // A write past the guest's credit waits for more.
+        let mut w = wire();
+        let mut g = GuestSock::new(1000, 7);
+        g.buf_alloc = 100;
+        let id = w.accepted(&mut g);
+        assert_eq!(w.host.write(id, &[1; 200], w.now), Ok(100));
+        assert_eq!(busy(&w, id), "data on the way");
+        // A connect the guest has not answered, and connections that ended.
+        let c = w.host.connect(9, CONNECT_TIMEOUT, w.now).unwrap();
+        assert_eq!(busy(&w, c), "the connection is connecting");
+        w.host.reset(id, w.now);
+        assert_eq!(busy(&w, id), "the connection is closed");
+        w.host.release(id);
+        assert_eq!(busy(&w, id), "the connection is closed");
+        assert_eq!(busy(&w, ConnId(999)), "the connection is closed");
+    }
+
+    #[test]
+    fn save_conn_and_adopt_keep_the_credit_counters() {
+        let mut w = wire();
+        let mut g = GuestSock::new(1000, 7);
+        g.buf_alloc = 65_536;
+        let id = w.accepted(&mut g);
+        // Traffic both ways first, so every counter has moved.
+        assert!(w.raw(&g.data(&[1; 10_240])).is_empty());
+        assert_eq!(read_len(&mut w, id, 10_240), 10_240);
+        assert_eq!(w.host.write(id, &[2; 6_144], w.now), Ok(6_144));
+        for p in w.sent() {
+            g.take(&p);
+        }
+        assert_eq!(g.app_read(6_144).len(), 6_144);
+        assert!(w.raw(&g.pkt(OP_CREDIT_UPDATE, 0, &[])).is_empty());
+        let s = w.host.save_conn(id).expect("a quiet connection");
+        let want = ConnSave {
+            local_port: 7,
+            remote_port: 1000,
+            rx_cnt: 10_240,
+            fwd_cnt: 10_240,
+            sent_fwd: 10_240,
+            peer_buf_alloc: 65_536,
+            peer_fwd_cnt: 6_144,
+            tx_cnt: 6_144,
+        };
+        assert_eq!(s, want);
+        let j = s.to_json();
+        let keys: Vec<&str> = j.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut node = CONN_KEYS.to_vec();
+        node.sort_unstable();
+        assert_eq!(keys, node, "Node's keys");
+        assert_eq!(j["peerBufAlloc"], 65_536);
+        assert_eq!(ConnSave::from_json(&j), Ok(s.clone()));
+        let mut bad = j.clone();
+        bad["txCnt"] = (-1).into();
+        assert_eq!(
+            ConnSave::from_json(&bad),
+            Err("txCnt: not a number from 0 to 2^32 - 1".to_string())
+        );
+
+        // A new host takes it over: established, counters as saved.
+        let mut w2 = wire();
+        let id2 = w2.host.adopt(&s).expect("adopted");
+        assert_eq!(w2.host.state(id2), ConnState::Established);
+        assert_eq!(w2.host.ports(id2), Some((7, 1000)));
+        assert_eq!(w2.host.save_conn(id2), Ok(want.clone()));
+        assert_eq!(w2.host.established(), [(1000, 7)]);
+        // 4 KiB from each side goes on the saved credit: no stall, no reset.
+        assert!(w2.raw(&g.data(&[3; 4_096])).is_empty());
+        assert_eq!(read_len(&mut w2, id2, 4_096), 4_096);
+        assert_eq!(w2.host.write(id2, &[4; 4_096], w2.now), Ok(4_096));
+        let sent = w2.sent();
+        assert_eq!(ops(&sent), [OP_RW], "no CREDIT_REQUEST");
+        assert_eq!(
+            sent[0].h.fwd_cnt,
+            10_240 + 4_096,
+            "the guest's view goes on"
+        );
+        for p in &sent {
+            g.take(p);
+        }
+        assert!(g.established && !g.was_reset);
+        let after = w2.host.save_conn(id2).unwrap();
+        assert_eq!(
+            (after.rx_cnt, after.tx_cnt),
+            (want.rx_cnt + 4_096, want.tx_cnt + 4_096)
+        );
+        assert_eq!(w2.host.stats().violations, 0);
+        // The pair is taken, and a host that is down adopts nothing.
+        let taken = w2.host.adopt(&s).unwrap_err();
+        assert_eq!(
+            taken,
+            err(VsockCode::Eaddrinuse, "vsock connection 7:1000 exists")
+        );
+        w2.host.shutdown("the kernel exited");
+        let down = w2.host.adopt(&s).unwrap_err();
+        assert_eq!(down, err(VsockCode::Econnaborted, "the kernel exited"));
+    }
+
+    #[test]
+    fn established_lists_every_connection_not_closed() {
+        let (mut w, _g, id) = accepted_on_7();
+        let c = w.host.connect(9, CONNECT_TIMEOUT, w.now).unwrap();
+        assert_eq!(ops(&w.sent()), [OP_REQUEST]);
+        let mut g2 = GuestSock::new(1001, 7);
+        let closed = w.accepted(&mut g2);
+        w.host.reset(closed, w.now);
+        let mut all = w.host.established();
+        all.sort_unstable();
+        assert_eq!(all, [(9, FIRST_HOST_PORT), (1000, 7)]);
+        assert_eq!(w.host.ports(c), Some((FIRST_HOST_PORT, 9)));
+        assert_eq!(w.host.ports(id), Some((7, 1000)));
     }
 }

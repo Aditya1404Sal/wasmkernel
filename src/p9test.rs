@@ -11,8 +11,8 @@ use std::time::Duration;
 use crate::fs::{Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags};
 use crate::limits::ChannelLimits;
 use crate::p9::{
-    Assembler, ExportId, ExportOpts, HDR, Job, NOFID, NOTAG, Note, P9_PORT, P9Server, Qid,
-    R_LERROR, R_READ, Release, StatCounters, T_ATTACH, T_CLUNK, T_FLUSH, T_FSYNC, T_GETATTR,
+    Assembler, ExportId, ExportOpts, ExportSave, HDR, Job, NOFID, NOTAG, Note, P9_PORT, P9Server,
+    Qid, R_LERROR, R_READ, Release, StatCounters, T_ATTACH, T_CLUNK, T_FLUSH, T_FSYNC, T_GETATTR,
     T_LCREATE, T_LINK, T_LOPEN, T_MKDIR, T_READ, T_READDIR, T_READLINK, T_REMOVE, T_RENAMEAT,
     T_SETATTR, T_STATFS, T_SYMLINK, T_UNLINKAT, T_VERSION, T_WALK, T_WRITE, VERSION,
 };
@@ -337,6 +337,34 @@ impl P9Rig {
     pub(crate) fn shutdown(&mut self) {
         self.srv.shutdown(&mut self.w.host);
         self.settle();
+    }
+
+    /// The session of `id` as a snapshot keeps it, read back from Node's JSON as a file holds it.
+    pub(crate) fn save(&self, id: ExportId) -> Result<ExportSave, String> {
+        let s = self.srv.save_export(id, &self.w.host)?;
+        ExportSave::from_json(&s.to_json())
+    }
+
+    /// A new host side that takes over `saved` on `fs`, as a restore does: the connection
+    /// adopted, the export served again; its reopen job ran (Inline) or waits (Held).
+    pub(crate) fn restored(
+        mode: RunMode,
+        fs: Arc<dyn Fs>,
+        opts: ExportOpts,
+        saved: &ExportSave,
+    ) -> (P9Rig, ExportId) {
+        let mut r = P9Rig::new(mode);
+        let conn = r.w.host.adopt(&saved.conn).expect("the connection adopted");
+        let stats = Arc::new(StatCounters::default());
+        let now = r.w.now;
+        let (id, name) = r
+            .srv
+            .restore_export(&mut r.w.host, fs, opts, stats.clone(), saved, conn, now)
+            .expect("the export restored");
+        assert_eq!(name, saved.name, "the saved name");
+        r.stats.insert(id, stats);
+        r.settle();
+        (r, id)
     }
 }
 
