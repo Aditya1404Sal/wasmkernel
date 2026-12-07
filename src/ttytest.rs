@@ -1406,7 +1406,26 @@ impl ApiRig {
         hold: Option<Duration>,
         pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
     ) -> ApiRig {
-        let (mut rig, control) = ApiRig::build(limits, mounts, commands);
+        ApiRig::with_boot_watched(limits, mounts, commands, hold, false, pick)
+    }
+
+    /// `new` on a distro machine: the default-user check is on, and its warning goes to `lines`.
+    pub(crate) fn watching(
+        limits: ChannelLimits,
+        pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
+    ) -> ApiRig {
+        ApiRig::with_boot_watched(limits, Vec::new(), Vec::new(), None, true, pick)
+    }
+
+    fn with_boot_watched(
+        limits: ChannelLimits,
+        mounts: Vec<MountSpec>,
+        commands: Vec<CommandSpec>,
+        hold: Option<Duration>,
+        watch: bool,
+        pick: impl FnMut(&OpenSeen) -> Prog + Send + 'static,
+    ) -> ApiRig {
+        let (mut rig, control) = ApiRig::build(limits, mounts, commands, watch);
         if let Some(d) = hold {
             rig.pause_guest(d);
         }
@@ -1421,7 +1440,7 @@ impl ApiRig {
 
     /// A guest that takes no packet at all.
     pub(crate) fn deaf_guest(limits: ChannelLimits) -> ApiRig {
-        ApiRig::build(limits, Vec::new(), Vec::new()).0
+        ApiRig::build(limits, Vec::new(), Vec::new(), false).0
     }
 
     /// The channel thread and the machine, with the device's driver up; no guest yet.
@@ -1429,17 +1448,24 @@ impl ApiRig {
         limits: ChannelLimits,
         mounts: Vec<MountSpec>,
         commands: Vec<CommandSpec>,
+        watch: bool,
     ) -> (ApiRig, Arc<Control>) {
         let control = Control::new();
         let (log, lines) = kept_log();
+        let watch_log = log.clone();
         let (mut lp, shared, api) = ChanLoop::new(&limits, control.clone(), log).unwrap();
         lp.boot_mounts(mounts);
         lp.boot_commands(commands);
         shared.init(3, (HEADER + MAX_PAYLOAD) as i32);
         let handle = chanloop::start(lp).unwrap();
         let (done, exit) = oneshot();
+        let machine = if watch {
+            Machine::for_test_watching(control.clone(), Some(api), exit, watch_log)
+        } else {
+            Machine::for_test(control.clone(), Some(api), exit)
+        };
         let rig = ApiRig {
-            machine: Machine::for_test(control.clone(), Some(api), exit),
+            machine,
             kw: Arc::new(Mutex::new(FakeKwtty::new(Box::new(|_| Prog::Mute)))),
             shared,
             lines,

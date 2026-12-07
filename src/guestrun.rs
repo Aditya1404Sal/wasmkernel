@@ -107,6 +107,7 @@ impl GuestRuns {
             connect: None,
             user: Some(&root),
             detach: None,
+            as_default: false,
         };
         let exec = Exec {
             cap: OUTPUT_CAP,

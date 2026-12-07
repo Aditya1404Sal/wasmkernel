@@ -102,6 +102,8 @@ pub(crate) struct OpenOpts<'a> {
     pub pipes: bool,
     pub connect: Option<u16>,
     pub user: Option<&'a User>,
+    /// USER "user" without O_CRITICAL: a guest whose image lacks the account answers "no user user".
+    pub as_default: bool,
     /// The session id and the timeout in ms.
     pub detach: Option<(&'a str, u32)>,
 }
@@ -242,7 +244,7 @@ pub(crate) fn encode_open(o: &OpenOpts) -> Result<Vec<u8>, String> {
             ));
         }
         // A guest from before USER runs every session as root: it may ignore a request for root or its default.
-        let critical = if matches!(u.as_str(), "" | "root" | "0") {
+        let critical = if o.as_default || matches!(u.as_str(), "" | "root" | "0") {
             0
         } else {
             O_CRITICAL
@@ -564,6 +566,7 @@ pub(crate) struct Detachable {
     pub size: Size,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Exec {
     pub cap: usize,
     pub run_timeout: Option<Duration>,
@@ -621,6 +624,7 @@ impl OpenSpec {
             connect: Some(port),
             user: None,
             detach: None,
+            as_default: false,
         };
         OpenSpec::open(&o, tty_port, timeout, None)
     }
@@ -1809,6 +1813,7 @@ mod tests {
             connect: None,
             user: None,
             detach: None,
+            as_default: false,
         }
     }
 
@@ -2006,6 +2011,7 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef";
         let o = OpenOpts {
             detach: Some((id, 5000)),
+            as_default: false,
             ..opts(size(0, 0))
         };
         let all = encode_open(&o).unwrap();
@@ -2126,12 +2132,14 @@ mod tests {
         let o = OpenOpts {
             pipes: true,
             detach: Some(("abc", 0)),
+            as_default: false,
             ..opts(s)
         };
         assert_eq!(encode_open(&o).unwrap_err(), detach);
         let o = OpenOpts {
             connect: Some(80),
             detach: Some(("abc", 0)),
+            as_default: false,
             ..opts(s)
         };
         assert_eq!(encode_open(&o).unwrap_err(), detach);
@@ -2139,6 +2147,7 @@ mod tests {
             refused(
                 &OpenOpts {
                     detach: Some((id, 0)),
+                    as_default: false,
                     ..opts(s)
                 },
                 "session id",
@@ -2307,6 +2316,7 @@ mod tests {
         assert!(encode_attach(s, id, false).is_ok());
         let o = OpenOpts {
             detach: Some((id, 0)),
+            as_default: false,
             ..opts(s)
         };
         assert!(encode_open(&o).is_ok());
@@ -2329,6 +2339,7 @@ mod tests {
         let id = "a".repeat(64);
         ok(&OpenOpts {
             detach: Some((&id, 0)),
+            as_default: false,
             ..opts(s)
         });
         encode_attach(s, &id, false).unwrap();

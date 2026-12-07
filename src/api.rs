@@ -7,15 +7,17 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::chanloop::{ChanApi, Request, SessionKey};
 use crate::commands::{
     CommandCode, CommandError, CommandHandler, CommandOptions, CommandSpec, check_command_name,
 };
 use crate::console::{Control, Exit};
+use crate::disk::Log;
 use crate::fetch::{FetchError, FetchRequest, FetchResponse, fetch_over};
 use crate::forward::{ForwardId, connect_spec};
 use crate::fs::{Errno, Fs};
@@ -55,6 +57,22 @@ struct Inner {
     shm: Option<Arc<ShmShared>>,
     cpus: u32,
     exit: Waiter<Exit>,
+    default_user: Option<Arc<DefaultUser>>,
+}
+
+/// The guest's default account (kwtty.c DEFAULT_USER); kwtty runs as root where /etc/passwd lacks it.
+const DEFAULT_USER: &str = "user";
+/// What kwtty answers an OPEN that names a user the image lacks.
+const NO_USER: &str = "kwtty: no user user";
+/// The least time a retry after the warning waits for kwtty.
+const MIN_RETRY: Duration = Duration::from_millis(1);
+const NO_ACCOUNT: &str = "[host] distro: the image has no account \"user\", so exec() and spawn() run programs as root; pass user: \"root\" to run as root without this warning, or add the account to the image";
+
+/// Where to warn about a missing default account, and whether it is settled: a program asked
+/// for it and got it, or the warning went out.
+struct DefaultUser {
+    log: Log,
+    settled: AtomicBool,
 }
 
 impl Drop for Inner {
@@ -117,6 +135,12 @@ impl Machine {
                 shm: boot.shm,
                 cpus: boot.cpus,
                 exit,
+                default_user: boot.watch_user.map(|log| {
+                    Arc::new(DefaultUser {
+                        log,
+                        settled: AtomicBool::new(false),
+                    })
+                }),
             }))),
             Some(Ok(Err(e))) => Err(e),
             // The thread ended before its boot was told.
@@ -173,14 +197,50 @@ impl Machine {
             cap,
             run_timeout: cmd.run_timeout,
         };
-        let spec = cmd.spec(None, Some(exec))?;
-        let (ends, result, _) = Ends::exec(cmd.stdin.clone().unwrap_or_default(), cap);
-        let _hook = open_session(api, spec, ends, cmd.cancel.as_ref())?;
-        // Lost: the loop went away with the machine.
-        result
-            .wait(None)
-            .and_then(Result::ok)
-            .unwrap_or_else(|| Err(kernel_gone()))
+        self.open_program(cmd, None, Some(exec), |spec| {
+            let (ends, result, _) = Ends::exec(cmd.stdin.clone().unwrap_or_default(), cap);
+            let _hook = open_session(api, spec, ends, cmd.cancel.as_ref())?;
+            // Lost: the loop went away with the machine.
+            result
+                .wait(None)
+                .and_then(Result::ok)
+                .unwrap_or_else(|| Err(kernel_gone()))
+        })
+    }
+
+    /// Opens the program of `cmd` with `open`. While the default account is unsettled, a command
+    /// that names no user asks for it by name: "no user user" warns once, then opens as root.
+    fn open_program<T>(
+        &self,
+        cmd: &Command,
+        pty: Option<PtyOpen>,
+        exec: Option<Exec>,
+        open: impl Fn(OpenSpec) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        let watch = self
+            .0
+            .default_user
+            .as_ref()
+            .filter(|w| cmd.user.is_none() && !w.settled.load(SeqCst));
+        let Some(w) = watch else {
+            return open(cmd.spec(pty, exec, false)?);
+        };
+        let start = Instant::now();
+        match open(cmd.spec(pty, exec, true)?) {
+            Ok(r) => {
+                w.settled.store(true, SeqCst);
+                Ok(r)
+            }
+            Err(e) if e.code == SessionCode::Eremote && e.message == NO_USER => {
+                if !w.settled.swap(true, SeqCst) {
+                    (w.log)(NO_ACCOUNT);
+                }
+                let mut spec = cmd.spec(pty, exec, false)?;
+                spec.timeout = spec.timeout.saturating_sub(start.elapsed()).max(MIN_RETRY);
+                open(spec)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Starts `cmd` on pipes once kwtty has opened it; its streams are the `Process`'s.
@@ -194,11 +254,13 @@ impl Machine {
         if cmd.run_timeout.is_some() {
             return Err(range("kwtty: spawn takes no run timeout: kill the process"));
         }
-        let spec = cmd.spec(None, None)?;
         let pipe_size = api.limits().pipe;
-        let (out, stdout) = output_stream(pipe_size, cmd.discard_stdout);
-        let (err, stderr) = output_stream(pipe_size, cmd.discard_stderr);
-        let s = open_streams(api, spec, out, err, cmd.cancel.as_ref())?;
+        let (s, stdout, stderr) = self.open_program(cmd, None, None, |spec| {
+            let (out, stdout) = output_stream(pipe_size, cmd.discard_stdout);
+            let (err, stderr) = output_stream(pipe_size, cmd.discard_stderr);
+            let s = open_streams(api, spec, out, err, cmd.cancel.as_ref())?;
+            Ok((s, stdout, stderr))
+        })?;
         Ok(Process {
             stdin: Some(StreamWriter::new(s.input)),
             stdout,
@@ -337,8 +399,10 @@ impl Machine {
             None
         };
         let detach = detach.as_ref().map(|(id, ms)| (id.as_str(), *ms));
-        let spec = cmd.spec(Some((opts, detach)), None)?;
-        Pty::open(api, spec, cmd.cancel.as_ref())
+        let pty = Some((opts, detach));
+        self.open_program(cmd, pty, None, |spec| {
+            Pty::open(api, spec, cmd.cancel.as_ref())
+        })
     }
 
     /// Takes the live detachable session `id` over (Node's `vm.attach()`); the connection that
@@ -581,6 +645,7 @@ impl Machine {
             shm,
             cpus: 1,
             exit,
+            default_user: None,
         }))
     }
 
@@ -601,6 +666,28 @@ impl Machine {
             shm: None,
             cpus: 1,
             exit,
+            default_user: None,
+        }))
+    }
+
+    /// `for_test` on a distro machine: the default-user check is on, warning through `log`.
+    #[cfg(test)]
+    pub(crate) fn for_test_watching(
+        control: Arc<Control>,
+        chan: Option<ChanApi>,
+        exit: Waiter<Exit>,
+        log: Log,
+    ) -> Machine {
+        Machine(Arc::new(Inner {
+            control,
+            chan,
+            shm: None,
+            cpus: 1,
+            exit,
+            default_user: Some(Arc::new(DefaultUser {
+                log,
+                settled: AtomicBool::new(false),
+            })),
         }))
     }
 }
@@ -820,7 +907,14 @@ impl Command {
     }
 
     /// The session's spec on pipes, or on the pty `pty`; a value kwtty would refuse is `Range`.
-    fn spec(&self, pty: Option<PtyOpen>, exec: Option<Exec>) -> Result<OpenSpec, SessionError> {
+    /// `as_default`: ask for the default account by name.
+    fn spec(
+        &self,
+        pty: Option<PtyOpen>,
+        exec: Option<Exec>,
+        as_default: bool,
+    ) -> Result<OpenSpec, SessionError> {
+        let default = User::Name(DEFAULT_USER.into());
         let o = OpenOpts {
             size: pty.map_or(PIPES_SIZE, |(p, _)| p.size),
             term: pty.and_then(|(p, _)| p.term.as_deref()),
@@ -830,8 +924,13 @@ impl Command {
             cwd: self.cwd.as_deref(),
             pipes: pty.is_none(),
             connect: None,
-            user: self.user.as_ref(),
+            user: if as_default {
+                Some(&default)
+            } else {
+                self.user.as_ref()
+            },
             detach: pty.and_then(|(_, d)| d),
+            as_default,
         };
         OpenSpec::open(&o, TTY_PORT, self.open_timeout, exec).map_err(range)
     }
@@ -3023,6 +3122,55 @@ mod tests {
         assert_eq!(m.stop(test_stop()), test_stop());
     }
 
+    /// Node's stand-in for an image without the account `user`: 1 MiB with an ext4 superblock
+    /// labelled `nouser`; the base initramfs does not mount it, so the guest is the base shell.
+    fn nouser_image(dir: &TempDir) -> std::path::PathBuf {
+        let mut img = vec![0u8; 1 << 20];
+        img[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+        img[1024 + 0x78..1024 + 0x7e].copy_from_slice(b"nouser");
+        let path = dir.0.join("nouser.ext4");
+        std::fs::write(&path, img).expect("the image is written");
+        path
+    }
+
+    #[test]
+    fn a_distro_without_the_account_user_warns_once() {
+        let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return;
+        };
+        let dir = TempDir::new();
+        let opts = Options {
+            kernel: Some(k.into()),
+            cache_dir: Some(dir.cache()),
+            vsock: Some(Vsock::closed()),
+            distro: crate::machine::Distro::File(nouser_image(&dir)),
+            ..Options::default()
+        };
+        let (m, _, sink) = start(&opts);
+        let m = m.expect("the machine starts");
+        let id = |c: Command| c.open_timeout(60 * SEC);
+        let root = id(Command::new("id").arg("-u").user(User::Name("root".into())));
+        assert_eq!(out_of(m.exec(&root)), "0\n");
+        let warned = || sink.text().matches(NO_ACCOUNT).count();
+        assert_eq!(warned(), 0, "a named user is never checked");
+        let mut pty = m
+            .spawn_pty(&id(Command::new("id").arg("-u")), &PtyOptions::default())
+            .expect("the pty opens");
+        let mut got = Vec::new();
+        io::Read::read_to_end(pty.reader.as_mut().unwrap(), &mut got).unwrap();
+        assert_eq!(String::from_utf8_lossy(&got).trim(), "0");
+        assert_eq!(warned(), 1);
+        let (a, b) = (m.clone(), m.clone());
+        let run =
+            move |m: Machine| thread::spawn(move || m.exec(&id(Command::new("id").arg("-u"))));
+        let (ta, tb) = (run(a), run(b));
+        assert_eq!(out_of(ta.join().unwrap()), "0\n");
+        assert_eq!(out_of(tb.join().unwrap()), "0\n");
+        assert_eq!(warned(), 1, "{}", sink.text());
+        assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
     #[test]
     fn exec_of_a_program_that_ignores_its_stdin_can_be_cancelled() {
         let Some((m, _dir)) = real_machine() else {
@@ -5043,5 +5191,113 @@ mod tests {
         let taken = m.vsock_listen(1021).expect_err("the port is served");
         assert_eq!(taken.code, VsockCode::Eaddrinuse);
         m.stop(test_stop());
+    }
+
+    /// A distro guest whose image has the account `user` (`has`) or lacks it: kwtty refuses an
+    /// OPEN that names `user` with "no user user"; every other program prints `0`.
+    fn account_rig(has: bool) -> ApiRig {
+        ApiRig::watching(ChannelLimits::closed(), move |o| match o.option(O_USER) {
+            Some(b"user") if !has => Prog::Refuse("no user user".into()),
+            _ => print(b"0\n", b"", 0, 0),
+        })
+    }
+
+    /// The USER of each OPEN the guest saw, with whether it was critical.
+    fn users(rig: &ApiRig) -> Vec<(String, bool)> {
+        let kw = lock(&rig.kw);
+        let user = |o: &OpenSeen| match (o.option(O_USER), o.option(O_USER | O_CRITICAL)) {
+            (Some(u), None) => (String::from_utf8_lossy(u).into_owned(), false),
+            (None, Some(u)) => (String::from_utf8_lossy(u).into_owned(), true),
+            other => panic!("one USER expected, got {other:?}"),
+        };
+        kw.opens.iter().map(user).collect()
+    }
+
+    fn warnings(rig: &ApiRig) -> usize {
+        lock(&rig.lines).iter().filter(|l| *l == NO_ACCOUNT).count()
+    }
+
+    fn out_of(r: Result<Output, SessionError>) -> String {
+        String::from_utf8(r.expect("the exec runs").stdout).unwrap()
+    }
+
+    #[test]
+    fn the_first_program_without_a_user_asks_for_user_not_critically() {
+        let rig = account_rig(true);
+        assert_eq!(out_of(rig.machine.exec(&Command::new("id"))), "0\n");
+        assert_eq!(out_of(rig.machine.exec(&Command::new("id"))), "0\n");
+        let want = [("user".to_string(), false), (String::new(), false)];
+        assert_eq!(users(&rig), want);
+        assert_eq!(warnings(&rig), 0);
+    }
+
+    #[test]
+    fn no_user_user_warns_once_and_opens_again_with_the_default() {
+        let rig = account_rig(false);
+        for _ in 0..3 {
+            assert_eq!(out_of(rig.machine.exec(&Command::new("id"))), "0\n");
+        }
+        let (user, empty) = (("user".to_string(), false), (String::new(), false));
+        assert_eq!(users(&rig), [user, empty.clone(), empty.clone(), empty]);
+        assert_eq!(warnings(&rig), 1);
+    }
+
+    #[test]
+    fn a_named_user_is_never_checked() {
+        let rig = account_rig(true);
+        let root = Command::new("id").user(User::Name("root".into()));
+        assert_eq!(out_of(rig.machine.exec(&root)), "0\n");
+        assert_eq!(out_of(rig.machine.exec(&Command::new("id"))), "0\n");
+        let want = [("root".to_string(), false), ("user".to_string(), false)];
+        assert_eq!(users(&rig), want);
+    }
+
+    #[test]
+    fn spawn_and_spawn_pty_are_checked_too() {
+        let rig = account_rig(false);
+        let p = rig.machine.spawn(&Command::new("id")).expect("spawn");
+        assert_eq!(p.wait_with_output().unwrap().stdout, b"0\n");
+        let rig2 = account_rig(false);
+        let mut pty = rig2
+            .machine
+            .spawn_pty(&Command::new("id"), &PtyOptions::default())
+            .expect("spawn_pty");
+        let mut got = Vec::new();
+        io::Read::read_to_end(pty.reader.as_mut().unwrap(), &mut got).unwrap();
+        assert_eq!(got, b"0\n");
+        for r in [&rig, &rig2] {
+            let want = [("user".to_string(), false), (String::new(), false)];
+            assert_eq!(users(r), want);
+            assert_eq!(warnings(r), 1);
+        }
+    }
+
+    #[test]
+    fn connect_and_attach_are_not_checked() {
+        let rig = account_rig(false);
+        let _ = rig.machine.connect(80, &ConnectOptions::default());
+        let _ = rig.machine.attach("nosuch", &AttachOptions::default());
+        let kw = lock(&rig.kw);
+        let asked = kw.opens.iter().any(|o| o.option(O_USER) == Some(b"user"));
+        assert!(!asked, "no OPEN asked for the default user");
+        drop(kw);
+        assert_eq!(warnings(&rig), 0);
+    }
+
+    #[test]
+    fn no_distro_no_check() {
+        let rig = rig_of(|| print(b"0\n", b"", 0, 0));
+        assert_eq!(out_of(rig.machine.exec(&Command::new("id"))), "0\n");
+        assert_eq!(users(&rig), [(String::new(), false)]);
+    }
+
+    #[test]
+    fn two_threads_settle_it_with_one_warning() {
+        let rig = account_rig(false);
+        let m = rig.machine.clone();
+        let t = thread::spawn(move || out_of(m.exec(&Command::new("id"))));
+        assert_eq!(out_of(rig.machine.exec(&Command::new("id"))), "0\n");
+        assert_eq!(t.join().unwrap(), "0\n");
+        assert_eq!(warnings(&rig), 1);
     }
 }

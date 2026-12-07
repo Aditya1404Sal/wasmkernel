@@ -263,6 +263,8 @@ pub(crate) struct Boot {
     pub chan: Option<ChanApi>,
     pub shm: Option<Arc<ShmShared>>,
     pub cpus: u32,
+    /// Some when a distro boots over the vsock channel: where to warn that its image has no account `user`.
+    pub watch_user: Option<Log>,
 }
 
 /// Starts the channel, boots, runs and ends one machine on the calling thread. `on_boot` is called once: with the `Boot`
@@ -293,6 +295,8 @@ pub(crate) fn run_machine(
             let vsock = VsockDevice::new(chan.as_ref().map(|c| c.shared.clone()), hook)
                 .with_channel(api.clone(), given);
             let mut shm = None;
+            let watch_user =
+                (opts.distro != Distro::None && api.is_some()).then(|| thread_log(&shared));
             let booted = |s: Option<Arc<ShmShared>>, cpus: u32| {
                 shm = s.clone();
                 if let Some(f) = on_boot.take() {
@@ -300,6 +304,7 @@ pub(crate) fn run_machine(
                         chan: api,
                         shm: s,
                         cpus,
+                        watch_user,
                     }));
                 }
             };
