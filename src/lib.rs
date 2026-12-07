@@ -85,6 +85,7 @@ mod wasiexec;
 mod wasiprog;
 #[cfg(test)]
 mod wasitest;
+mod ws;
 
 pub use api::{
     AttachOptions, CancelToken, Command, ConnectOptions, Forward, GuestStream, Machine, Process,
@@ -122,3 +123,6 @@ pub use vsock::{ForwardSpec, Vsock};
 pub use vsockapi::{VsockClose, VsockListener, VsockStats, VsockStream};
 pub use vsockhost::{VsockCode, VsockError};
 pub use wasiexec::{WasiOptions, WasiServer, WasiStats};
+pub use ws::{
+    GuestWebSocket, WebSocketClose, WebSocketCode, WebSocketError, WebSocketOptions, WsMessage,
+};

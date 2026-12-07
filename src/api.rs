@@ -38,6 +38,7 @@ use crate::vsock::ForwardSpec;
 use crate::vsockapi::{VsockListener, VsockStats, VsockStream, kernel_exited_error};
 use crate::vsockhost::{CONNECT_TIMEOUT, GUEST_CID, VsockCode, VsockError};
 use crate::wasiexec::{WasiCore, WasiOptions, WasiServer};
+use crate::ws::{GuestWebSocket, WebSocketError, WebSocketOptions, websocket_over};
 
 /// The largest integer Node's numbers hold exactly; a shm size past it is refused as Node does.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -385,6 +386,16 @@ impl Machine {
             Some(api) => res.capped(api.limits().exec_output),
             None => res,
         })
+    }
+
+    /// A WebSocket to a server on a guest port, through `connect` (Node's `websocketOver`): the
+    /// URL's host goes only into the Host header.
+    pub fn websocket(
+        &self,
+        url: &str,
+        opts: &WebSocketOptions,
+    ) -> Result<GuestWebSocket, WebSocketError> {
+        websocket_over(|port, o| self.connect(port, o), url, opts)
     }
 
     /// Starts `cmd` on a new pty once kwtty has opened it (Node's `vm.spawn()`); no program: the

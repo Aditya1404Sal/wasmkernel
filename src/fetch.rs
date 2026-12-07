@@ -369,43 +369,6 @@ impl Conn {
         }
     }
 
-    /// The next line without its LF or CRLF, None at the end of the stream; a line that does
-    /// not fit in `max` bytes with its terminator is a TypeError.
-    fn read_line(&mut self, max: usize) -> Result<Option<Vec<u8>>, FetchError> {
-        let too_long = || {
-            let n = HTTP_MAX_HEADER_BYTES;
-            type_error(format!(
-                "fetchOver: response header block over {n} bytes, or a line too long"
-            ))
-        };
-        let mut from = 0;
-        loop {
-            let avail = &self.buf[self.pos..];
-            if let Some(i) = avail[from..].iter().position(|&b| b == b'\n') {
-                let i = i + from;
-                if i + 1 > max {
-                    return Err(too_long());
-                }
-                let end = if i >= 1 && avail[i - 1] == b'\r' {
-                    i - 1
-                } else {
-                    i
-                };
-                let line = avail[..end].to_vec();
-                self.pos += i + 1;
-                self.line_bytes += i + 1;
-                return Ok(Some(line));
-            }
-            if avail.len() >= max {
-                return Err(too_long());
-            }
-            from = avail.len();
-            if !self.more()? {
-                return Ok(None);
-            }
-        }
-    }
-
     /// The reset of a connection that is not at an orderly end.
     fn reset(&self) {
         self.stream.reset();
@@ -423,10 +386,79 @@ impl Conn {
     }
 }
 
-struct Head {
-    status: u16,
-    status_text: String,
-    headers: Vec<(String, String)>,
+/// A buffered connection that `read_head` reads lines from: a fetch's, or a WebSocket's
+/// handshake (Node's `Input`, which ws.ts shares with http.ts).
+pub(crate) trait LineSource {
+    /// The bytes read and not taken yet.
+    fn unread(&self) -> &[u8];
+    /// Takes `n` unread bytes as line bytes.
+    fn take_line(&mut self, n: usize);
+    /// The line bytes taken so far; the head's limit counts them.
+    fn line_bytes(&self) -> usize;
+    /// Reads one more piece; false at the end of the stream.
+    fn fill(&mut self) -> Result<bool, FetchError>;
+
+    /// The next line without its LF or CRLF, None at the end of the stream; a line that does
+    /// not fit in `max` bytes with its terminator is a TypeError.
+    fn read_line(&mut self, max: usize) -> Result<Option<Vec<u8>>, FetchError> {
+        let too_long = || {
+            let n = HTTP_MAX_HEADER_BYTES;
+            type_error(format!(
+                "fetchOver: response header block over {n} bytes, or a line too long"
+            ))
+        };
+        let mut from = 0;
+        loop {
+            let avail = self.unread();
+            if let Some(i) = avail[from..].iter().position(|&b| b == b'\n') {
+                let i = i + from;
+                if i + 1 > max {
+                    return Err(too_long());
+                }
+                let end = if i >= 1 && avail[i - 1] == b'\r' {
+                    i - 1
+                } else {
+                    i
+                };
+                let line = avail[..end].to_vec();
+                self.take_line(i + 1);
+                return Ok(Some(line));
+            }
+            if avail.len() >= max {
+                return Err(too_long());
+            }
+            from = avail.len();
+            if !self.fill()? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+impl LineSource for Conn {
+    fn unread(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn take_line(&mut self, n: usize) {
+        self.pos += n;
+        self.line_bytes += n;
+    }
+
+    fn line_bytes(&self) -> usize {
+        self.line_bytes
+    }
+
+    fn fill(&mut self) -> Result<bool, FetchError> {
+        self.more()
+    }
+}
+
+pub(crate) struct Head {
+    pub(crate) status: u16,
+    pub(crate) status_text: String,
+    /// Names in lowercase, values trimmed.
+    pub(crate) headers: Vec<(String, String)>,
 }
 
 fn latin1(b: &[u8]) -> String {
@@ -434,7 +466,7 @@ fn latin1(b: &[u8]) -> String {
 }
 
 /// JSON.stringify of the first 80 characters, as Node's messages show a bad line.
-fn quoted(b: &[u8]) -> String {
+pub(crate) fn quoted(b: &[u8]) -> String {
     let mut s = String::from('"');
     for &c in b.iter().take(80) {
         match c {
@@ -453,7 +485,7 @@ fn quoted(b: &[u8]) -> String {
     s
 }
 
-fn is_token(name: &[u8]) -> bool {
+pub(crate) fn is_token(name: &[u8]) -> bool {
     !name.is_empty()
         && name
             .iter()
@@ -483,8 +515,9 @@ fn parse_status(line: &[u8]) -> Option<(u16, &[u8])> {
     (!reason.contains(&b'\r')).then_some((status, reason))
 }
 
-fn read_head(conn: &mut Conn) -> Result<Head, FetchError> {
-    let left = |c: &Conn| HTTP_MAX_HEADER_BYTES.saturating_sub(c.line_bytes);
+/// One response head: the status line and the header lines.
+pub(crate) fn read_head(conn: &mut impl LineSource) -> Result<Head, FetchError> {
+    let left = |c: &dyn LineSource| HTTP_MAX_HEADER_BYTES.saturating_sub(c.line_bytes());
     let mut line = conn.read_line(left(conn))?;
     // Stray empty lines before a status line.
     while line.as_deref() == Some(b"") {
@@ -778,10 +811,10 @@ impl fmt::Debug for ResponseBody {
 }
 
 /// Where the request goes: the connection's port, the Host header, the request target.
-struct Target {
-    port: u16,
-    host: String,
-    path: String,
+pub(crate) struct Target {
+    pub(crate) port: u16,
+    pub(crate) host: String,
+    pub(crate) path: String,
 }
 
 fn invalid_url(url: &str) -> FetchError {
@@ -792,7 +825,7 @@ fn percent(out: &mut String, b: u8) {
     out.push_str(&format!("%{b:02X}"));
 }
 
-fn parse_url(url: &str) -> Result<Target, FetchError> {
+pub(crate) fn parse_url(url: &str) -> Result<Target, FetchError> {
     let invalid = || invalid_url(url);
     let colon = url.find(':').ok_or_else(invalid)?;
     let scheme = &url[..colon];
