@@ -10,14 +10,14 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::api::Machine;
+use crate::api::{Command, Machine};
 use crate::console::{Control, Exit};
 use crate::machine::tests::{Sink, kernel_options, lookup, run, smp_kernel, wat};
 use crate::machine::{Initrd, Options};
 use crate::netstack::DEFAULT_MAC;
 use crate::restoretest::{LIMIT, Started, null_net, own_snapshot, real, start, type_until, var};
 use crate::snapshot::{Snapshot, SnapshotOptions};
-use crate::testdir::TempDir;
+use crate::testdir::{SMP_BOOT, TempDir};
 use crate::vsock::Vsock;
 
 const STACK_DROP: &str = r#"(import "unkernel" "wasm_stack_drop" (func $drop (param i64)))"#;
@@ -310,6 +310,16 @@ static MARK: AtomicU32 = AtomicU32::new(1);
 /// `UNKERNEL_TEST_SMP_KERNEL` on `cpus` CPUs (0: not given) with base-test's shell
 /// (`rdinit=/init`) and the CLI's vsock device, restoring `restore` when given.
 fn smp_options(dir: &TempDir, cpus: u32, restore: Option<Arc<Snapshot>>) -> Option<Options> {
+    smp_options_with(dir, cpus, restore, SMP_BOOT)
+}
+
+/// `smp_options` with `extra` appended to the command line.
+fn smp_options_with(
+    dir: &TempDir,
+    cpus: u32,
+    restore: Option<Arc<Snapshot>>,
+    extra: &str,
+) -> Option<Options> {
     let (k, smp) = (
         var("UNKERNEL_TEST_KERNEL")?,
         var("UNKERNEL_TEST_SMP_KERNEL")?,
@@ -322,7 +332,7 @@ fn smp_options(dir: &TempDir, cpus: u32, restore: Option<Arc<Snapshot>>) -> Opti
     Some(Options {
         kernel: Some(smp),
         initrd: Initrd::File(initrd),
-        append: Some("console=hvc0 rdinit=/init".into()),
+        append: Some(format!("console=hvc0 rdinit=/init{extra}")),
         cache_dir: Some(dir.cache()),
         vsock: Some(Vsock::cli()),
         cpus,
@@ -628,4 +638,55 @@ fn restores_nodes_smp2_profiled_file_with_sampling_off() {
         (2, 0),
         "kw_prof's version and flags after the restore"
     );
+}
+
+/// `nproc` through the guest channel: kwtty answers once every CPU is online.
+fn nproc_by_exec(s: &Started) -> String {
+    let o =
+        s.m.exec(&Command::new("nproc").open_timeout(LIMIT))
+            .unwrap_or_else(|e| panic!("{e:?} {}", s.log.text()));
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+#[test]
+fn every_cpu_is_online_by_the_first_exec() {
+    for cpus in [2, 4] {
+        let dir = TempDir::new();
+        let Some(opts) = smp_options_with(&dir, cpus, None, "") else {
+            return;
+        };
+        let s = start(opts);
+        assert_eq!(nproc_by_exec(&s), cpus.to_string(), "{cpus} CPUs");
+        s.m.stop(Exit {
+            code: 124,
+            reason: "test".into(),
+        });
+    }
+}
+
+#[test]
+fn a_snapshot_right_after_boot_sees_every_cpu() {
+    let dir = TempDir::new();
+    let Some(opts) = smp_options_with(&dir, 2, None, "") else {
+        return;
+    };
+    let s = start(opts);
+    let t = Instant::now();
+    while s.out.text().is_empty() {
+        assert!(t.elapsed() < LIMIT, "no console output: {}", s.log.text());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let snap =
+        s.m.snapshot(stop_snapshot())
+            .unwrap_or_else(|e| panic!("{e:?} {}", s.log.text()));
+    assert_stopped_after_the_snapshot(&ended(&s.m, LIMIT), &s.log.text());
+    assert_eq!(snap.cpus(), 2);
+    let dir = TempDir::new();
+    let r = start(smp_options_with(&dir, 0, Some(snap), "").unwrap());
+    assert_eq!(r.m.cpus(), 2);
+    assert_eq!(nproc_by_exec(&r), "2");
+    r.m.stop(Exit {
+        code: 124,
+        reason: "test".into(),
+    });
 }

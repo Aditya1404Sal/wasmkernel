@@ -9,6 +9,10 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Appended to an SMP test's command line: bring every CPU up in `smp_init`, as before 7bd38d8
+/// (older kernels ignore it).
+pub(crate) const SMP_BOOT: &str = " kw.smp=boot";
+
 /// A fresh directory (mode 0700) with a `cache` directory inside; removed on drop.
 pub(crate) struct TempDir(pub PathBuf);
 

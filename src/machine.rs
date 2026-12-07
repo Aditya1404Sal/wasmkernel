@@ -1190,7 +1190,7 @@ pub(crate) mod tests {
     use crate::netstack::{DEFAULT_MAC, GATEWAY, GATEWAY_MAC};
     use crate::nettest;
     use crate::release;
-    use crate::testdir::{NoWrites, TempDir};
+    use crate::testdir::{NoWrites, SMP_BOOT, TempDir};
     use crate::testhttp::{self, Reply, Server};
     use crate::testwisp::{Mode, WispServer};
     use crate::vsock::{ForwardSpec, Vsock};
@@ -1488,6 +1488,11 @@ pub(crate) mod tests {
         secs: u64,
         reason: &str,
     ) -> Option<Run> {
+        // Words after ` -- ` go to init, not the kernel: the flag goes before them.
+        let append = match append.split_once(" -- ") {
+            Some((kernel, init)) => format!("{kernel}{SMP_BOOT} -- {init}"),
+            None => format!("{append}{SMP_BOOT}"),
+        };
         let (Some(k), Some(smp)) = (
             std::env::var_os("UNKERNEL_TEST_KERNEL"),
             std::env::var_os("UNKERNEL_TEST_SMP_KERNEL"),
@@ -1507,7 +1512,7 @@ pub(crate) mod tests {
         let opts = Options {
             kernel: Some(smp.into()),
             initrd: Initrd::File(initrd),
-            append: Some(append.into()),
+            append: Some(append),
             cache_dir: Some(dir.cache()),
             cpus,
             ..Options::default()
@@ -1541,6 +1546,28 @@ pub(crate) mod tests {
         assert_eq!(r.exit.code, 0, "{r:?}");
     }
 
+    /// kwtest prints `one CPU online (...skipped)` for an SMP check when the others are not up.
+    fn assert_no_smp_check_skipped(r: &Run, what: &str) {
+        let skipped: Vec<_> = r
+            .out
+            .lines()
+            .filter(|l| l.contains("one CPU online"))
+            .collect();
+        assert!(skipped.is_empty(), "{what}: {skipped:?} {r:?}");
+    }
+
+    #[test]
+    fn kwtest_smp_checks_never_skip() {
+        let append = format!("{KWTEST} -- smp");
+        for cpus in [2, 4] {
+            let Some(r) = run_real_smp(cpus, "base-test.cpio", &append) else {
+                return;
+            };
+            assert!(r.out.contains("kwtest: 0 failure(s)"), "{cpus} CPUs: {r:?}");
+            assert_no_smp_check_skipped(&r, &format!("{cpus} CPUs"));
+        }
+    }
+
     #[test]
     fn kwtest_passes_on_2_and_4_cpus() {
         for cpus in [2, 4] {
@@ -1548,6 +1575,7 @@ pub(crate) mod tests {
                 return;
             };
             assert!(r.out.contains("kwtest: 0 failure(s)"), "{cpus} CPUs: {r:?}");
+            assert_no_smp_check_skipped(&r, &format!("{cpus} CPUs"));
             assert_eq!(r.exit.code, 0, "{cpus} CPUs: {r:?}");
         }
     }
@@ -1560,6 +1588,7 @@ pub(crate) mod tests {
                 return;
             };
             assert!(r.out.contains("kwtest: 0 failure(s)"), "run {run}: {r:?}");
+            assert_no_smp_check_skipped(&r, &format!("run {run}"));
             assert_eq!(r.exit.code, 0, "run {run}: {r:?}");
         }
     }
@@ -2037,7 +2066,9 @@ pub(crate) mod tests {
             cache_dir: Some(dir.cache()),
             ..Options::default()
         };
-        let r = in_the_shell_for(&opts, "echo n-$(nproc)\n", "n-2", Duration::from_secs(300));
+        // Typed at the console: wait for the CPUs that the kernel brings up at its first idle.
+        let line = "i=0; while [ $(nproc) -lt 2 ] && [ $i -lt 1000 ]; do usleep 10000; i=$((i+1)); done; echo n-$(nproc)\n";
+        let r = in_the_shell_for(&opts, line, "n-2", Duration::from_secs(300));
         assert_eq!(r.exit.code, 0, "{r:?}");
         assert_eq!(r.log.matches(SMP_LINE).count(), 1, "{}", r.log);
         assert!(r.out.contains("n-2"), "{}", r.out);

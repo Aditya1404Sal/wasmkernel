@@ -19,7 +19,7 @@ use crate::cycle::catch_up;
 use crate::machine::tests::{Sink, kernel_options, lookup, wat};
 use crate::machine::{DataArg, DiskArg, Initrd, Options, Shared};
 use crate::snapshot::{HoldDecision, Snapshot, SnapshotError, SnapshotOptions};
-use crate::testdir::TempDir;
+use crate::testdir::{SMP_BOOT, TempDir};
 use crate::vsock::Vsock;
 
 const MS: Duration = Duration::from_millis(1);
@@ -814,6 +814,7 @@ fn a_held_smp_machine_continues_on_every_cpu() {
     let vm = Vm::start(Options {
         kernel: Some(smp),
         initrd: Initrd::File(initrd.join("initramfs").join("base.cpio")),
+        append: Some(format!("console=hvc0 rdinit=/init{SMP_BOOT}")),
         cache_dir: Some(dir.cache()),
         vsock: None,
         cpus: 2,

@@ -27,7 +27,7 @@ use crate::restoretest::{LIMIT, null_net, type_until, var};
 use crate::shm::Shm;
 use crate::smpsnaptest::snap_kernel;
 use crate::snapshot::SnapshotOptions;
-use crate::testdir::TempDir;
+use crate::testdir::{SMP_BOOT, TempDir};
 use crate::testhttp::{self, Server};
 use crate::vsock::Vsock;
 
@@ -533,6 +533,11 @@ fn kernels(cpio: &str) -> Option<Vec<Kernel>> {
     ])
 }
 
+/// The late bring-up would leave the tests that start at `rdinit` on one CPU.
+fn smp_boot(k: &Kernel) -> &'static str {
+    if k.cpus > 1 { SMP_BOOT } else { "" }
+}
+
 /// The options of `k`: kwtest as init, or the shell; the JIT budget of these tests.
 fn real(k: &Kernel, dir: &TempDir, kwtest: bool) -> Options {
     let shell_on_up = k.cpus == 1 && !kwtest;
@@ -543,9 +548,9 @@ fn real(k: &Kernel, dir: &TempDir, kwtest: bool) -> Options {
             false => Initrd::File(k.initrd.clone()),
         },
         append: match (kwtest, shell_on_up) {
-            (true, _) => Some(KWTEST.into()),
+            (true, _) => Some(format!("{KWTEST}{}", smp_boot(k))),
             (false, true) => None,
-            (false, false) => Some(SHELL.into()),
+            (false, false) => Some(format!("{SHELL}{}", smp_boot(k))),
         },
         cpus: k.cpus,
         cache_dir: Some(dir.cache()),
