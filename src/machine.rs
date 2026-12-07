@@ -28,7 +28,7 @@ use crate::snapshot::{self, MemImage, Present, Snapshot};
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
-use crate::{engine, images, kpatch, kwsparse, load, mounts};
+use crate::{engine, images, kpatch, kwsparse, load, mounts, netroutes};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
 /// bundle has a command line, or there are disks and no initramfs.
@@ -798,6 +798,9 @@ fn boot(
     vsock: VsockDevice,
 ) -> Result<Booted, String> {
     opts.check_disk_count()?;
+    if let Some(net) = &opts.net {
+        netroutes::check_routes(&net.routes)?;
+    }
     let log = |line: &str| shared.log_line(line);
     let mut find = Finder::new(l);
     let kernel = match &opts.kernel {
@@ -3263,6 +3266,7 @@ pub(crate) mod tests {
             policy: Policy::open(),
             mtu: None,
             mac,
+            routes: Vec::new(),
         }
     }
 

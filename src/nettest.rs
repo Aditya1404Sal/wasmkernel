@@ -600,20 +600,39 @@ impl<B: LoopBackend> BackendHarness<B> {
             if done(&got) {
                 return got;
             }
-            let now = Instant::now();
-            assert!(now < end, "not done within {limit:?}: {got:?}");
-            let wake = self.be.next_deadline().map_or(end, |d| d.min(end));
-            let _ = self
-                .poll
-                .poll(&mut self.events, Some(wake.saturating_duration_since(now)));
-            for ev in self.events.iter() {
-                if ev.token() != WAKE {
-                    self.be.ready(ev);
-                }
-            }
-            self.be.woken();
-            self.be.tick(Instant::now());
+            assert!(Instant::now() < end, "not done within {limit:?}: {got:?}");
+            self.step(end);
         }
+    }
+
+    /// `until` for `d`, whatever comes; the events it sent.
+    pub(crate) fn run_for(&mut self, d: Duration) -> Vec<Event> {
+        let end = Instant::now() + d;
+        let mut got = Vec::new();
+        loop {
+            self.be.pass_on();
+            got.extend(self.sink.take());
+            if Instant::now() >= end {
+                return got;
+            }
+            self.step(end);
+        }
+    }
+
+    /// One poll, until `end`, the backend's deadline or a wake; then its readiness, wake, tick.
+    fn step(&mut self, end: Instant) {
+        let now = Instant::now();
+        let wake = self.be.next_deadline().map_or(end, |d| d.min(end));
+        let _ = self
+            .poll
+            .poll(&mut self.events, Some(wake.saturating_duration_since(now)));
+        for ev in self.events.iter() {
+            if ev.token() != WAKE {
+                self.be.ready(ev);
+            }
+        }
+        self.be.woken();
+        self.be.tick(Instant::now());
     }
 }
 
@@ -932,5 +951,235 @@ impl Guest {
             self.push(h, false);
             h.lp.turn(Some(Duration::from_millis(10)));
         }
+    }
+}
+
+/// fetchRoutes on the real kernel's base shell.
+mod routes {
+    use std::io::{self, Read};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use sha2::Digest;
+
+    use crate::console::Exit;
+    use crate::machine::Options;
+    use crate::net::{Net, NetBackendKind};
+    use crate::netroutes::{FetchRoute, RouteBody, RouteResponse};
+    use crate::restoretest::{LIMIT, Started, real, start, type_until, var};
+    use crate::snapshot::SnapshotOptions;
+    use crate::testdir::TempDir;
+    use crate::testhttp;
+
+    /// A body whose second half waits until `go` is set (for up to `LIMIT`).
+    struct Held {
+        body: Arc<Vec<u8>>,
+        at: usize,
+        half: Arc<Gate>,
+    }
+
+    /// `half` is set when the first half was read; `go` lets the rest come.
+    #[derive(Default)]
+    struct Gate {
+        half: AtomicBool,
+        go: Mutex<bool>,
+        changed: Condvar,
+    }
+
+    impl Read for Held {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let mid = self.body.len() / 2;
+            if self.at == mid {
+                self.half.half.store(true, Release);
+                let go = self.half.go.lock().unwrap();
+                let wait = self.half.changed.wait_timeout_while(go, LIMIT, |go| !*go);
+                drop(wait.unwrap());
+            }
+            let end = if self.at < mid { mid } else { self.body.len() };
+            let n = (end - self.at).min(b.len());
+            b[..n].copy_from_slice(&self.body[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    /// api.local: `/hello`, `/a` after 200 ms and `/b` (Node's RT rows), `/big` (`big`, its
+    /// second half held by `held`).
+    fn routes(backend: NetBackendKind, big: Arc<Vec<u8>>, held: Arc<Gate>) -> Net {
+        let api = FetchRoute::Handler(Arc::new(move |q| {
+            let path = q.url.strip_prefix("http://api.local").unwrap_or_default();
+            Ok(match path {
+                "/hello" => RouteResponse::new(200, "hello from the host\n"),
+                "/a" => {
+                    thread::sleep(Duration::from_millis(200));
+                    RouteResponse::new(200, "answer-a\n")
+                }
+                "/b" => RouteResponse::new(200, "answer-b\n"),
+                "/big" => {
+                    let len = big.len().to_string();
+                    let body = Held {
+                        body: big.clone(),
+                        at: 0,
+                        half: held.clone(),
+                    };
+                    RouteResponse {
+                        body: RouteBody::Reader(Box::new(body)),
+                        ..RouteResponse::new(200, "")
+                    }
+                    .header("Content-Length", &len)
+                }
+                p => RouteResponse::new(404, format!("no {p}\n")),
+            })
+        }));
+        Net {
+            routes: vec![("api.local".into(), api)],
+            ..Net::cli(backend, None)
+        }
+    }
+
+    /// The machine of `opts` with its shell up.
+    fn shell(opts: Options) -> Started {
+        let s = start(opts);
+        type_until(&s.ctl, &s.out, "echo ready-$((6*7))\n", "ready-42", LIMIT);
+        s
+    }
+
+    /// Types `cmd` once; its output, between marks the typed line's echo lacks.
+    fn ask(s: &Started, n: u32, cmd: &str) -> String {
+        let (open, close) = (format!("Q{}Q", n + n), format!("Z{}Z", n * 7));
+        let line = format!("echo Q$(({n}+{n}))Q; {cmd}; echo Z$(({n}*7))Z\n");
+        s.ctl.push_input(line.as_bytes());
+        let t = Instant::now();
+        loop {
+            let text = s.out.text();
+            if let Some((got, _)) = text
+                .rsplit_once(&open)
+                .and_then(|(_, rest)| rest.split_once(&close))
+            {
+                return got.to_string();
+            }
+            assert!(
+                t.elapsed() < LIMIT,
+                "no answer to {cmd:?}: {text:?}\n[log]\n{}",
+                s.log.text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn end(s: &Started) {
+        s.m.stop(Exit {
+            code: 124,
+            reason: "test".into(),
+        });
+    }
+
+    /// Node's RT.4: two requests in one write, the first one slower.
+    const PIPELINED: &str = r"printf 'GET /a HTTP/1.1\r\nHost: api.local\r\n\r\nGET /b HTTP/1.1\r\nHost: api.local\r\nConnection: close\r\n\r\n' | nc api.local 80";
+
+    fn kernel() -> Option<std::path::PathBuf> {
+        var("UNKERNEL_TEST_KERNEL")
+    }
+
+    fn options(k: &Path, dir: &TempDir, net: Net) -> Options {
+        Options {
+            net: Some(net),
+            ..real(k, dir, None)
+        }
+    }
+
+    #[test]
+    fn the_guest_gets_routed_http() {
+        let Some(k) = kernel() else { return };
+        let dir = TempDir::new();
+        let net = routes(NetBackendKind::Direct, Arc::default(), Arc::default());
+        let s = shell(options(&k, &dir, net));
+        let got = ask(
+            &s,
+            1,
+            "/usr/lib/kw/net wait; wget -qO- http://api.local/hello",
+        );
+        assert!(got.contains("hello from the host"), "{got:?}");
+        let got = ask(&s, 2, PIPELINED);
+        let (a, b) = (got.find("answer-a"), got.find("answer-b"));
+        assert!(a.is_some() && b.is_some() && a < b, "{got:?}");
+        end(&s);
+        assert!(!s.log.text().contains("[net] fetch"), "{}", s.log.text());
+    }
+
+    #[test]
+    fn a_routed_transfer_survives_a_jit_reset() {
+        let Some(k) = kernel() else { return };
+        let dir = TempDir::new();
+        let big = Arc::new(testhttp::img(8 << 20));
+        let want = format!("{:x}", sha2::Sha256::digest(&*big));
+        let held = Arc::new(Gate::default());
+        let net = routes(NetBackendKind::NoHost, big, held.clone());
+        let opts = Options {
+            jit_budget: Some(16),
+            ..options(&k, &dir, net)
+        };
+        let s = shell(opts);
+        let resets = || s.log.text().matches("[host] jit reset: ").count();
+        let cmd = "/usr/lib/kw/net wait; wget -qO- http://api.local/big | sha256sum";
+        let got = thread::scope(|scope| {
+            let t = scope.spawn(|| ask(&s, 1, cmd));
+            // Half the body is out: a reset now, then the rest.
+            let start = Instant::now();
+            while !held.half.load(Acquire) {
+                assert!(start.elapsed() < LIMIT, "no transfer: {}", s.log.text());
+                thread::sleep(Duration::from_millis(10));
+            }
+            let before = resets();
+            s.ctl.force_jit_reset();
+            while resets() == before {
+                assert!(start.elapsed() < LIMIT, "no reset: {}", s.log.text());
+                thread::sleep(Duration::from_millis(10));
+            }
+            *held.go.lock().unwrap() = true;
+            held.changed.notify_all();
+            t.join().unwrap()
+        });
+        let log = s.log.text();
+        end(&s);
+        assert!(got.contains(&want), "{got:?}\n[log]\n{log}");
+        assert!(resets() >= 1, "{log}");
+        eprintln!("{} resets", resets());
+    }
+
+    #[test]
+    fn routes_answer_after_a_restore() {
+        let Some(k) = kernel() else { return };
+        let dir = TempDir::new();
+        let net = routes(NetBackendKind::Direct, Arc::default(), Arc::default());
+        let s = shell(options(&k, &dir, net.clone()));
+        let got = ask(
+            &s,
+            1,
+            "/usr/lib/kw/net wait; wget -qO- http://api.local/hello",
+        );
+        assert!(got.contains("hello from the host"), "{got:?}");
+        let stop = SnapshotOptions {
+            stop: true,
+            ..SnapshotOptions::default()
+        };
+        let snap =
+            s.m.snapshot(stop)
+                .unwrap_or_else(|e| panic!("{e:?} {}", s.log.text()));
+        assert_eq!(s.m.wait().reason, "stopped after a snapshot");
+        // A new machine with the same routes: the same names at the same addresses.
+        let opts = Options {
+            net: Some(net),
+            ..real(&k, &dir, Some(snap))
+        };
+        let r = start(opts);
+        let got = ask(&r, 2, "wget -qO- http://api.local/hello");
+        assert!(got.contains("hello from the host"), "{got:?}");
+        let got = ask(&r, 3, "nslookup api.local");
+        assert!(got.contains("198.51.100.1"), "{got:?}");
+        end(&r);
     }
 }

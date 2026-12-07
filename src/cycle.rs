@@ -924,6 +924,7 @@ mod tests {
             policy: Policy::open(),
             mtu: None,
             mac: DEFAULT_MAC,
+            routes: Vec::new(),
         }
     }
 

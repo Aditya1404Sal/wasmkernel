@@ -19,6 +19,7 @@ use crate::disk::Log;
 use crate::loopthread::LoopThread;
 use crate::net::{Net, NetBackendKind, NetShared};
 use crate::netdirect::{DirectBackend, DirectConfig};
+use crate::netroutes::RoutesBackend;
 use crate::netstack::{Backend, Event, MAX_FRAME, NetStack, StackConfig};
 #[cfg(test)]
 use crate::netstack::{ConnId, FlowId, LookupError, NetError, QueryId};
@@ -67,7 +68,6 @@ impl EventSink {
 
     /// A sink with a queue of its own and this one's waker: a wrapper's inner backend pushes
     /// there, and the wrapper passes its events on.
-    #[allow(dead_code)] // used by the routes and name policy wrappers
     pub(crate) fn detached(&self) -> EventSink {
         EventSink {
             events: Arc::default(),
@@ -107,27 +107,54 @@ pub(crate) trait LoopBackend: Backend + Send {
     }
 }
 
-/// The backend `net` names.
+/// The backend `net` names: the inner one (none for `NoHost`), then the routes around it.
 pub(crate) fn make_backend(
     net: &Net,
     registry: Registry,
     sink: EventSink,
     log: Log,
 ) -> io::Result<Box<dyn LoopBackend>> {
+    let routed = !net.routes.is_empty() || net.backend == NetBackendKind::NoHost;
+    let inner_sink = if routed {
+        sink.detached()
+    } else {
+        sink.clone()
+    };
+    let inner = inner_backend(net, registry, inner_sink.clone(), log.clone());
+    match inner {
+        Some(inner) if !routed => Ok(inner),
+        inner => {
+            let routes = RoutesBackend::new(inner, inner_sink, &net.routes, sink, log);
+            Ok(Box::new(routes.map_err(io::Error::other)?))
+        }
+    }
+}
+
+/// The backend the guest's traffic leaves the host through; None without a host network.
+fn inner_backend(
+    net: &Net,
+    registry: Registry,
+    sink: EventSink,
+    log: Log,
+) -> Option<Box<dyn LoopBackend>> {
     match &net.backend {
-        NetBackendKind::Direct => Ok(Box::new(DirectBackend::new(
-            registry,
-            sink,
-            DirectConfig::default(),
-        ))),
-        NetBackendKind::Wisp(url) => Ok(Box::new(WispBackend::new(
+        NetBackendKind::Direct => {
+            // A connect by name (a route's other port) reaches only what the policy allows.
+            let cfg = DirectConfig {
+                policy: net.policy.clone(),
+                ..DirectConfig::default()
+            };
+            Some(Box::new(DirectBackend::new(registry, sink, cfg)))
+        }
+        NetBackendKind::Wisp(url) => Some(Box::new(WispBackend::new(
             url,
             sink,
             log,
             WispConfig::default(),
         ))),
+        NetBackendKind::NoHost => None,
         #[cfg(test)]
-        NetBackendKind::Null(probe) => Ok(Box::new(NullBackend {
+        NetBackendKind::Null(probe) => Some(Box::new(NullBackend {
             probe: probe.clone(),
             sink,
         })),

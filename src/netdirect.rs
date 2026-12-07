@@ -177,7 +177,6 @@ type Answer = Result<Vec<Ipv4Addr>, LookupError>;
 /// answered in `DirectBackend::resolved` for the next turn.
 enum Job {
     Lookup(QueryId, String),
-    #[allow(dead_code)] // used by the routes and name policy wrappers
     Connect(ConnId, String),
 }
 

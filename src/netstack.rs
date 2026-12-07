@@ -106,7 +106,6 @@ pub(crate) enum Event {
 pub(crate) trait Backend {
     fn connect(&mut self, id: ConnId, to: SocketAddrV4);
     /// Connects to `host` (an IPv4 literal or a name) on `port`; answers as `connect` does.
-    #[allow(dead_code)] // used by the routes and name policy wrappers
     fn connect_host(&mut self, id: ConnId, host: &str, port: u16) {
         match host.parse::<Ipv4Addr>() {
             Ok(a) => self.connect(id, SocketAddrV4::new(a, port)),
@@ -118,7 +117,6 @@ pub(crate) trait Backend {
         }
     }
     /// Ends a connection it cannot open with `Closed(id, Some(err))`, as a failed `connect`.
-    #[allow(dead_code)] // used by the routes and name policy wrappers
     fn fail_connect(&mut self, id: ConnId, err: NetError);
     /// The backend answers this name itself: its lookup is asked even with `Policy.dns` off.
     fn answers_name(&self, _name: &str) -> bool {

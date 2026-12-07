@@ -21,6 +21,7 @@ use crate::disk::Log;
 use crate::mem::GuestMem;
 use crate::netloop::{self, Loop, LoopHandle};
 use crate::netpolicy::{Policy, host_addresses};
+use crate::netroutes::FetchRoute;
 use crate::netstack::{DEFAULT_MAC, MAX_FRAME, Output, StackConfig, StackStats};
 use crate::netwisp::WispUrl;
 
@@ -38,6 +39,9 @@ pub enum NetBackendKind {
     Direct,
     /// A Wisp v1 server at this `ws://` or `wss://` URL (`http://` and `https://` stand for them).
     Wisp(String),
+    /// No host network: only the routes. Other names are NXDOMAIN, other connections are
+    /// refused, and there is no UDP.
+    NoHost,
     /// No host: see `netloop::NullBackend`.
     #[cfg(test)]
     Null(crate::netloop::Probe),
@@ -60,6 +64,9 @@ pub struct Net {
     pub mtu: Option<u16>,
     /// What `wasm_driver_net_init` gives the guest.
     pub mac: [u8; 6],
+    /// Names the host answers on port 80 (Node's fetchRoutes), in address order: the first is
+    /// 198.51.100.1.
+    pub routes: Vec<(String, FetchRoute)>,
 }
 
 impl Net {
@@ -73,6 +80,7 @@ impl Net {
             policy,
             mtu,
             mac: DEFAULT_MAC,
+            routes: Vec::new(),
         }
     }
 }

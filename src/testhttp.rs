@@ -66,6 +66,8 @@ pub(crate) struct Entry {
 
 struct State {
     log: Vec<Entry>,
+    /// Each request's header lines, names lower-cased, in the order they came.
+    headers: Vec<Vec<(String, String)>>,
     released: bool,
     /// The pulses so far: each lets the answers held before it go.
     pulses: u64,
@@ -123,6 +125,7 @@ impl Server {
             addr: listener.local_addr().unwrap(),
             state: Mutex::new(State {
                 log: Vec::new(),
+                headers: Vec::new(),
                 released: false,
                 pulses: 0,
                 stop: false,
@@ -166,6 +169,11 @@ impl Server {
 
     pub(crate) fn log(&self) -> Vec<Entry> {
         self.0.lock().log.clone()
+    }
+
+    /// Every request's header lines, in the order the requests came.
+    pub(crate) fn headers(&self) -> Vec<Vec<(String, String)>> {
+        self.0.lock().headers.clone()
     }
 
     /// The `[start, end)` of every request that had a Range, in the order they came.
@@ -373,9 +381,10 @@ fn answer_one(mut conn: TcpStream, s: &Shared) -> bool {
     let method = words.next().unwrap_or_default().to_string();
     let path = words.next().unwrap_or_default().to_string();
     let size = s.image.len() as u64;
-    let (mut range, mut encoding) = (None, None);
+    let (mut range, mut encoding, mut headers) = (None, None, Vec::new());
     for line in lines.take_while(|l| !l.is_empty()) {
         let (name, value) = line.split_once(':').unwrap_or_default();
+        headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
         match name.to_ascii_lowercase().as_str() {
             "range" => range = asked(value, size),
             "accept-encoding" => encoding = Some(value.trim().to_string()),
@@ -399,6 +408,7 @@ fn answer_one(mut conn: TcpStream, s: &Shared) -> bool {
             encoding,
             status: if a.stall { 0 } else { a.status },
         });
+        st.headers.push(headers);
         (a, st.pulses)
     };
     let go = |st: &State| st.released || st.pulses > pulse;
