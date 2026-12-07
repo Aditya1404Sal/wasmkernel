@@ -41,6 +41,8 @@ const CAP_TAIL: i32 = 128;
 const CAP_V2: i32 = 256;
 /// Compiled code enters the next compiled module itself; needs `CAP_TAIL`.
 const CAP_CHAIN: i32 = 512;
+/// The engine compiles `i64.mul_wide_u` and `_s`, which kwemu uses for UMULH and SMULH.
+const CAP_WIDE_MUL: i32 = 1024;
 /// Compiles before the cost is judged: the first ones carry the engine's warm-up.
 const COST_MIN_COMPILES: u64 = 64;
 /// From this cost on compiles count as slow, and kwemu doubles its compile threshold (Node's value).
@@ -110,11 +112,12 @@ impl JitTuning {
         }
     }
 
-    /// `kw_host_jit_caps` with the JIT on; `fma` is the probe's answer.
-    pub(crate) fn caps(&self, fma: bool) -> i32 {
+    /// `kw_host_jit_caps` with the JIT on; `fma` and `wide_mul` are the probes' answers.
+    pub(crate) fn caps(&self, fma: bool, wide_mul: bool) -> i32 {
         let bit = |on: bool, cap: i32| if on { cap } else { 0 };
         BASE_CAPS
             | bit(fma, CAP_FMA)
+            | bit(wide_mul, CAP_WIDE_MUL)
             | bit(self.tail, CAP_TAIL)
             | bit(self.v2, CAP_V2)
             | bit(self.chain, CAP_CHAIN)
@@ -184,6 +187,24 @@ pub(crate) fn fma_fused(engine: &Engine) -> bool {
     *FUSED.get_or_init(|| probe_fma(engine))
 }
 
+/// Node's WIDE_MUL_PROBE (js/core/jit.ts:249-256): one function that runs `i64.mul_wide_u` and
+/// `i64.mul_wide_s` and drops the results.
+const WIDE_MUL_PROBE: [u8; 40] = [
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 20, 1, 18, 0, 66, 0, 66, 0,
+    0xfc, 0x15, 26, 26, 66, 0, 66, 0, 0xfc, 0x16, 26, 26, 11,
+];
+
+/// Whether the engine compiles the wide multiplies, as Node's validation of the probe.
+fn probe_wide_mul(engine: &Engine) -> bool {
+    Module::new(engine, WIDE_MUL_PROBE).is_ok()
+}
+
+/// `probe_wide_mul` once per process, like `fma_fused`.
+pub(crate) fn wide_mul(engine: &Engine) -> bool {
+    static WIDE: OnceLock<bool> = OnceLock::new();
+    *WIDE.get_or_init(|| probe_wide_mul(engine))
+}
+
 /// `kw_host_jit_compile`'s answer to a compile that worked, and the new `slow`: the pin, else 0
 /// (no opinion) for the first compiles, then 2 while compiles are slow, else 1.
 fn cost_result(
@@ -216,6 +237,8 @@ pub(crate) struct JitConfig {
     pub tuning: JitTuning,
     /// The FMA probe passed (`fma_fused`).
     pub fma: bool,
+    /// The wide multiply probe passed (`wide_mul`).
+    pub wide_mul: bool,
 }
 
 /// The modules the machine's Stores may keep, together: one count for every CPU.
@@ -307,6 +330,8 @@ pub(crate) struct JitHost {
     tuning: JitTuning,
     /// The FMA probe passed (`fma_fused`).
     fma: bool,
+    /// The wide multiply probe passed (`wide_mul`).
+    wide_mul: bool,
     /// The compiles were judged slow (`cost_result`).
     slow: bool,
     /// Modules given to this Store. It keeps each one until it ends, also after a free.
@@ -328,6 +353,7 @@ impl JitHost {
             budget,
             tuning: cfg.tuning,
             fma: cfg.fma,
+            wide_mul: cfg.wide_mul,
             slow: false,
             kept: 0,
             attached: None,
@@ -345,6 +371,7 @@ impl JitHost {
             enabled: self.enabled,
             tuning: self.tuning,
             fma: self.fma,
+            wide_mul: self.wide_mul,
         };
         JitHost::new(cfg, self.budget.clone())
     }
@@ -376,7 +403,7 @@ impl JitHost {
                 } else {
                     0
                 };
-                self.tuning.caps(self.fma) | shared
+                self.tuning.caps(self.fma, self.wide_mul) | shared
             }
             _ => 0,
         }
@@ -679,6 +706,7 @@ mod tests {
             enabled,
             tuning,
             fma,
+            wide_mul: wide_mul(&engine),
         };
         let mut store = Store::new(&engine, Data(JitHost::new(cfg, budget)));
         limit_instances(&mut store);
@@ -800,21 +828,67 @@ mod tests {
     #[test]
     fn caps_follow_the_probe_and_the_environment() {
         let f = fma_bit();
-        assert_eq!(k(true).caps(), 51 | f | 128 | 512);
+        let w = 1024;
+        assert_eq!(k(true).caps(), 51 | f | 128 | 512 | w);
         #[cfg(target_arch = "aarch64")]
-        assert_eq!(k(true).caps(), 755);
+        assert_eq!(k(true).caps(), 1779);
         for (vars, caps) in [
-            (&[("KW_JIT_TAIL", "1")][..], 51 | f | 128 | 512),
-            (&[("KW_JIT_TAIL", "0")], 51 | f),
-            (&[("KW_JIT_CHAIN", "0")], 51 | f | 128),
-            (&[("KW_JIT_V2", "1")], 51 | f | 128 | 256 | 512),
+            (&[("KW_JIT_TAIL", "1")][..], 51 | f | 128 | 512 | w),
+            (&[("KW_JIT_TAIL", "0")], 51 | f | w),
+            (&[("KW_JIT_CHAIN", "0")], 51 | f | 128 | w),
+            (&[("KW_JIT_V2", "1")], 51 | f | 128 | 256 | 512 | w),
             // Chaining needs tail calls.
-            (&[("KW_JIT_TAIL", "0"), ("KW_JIT_CHAIN", "1")], 51 | f),
+            (&[("KW_JIT_TAIL", "0"), ("KW_JIT_CHAIN", "1")], 51 | f | w),
         ] {
             assert_eq!(k_env(vars).caps(), caps, "{vars:?}");
         }
         assert_eq!(k(false).caps(), 0);
         assert_eq!(unattached().caps(), 0);
+        // A host whose probe failed does not offer the bit.
+        let cfg = JitConfig {
+            enabled: true,
+            tuning: JitTuning::default(),
+            fma: false,
+            wide_mul: false,
+        };
+        assert_eq!(
+            JitTuning::default().caps(cfg.fma, cfg.wide_mul),
+            51 | 128 | 512
+        );
+    }
+
+    #[test]
+    fn the_wide_mul_probe_compiles_on_this_engine() {
+        assert!(probe_wide_mul(
+            &Engine::new(&crate::engine::config()).unwrap()
+        ));
+        let mut off = crate::engine::config();
+        off.wasm_wide_arithmetic(false);
+        assert!(!probe_wide_mul(&Engine::new(&off).unwrap()));
+    }
+
+    #[test]
+    fn wide_multiply_gives_the_high_words() {
+        let engine = Engine::new(&crate::engine::config()).unwrap();
+        let wasm = wat(r#"(module
+              (func (export "umulh") (param i64 i64) (result i64)
+                (i64.mul_wide_u (local.get 0) (local.get 1)) (return))
+              (func (export "smulh") (param i64 i64) (result i64)
+                (i64.mul_wide_s (local.get 0) (local.get 1)) (return)))"#);
+        let module = Module::new(&engine, wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let i = Instance::new(&mut store, &module, &[]).unwrap();
+        let mut hi = |name: &str, a: i64, b: i64| {
+            i.get_typed_func::<(i64, i64), i64>(&mut store, name)
+                .unwrap()
+                .call(&mut store, (a, b))
+                .unwrap()
+        };
+        assert_eq!(hi("umulh", -1, -1) as u64, 0xFFFF_FFFF_FFFF_FFFE);
+        assert_eq!(hi("umulh", 1 << 63, 4), 2);
+        assert_eq!(hi("smulh", -1, -1), 0);
+        assert_eq!(hi("smulh", i64::MIN, 2), -1);
+        assert_eq!(hi("smulh", i64::MIN, i64::MIN), 0x4000_0000_0000_0000);
     }
 
     /// A JIT on with a budget of 8, attached to no kernel.
@@ -823,6 +897,7 @@ mod tests {
             enabled: true,
             tuning: JitTuning::default(),
             fma: true,
+            wide_mul: true,
         };
         JitHost::new(cfg, JitBudget::new(8))
     }
@@ -1059,7 +1134,8 @@ mod tests {
         // The slot keeps its content: the function in it answers as `caps` does.
         let held = t.table.get(&mut t.store, 5).unwrap();
         let held = held.unwrap_func().unwrap().typed::<(), i32>(&t.store);
-        let caps = JitTuning::default().caps(fma_fused(t.store.engine()));
+        let caps =
+            JitTuning::default().caps(fma_fused(t.store.engine()), wide_mul(t.store.engine()));
         assert_eq!(
             now(held.unwrap().call_async(&mut t.store, ())).unwrap(),
             caps
@@ -1274,6 +1350,7 @@ mod tests {
             enabled: true,
             tuning: JitTuning::default(),
             fma,
+            wide_mul: wide_mul(&engine),
         };
         let mut store = Store::new(&engine, Data(JitHost::new(cfg, JitBudget::new(1000))));
         limit_instances(&mut store);

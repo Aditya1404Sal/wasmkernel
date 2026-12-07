@@ -20,7 +20,8 @@ pub(crate) fn config() -> wasmtime::Config {
         .async_stack_size(4 << 20)
         .cranelift_opt_level(wasmtime::OptLevel::Speed)
         .native_unwind_info(false)
-        .shared_memory(true);
+        .shared_memory(true)
+        .wasm_wide_arithmetic(true);
     cfg
 }
 

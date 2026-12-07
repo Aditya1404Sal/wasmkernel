@@ -932,10 +932,12 @@ fn boot(
     let wasi = WasiState::new(&cmdline, initrd, shared.clock.clone());
     // Before the kernel starts: the probe is a Store of its own, never run inside an import.
     let fma = opts.jit && jit::fma_fused(&engine);
+    let wide_mul = opts.jit && jit::wide_mul(&engine);
     let jit_cfg = JitConfig {
         enabled: opts.jit,
         tuning: opts.jit_tuning,
         fma,
+        wide_mul,
     };
     // One budget for every CPU of the machine; its end resets the kernel's code when the kernel
     // can resume one (`kw_resume`).
@@ -4312,7 +4314,7 @@ pub(crate) mod tests {
         assert_eq!(
             line(&asks, true),
             (
-                JitTuning::default().caps(jit::fma_fused(&engine)),
+                JitTuning::default().caps(jit::fma_fused(&engine), jit::wide_mul(&engine)),
                 "[host] jit: 0 compiled, 0 live (max 0), 0 freed, 0 failed, 0 ms compiling 0 KiB (longest 0.00 ms); 0 refused"
                     .into()
             )
