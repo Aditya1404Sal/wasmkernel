@@ -3267,6 +3267,7 @@ pub(crate) mod tests {
             mtu: None,
             mac,
             routes: Vec::new(),
+            name_policy: None,
         }
     }
 

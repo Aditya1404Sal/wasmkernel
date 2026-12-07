@@ -149,6 +149,7 @@ pub(crate) fn null_net(mac: [u8; 6]) -> Net {
         mtu: None,
         mac,
         routes: Vec::new(),
+        name_policy: None,
     }
 }
 

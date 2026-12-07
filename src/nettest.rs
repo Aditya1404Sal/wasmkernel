@@ -1041,14 +1041,14 @@ mod routes {
     }
 
     /// The machine of `opts` with its shell up.
-    fn shell(opts: Options) -> Started {
+    pub(super) fn shell(opts: Options) -> Started {
         let s = start(opts);
         type_until(&s.ctl, &s.out, "echo ready-$((6*7))\n", "ready-42", LIMIT);
         s
     }
 
     /// Types `cmd` once; its output, between marks the typed line's echo lacks.
-    fn ask(s: &Started, n: u32, cmd: &str) -> String {
+    pub(super) fn ask(s: &Started, n: u32, cmd: &str) -> String {
         let (open, close) = (format!("Q{}Q", n + n), format!("Z{}Z", n * 7));
         let line = format!("echo Q$(({n}+{n}))Q; {cmd}; echo Z$(({n}*7))Z\n");
         s.ctl.push_input(line.as_bytes());
@@ -1070,7 +1070,7 @@ mod routes {
         }
     }
 
-    fn end(s: &Started) {
+    pub(super) fn end(s: &Started) {
         s.m.stop(Exit {
             code: 124,
             reason: "test".into(),
@@ -1080,11 +1080,11 @@ mod routes {
     /// Node's RT.4: two requests in one write, the first one slower.
     const PIPELINED: &str = r"printf 'GET /a HTTP/1.1\r\nHost: api.local\r\n\r\nGET /b HTTP/1.1\r\nHost: api.local\r\nConnection: close\r\n\r\n' | nc api.local 80";
 
-    fn kernel() -> Option<std::path::PathBuf> {
+    pub(super) fn kernel() -> Option<std::path::PathBuf> {
         var("UNKERNEL_TEST_KERNEL")
     }
 
-    fn options(k: &Path, dir: &TempDir, net: Net) -> Options {
+    pub(super) fn options(k: &Path, dir: &TempDir, net: Net) -> Options {
         Options {
             net: Some(net),
             ..real(k, dir, None)
@@ -1181,5 +1181,171 @@ mod routes {
         let got = ask(&r, 3, "nslookup api.local");
         assert!(got.contains("198.51.100.1"), "{got:?}");
         end(&r);
+    }
+}
+
+/// The name policy on the real kernel's base shell: Node's PO rows.
+mod policy {
+    use std::io::Read;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::routes::{ask, end, kernel, options, shell};
+    use crate::net::{Net, NetBackendKind};
+    use crate::netsni::{NamePolicy, PolicyInfo, SniffProtocol, Transport, Verdict, sniff_tls};
+    use crate::testdir::TempDir;
+    use crate::testhttp::Server;
+
+    const HELLO: &[u8] = include_bytes!("netsni/fixtures/clienthello-node.bin");
+
+    /// Node's `PO.info` line.
+    fn line(i: &PolicyInfo) -> String {
+        let t = match i.transport {
+            Transport::Tcp => "tcp",
+            Transport::Udp => "udp",
+        };
+        let p = match i.protocol {
+            Some(SniffProtocol::Tls) => "tls",
+            Some(SniffProtocol::Http) => "http",
+            None => "-",
+        };
+        let (d, n) = (i.dns_name.as_deref(), i.name.as_deref());
+        format!(
+            "PO.info transport={t} host={} port={} dnsName={} protocol={p} name={}",
+            i.host,
+            i.port,
+            d.unwrap_or("-"),
+            n.unwrap_or("-")
+        )
+    }
+
+    /// Node's raw server Q: each connection's first 4096 bytes, closed 1.5 s after its accept.
+    fn raw_server() -> (u16, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let i = {
+                    let mut all = g.lock().unwrap();
+                    all.push(Vec::new());
+                    all.len() - 1
+                };
+                let g = g.clone();
+                thread::spawn(move || {
+                    let t = Instant::now();
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut b = vec![0; 4096];
+                    while t.elapsed() < Duration::from_millis(1500) {
+                        match s.read(&mut b) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let mut all = g.lock().unwrap();
+                                let first = &mut all[i];
+                                let room = 4096 - first.len().min(4096);
+                                first.extend_from_slice(&b[..n.min(room)]);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+        (port, got)
+    }
+
+    #[test]
+    fn a_name_policy_on_the_real_kernel() {
+        let Some(k) = kernel() else { return };
+        let dir = TempDir::new();
+        let files = vec![
+            ("ok".into(), b"ok".to_vec()),
+            ("ch.bin".into(), HELLO.to_vec()),
+        ];
+        let http = Server::files(files, &[]);
+        let p: u16 = http.origin().rsplit(':').next().unwrap().parse().unwrap();
+        let (q, raw) = raw_server();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a = asked.clone();
+        // Node's PO policy: allowed.test and 192.0.2.1 go to P (443 to Q), denied.test and UDP
+        // are refused.
+        let policy = NamePolicy::new(move |i| {
+            a.lock().unwrap().push(i.clone());
+            let port = if i.port == 443 { q } else { p };
+            let local = Verdict::Connect {
+                host: Some("127.0.0.1".into()),
+                port: Some(port),
+            };
+            match (i.transport, i.name.as_deref()) {
+                (Transport::Udp, _) | (_, Some("denied.test")) => Verdict::Refuse,
+                (_, Some("allowed.test")) => local,
+                _ if i.host == Ipv4Addr::new(192, 0, 2, 1) => local,
+                _ => Verdict::Allow,
+            }
+        });
+        let net = Net {
+            name_policy: Some(policy),
+            ..Net::cli(NetBackendKind::Direct, None)
+        };
+        let s = shell(options(&k, &dir, net));
+        let hosts = r"printf '192.0.2.1 allowed.test\n192.0.2.2 denied.test\n' >> /etc/hosts";
+        ask(&s, 1, &format!("/usr/lib/kw/net wait; {hosts}"));
+        let po1 = ask(&s, 2, "wget -qO- http://allowed.test/ok");
+        let po2 = ask(&s, 3, "wget -qO- http://denied.test/; echo rc=$?");
+        let po3 = ask(
+            &s,
+            4,
+            "wget -qO- https://allowed.test:443/ 2>&1 | head -c 300",
+        );
+        let fetched = ask(
+            &s,
+            5,
+            "wget -qO /tmp/ch.bin http://allowed.test/ch.bin; wc -c < /tmp/ch.bin",
+        );
+        let po3b = ask(&s, 6, "nc -w2 allowed.test 443 </tmp/ch.bin; echo rc=$?");
+        let po4 = ask(&s, 7, "nc -w1 192.0.2.1 8080 </dev/null; echo rc=$?");
+        let po5 = ask(&s, 8, "nc -u -w1 192.0.2.1 9999 </dev/null; echo rc=$?");
+        let po5b = ask(&s, 9, "echo x | nc -u -w1 192.0.2.1 9999; echo rc=$?");
+        thread::sleep(Duration::from_millis(1600));
+        let log = s.log.text();
+        end(&s);
+        let lines: Vec<String> = asked.lock().unwrap().iter().map(line).collect();
+        eprintln!("PO.3 {po3:?}\n{}\n{log}", lines.join("\n"));
+        assert!(po1.contains("ok"), "{po1:?}\n{log}");
+        assert!(po2.contains("rc=1"), "{po2:?}");
+        assert!(fetched.contains("1588"), "{fetched:?}");
+        for (row, out) in [("3b", &po3b), ("4", &po4), ("5", &po5), ("5b", &po5b)] {
+            assert!(out.contains("rc=0"), "PO.{row}: {out:?}");
+        }
+        // PO.3 (busybox wget's TLS) is recorded, not compared: Node's sniffer read no hello.
+        let tls_wget = "PO.info transport=tcp host=192.0.2.1 port=443 ";
+        assert!(lines[2].starts_with(tls_wget), "{lines:?}");
+        let want = [
+            "PO.info transport=tcp host=192.0.2.1 port=80 dnsName=- protocol=http name=allowed.test",
+            "PO.info transport=tcp host=192.0.2.2 port=80 dnsName=- protocol=http name=denied.test",
+            lines[2].as_str(),
+            "PO.info transport=tcp host=192.0.2.1 port=80 dnsName=- protocol=http name=allowed.test",
+            "PO.info transport=tcp host=192.0.2.1 port=443 dnsName=- protocol=tls name=example.org",
+            "PO.info transport=tcp host=192.0.2.1 port=8080 dnsName=- protocol=- name=-",
+            "PO.info transport=udp host=192.0.2.1 port=9999 dnsName=- protocol=- name=-",
+        ];
+        assert_eq!(lines, want);
+        // PO.3b: Q got Node's hello whole.
+        let raw = raw.lock().unwrap().clone();
+        let hello = raw
+            .iter()
+            .find(|b| b.first() == Some(&22) && b.len() == HELLO.len());
+        let hello = hello.unwrap_or_else(|| panic!("no hello at Q: {raw:?}"));
+        let name = sniff_tls(hello).and_then(|s| s.name);
+        assert_eq!(name.as_deref(), Some("example.org"));
+        let net: Vec<&str> = log.lines().filter(|l| l.starts_with("[net]")).collect();
+        assert_eq!(
+            net,
+            ["[net] tcp 192.0.2.2:80: connection refused by policy"]
+        );
     }
 }

@@ -43,6 +43,7 @@ mod netdirect;
 mod netloop;
 mod netpolicy;
 mod netroutes;
+mod netsni;
 mod netstack;
 #[cfg(test)]
 mod nettest;
@@ -118,6 +119,10 @@ pub use mounts::{
 pub use net::{Net, NetBackendKind};
 pub use netpolicy::{Kind, Policy, Range};
 pub use netroutes::{FetchRoute, RouteBody, RouteHandler, RouteRequest, RouteResponse};
+pub use netsni::{
+    NamePolicy, PolicyFn, PolicyInfo, SniffProtocol, Sniffed, Transport, Verdict, sniff_http,
+    sniff_tls,
+};
 pub use shm::{Shm, ShmClose, ShmCode, ShmError, ShmFile, ShmInfo, ShmOrigin, ShmStats};
 pub use snapshot::{DiskState, HoldDecision, Snapshot, SnapshotError, SnapshotOptions, TtySession};
 pub use tty::{End, Output, SessionCode, SessionError, Size, Stage, User};

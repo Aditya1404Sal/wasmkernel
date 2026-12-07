@@ -20,6 +20,7 @@ use crate::loopthread::LoopThread;
 use crate::net::{Net, NetBackendKind, NetShared};
 use crate::netdirect::{DirectBackend, DirectConfig};
 use crate::netroutes::RoutesBackend;
+use crate::netsni::PolicyBackend;
 use crate::netstack::{Backend, Event, MAX_FRAME, NetStack, StackConfig};
 #[cfg(test)]
 use crate::netstack::{ConnId, FlowId, LookupError, NetError, QueryId};
@@ -107,7 +108,8 @@ pub(crate) trait LoopBackend: Backend + Send {
     }
 }
 
-/// The backend `net` names: the inner one (none for `NoHost`), then the routes around it.
+/// The backend `net` names: the inner one (none for `NoHost`), the name policy around it, then
+/// the routes around both, so routed names never reach the policy.
 pub(crate) fn make_backend(
     net: &Net,
     registry: Registry,
@@ -115,16 +117,28 @@ pub(crate) fn make_backend(
     log: Log,
 ) -> io::Result<Box<dyn LoopBackend>> {
     let routed = !net.routes.is_empty() || net.backend == NetBackendKind::NoHost;
-    let inner_sink = if routed {
+    let mid_sink = if routed {
         sink.detached()
     } else {
         sink.clone()
     };
+    let inner_sink = match &net.name_policy {
+        Some(_) => mid_sink.detached(),
+        None => mid_sink.clone(),
+    };
     let inner = inner_backend(net, registry, inner_sink.clone(), log.clone());
-    match inner {
-        Some(inner) if !routed => Ok(inner),
-        inner => {
-            let routes = RoutesBackend::new(inner, inner_sink, &net.routes, sink, log);
+    let mid = match (inner, &net.name_policy) {
+        (Some(inner), Some(p)) => {
+            let policy =
+                PolicyBackend::new(inner, inner_sink, p.clone(), mid_sink.clone(), log.clone());
+            Some(Box::new(policy) as Box<dyn LoopBackend>)
+        }
+        (inner, _) => inner,
+    };
+    match mid {
+        Some(mid) if !routed => Ok(mid),
+        mid => {
+            let routes = RoutesBackend::new(mid, mid_sink, &net.routes, sink, log);
             Ok(Box::new(routes.map_err(io::Error::other)?))
         }
     }

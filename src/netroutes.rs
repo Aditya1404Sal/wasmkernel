@@ -745,7 +745,7 @@ fn inflate(r: impl Read + Send + 'static) -> Box<dyn Read + Send> {
     }
 }
 
-fn panic_text(p: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_text(p: &(dyn Any + Send)) -> String {
     match (p.downcast_ref::<&str>(), p.downcast_ref::<String>()) {
         (Some(s), _) => (*s).to_string(),
         (_, Some(s)) => s.clone(),

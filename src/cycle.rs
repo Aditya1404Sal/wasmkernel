@@ -925,6 +925,7 @@ mod tests {
             mtu: None,
             mac: DEFAULT_MAC,
             routes: Vec::new(),
+            name_policy: None,
         }
     }
 

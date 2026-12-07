@@ -22,6 +22,7 @@ use crate::mem::GuestMem;
 use crate::netloop::{self, Loop, LoopHandle};
 use crate::netpolicy::{Policy, host_addresses};
 use crate::netroutes::FetchRoute;
+use crate::netsni::NamePolicy;
 use crate::netstack::{DEFAULT_MAC, MAX_FRAME, Output, StackConfig, StackStats};
 use crate::netwisp::WispUrl;
 
@@ -67,6 +68,9 @@ pub struct Net {
     /// Names the host answers on port 80 (Node's fetchRoutes), in address order: the first is
     /// 198.51.100.1.
     pub routes: Vec<(String, FetchRoute)>,
+    /// Asked before each guest connection or UDP flow leaves the host (Node's policyBackend);
+    /// routed names' port 80 never reaches it.
+    pub name_policy: Option<NamePolicy>,
 }
 
 impl Net {
@@ -81,6 +85,7 @@ impl Net {
             mtu,
             mac: DEFAULT_MAC,
             routes: Vec::new(),
+            name_policy: None,
         }
     }
 }
