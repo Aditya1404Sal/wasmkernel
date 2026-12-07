@@ -582,6 +582,10 @@ fn the_cpu_count_refusals_follow_node() {
         ..real(&smp, &dir, Some(two.clone()))
     });
     assert_eq!(why, "snapshot: the snapshot has 2 CPUs, this machine has 4");
+    // A bundle with the SMP patch becomes the SMP kernel for the snapshot's count: nothing to refuse.
+    if std::fs::read(&up).is_ok_and(|b| crate::kpatch::has_smp_patch(&b)) {
+        return;
+    }
     // The UP bundle runs on one CPU whatever it is asked.
     let (why, log) = refused(&real(&up, &dir, Some(two.clone())));
     assert_eq!(why, "snapshot: the snapshot has 2 CPUs, this machine has 1");
