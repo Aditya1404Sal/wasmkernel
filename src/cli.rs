@@ -208,6 +208,12 @@ Where this host differs from js/cli.ts:
   only; --smp is refused (js/cli.ts ignores flags it does not know); --cpus
   does not imply --worker (there is no worker mode). The warning for more
   CPUs than host threads names std::thread::available_parallelism().
+- A flag or --input token that js/cli.ts runs and this host lacks (the list
+  at the end) exits 255 with "[host] --NAME: this host does not have it yet"
+  before anything starts (js/cli.ts has these; it ignores flags it does not
+  know).
+- The JIT offers bit 10 (the wide multiplies kwemu's UMULH and SMULH use),
+  which wasmtime has; on Node 24 it is off.
 - The JIT budget (--jit-budget) is for the whole machine, not per CPU.
 - At the JIT budget the host restarts the kernel's code from a copy of its
   memory (js/cli.ts has no budget: V8 collects JIT code); --no-jit-reset
