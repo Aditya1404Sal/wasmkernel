@@ -120,6 +120,11 @@ fn sha256(b: &[u8]) -> [u8; 32] {
 
 /// The target module's bytes from the base module's and the patch; both SHA-256 hashes are checked.
 pub(crate) fn apply_kernel_patch(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, PatchError> {
+    apply(base, patch, true)
+}
+
+/// Node's walk; `verify` false skips both hash checks.
+fn apply(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>, PatchError> {
     let mut r = Reader::new(patch);
     let h = header(&mut r)?;
     if base.len() as u64 != h.base_length {
@@ -129,7 +134,7 @@ pub(crate) fn apply_kernel_patch(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, P
             h.base_length
         ));
     }
-    if sha256(base) != h.base_sha256 {
+    if verify && sha256(base) != h.base_sha256 {
         return fail("kernel patch: the base module is not the one the patch was made for");
     }
     let remapped;
@@ -146,62 +151,81 @@ pub(crate) fn apply_kernel_patch(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, P
     }
     // The controls must add up to the target before anything is allocated for it.
     let mut add_total = 0u64;
-    let mut total = 0u64;
+    let mut copy_total = 0u64;
     for &(add, copy, _) in &ctrl {
-        let sums = (
-            add_total.checked_add(add),
-            total.checked_add(add).and_then(|t| t.checked_add(copy)),
-        );
-        let (Some(a), Some(t)) = sums else {
+        let (Some(a), Some(c)) = (add_total.checked_add(add), copy_total.checked_add(copy)) else {
             return fail("kernel patch: corrupt control");
         };
-        (add_total, total) = (a, t);
+        (add_total, copy_total) = (a, c);
     }
-    if total > h.target_length || h.target_length > MAX_TARGET {
+    // The extra bytes are the patch's tail, so the controls' copy lengths place them.
+    let extra_start = match (patch.len() as u64).checked_sub(copy_total) {
+        Some(s) if s >= r.p as u64 => s as usize,
+        _ => return fail("kernel patch: corrupt extra bytes"),
+    };
+    let total = add_total.checked_add(copy_total);
+    if total.is_none_or(|t| t > h.target_length) || h.target_length > MAX_TARGET {
         return fail("kernel patch: corrupt control");
     }
-    if total < h.target_length {
+    if total != Some(h.target_length) {
         return fail("kernel patch: short output");
     }
-    let mut diff = vec![0u8; add_total as usize];
-    let mut i = 0u64;
-    while i < add_total {
-        i = i.saturating_add(r.uleb()?); // zeros
-        let lit = r.uleb()?;
-        if i.saturating_add(lit) > add_total {
-            return fail("kernel patch: corrupt difference bytes");
-        }
-        let bytes = r.take(lit)?;
-        diff[i as usize..i as usize + bytes.len()].copy_from_slice(bytes);
-        i += lit;
-    }
-    let extra = &patch[r.p..];
     let mut out = vec![0u8; h.target_length as usize];
-    let (mut o, mut op, mut dp, mut ep) = (0usize, 0i128, 0usize, 0usize);
+    let (mut o, mut op, mut dp, mut ep) = (0usize, 0i128, 0u64, extra_start);
+    // The difference runs are read while the controls are walked; a run can span controls.
+    let (mut diff_at, mut literal_end) = (0u64, r.p);
     for &(add, copy, seek) in &ctrl {
-        let (add, copy) = (add as usize, copy as usize);
-        if o + add + copy > out.len() || op < 0 || op + add as i128 > src.len() as i128 {
+        let (add_len, copy_len) = (add as usize, copy as usize);
+        if o + add_len + copy_len > out.len() || op < 0 || op + add as i128 > src.len() as i128 {
             return fail("kernel patch: corrupt control");
         }
-        let s = &src[op as usize..op as usize + add];
-        for (k, (d, s)) in out[o..o + add].iter_mut().zip(s).enumerate() {
-            *d = s.wrapping_add(diff[dp + k]);
+        out[o..o + add_len].copy_from_slice(&src[op as usize..op as usize + add_len]);
+        let end = dp + add;
+        while diff_at < end {
+            if r.p == literal_end {
+                diff_at = diff_at.saturating_add(r.uleb()?); // zeros
+                let lit = r.uleb()?;
+                if diff_at.saturating_add(lit) > add_total {
+                    return fail("kernel patch: corrupt difference bytes");
+                }
+                literal_end = usize::try_from(lit)
+                    .ok()
+                    .and_then(|l| r.p.checked_add(l))
+                    .unwrap_or(usize::MAX);
+                if literal_end > extra_start {
+                    return fail(
+                        "kernel patch: truncated (its difference runs reach into the extra bytes at its end)",
+                    );
+                }
+            }
+            if diff_at >= end {
+                continue;
+            }
+            let changed = ((end - diff_at) as usize).min(literal_end - r.p);
+            let at = o + (diff_at - dp) as usize;
+            for (d, b) in out[at..at + changed].iter_mut().zip(&patch[r.p..]) {
+                *d = d.wrapping_add(*b);
+            }
+            diff_at += changed as u64;
+            r.p += changed;
         }
-        o += add;
+        o += add_len;
         op += add as i128;
-        dp += add;
-        // Short extra bytes leave zeros, as in Node; the result hash then refuses them.
-        let from = extra.get(ep..).unwrap_or_default();
-        let have = from.len().min(copy);
-        out[o..o + have].copy_from_slice(&from[..have]);
-        o += copy;
-        ep += copy;
+        dp = end;
+        out[o..o + copy_len].copy_from_slice(&patch[ep..ep + copy_len]);
+        o += copy_len;
+        ep += copy_len;
         op += i128::from(seek);
+    }
+    if r.p != extra_start {
+        return fail(
+            "kernel patch: bytes left between its difference runs and its extra bytes (padded?)",
+        );
     }
     if o != out.len() {
         return fail("kernel patch: short output");
     }
-    if sha256(&out) != h.target_sha256 {
+    if verify && sha256(&out) != h.target_sha256 {
         return fail("kernel patch: the result does not match the patch's hash");
     }
     Ok(out)

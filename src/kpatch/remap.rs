@@ -16,6 +16,19 @@ pub(super) struct Remap {
     data: Vec<(u64, u64, i64)>,
 }
 
+#[cfg(test)]
+impl Remap {
+    /// A map of function indices only.
+    pub(super) fn for_funcs(funcs: Vec<i32>) -> Self {
+        Remap {
+            funcs,
+            globals: vec![],
+            types: vec![],
+            data: vec![],
+        }
+    }
+}
+
 /// Read the tables written by kwremap.mjs encodeRemap(): each map as a count and zigzag deltas from i.
 pub(super) fn decode_remap(r: &mut Reader) -> Result<Remap, PatchError> {
     fn map(r: &mut Reader) -> Result<Vec<i32>, PatchError> {

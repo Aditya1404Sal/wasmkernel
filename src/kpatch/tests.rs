@@ -212,3 +212,71 @@ fn the_release_bundle_gives_nodes_smp_kernel() {
     assert!(has_smp_patch(&bundle));
     assert_eq!(smp_kernel_from_bundle(&bundle).unwrap().unwrap(), want);
 }
+
+fn crossing_patch() -> Vec<u8> {
+    let mut p = b"KWP1".to_vec();
+    p.extend([0, 8, 9]);
+    p.extend([0u8; 64]);
+    p.extend([
+        3, // three controls: add, copy, zigzag seek
+        2, 1, 2, 3, 1, 0, 2, 0, 0, // runs: three zeros, three literals, a trailing zero
+        3, 3, 1, 2, 3, 1, 0, // extra bytes
+        99, 98,
+    ]);
+    p
+}
+
+#[test]
+fn runs_cross_control_boundaries_as_in_node() {
+    let base = [10u8, 20, 30, 40, 50, 60, 70, 80];
+    let patch = crossing_patch();
+    assert_eq!(
+        apply(&base, &patch, false).unwrap(),
+        [10, 20, 99, 40, 51, 62, 98, 73, 80]
+    );
+    let mut overrun = patch.clone();
+    overrun[patch.len() - 4] = 2;
+    assert_eq!(
+        err(apply(&base, &overrun, false)),
+        "kernel patch: corrupt difference bytes"
+    );
+    assert_eq!(
+        err(apply(&base, &patch[..patch.len() - 1], false)),
+        "kernel patch: truncated (its difference runs reach into the extra bytes at its end)"
+    );
+    let mut padded = patch.clone();
+    padded.push(0);
+    assert_eq!(
+        err(apply(&base, &padded, false)),
+        "kernel patch: bytes left between its difference runs and its extra bytes (padded?)"
+    );
+    let mut big = patch.clone();
+    big[7 + 64 + 2] = 100; // the first control's copy length
+    assert_eq!(
+        err(apply(&base, &big, false)),
+        "kernel patch: corrupt extra bytes"
+    );
+}
+
+#[test]
+fn remap_rewrites_length_fields_across_127_both_ways() {
+    let tail = custom("tail", &[1, 2, 3]);
+    let wasm = |padding: usize, callee: usize| {
+        let mut body = vec![0, 0x10];
+        body.extend(uleb(callee));
+        body.extend(vec![0x01; padding]);
+        body.push(0x0b);
+        let mut code = vec![1];
+        code.extend(uleb(body.len()));
+        code.extend(body);
+        let mut s = vec![10];
+        s.extend(uleb(code.len()));
+        cat(&[&HEADER, &s, &code, &tail])
+    };
+    for padding in [121, 123] {
+        let (short, long) = (wasm(padding, 0), wasm(padding, 128));
+        let map = |funcs: Vec<i32>| remap::Remap::for_funcs(funcs);
+        assert_eq!(apply_remap(&short, &map(vec![128])).unwrap(), long);
+        assert_eq!(apply_remap(&long, &map(vec![0; 129])).unwrap(), short);
+    }
+}
