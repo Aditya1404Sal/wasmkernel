@@ -33,7 +33,7 @@ use crate::machine::Shared;
 use crate::mem::{GuestMem, Ram};
 use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::shm::{IRQ_SHM, ShmDevice};
-use crate::smp::Smp;
+use crate::smp::{self, Smp};
 use crate::snapshot::{self, DeviceStates, MemImage, Snapshot};
 use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks};
 use crate::vsock::{IRQ_VSOCK, VsockDevice, VsockStats};
@@ -917,6 +917,7 @@ fn resume(
     end: u64,
     snap: Option<&Snapshot>,
     image: &MemImage,
+    prof: Option<u64>,
 ) -> Result<tasks::Entry, String> {
     let h = store.data();
     if !h.can_resume {
@@ -940,6 +941,7 @@ fn resume(
     let Some(s) = snap else {
         return Ok(tasks::Entry::Resume(kw_resume));
     };
+    profile_off(&mut m, prof);
     // Requests raised before the snapshot are gone; another console size is raised.
     let control = &shared.control;
     let word = if control.restore_size(s.console_size) {
@@ -953,6 +955,14 @@ fn resume(
     restore_devices(store.data_mut(), &s.devices)?;
     control.restore_input(&s.input);
     Ok(tasks::Entry::Resume(kw_resume))
+}
+
+/// Node's `profileOff`: this host has no profiler, so a snapshot saved with one stops sampling.
+fn profile_off(m: &mut GuestMem, prof: Option<u64>) {
+    let Some(prof) = prof else { return };
+    if m.read_u32(prof).ok() == Some(smp::PROF_VERSION) {
+        let _ = m.write_u32(prof + smp::PROF_FLAGS, 0);
+    }
 }
 
 /// Node's `restoreDevices` for this host's devices, in its order: the state the kernel told the
@@ -1109,11 +1119,11 @@ impl Cpu {
         let (entry, name) = match (start, begin) {
             (Some(start), _) => (tasks::Entry::Start(start), "_start"),
             (None, Begin::Restore(s)) => (
-                resume(&mut store, &instance, end, Some(s), &s.memory)?,
+                resume(&mut store, &instance, end, Some(s), &s.memory, prof)?,
                 "kw_resume",
             ),
             (None, Begin::Reset(image)) => {
-                let entry = resume(&mut store, &instance, end, None, image)?;
+                let entry = resume(&mut store, &instance, end, None, image, prof)?;
                 let word = reset_word(store.data());
                 let ram = store
                     .data()

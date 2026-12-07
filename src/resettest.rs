@@ -261,6 +261,23 @@ fn a_reset_whose_channel_does_not_answer_keeps_no_connection_and_runs_on() {
 }
 
 #[test]
+fn a_jit_reset_leaves_the_kernels_sampling_flags_alone() {
+    let prof = r#"(global (export "kw_prof") i32 (i32.const 3072))
+      (data (i32.const 3072) "\02\00\00\00\02\00\00\00")"#;
+    let resumed = "(call $exit (i32.load (i32.const 3076)))";
+    let r = start(&reset_kernel(prof, WANT, POINT, resumed), |_, _| {});
+    let exit = r.ended();
+    assert_eq!(
+        code(&exit),
+        (2, "halt".into()),
+        "{:?} {}",
+        r.out.text(),
+        r.log.text()
+    );
+    assert_eq!(resets(&r.log.text()), 1, "{}", r.log.text());
+}
+
+#[test]
 fn a_user_request_goes_before_a_reset() {
     // The reset is wanted before the gate; the user's request is queued while the kernel waits
     // there, so CPU 0's next look finds both.

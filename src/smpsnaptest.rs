@@ -609,3 +609,23 @@ fn restores_nodes_smp2_console_file() {
         reason: "test".into(),
     });
 }
+
+#[test]
+fn restores_nodes_smp2_profiled_file_with_sampling_off() {
+    let Some(set) = var("UNKERNEL_TEST_NODE_PROFILE") else {
+        return;
+    };
+    let dir = TempDir::new();
+    let file = "smp2-profile.kwsnap";
+    let snap = Snapshot::read_file(&set.join(file)).unwrap();
+    let Some(mut opts) = smp_options(&dir, 0, Some(Arc::new(snap))) else {
+        return;
+    };
+    opts.net = Some(null_net(DEFAULT_MAC));
+    let words = crate::restoretest::profiled_flags(opts, &set, file);
+    assert_eq!(
+        words,
+        (2, 0),
+        "kw_prof's version and flags after the restore"
+    );
+}

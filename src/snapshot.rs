@@ -107,6 +107,22 @@ pub(crate) struct MemImage {
     pub(crate) data: Vec<u8>,
 }
 
+#[cfg(test)]
+impl MemImage {
+    /// The little-endian u32 at `at` (a zero chunk reads 0); None past the memory.
+    pub(crate) fn read_u32(&self, at: u64) -> Option<u32> {
+        if at + 4 > self.memory_bytes {
+            return None;
+        }
+        let (c, o) = ((at / CHUNK as u64) as u32, (at % CHUNK as u64) as usize);
+        let Some(i) = self.chunks.iter().position(|&x| x == c) else {
+            return Some(0);
+        };
+        let b = &self.data[i * CHUNK + o..i * CHUNK + o + 4];
+        Some(u32::from_le_bytes(b.try_into().unwrap()))
+    }
+}
+
 /// Stores a snapshot while the kernel waits at its consistent point; Err or a panic gives up on
 /// it. The token is cancelled when the snapshot is given up (an Err, a panic, the timeout or a
 /// stop): remove what was stored, since it will not be resumed as the machine's state.

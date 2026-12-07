@@ -27,7 +27,9 @@ pub(crate) const IPI_STOP: u32 = 1 << 26;
 /// KW_IPI_KICK: no handler; it ends a blocking wait, and an idle CPU takes it as an interrupt.
 const IPI_KICK: u32 = 1 << 27;
 /// `kw_prof`'s version that holds the interrupt words.
-const PROF_VERSION: u32 = 2;
+pub(crate) const PROF_VERSION: u32 = 2;
+/// Where `kw_prof`'s sampling flags are.
+pub(crate) const PROF_FLAGS: u64 = 4;
 /// Where `kw_prof`'s `irq_word[NR_CPUS]` starts.
 const PROF_WORDS: u64 = 56;
 /// -ENOSYS: the answer of `wasm_cpu_start` for a CPU that will not run.

@@ -530,6 +530,112 @@ pub(crate) fn own_snapshot() -> Option<&'static Own> {
     .as_ref()
 }
 
+/// `kw_prof` at 3072 as the test kernels export it.
+const PROF: &str = r#"(global (export "kw_prof") i32 (i32.const 3072))"#;
+/// Exits with the flags word of `kw_prof` as `kw_resume` found it.
+const FLAGS: &str = "(call $exit (i32.load (i32.const 3076)))";
+
+/// `up()` with `u32 version` and `u32 flags` at 3072 (chunk 0, which tiny-up's image lacks).
+fn with_prof(version: u32, flags: u32) -> Snapshot {
+    let mut snap = up();
+    let m = &mut snap.memory;
+    assert_ne!(m.chunks.first(), Some(&0));
+    let mut chunk = vec![0u8; crate::snapshot::CHUNK];
+    chunk[3072..3076].copy_from_slice(&version.to_le_bytes());
+    chunk[3076..3080].copy_from_slice(&flags.to_le_bytes());
+    m.chunks.insert(0, 0);
+    m.data.splice(0..0, chunk);
+    snap
+}
+
+#[test]
+fn a_restore_turns_the_kernels_sampling_off() {
+    let r = restore(
+        &kernel("test-kernel", PROF, Some(FLAGS)),
+        with_prof(2, 2),
+        |_| {},
+    );
+    assert_eq!(
+        (r.exit.code, r.exit.reason.as_str()),
+        (0, "halt"),
+        "{:?}",
+        r.log
+    );
+}
+
+#[test]
+fn another_kw_prof_version_is_left_alone() {
+    let r = restore(
+        &kernel("test-kernel", PROF, Some(FLAGS)),
+        with_prof(1, 2),
+        |_| {},
+    );
+    assert_eq!(
+        (r.exit.code, r.exit.reason.as_str()),
+        (2, "halt"),
+        "{:?}",
+        r.log
+    );
+}
+
+#[test]
+fn a_kernel_without_kw_prof_restores_as_before() {
+    let r = restore(
+        &kernel("test-kernel", "", Some(FLAGS)),
+        with_prof(2, 2),
+        |_| {},
+    );
+    assert_eq!(
+        (r.exit.code, r.exit.reason.as_str()),
+        (2, "halt"),
+        "{:?}",
+        r.log
+    );
+}
+
+/// Our snapshot of Node's profiled `file` restored without a profile: the u32 at `kw_prof`
+/// and the flags after it, read from a snapshot taken once the shell answers.
+pub(crate) fn profiled_flags(opts: Options, set: &Path, file: &str) -> (u32, u32) {
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(set.join("profile.json")).unwrap()).unwrap();
+    let at = meta[file]["kw_prof"].as_u64().unwrap();
+    let s = start(opts);
+    type_until(&s.ctl, &s.out, "echo after-$((6*7))\n", "after-42", LIMIT);
+    let stop = SnapshotOptions {
+        stop: true,
+        ..SnapshotOptions::default()
+    };
+    let snap =
+        s.m.snapshot(stop)
+            .unwrap_or_else(|e| panic!("{e:?} {}", s.log.text()));
+    let word = |a: u64| snap.memory.read_u32(a).unwrap();
+    let words = (word(at), word(at + 4));
+    s.m.wait();
+    words
+}
+
+#[test]
+fn restores_nodes_profiled_file_with_sampling_off() {
+    let (Some(k), Some(set)) = (
+        var("UNKERNEL_TEST_KERNEL"),
+        var("UNKERNEL_TEST_NODE_PROFILE"),
+    ) else {
+        return;
+    };
+    let snap = Snapshot::read_file(&set.join("up-profile.kwsnap")).unwrap();
+    let dir = TempDir::new();
+    let opts = Options {
+        net: Some(null_net(DEFAULT_MAC)),
+        ..real(&k, &dir, Some(Arc::new(snap)))
+    };
+    let words = profiled_flags(opts, &set, "up-profile.kwsnap");
+    assert_eq!(
+        words,
+        (2, 0),
+        "kw_prof's version and flags after the restore"
+    );
+}
+
 #[test]
 fn restores_its_own_snapshot() {
     let Some(own) = own_snapshot() else { return };
