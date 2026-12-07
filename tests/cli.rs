@@ -174,6 +174,21 @@ fn refused_flag_exits_255() {
         "{d:?}"
     );
     assert!(d.out.is_empty(), "{d:?}");
+    for (args, text) in [
+        (
+            &["k.wasm", "--camera=h264"][..],
+            "[host] --camera: this host does not have it yet\n",
+        ),
+        (
+            &["k.wasm", "--input", "{key=KeyA}"],
+            "[host] --input {key=...}: this host does not have it yet\n",
+        ),
+    ] {
+        let d = wait(host(&dir, args).spawn().unwrap(), Duration::from_secs(20));
+        assert_eq!(d.status.code(), Some(255), "{d:?}");
+        assert_eq!(d.err, text, "{d:?}");
+        assert!(d.out.is_empty(), "{d:?}");
+    }
 }
 
 #[test]

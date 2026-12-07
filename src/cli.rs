@@ -252,8 +252,10 @@ after {save}, a later boot, or another program), and the first write after a
 restore makes the snapshot unrestorable. A writable image FILE gets a
 FILE.kwsnap with its write generation when a snapshot first includes it.
 
-The other flags of js/cli.ts (Tailscale, display, sound, ...) are not in this
-host yet.
+These flags and tokens of js/cli.ts are refused (exit 255) until a use needs
+them: --display, --gpu, --sound, --sound-wav, --sound-in, --sound-in-wav,
+--camera, --serial, --bluetooth, --usb, --profile*, --worker, --tailscale*, and
+{fb=} {key=} {rel=} {btn=} {wheel=} {abs=} {abtn=} {awheel=}.
 "#;
 
 /// What `main` runs: the boot options and what the CLI does around the boot.
@@ -303,13 +305,18 @@ pub(crate) enum Step {
 
 /// Flags of js/cli.ts that this host does not have yet.
 const NOT_YET: &[&str] = &[
+    "bluetooth",
+    "camera",
     "display",
     "gpu",
     "profile",
     "profile-hz",
     "profile-insns",
     "profile-root",
+    "serial",
     "sound",
+    "sound-in",
+    "sound-in-wav",
     "sound-wav",
     "tailscale",
     "tailscale-accept-routes",
@@ -319,8 +326,14 @@ const NOT_YET: &[&str] = &[
     "tailscale-login-server",
     "tailscale-rewrite",
     "tailscale-state",
+    "usb",
     "worker",
 ];
+
+/// "WHAT: this host does not have it yet"
+fn not_yet(what: &str) -> String {
+    format!("{what}: this host does not have it yet")
+}
 
 /// The `{NAME=...}` tokens of js/cli.ts's `--input` that this host does not have yet.
 const NOT_YET_TOKENS: &[&str] = &["fb", "key", "rel", "btn", "wheel", "abs", "abtn", "awheel"];
@@ -515,7 +528,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         let flag = a.strip_prefix("--").unwrap_or(a);
         let base = flag.split_once('=').map_or(flag, |(f, _)| f);
         if NOT_YET.contains(&base) {
-            return Err(format!("--{base}: this host does not have it yet"));
+            return Err(not_yet(&format!("--{base}")));
         }
         let mut value = |what: &str| match rest.next() {
             Some((_, v)) => Ok(v.as_str()),
@@ -803,9 +816,8 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
                 .ok_or_else(|| format!("--input: the pause {{{t}}} is not a number of seconds"))?;
             steps.push(Step::Wait(s));
         } else {
-            return Err(format!(
-                "--input: {{{t}}} is not in this host yet (it has \\n, ^C, {{N}}, {{sync}}, {{save=FILE}} and {{suspend=FILE}})"
-            ));
+            let name = t.split('=').next().unwrap_or_default();
+            return Err(not_yet(&format!("--input {{{name}=...}}")));
         }
         i += len;
     }
@@ -1355,6 +1367,177 @@ mod tests {
         assert_eq!(refused(&["k", "--wasi", "--no-vsock"]), want);
     }
 
+    const LACKED: [&str; 23] = [
+        "bluetooth",
+        "camera",
+        "display",
+        "gpu",
+        "profile",
+        "profile-hz",
+        "profile-insns",
+        "profile-root",
+        "serial",
+        "sound",
+        "sound-in",
+        "sound-in-wav",
+        "sound-wav",
+        "tailscale",
+        "tailscale-accept-routes",
+        "tailscale-authkey",
+        "tailscale-exit-node",
+        "tailscale-hostname",
+        "tailscale-login-server",
+        "tailscale-rewrite",
+        "tailscale-state",
+        "usb",
+        "worker",
+    ];
+
+    #[test]
+    fn every_node_flag_this_host_lacks_is_refused_by_name() {
+        assert_eq!(NOT_YET, LACKED);
+        for n in LACKED {
+            assert_eq!(
+                refused(&["k", &format!("--{n}")]),
+                format!("--{n}: this host does not have it yet")
+            );
+        }
+        for (a, n) in [
+            (&["k", "--camera=h264"][..], "camera"),
+            (&["k", "--display=1280x720@96"], "display"),
+            (&["k", "--worker=messages"], "worker"),
+            (&["k", "--sound-in-wav", "f.wav"], "sound-in-wav"),
+        ] {
+            assert_eq!(refused(a), format!("--{n}: this host does not have it yet"));
+        }
+    }
+
+    #[test]
+    fn every_node_token_this_host_lacks_is_refused_by_name() {
+        for (t, n) in [
+            ("{fb=a.ppm}", "fb"),
+            ("{key=KeyA:1}", "key"),
+            ("{rel=1,2}", "rel"),
+            ("{btn=left:1}", "btn"),
+            ("{wheel=-1}", "wheel"),
+            ("{abs=50%,50%}", "abs"),
+            ("{abtn=left:0}", "abtn"),
+            ("{awheel=2}", "awheel"),
+        ] {
+            assert_eq!(
+                parse_input_script(t).unwrap_err(),
+                format!("--input {{{n}=...}}: this host does not have it yet")
+            );
+        }
+    }
+
+    /// Every flag of js/cli.ts: parsed here or refused by name, never "unknown flag".
+    const NODE_FLAGS: &[&str] = &[
+        "kernel",
+        "distro",
+        "initrd",
+        "append",
+        "user",
+        "aslr",
+        "mem",
+        "timeout",
+        "input",
+        "input-delay",
+        "size",
+        "stats",
+        "profile",
+        "profile-hz",
+        "profile-insns",
+        "profile-root",
+        "disk",
+        "snapshot",
+        "data",
+        "data-template",
+        "no-net",
+        "net-wisp",
+        "net-mtu",
+        "no-jit",
+        "display",
+        "gpu",
+        "tailscale",
+        "tailscale-authkey",
+        "tailscale-state",
+        "tailscale-login-server",
+        "tailscale-hostname",
+        "tailscale-accept-routes",
+        "tailscale-rewrite",
+        "tailscale-exit-node",
+        "sound",
+        "sound-wav",
+        "sound-in",
+        "sound-in-wav",
+        "camera",
+        "no-vsock",
+        "shm",
+        "serial",
+        "bluetooth",
+        "usb",
+        "worker",
+        "cpus",
+        "mount",
+        "forward",
+        "wasi",
+        "restore",
+        "help",
+    ];
+
+    /// The flag names js/cli.ts reads: `opt("x")`, `flag("x")`, `"--x"` literals, and the
+    /// names in js/node/tailscale-args.ts.
+    fn flags_in(text: &str, out: &mut std::collections::BTreeSet<String>) {
+        let b = text.as_bytes();
+        let name_at = |i: usize| {
+            let n: String = text[i..]
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '-')
+                .collect();
+            (!n.is_empty() && !n.ends_with('-')).then_some(n)
+        };
+        for (i, _) in text.char_indices() {
+            for pre in ["opt(\"", "flag(\"", "\"--"] {
+                if b[i..].starts_with(pre.as_bytes()) {
+                    out.extend(name_at(i + pre.len()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_flag_of_js_cli_is_parsed_or_refused_by_name() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let cli = std::path::Path::new(root).join("js/cli.ts");
+        match std::fs::read_to_string(&cli) {
+            Err(_) => println!("skipped: {} is not there", cli.display()),
+            Ok(text) => {
+                let mut found = std::collections::BTreeSet::new();
+                flags_in(&text, &mut found);
+                let ts = std::fs::read_to_string(
+                    std::path::Path::new(root).join("js/node/tailscale-args.ts"),
+                )
+                .expect("js/node/tailscale-args.ts");
+                let list = ts
+                    .split("TAILSCALE_FLAGS = [")
+                    .nth(1)
+                    .and_then(|l| l.split(']').next());
+                for n in list.expect("TAILSCALE_FLAGS").split(',') {
+                    found.insert(n.trim().trim_matches('"').to_string());
+                }
+                let want: std::collections::BTreeSet<String> =
+                    NODE_FLAGS.iter().map(|s| s.to_string()).collect();
+                assert_eq!(found, want, "js/cli.ts and NODE_FLAGS differ");
+            }
+        }
+        for n in NODE_FLAGS {
+            if let Parsed::Refused(m) = p(&["k", &format!("--{n}"), "v"]) {
+                assert!(!m.starts_with("unknown flag"), "--{n}: {m}");
+            }
+        }
+    }
+
     #[test]
     fn everything_else_is_refused_by_name() {
         for (a, word) in [
@@ -1448,7 +1631,7 @@ mod tests {
         ] {
             assert!(flat.contains(s), "{s}");
         }
-        let lacks = USAGE.split("The other flags of js/cli.ts").nth(1);
+        let lacks = USAGE.split("These flags and tokens of js/cli.ts").nth(1);
         let lacks = lacks.expect("the paragraph of the flags it lacks");
         assert!(
             !lacks.contains("forward") && !lacks.contains("mount"),
