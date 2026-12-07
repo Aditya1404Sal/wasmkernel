@@ -72,6 +72,8 @@ pub struct DataArg {
     pub template: Option<PathBuf>,
 }
 
+const KW_ASLR: &str = " kw.aslr=1";
+
 /// How to boot; what the flags of `cli.rs` set.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -84,6 +86,8 @@ pub struct Options {
     pub append: Option<String>,
     /// Appends ` kw.user=NAME` to the command line.
     pub user: Option<String>,
+    /// Appends ` kw.aslr=1` after `kw.user`: new bundles boot with guest ASLR off.
+    pub aslr: bool,
     pub mem_mib: u64,
     /// Offers the JIT to the kernel. Without it kwemu runs everything on its interpreter.
     pub jit: bool,
@@ -147,6 +151,7 @@ impl Default for Options {
             initrd: Initrd::Bundled,
             append: None,
             user: None,
+            aslr: false,
             mem_mib: 512,
             jit: true,
             jit_budget: None,
@@ -921,6 +926,9 @@ fn boot(
         cmdline.push_str(" kw.user=");
         cmdline.push_str(user);
     }
+    if opts.aslr {
+        cmdline.push_str(KW_ASLR);
+    }
     let wasi = WasiState::new(&cmdline, initrd, shared.clock.clone());
     // Before the kernel starts: the probe is a Store of its own, never run inside an import.
     let fma = opts.jit && jit::fma_fused(&engine);
@@ -1267,6 +1275,7 @@ pub(crate) mod tests {
             initrd: Initrd::None,
             append: None,
             user: None,
+            aslr: false,
             mem_mib: 64,
             jit: true,
             jit_budget: None,
@@ -2349,22 +2358,59 @@ pub(crate) mod tests {
         assert_eq!((exit.code, exit.reason.as_str()), (1, want));
     }
 
-    #[test]
-    fn command_line_order() {
-        // Copies its argument strings ("vmlinux\0<cmdline>\0") to fd 1 and powers off.
-        let k = wat(&tiny(
+    /// A kernel that copies its argument strings ("vmlinux\0<cmdline>\0") to fd 1 and powers off.
+    fn args_kernel() -> Vec<u8> {
+        wat(&tiny(
             &format!(
                 r#"(import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
-                   (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
-                   {WRITE}"#
+               (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+               {WRITE}"#
             ),
             r#"(drop (call $sizes (i32.const 0) (i32.const 4)))
-               (drop (call $args (i32.const 16) (i32.const 256)))
-               (i32.store (i32.const 8) (i32.const 256))
-               (i32.store (i32.const 12) (i32.load (i32.const 4)))
-               (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 40)))
-               (call $exit (i32.const 0))"#,
-        ));
+           (drop (call $args (i32.const 16) (i32.const 256)))
+           (i32.store (i32.const 8) (i32.const 256))
+           (i32.store (i32.const 12) (i32.load (i32.const 4)))
+           (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 40)))
+           (call $exit (i32.const 0))"#,
+        ))
+    }
+
+    #[test]
+    fn kw_aslr_comes_after_kw_user() {
+        let k = args_kernel();
+        let line = |wasm: &[u8], tune: &dyn Fn(&mut Options)| {
+            let r = run_wasm(wasm, tune);
+            assert_eq!(r.exit.code, 0, "{r:?}");
+            r.out.split('\0').nth(1).unwrap_or_default().to_string()
+        };
+        let b = with_section(
+            &with_section(&k, "unkernel.initrd", b"CPIO"),
+            "unkernel.cmdline",
+            b"a=1",
+        );
+        let bundled = |o: &mut Options| o.initrd = Initrd::Bundled;
+        // kw.aslr=1 comes after kw.user, as in js/cli.ts.
+        assert_eq!(
+            line(&k, &|o| {
+                o.append = Some("console=hvc0 rdinit=/init".into());
+                o.user = Some("root".into());
+                o.aslr = true;
+            }),
+            "console=hvc0 rdinit=/init kw.user=root kw.aslr=1"
+        );
+        assert_eq!(
+            line(&b, &|o| {
+                bundled(o);
+                o.aslr = true;
+            }),
+            "a=1 kw.aslr=1"
+        );
+        assert_eq!(line(&b, &|o| o.aslr = false), "console=hvc0 rdinit=/init");
+    }
+
+    #[test]
+    fn command_line_order() {
+        let k = args_kernel();
         let line = |wasm: &[u8], tune: &dyn Fn(&mut Options)| {
             let r = run_wasm(wasm, tune);
             assert_eq!(r.exit.code, 0, "{r:?}");

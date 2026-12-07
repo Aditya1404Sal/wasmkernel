@@ -1085,6 +1085,63 @@ fn host_lines(d: &Done) -> Vec<&str> {
 }
 
 #[test]
+fn help_lists_aslr() {
+    let dir = TempDir::new();
+    let d = wait(
+        host(&dir, &["--help"]).spawn().unwrap(),
+        Duration::from_secs(20),
+    );
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(d.out.contains("[--aslr]"), "{d:?}");
+}
+
+/// `--aslr` turns the guest's randomization on: new bundles write 0 to randomize_va_space.
+#[test]
+fn aslr_turns_randomization_on() {
+    let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
+        eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+        return;
+    };
+    let Some(initrd) = base_test(&k) else {
+        eprintln!("skipped: no initramfs/base-test.cpio beside the kernel's bundle");
+        return;
+    };
+    let run = |aslr: bool| {
+        let dir = TempDir::new();
+        let mut h = host(&dir, &["--distro", "none", "--no-net", "--timeout", "120"]);
+        if aslr {
+            h.arg("--aslr");
+        }
+        let input = "{3}echo \"G=$(grep -c kw.aslr /init)\"; echo \"V=$(cat /proc/sys/kernel/randomize_va_space)\"; echo \"C=$(cat /proc/cmdline)\"\n{2}poweroff -f\n";
+        let child = h
+            .args(["--input", input, "--initrd"])
+            .arg(&initrd)
+            .arg("--kernel")
+            .arg(&k)
+            .spawn()
+            .unwrap();
+        let d = wait(child, Duration::from_secs(240));
+        eprintln!("[test] aslr={aslr}: {}", d.out);
+        d.out
+    };
+    let field = |out: &str, key: &str| {
+        out.lines()
+            .find_map(|l| l.trim_end().strip_prefix(key).map(str::to_string))
+            .unwrap_or_default()
+    };
+    let off = run(false);
+    let new_bundle = field(&off, "G=").parse::<u32>().unwrap_or(0) >= 1;
+    assert_eq!(
+        field(&off, "V="),
+        if new_bundle { "0" } else { "2" },
+        "{off}"
+    );
+    let on = run(true);
+    assert_eq!(field(&on, "V="), "2", "{on}");
+    assert!(field(&on, "C=").ends_with(" kw.aslr=1"), "{on}");
+}
+
+#[test]
 fn help_lists_restore_and_the_tokens() {
     let dir = TempDir::new();
     let d = wait(

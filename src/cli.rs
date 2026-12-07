@@ -16,7 +16,7 @@ use unkernel_wasmtime::{
 pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm]
        [--distro NAME|FILE|URL|none] [--disk FILE|URL[:ro]]... [--data FILE]
        [--data-template TPL] [--snapshot] [--initrd none|NAME|FILE]
-       [--append "cmdline"] [--user NAME] [--mem MiB] [--timeout seconds]
+       [--append "cmdline"] [--user NAME] [--aslr] [--mem MiB] [--timeout seconds]
        [--input "text"] [--input-delay seconds] [--size COLSxROWS]
        [--no-net | --net-wisp URL] [--net-mtu N]
        [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
@@ -37,6 +37,10 @@ NAME, which is vendor/build/initramfs/NAME.cpio under the current directory
 (base, base-test); the bundle's command line is then not used ("console=hvc0
 rdinit=/init" unless --append is given). --append replaces the command line,
 --user NAME appends kw.user=NAME to it. --mem is the guest memory (default 512).
+
+New bundles boot with the guest's address-space layout randomisation off (their
+initramfs writes 0 to kernel.randomize_va_space); --aslr turns it on (Linux's
+default, 2) by appending kw.aslr=1 to the command line. Older bundles ignore it.
 
 --distro picks the distro image, attached read-only as /dev/wda before any
 --disk and --data: alpine (the default) or debian, none (the base shell:
@@ -493,7 +497,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut distro, mut snapshot) = (None, false);
     let (mut no_net, mut mtu, mut wisp, mut no_vsock) = (false, None, None, false);
     let (mut forwards, mut mounts) = (Vec::new(), Vec::<MountArg>::new());
-    let (mut shm, mut wasi) = (false, false);
+    let (mut shm, mut wasi, mut aslr) = (false, false, false);
     let (mut cpus, mut restore) = (None, None);
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut rest = args.iter().enumerate();
@@ -573,6 +577,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                 v => once(&mut restore, PathBuf::from(v), a)?,
             },
             "--snapshot" => snapshot = true,
+            "--aslr" => aslr = true,
             "--no-jit" => jit = false,
             "--no-jit-reset" => jit_reset = false,
             "--stats" => stats = true,
@@ -663,6 +668,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         initrd,
         append,
         user,
+        aslr,
         mem_mib: mem.unwrap_or(defaults.mem_mib),
         jit,
         jit_budget: budget,
@@ -827,6 +833,20 @@ mod tests {
             Parsed::Refused(m) => m,
             _ => panic!("{a:?} was not refused"),
         }
+    }
+
+    #[test]
+    fn aslr_is_a_flag() {
+        let Parsed::Run(c) = p(&["k", "--aslr"]) else {
+            panic!()
+        };
+        assert!(c.opts.aslr);
+        let Parsed::Run(c) = p(&["k"]) else { panic!() };
+        assert!(!c.opts.aslr);
+        assert_eq!(
+            refused(&["k", "--aslr=1"]),
+            "unknown flag --aslr=1 (see --help)"
+        );
     }
 
     #[test]
