@@ -132,6 +132,14 @@ impl WispUrl {
     }
 }
 
+/// CONNECT's payload: `[TCP | UDP][port u16 LE][host]`.
+fn named_target(ty: u8, host: &str, port: u16) -> Vec<u8> {
+    let mut t = vec![ty];
+    t.extend_from_slice(&port.to_le_bytes());
+    t.extend_from_slice(host.as_bytes());
+    t
+}
+
 fn packet(ty: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
     let mut p = Vec::with_capacity(5 + payload.len());
     p.push(ty);
@@ -471,10 +479,21 @@ impl WispBackend {
             Some(name) => name.to_string(),
             None => to.ip().to_string(),
         };
-        let mut t = vec![ty];
-        t.extend_from_slice(&to.port().to_le_bytes());
-        t.extend_from_slice(host.as_bytes());
-        t
+        named_target(ty, &host, to.port())
+    }
+
+    /// A TCP stream to `target`, opened as soon as the WebSocket allows.
+    fn open_tcp(&mut self, id: ConnId, target: Vec<u8>) {
+        let t = Tcp {
+            id,
+            credit: 0,
+            out: VecDeque::new(),
+            inq: VecDeque::new(),
+            held: 0,
+            paused: false,
+        };
+        let sid = self.add(target, Kind::Tcp(t));
+        self.start(sid);
     }
 
     fn add(&mut self, target: Vec<u8>, kind: Kind) -> u32 {
@@ -941,16 +960,15 @@ impl Drop for WispBackend {
 impl Backend for WispBackend {
     fn connect(&mut self, id: ConnId, to: SocketAddrV4) {
         let target = self.target(TCP, to);
-        let t = Tcp {
-            id,
-            credit: 0,
-            out: VecDeque::new(),
-            inq: VecDeque::new(),
-            held: 0,
-            paused: false,
-        };
-        let sid = self.add(target, Kind::Tcp(t));
-        self.start(sid);
+        self.open_tcp(id, target);
+    }
+
+    /// A name goes in the CONNECT as given, for the server to resolve (net-wisp.ts:200-202).
+    fn connect_host(&mut self, id: ConnId, host: &str, port: u16) {
+        match host.parse::<Ipv4Addr>() {
+            Ok(a) => self.connect(id, SocketAddrV4::new(a, port)),
+            Err(_) => self.open_tcp(id, named_target(TCP, host, port)),
+        }
     }
 
     fn write(&mut self, id: ConnId, data: &[u8]) {
@@ -1084,6 +1102,10 @@ impl Backend for WispBackend {
 
     fn is_name_address(&self, a: Ipv4Addr) -> bool {
         self.names.slot(a).is_some()
+    }
+
+    fn fail_connect(&mut self, id: ConnId, err: NetError) {
+        self.sink.push(Event::Closed(id, Some(err)));
     }
 
     fn close_all(&mut self) {
@@ -1614,6 +1636,27 @@ mod tests {
         let got = h.until(|f| !f.is_empty(), Duration::from_secs(3));
         assert_eq!(got[0].icmp_type, Some(3), "{got:?}");
         assert_eq!(got[0].f[35], 3, "port unreachable");
+    }
+
+    #[test]
+    fn connect_host_sends_the_name_in_connect() {
+        let srv = WispServer::start(Mode::Echo);
+        let (mut h, _) = backend(&srv.url, WispConfig::default());
+        // Echo takes only echo.test: example.test is opened, then refused by the server.
+        h.be.connect_host(C1, "example.test", 443);
+        let closed = |e: &Event| matches!(e, Event::Closed(C1, _));
+        let got = h.until(|e| e.iter().any(closed), Duration::from_secs(3));
+        assert_eq!(got[0], Event::Connected(C1), "{got:?}");
+        assert_eq!(srv.hosts(), ["example.test:443"]);
+        // A literal is a connect: a fake address stands for its name.
+        let ip = lookup(&mut h, "echo.test");
+        h.be.connect_host(C2, &ip.to_string(), 7);
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(C2)]);
+        h.be.write(C2, b"bye");
+        let data = |e: &Event| matches!(e, Event::Data(C2, _));
+        h.until(|e| e.iter().any(data), Duration::from_secs(3));
+        assert_eq!(srv.hosts(), ["example.test:443", "echo.test:7"]);
     }
 
     #[test]

@@ -226,6 +226,9 @@ impl Backend for RandomBackend {
         self.names.contains(&a)
     }
 
+    /// The stack never asks it by name.
+    fn fail_connect(&mut self, _id: ConnId, _err: NetError) {}
+
     fn close_all(&mut self) {}
 }
 

@@ -105,6 +105,25 @@ pub(crate) enum Event {
 /// inside the call. A call with an unknown or closed id does nothing.
 pub(crate) trait Backend {
     fn connect(&mut self, id: ConnId, to: SocketAddrV4);
+    /// Connects to `host` (an IPv4 literal or a name) on `port`; answers as `connect` does.
+    #[allow(dead_code)] // used by the routes and name policy wrappers
+    fn connect_host(&mut self, id: ConnId, host: &str, port: u16) {
+        match host.parse::<Ipv4Addr>() {
+            Ok(a) => self.connect(id, SocketAddrV4::new(a, port)),
+            Err(_) => {
+                let text = format!("cannot connect to {host} by name");
+                let refused = false;
+                self.fail_connect(id, NetError { refused, text });
+            }
+        }
+    }
+    /// Ends a connection it cannot open with `Closed(id, Some(err))`, as a failed `connect`.
+    #[allow(dead_code)] // used by the routes and name policy wrappers
+    fn fail_connect(&mut self, id: ConnId, err: NetError);
+    /// The backend answers this name itself: its lookup is asked even with `Policy.dns` off.
+    fn answers_name(&self, _name: &str) -> bool {
+        false
+    }
     fn write(&mut self, id: ConnId, data: &[u8]);
     /// Half-close.
     fn end(&mut self, id: ConnId);
@@ -831,7 +850,8 @@ impl NetStack {
         if qtype != 1 || qclass != 1 {
             return self.dns_answer(out, &query, NOERROR, &[]);
         }
-        if !self.policy.dns {
+        let text = String::from_utf8_lossy(&name).into_owned();
+        if !self.policy.dns && !be.answers_name(&text) {
             if !self.dns_off_logged {
                 self.dns_off_logged = true;
                 self.log("[net] dns: lookups are off by the network policy");
@@ -846,7 +866,7 @@ impl NetStack {
         }
         self.last_query += 1;
         let id = QueryId(self.last_query);
-        be.lookup(id, &String::from_utf8_lossy(&name));
+        be.lookup(id, &text);
         self.lookups.insert(id, Pending { name, query });
     }
 
@@ -1246,6 +1266,55 @@ mod tests {
         assert_eq!((a[3] & 15, be16(a, 6)), (0, 1));
         assert_eq!(a[a.len() - 4..], [198, 18, 0, 1]);
         assert!(h.lines().is_empty());
+    }
+
+    #[test]
+    fn connect_host_with_a_literal_is_connect() {
+        let mut be = FakeBackend::default();
+        be.connect_host(ConnId(1), "192.0.2.1", 443);
+        let to = SocketAddrV4::new(ip(192, 0, 2, 1), 443);
+        assert_eq!(be.connects, [(ConnId(1), to)]);
+        assert!(be.events.is_empty());
+        // A backend that cannot connect by name answers as a failed connect.
+        be.connect_host(ConnId(2), "api.local", 80);
+        assert_eq!(be.connects.len(), 1);
+        let text = "cannot connect to api.local by name".to_string();
+        let failed = Some(NetError {
+            refused: false,
+            text,
+        });
+        assert_eq!(be.events, [Event::Closed(ConnId(2), failed)]);
+    }
+
+    #[test]
+    fn a_name_the_backend_answers_resolves_with_dns_off() {
+        let p = Policy {
+            dns: false,
+            ..Policy::open()
+        };
+        let be = FakeBackend {
+            answers: vec!["api.local".into()],
+            ..FakeBackend::default()
+        };
+        let mut h = Harness::new(be, p);
+        h.send(&udp(5353, DNS, 53, &dns_query("api.local", 1, 1)));
+        assert_eq!(h.be.lookups, [(QueryId(1), "api.local".to_string())]);
+        h.event(Event::Lookup(QueryId(1), Ok(vec![ip(198, 51, 100, 1)])));
+        let a = &h.take()[0].payload;
+        assert_eq!((be16(a, 0), a[3] & 15, be16(a, 6)), (1, 0, 1));
+        assert_eq!(a[a.len() - 4..], [198, 51, 100, 1]);
+        assert!(h.lines().is_empty());
+
+        // Any other name: SERVFAIL and the line, as without such a backend.
+        h.send(&udp(5353, DNS, 53, &dns_query("other.test", 1, 2)));
+        let r = h.take();
+        assert_eq!(r.len(), 1);
+        assert_eq!((be16(&r[0].payload, 0), r[0].payload[3] & 15), (2, 2));
+        assert_eq!(h.be.lookups.len(), 1);
+        assert_eq!(
+            h.lines(),
+            ["[net] dns: lookups are off by the network policy"]
+        );
     }
 
     #[test]

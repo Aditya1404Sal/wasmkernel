@@ -17,12 +17,12 @@ use mio::{Events, Poll, Registry};
 
 use crate::console::Control;
 use crate::disk::Log;
-use crate::net::{NetBackendKind, NetShared};
+use crate::net::{Net, NetBackendKind, NetShared};
 use crate::netloop::{EventSink, Loop, LoopBackend, WAKE, make_backend};
 use crate::netpolicy::Policy;
 use crate::netstack::{
-    Backend, ConnId, DEFAULT_MAC, Event, FlowId, GATEWAY_MAC, GUEST, NetStack, Output, QueryId,
-    StackConfig,
+    Backend, ConnId, DEFAULT_MAC, Event, FlowId, GATEWAY_MAC, GUEST, NetError, NetStack, Output,
+    QueryId, StackConfig,
 };
 
 pub(crate) const GUEST_MAC: [u8; 6] = DEFAULT_MAC;
@@ -347,6 +347,8 @@ pub(crate) struct FakeBackend {
     pub flows_closed: Vec<FlowId>,
     pub lookups: Vec<(QueryId, String)>,
     pub names: Vec<Ipv4Addr>,
+    /// Names its `answers_name` claims.
+    pub answers: Vec<String>,
     pub events: Vec<Event>,
 }
 
@@ -403,6 +405,14 @@ impl Backend for FakeBackend {
         self.names.contains(&a)
     }
 
+    fn fail_connect(&mut self, id: ConnId, err: NetError) {
+        self.events.push(Event::Closed(id, Some(err)));
+    }
+
+    fn answers_name(&self, name: &str) -> bool {
+        self.answers.iter().any(|n| n == name)
+    }
+
     fn close_all(&mut self) {}
 }
 
@@ -453,6 +463,10 @@ impl Backend for EchoBackend {
     fn udp_close(&mut self, _id: FlowId) {}
 
     fn lookup(&mut self, _id: QueryId, _name: &str) {}
+
+    fn fail_connect(&mut self, id: ConnId, err: NetError) {
+        self.events.push(Event::Closed(id, Some(err)));
+    }
 
     fn close_all(&mut self) {}
 }
@@ -581,6 +595,7 @@ impl<B: LoopBackend> BackendHarness<B> {
         let end = Instant::now() + limit;
         let mut got = Vec::new();
         loop {
+            self.be.pass_on();
             got.extend(self.sink.take());
             if done(&got) {
                 return got;
@@ -613,8 +628,12 @@ pub(crate) struct LoopHarness {
 impl LoopHarness {
     /// The default MAC, no MTU, seed 1.
     pub(crate) fn start(kind: NetBackendKind, policy: Policy) -> LoopHarness {
-        LoopHarness::with_backend(policy, |registry, sink, log| {
-            make_backend(&kind, registry, sink, log)
+        let net = Net {
+            policy: policy.clone(),
+            ..Net::cli(kind, None)
+        };
+        LoopHarness::with_backend(policy, move |registry, sink, log| {
+            make_backend(&net, registry, sink, log)
         })
     }
 

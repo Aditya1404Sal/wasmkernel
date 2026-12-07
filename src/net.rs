@@ -193,13 +193,19 @@ fn start_loop(
     control: &Arc<Control>,
     log: &Log,
 ) -> io::Result<(Arc<NetShared>, LoopHandle)> {
+    let policy = cfg.policy.clone().with_host_addresses(&host_addresses());
     let stack = StackConfig {
         mac: cfg.mac,
         mtu: cfg.mtu,
-        policy: cfg.policy.clone().with_host_addresses(&host_addresses()),
+        policy: policy.clone(),
         seed: seed(),
     };
-    let (lp, shared) = Loop::new(stack, control.clone(), &cfg.backend, log.clone())?;
+    // The backends check what a name resolves to against the stack's policy.
+    let net = Net {
+        policy,
+        ..cfg.clone()
+    };
+    let (lp, shared) = Loop::new(stack, control.clone(), &net, log.clone())?;
     Ok((shared, netloop::start(lp)?))
 }
 

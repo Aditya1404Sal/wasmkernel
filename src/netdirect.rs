@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use mio::net::{TcpStream, UdpSocket};
 use mio::{Interest, Registry, Token};
 
-use crate::netloop::{EventSink, LoopBackend};
+use crate::netloop::{EventSink, LoopBackend, lock};
+use crate::netpolicy::{Kind, Policy};
 use crate::netstack::{
     Backend, ConnId, Event, FlowId, KEEP_CAPACITY, LookupError, NetError, QueryId,
 };
@@ -47,6 +48,8 @@ pub(crate) struct DirectConfig {
     pub resolve: Resolve,
     /// Lookups that run at once; more wait for a free thread.
     pub dns_threads: usize,
+    /// What a connect by name may reach: the stack checks the addresses it connects itself.
+    pub policy: Policy,
 }
 
 impl Default for DirectConfig {
@@ -55,6 +58,7 @@ impl Default for DirectConfig {
             connect_timeout: Duration::from_secs(20),
             resolve: getaddrinfo_v4,
             dns_threads: 4,
+            policy: Policy::open(),
         }
     }
 }
@@ -155,10 +159,32 @@ struct Flow {
     queued: usize,
 }
 
+/// A connect by name while the name resolves; what the stack asks meanwhile applies once the
+/// socket is made.
+struct Resolving {
+    name: String,
+    port: u16,
+    /// The connect's deadline, which covers the lookup (Node's).
+    deadline: Instant,
+    paused: bool,
+    out: VecDeque<u8>,
+    ending: bool,
+}
+
+type Answer = Result<Vec<Ipv4Addr>, LookupError>;
+
+/// What a lookup thread resolves: a guest's query, answered as `Lookup`, or a connect's name,
+/// answered in `DirectBackend::resolved` for the next turn.
+enum Job {
+    Lookup(QueryId, String),
+    #[allow(dead_code)] // used by the routes and name policy wrappers
+    Connect(ConnId, String),
+}
+
 /// The lookup threads' queue. Dropping it lets every thread go; one in a call leaves when the
 /// call returns, without an answer and without being joined.
 struct Pool {
-    jobs: mpsc::Sender<(QueryId, String)>,
+    jobs: mpsc::Sender<Job>,
     closed: Arc<AtomicBool>,
 }
 
@@ -180,6 +206,10 @@ pub(crate) struct DirectBackend {
     to_read: BTreeSet<ConnId>,
     /// Flows to read on the next turn: marked readable, or the last turn's reads ran out.
     flows_to_read: BTreeSet<FlowId>,
+    /// Connects by name whose name is being resolved; their deadlines are in `deadlines`.
+    resolving: HashMap<ConnId, Resolving>,
+    /// The names of connects the lookup threads resolved, for `woken`.
+    resolved: Arc<Mutex<Vec<(ConnId, Answer)>>>,
     pool: Option<Pool>,
     buf: Vec<u8>,
 }
@@ -195,13 +225,78 @@ impl DirectBackend {
             deadlines: BTreeSet::new(),
             to_read: BTreeSet::new(),
             flows_to_read: BTreeSet::new(),
+            resolving: HashMap::new(),
+            resolved: Arc::default(),
             pool: None,
             buf: vec![0; READ_MAX],
         }
     }
 
+    /// A new connect's deadline.
+    fn deadline(&self) -> Instant {
+        // Held to 136 years, so the sum cannot overflow.
+        Instant::now() + self.cfg.connect_timeout.min(Duration::from_secs(1 << 32))
+    }
+
+    /// Starts the connect's socket; it is done once writable, or closed at `deadline`.
+    fn open(&mut self, id: ConnId, to: SocketAddrV4, deadline: Instant) {
+        let both = Interest::READABLE | Interest::WRITABLE;
+        let sock = TcpStream::connect(SocketAddr::V4(to)).and_then(|mut s| {
+            self.registry.register(&mut s, conn_token(id), both)?;
+            Ok(s)
+        });
+        let sock = match sock {
+            Ok(s) => s,
+            Err(e) => return self.sink.push(Event::Closed(id, Some(net_error(&e)))),
+        };
+        self.deadlines.insert((deadline, id));
+        let c = Conn {
+            sock,
+            connecting: Some(deadline),
+            paused: false,
+            read_closed: false,
+            read_done: false,
+            out: VecDeque::new(),
+            held: false,
+            ending: false,
+            write_done: false,
+        };
+        self.conns.insert(id, c);
+    }
+
+    /// A connect's name resolved: its socket goes to the first address the policy allows.
+    fn connect_resolved(&mut self, id: ConnId, answer: Answer) {
+        // None: destroyed, or timed out, meanwhile.
+        let Some(r) = self.resolving.remove(&id) else {
+            return;
+        };
+        self.deadlines.remove(&(r.deadline, id));
+        if r.deadline <= Instant::now() {
+            return self.sink.push(Event::Closed(id, Some(connect_timeout())));
+        }
+        let to = match pick(&self.cfg.policy, &r.name, r.port, answer) {
+            Ok(a) => SocketAddrV4::new(a, r.port),
+            Err(e) => return self.sink.push(Event::Closed(id, Some(e))),
+        };
+        self.open(id, to, r.deadline);
+        if let Some(c) = self.conns.get_mut(&id) {
+            (c.paused, c.out, c.ending) = (r.paused, r.out, r.ending);
+        }
+    }
+
+    fn send_job(&mut self, job: Job) -> io::Result<()> {
+        self.pool()?
+            .jobs
+            .send(job)
+            .map_err(|_| io::Error::other("the lookup threads are gone"))
+    }
+
     /// Forgets the connection and deregisters its socket; false when there was none.
     fn drop_conn(&mut self, id: ConnId) -> bool {
+        if let Some(r) = self.resolving.remove(&id) {
+            self.deadlines.remove(&(r.deadline, id));
+            return true;
+        }
         let Some(mut c) = self.conns.remove(&id) else {
             return false;
         };
@@ -402,7 +497,7 @@ impl DirectBackend {
     /// The lookup threads, started at the first lookup.
     fn pool(&mut self) -> io::Result<&Pool> {
         if self.pool.is_none() {
-            self.pool = Some(start_pool(&self.cfg, &self.sink)?);
+            self.pool = Some(start_pool(&self.cfg, &self.sink, &self.resolved)?);
         }
         self.pool
             .as_ref()
@@ -451,17 +546,59 @@ fn send_failed(e: io::Error) -> Option<io::Result<bool>> {
     }
 }
 
-fn start_pool(cfg: &DirectConfig, sink: &EventSink) -> io::Result<Pool> {
-    let (jobs, queue) = mpsc::channel::<(QueryId, String)>();
+/// The first address of `answer` that `policy` lets a connect by name reach; Node's text when the
+/// name is not there, the resolver's for another failure.
+fn pick(policy: &Policy, name: &str, port: u16, answer: Answer) -> Result<Ipv4Addr, NetError> {
+    let addrs = match answer {
+        Ok(addrs) => addrs,
+        Err(LookupError::NotFound) => Vec::new(),
+        Err(LookupError::Failed(text)) => {
+            return Err(NetError {
+                refused: false,
+                text,
+            });
+        }
+    };
+    let Some(&first) = addrs.first() else {
+        return Err(NetError {
+            refused: false,
+            text: format!("getaddrinfo ENOTFOUND {name}"),
+        });
+    };
+    // The host's loopback only as the stack gives it: with `host_loopback`.
+    let reachable = |a: &Ipv4Addr| {
+        let local = matches!(a.octets()[0], 0 | 127);
+        (policy.host_loopback || !local) && policy.allows(*a, port, Kind::Tcp)
+    };
+    addrs.into_iter().find(reachable).ok_or_else(|| NetError {
+        refused: true,
+        text: format!("{name}: {first} denied by the network policy"),
+    })
+}
+
+fn connect_timeout() -> NetError {
+    NetError {
+        refused: false,
+        text: "connect timeout".into(),
+    }
+}
+
+fn start_pool(
+    cfg: &DirectConfig,
+    sink: &EventSink,
+    resolved: &Arc<Mutex<Vec<(ConnId, Answer)>>>,
+) -> io::Result<Pool> {
+    let (jobs, queue) = mpsc::channel::<Job>();
     let queue = Arc::new(Mutex::new(queue));
     let closed = Arc::new(AtomicBool::new(false));
     let (mut started, mut failed) = (0, None);
     for _ in 0..cfg.dns_threads.max(1) {
         let (queue, closed, sink) = (queue.clone(), closed.clone(), sink.clone());
+        let resolved = resolved.clone();
         let resolve = cfg.resolve;
         let spawned = thread::Builder::new()
             .name("net-dns".into())
-            .spawn(move || resolver(&queue, &closed, &sink, resolve));
+            .spawn(move || resolver(&queue, &closed, &sink, &resolved, resolve));
         match spawned {
             Ok(_) => started += 1,
             Err(e) => failed = Some(e),
@@ -473,59 +610,72 @@ fn start_pool(cfg: &DirectConfig, sink: &EventSink) -> io::Result<Pool> {
     Ok(Pool { jobs, closed })
 }
 
-/// A lookup thread: one name at a time, each answer a `Lookup`, until the pool closes.
+/// A lookup thread: one name at a time, until the pool closes.
 fn resolver(
-    queue: &Mutex<mpsc::Receiver<(QueryId, String)>>,
+    queue: &Mutex<mpsc::Receiver<Job>>,
     closed: &AtomicBool,
     sink: &EventSink,
+    resolved: &Mutex<Vec<(ConnId, Answer)>>,
     resolve: Resolve,
 ) {
     loop {
         let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-        let Ok((id, name)) = job else {
+        let Ok(job) = job else {
             return;
         };
         if closed.load(Acquire) {
             return;
         }
-        let answer = resolve(&name);
+        let (Job::Lookup(_, name) | Job::Connect(_, name)) = &job;
+        let answer = resolve(name);
         if closed.load(Acquire) {
             return;
         }
-        sink.push(Event::Lookup(id, answer));
+        match job {
+            Job::Lookup(id, _) => sink.push(Event::Lookup(id, answer)),
+            Job::Connect(id, _) => {
+                lock(resolved).push((id, answer));
+                sink.wake();
+            }
+        }
     }
 }
 
 impl Backend for DirectBackend {
     fn connect(&mut self, id: ConnId, to: SocketAddrV4) {
-        let both = Interest::READABLE | Interest::WRITABLE;
-        let sock = TcpStream::connect(SocketAddr::V4(to)).and_then(|mut s| {
-            self.registry.register(&mut s, conn_token(id), both)?;
-            Ok(s)
-        });
-        let sock = match sock {
-            Ok(s) => s,
-            Err(e) => return self.sink.push(Event::Closed(id, Some(net_error(&e)))),
-        };
-        // Held to 136 years, so the sum cannot overflow.
-        let timeout = self.cfg.connect_timeout.min(Duration::from_secs(1 << 32));
-        let deadline = Instant::now() + timeout;
+        let deadline = self.deadline();
+        self.open(id, to, deadline);
+    }
+
+    /// A name resolves on the lookup threads (Node's `net.connect({host})`), then connects.
+    fn connect_host(&mut self, id: ConnId, host: &str, port: u16) {
+        if let Ok(a) = host.parse::<Ipv4Addr>() {
+            return self.connect(id, SocketAddrV4::new(a, port));
+        }
+        if let Err(e) = self.send_job(Job::Connect(id, host.to_string())) {
+            let (refused, text) = (false, e.to_string());
+            return self.fail_connect(id, NetError { refused, text });
+        }
+        let deadline = self.deadline();
         self.deadlines.insert((deadline, id));
-        let c = Conn {
-            sock,
-            connecting: Some(deadline),
+        let r = Resolving {
+            name: host.to_string(),
+            port,
+            deadline,
             paused: false,
-            read_closed: false,
-            read_done: false,
             out: VecDeque::new(),
-            held: false,
             ending: false,
-            write_done: false,
         };
-        self.conns.insert(id, c);
+        self.resolving.insert(id, r);
     }
 
     fn write(&mut self, id: ConnId, data: &[u8]) {
+        if let Some(r) = self.resolving.get_mut(&id) {
+            if !r.ending {
+                r.out.extend(data);
+            }
+            return;
+        }
         let Some(c) = self.conns.get_mut(&id) else {
             return;
         };
@@ -537,6 +687,10 @@ impl Backend for DirectBackend {
     }
 
     fn end(&mut self, id: ConnId) {
+        if let Some(r) = self.resolving.get_mut(&id) {
+            r.ending = true;
+            return;
+        }
         let Some(c) = self.conns.get_mut(&id) else {
             return;
         };
@@ -552,10 +706,16 @@ impl Backend for DirectBackend {
         if let Some(c) = self.conns.get_mut(&id) {
             c.paused = true;
         }
+        if let Some(r) = self.resolving.get_mut(&id) {
+            r.paused = true;
+        }
         self.to_read.remove(&id);
     }
 
     fn resume(&mut self, id: ConnId) {
+        if let Some(r) = self.resolving.get_mut(&id) {
+            r.paused = false;
+        }
         let Some(c) = self.conns.get_mut(&id) else {
             return;
         };
@@ -566,7 +726,10 @@ impl Backend for DirectBackend {
     }
 
     fn buffered(&self, id: ConnId) -> usize {
-        self.conns.get(&id).map_or(0, |c| c.out.len())
+        match self.resolving.get(&id) {
+            Some(r) => r.out.len(),
+            None => self.conns.get(&id).map_or(0, |c| c.out.len()),
+        }
     }
 
     fn has_udp(&self) -> bool {
@@ -614,16 +777,14 @@ impl Backend for DirectBackend {
     }
 
     fn lookup(&mut self, id: QueryId, name: &str) {
-        let job = (id, name.to_string());
-        let sent = self.pool().and_then(|p| {
-            p.jobs
-                .send(job)
-                .map_err(|_| io::Error::other("the lookup threads are gone"))
-        });
-        if let Err(e) = sent {
+        if let Err(e) = self.send_job(Job::Lookup(id, name.to_string())) {
             let failed = LookupError::Failed(e.to_string());
             self.sink.push(Event::Lookup(id, Err(failed)));
         }
+    }
+
+    fn fail_connect(&mut self, id: ConnId, err: NetError) {
+        self.sink.push(Event::Closed(id, Some(err)));
     }
 
     fn close_all(&mut self) {
@@ -636,6 +797,8 @@ impl Backend for DirectBackend {
         self.deadlines.clear();
         self.to_read.clear();
         self.flows_to_read.clear();
+        self.resolving.clear();
+        lock(&self.resolved).clear();
         self.pool = None;
     }
 }
@@ -651,6 +814,10 @@ impl LoopBackend for DirectBackend {
     }
 
     fn woken(&mut self) {
+        let resolved = std::mem::take(&mut *lock(&self.resolved));
+        for (id, answer) in resolved {
+            self.connect_resolved(id, answer);
+        }
         for id in std::mem::take(&mut self.to_read) {
             self.read_once(id);
         }
@@ -672,11 +839,7 @@ impl LoopBackend for DirectBackend {
                 break;
             }
             self.deadlines.remove(&(at, id));
-            let timeout = NetError {
-                refused: false,
-                text: "connect timeout".into(),
-            };
-            self.close_conn(id, Some(timeout));
+            self.close_conn(id, Some(connect_timeout()));
         }
     }
 
@@ -1003,6 +1166,89 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(8 << 20));
         let got = h.until(|e| e.len() >= 2, Duration::from_secs(3));
         assert_eq!(got, [Event::End(ConnId(1)), Event::Closed(ConnId(1), None)]);
+        assert_eq!(h.be.sockets(), 0);
+    }
+
+    #[test]
+    fn connect_host_reaches_a_listener_by_name() {
+        let port = echo_server();
+        let mut h = BackendHarness::new(|r, s| DirectBackend::new(r, s, DirectConfig::default()));
+        h.be.connect_host(ConnId(1), "localhost", port);
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(ConnId(1))]);
+        h.be.write(ConnId(1), b"ping");
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Data(ConnId(1), b"ping".to_vec())]);
+    }
+
+    fn not_found(_: &str) -> Result<Vec<Ipv4Addr>, LookupError> {
+        Err(LookupError::NotFound)
+    }
+
+    #[test]
+    fn connect_host_to_a_missing_name_closes_with_nodes_text() {
+        let cfg = DirectConfig {
+            resolve: not_found,
+            ..DirectConfig::default()
+        };
+        let mut h = BackendHarness::new(|r, s| DirectBackend::new(r, s, cfg));
+        h.be.connect_host(ConnId(1), "nope.test", 80);
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        let text = "getaddrinfo ENOTFOUND nope.test".to_string();
+        let failed = Some(NetError {
+            refused: false,
+            text,
+        });
+        assert_eq!(got, [Event::Closed(ConnId(1), failed)]);
+        assert_eq!(h.be.sockets(), 0);
+    }
+
+    #[test]
+    fn a_name_connects_only_to_an_address_the_policy_allows() {
+        let cfg = DirectConfig {
+            policy: Policy::closed(),
+            ..DirectConfig::default()
+        };
+        let mut h = BackendHarness::new(|r, s| DirectBackend::new(r, s, cfg));
+        h.be.connect_host(ConnId(1), "localhost", 9);
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        let text = "localhost: 127.0.0.1 denied by the network policy".to_string();
+        let denied = Some(NetError {
+            refused: true,
+            text,
+        });
+        assert_eq!(got, [Event::Closed(ConnId(1), denied)]);
+        assert_eq!(h.be.sockets(), 0);
+    }
+
+    /// localhost after 300 ms.
+    fn slow(_: &str) -> Result<Vec<Ipv4Addr>, LookupError> {
+        thread::sleep(Duration::from_millis(300));
+        Ok(vec![Ipv4Addr::LOCALHOST])
+    }
+
+    #[test]
+    fn the_connect_timeout_covers_the_lookup_and_a_destroy_ends_it() {
+        let cfg = DirectConfig {
+            resolve: slow,
+            connect_timeout: Duration::from_millis(100),
+            ..DirectConfig::default()
+        };
+        let mut h = BackendHarness::new(|r, s| DirectBackend::new(r, s, cfg));
+        h.be.connect_host(ConnId(1), "slow.test", 9);
+        h.be.connect_host(ConnId(2), "slow.test", 9);
+        h.be.destroy(ConnId(2));
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        let timeout = Some(NetError {
+            refused: false,
+            text: "connect timeout".into(),
+        });
+        assert_eq!(got, [Event::Closed(ConnId(1), timeout)]);
+        // The answers come later and find nothing to connect.
+        thread::sleep(Duration::from_millis(400));
+        let end = Instant::now() + Duration::from_millis(100);
+        let got = h.until(|_| Instant::now() > end, Duration::from_millis(200));
+        assert!(got.is_empty(), "{got:?}");
         assert_eq!(h.be.sockets(), 0);
     }
 

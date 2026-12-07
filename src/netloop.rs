@@ -17,7 +17,7 @@ use mio::{Events, Poll, Registry, Token, Waker};
 use crate::console::Control;
 use crate::disk::Log;
 use crate::loopthread::LoopThread;
-use crate::net::{NetBackendKind, NetShared};
+use crate::net::{Net, NetBackendKind, NetShared};
 use crate::netdirect::{DirectBackend, DirectConfig};
 use crate::netstack::{Backend, Event, MAX_FRAME, NetStack, StackConfig};
 #[cfg(test)]
@@ -65,6 +65,16 @@ impl EventSink {
         }
     }
 
+    /// A sink with a queue of its own and this one's waker: a wrapper's inner backend pushes
+    /// there, and the wrapper passes its events on.
+    #[allow(dead_code)] // used by the routes and name policy wrappers
+    pub(crate) fn detached(&self) -> EventSink {
+        EventSink {
+            events: Arc::default(),
+            waker: self.waker.clone(),
+        }
+    }
+
     /// Wakes the loop; the backend's `woken` runs on its next turn.
     pub(crate) fn wake(&self) {
         let _ = self.waker.wake();
@@ -83,6 +93,8 @@ pub(crate) trait LoopBackend: Backend + Send {
     /// Every loop turn, after `ready`: take what its own threads sent, and do the reads it put
     /// off, before the stack sees the events.
     fn woken(&mut self) {}
+    /// A wrapper moves its inner backends' events to its sink; the loop calls it before each take.
+    fn pass_on(&mut self) {}
     /// Now while it has reads or messages left over, so the loop does not sleep.
     fn next_deadline(&self) -> Option<Instant> {
         None
@@ -95,14 +107,14 @@ pub(crate) trait LoopBackend: Backend + Send {
     }
 }
 
-/// The backend `kind` names.
+/// The backend `net` names.
 pub(crate) fn make_backend(
-    kind: &NetBackendKind,
+    net: &Net,
     registry: Registry,
     sink: EventSink,
     log: Log,
 ) -> io::Result<Box<dyn LoopBackend>> {
-    match kind {
+    match &net.backend {
         NetBackendKind::Direct => Ok(Box::new(DirectBackend::new(
             registry,
             sink,
@@ -141,11 +153,11 @@ impl Loop {
     pub(crate) fn new(
         cfg: StackConfig,
         control: Arc<Control>,
-        kind: &NetBackendKind,
+        net: &Net,
         log: Log,
     ) -> io::Result<(Loop, Arc<NetShared>)> {
         let backend_log = log.clone();
-        let make = |registry, sink| make_backend(kind, registry, sink, backend_log);
+        let make = |registry, sink| make_backend(net, registry, sink, backend_log);
         Loop::with_backend(cfg, control, make, log)
     }
 
@@ -206,8 +218,9 @@ impl Loop {
         for f in self.shared.take_tx() {
             self.stack.input(&f, now, &mut out, be);
         }
-        // Events the stack's calls make go in the same turn.
+        // Events the stack's calls make go in the same turn, a wrapper's inner's too.
         loop {
+            be.pass_on();
             let evs = self.sink.take();
             if evs.is_empty() {
                 break;
@@ -272,6 +285,8 @@ pub struct Probe {
     pub accept: bool,
     /// Its deadline is always now, as a backend with work left over.
     pub busy: bool,
+    /// Each write comes back as `Data`, and an end as `End` and a clean `Closed`.
+    pub echo: bool,
     closed: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
 }
@@ -281,6 +296,7 @@ impl PartialEq for Probe {
     fn eq(&self, o: &Probe) -> bool {
         self.accept == o.accept
             && self.busy == o.busy
+            && self.echo == o.echo
             && Arc::ptr_eq(&self.closed, &o.closed)
             && Arc::ptr_eq(&self.ended, &o.ended)
     }
@@ -299,8 +315,8 @@ impl Probe {
     }
 }
 
-/// A backend with no host: connects are accepted or refused, writes dropped, no UDP; a lookup is
-/// NXDOMAIN, from a thread of its own after 50 ms.
+/// A backend with no host: connects are accepted or refused, writes dropped (or echoed), no UDP;
+/// a lookup is NXDOMAIN, from a thread of its own after 50 ms.
 #[cfg(test)]
 pub(crate) struct NullBackend {
     probe: Probe,
@@ -323,9 +339,18 @@ impl Backend for NullBackend {
         });
     }
 
-    fn write(&mut self, _id: ConnId, _data: &[u8]) {}
+    fn write(&mut self, id: ConnId, data: &[u8]) {
+        if self.probe.echo {
+            self.sink.push(Event::Data(id, data.to_vec()));
+        }
+    }
 
-    fn end(&mut self, _id: ConnId) {}
+    fn end(&mut self, id: ConnId) {
+        if self.probe.echo {
+            self.sink.push(Event::End(id));
+            self.sink.push(Event::Closed(id, None));
+        }
+    }
 
     fn destroy(&mut self, _id: ConnId) {}
 
@@ -346,6 +371,10 @@ impl Backend for NullBackend {
     fn udp_send(&mut self, _id: FlowId, _data: &[u8]) {}
 
     fn udp_close(&mut self, _id: FlowId) {}
+
+    fn fail_connect(&mut self, id: ConnId, err: NetError) {
+        self.sink.push(Event::Closed(id, Some(err)));
+    }
 
     fn lookup(&mut self, id: QueryId, _name: &str) {
         let sink = self.sink.clone();
@@ -380,6 +409,7 @@ mod tests {
 
     use super::*;
     use crate::console::Wake;
+    use crate::net::Net;
     use crate::netpolicy::Policy;
     use crate::netstack::{DEFAULT_MAC, DNS, GATEWAY, GATEWAY_MAC, Output};
     use crate::nettest::{
@@ -473,7 +503,8 @@ mod tests {
             seed: 1,
         };
         let log: Log = Arc::new(|_: &str| {});
-        let (lp, _shared) = Loop::new(cfg, Control::new(), &kind, log).unwrap();
+        let net = Net::cli(kind, None);
+        let (lp, _shared) = Loop::new(cfg, Control::new(), &net, log).unwrap();
         let mut handle = start(lp).unwrap();
         thread::sleep(Duration::from_millis(50));
         assert!(!probe.closed() && !probe.ended());
@@ -516,14 +547,14 @@ mod tests {
     fn a_held_frame_at_the_least_queue_does_not_spin_the_loop() {
         let cell = Arc::new(Mutex::new(None));
         let c = cell.clone();
-        let (kind, _) = null(true);
+        let net = Net::cli(null(true).0, None);
         let policy = Policy {
             rx_queue_bytes: 0,
             ..Policy::open()
         };
         let mut h = LoopHarness::with_backend(policy, move |registry, sink, log| {
             *c.lock().unwrap() = Some(sink.clone());
-            make_backend(&kind, registry, sink, log)
+            make_backend(&net, registry, sink, log)
         });
         let sink = cell.lock().unwrap().take().unwrap();
         // MSS 65495 and window scale 7: one segment as large as a frame goes, in the window.
@@ -546,6 +577,172 @@ mod tests {
             turns += 1;
         }
         assert!(turns < 20, "{turns} turns in 200 ms");
+    }
+
+    /// A wrapper as the routes and the name policy are: its inner backend's events come on a
+    /// queue of its own and go on to the loop unchanged; `passed` names each.
+    struct PassThrough {
+        inner: Box<dyn LoopBackend>,
+        events: EventSink,
+        sink: EventSink,
+        passed: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Backend for PassThrough {
+        fn connect(&mut self, id: ConnId, to: SocketAddrV4) {
+            self.inner.connect(id, to);
+        }
+
+        fn connect_host(&mut self, id: ConnId, host: &str, port: u16) {
+            self.inner.connect_host(id, host, port);
+        }
+
+        fn write(&mut self, id: ConnId, data: &[u8]) {
+            self.inner.write(id, data);
+        }
+
+        fn end(&mut self, id: ConnId) {
+            self.inner.end(id);
+        }
+
+        fn destroy(&mut self, id: ConnId) {
+            self.inner.destroy(id);
+        }
+
+        fn pause(&mut self, id: ConnId) {
+            self.inner.pause(id);
+        }
+
+        fn resume(&mut self, id: ConnId) {
+            self.inner.resume(id);
+        }
+
+        fn buffered(&self, id: ConnId) -> usize {
+            self.inner.buffered(id)
+        }
+
+        fn has_udp(&self) -> bool {
+            self.inner.has_udp()
+        }
+
+        fn udp_open(&mut self, id: FlowId, to: SocketAddrV4) {
+            self.inner.udp_open(id, to);
+        }
+
+        fn udp_send(&mut self, id: FlowId, data: &[u8]) {
+            self.inner.udp_send(id, data);
+        }
+
+        fn udp_close(&mut self, id: FlowId) {
+            self.inner.udp_close(id);
+        }
+
+        fn lookup(&mut self, id: QueryId, name: &str) {
+            self.inner.lookup(id, name);
+        }
+
+        fn fail_connect(&mut self, id: ConnId, err: NetError) {
+            self.inner.fail_connect(id, err);
+        }
+
+        fn answers_name(&self, name: &str) -> bool {
+            self.inner.answers_name(name)
+        }
+
+        fn is_name_address(&self, a: Ipv4Addr) -> bool {
+            self.inner.is_name_address(a)
+        }
+
+        fn close_all(&mut self) {
+            self.inner.close_all();
+        }
+    }
+
+    impl LoopBackend for PassThrough {
+        fn ready(&mut self, ev: &mio::event::Event) {
+            self.inner.ready(ev);
+        }
+
+        fn woken(&mut self) {
+            self.inner.woken();
+        }
+
+        fn pass_on(&mut self) {
+            self.inner.pass_on();
+            for ev in self.events.take() {
+                let name = format!("{ev:?}");
+                let name = name.split('(').next().unwrap_or_default().to_string();
+                self.passed.lock().unwrap().push(name);
+                self.sink.push(ev);
+            }
+        }
+
+        fn next_deadline(&self) -> Option<Instant> {
+            self.inner.next_deadline()
+        }
+
+        fn tick(&mut self, now: Instant) {
+            self.inner.tick(now);
+        }
+    }
+
+    #[test]
+    fn a_wrapper_passes_its_inner_events_in_order() {
+        const FIN: u8 = 1;
+        let passed = Arc::new(Mutex::new(Vec::new()));
+        let p = passed.clone();
+        let probe = Probe {
+            accept: true,
+            echo: true,
+            ..Probe::default()
+        };
+        let mut h = LoopHarness::with_backend(Policy::open(), move |registry, sink, log| {
+            let events = sink.detached();
+            let net = Net::cli(NetBackendKind::Null(probe), None);
+            let inner = make_backend(&net, registry, events.clone(), log)?;
+            Ok(Box::new(PassThrough {
+                inner,
+                events,
+                sink,
+                passed: p,
+            }))
+        });
+        let remote = Ipv4Addr::new(192, 0, 2, 1);
+        let guest =
+            |seq, ack, flags, data: &[u8]| tcp(40000, remote, 80, seq, ack, flags, data, &[]);
+        h.send(guest(1000, 0, SYN, &[]));
+        // One turn: the inner's Connected comes through the wrapper from inside the connect call.
+        h.lp.turn(Some(Duration::from_secs(1)));
+        let r = h.shared.take_rx().map(|f| parse(&f));
+        let r = r.expect("a SYN-ACK in the first turn");
+        assert_eq!((r.flags, r.ack), (Some(SYN | ACK), Some(1001)));
+        let ack = r.seq.unwrap().wrapping_add(1);
+        // The ACK, three segments and the FIN, in one turn: the inner echoes each write and
+        // ends and closes after the FIN, all inside the stack's calls.
+        h.send(guest(1001, ack, ACK, &[]));
+        let mut seq = 1001;
+        for w in ["one", "two", "three"] {
+            h.send(guest(seq, ack, ACK, w.as_bytes()));
+            seq += w.len() as u32;
+        }
+        h.send(guest(seq, ack, FIN | ACK, &[]));
+        h.lp.turn(Some(Duration::from_secs(1)));
+        let mut got = Vec::new();
+        while let Some(f) = h.shared.take_rx() {
+            let r = parse(&f);
+            if !r.payload.is_empty() {
+                got.push(String::from_utf8(r.payload).unwrap());
+            }
+            if r.flags.unwrap() & FIN != 0 {
+                got.push("FIN".to_string());
+            }
+        }
+        assert_eq!(got, ["one", "two", "three", "FIN"]);
+        let passed = passed.lock().unwrap().clone();
+        assert_eq!(
+            passed,
+            ["Connected", "Data", "Data", "Data", "End", "Closed"]
+        );
     }
 
     #[test]
