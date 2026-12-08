@@ -11,7 +11,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-wasmtime = { version = "=48.0.10", default-features = false, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "threads"] }
+wasmtime = { version = "=48.0.10", default-features = false, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "threads", "gc"] }
 libc = "0.2"
 sha2 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

@@ -21,7 +21,10 @@ pub(crate) fn config() -> wasmtime::Config {
         .cranelift_opt_level(wasmtime::OptLevel::Speed)
         .native_unwind_info(false)
         .shared_memory(true)
-        .wasm_wide_arithmetic(true);
+        .wasm_wide_arithmetic(true)
+        // A GC collection would suspend the fiber outside wasm_switch_to.
+        .gc_support(false)
+        .wasm_exceptions(false);
     cfg
 }
 
@@ -335,6 +338,18 @@ mod tests {
         ] {
             assert_eq!(trusted(uid, mode), ok, "uid {uid} mode {mode:o}");
         }
+    }
+
+    #[test]
+    fn the_engine_refuses_a_gc_type() {
+        let wasm = wat::parse_str("(module (type (struct (field i32))))").unwrap();
+        assert!(wasmtime::Module::new(&engine(), wasm).is_err());
+    }
+
+    #[test]
+    fn the_engine_refuses_exceptions() {
+        let wasm = wat::parse_str("(module (tag $t) (func (throw $t)))").unwrap();
+        assert!(wasmtime::Module::new(&engine(), wasm).is_err());
     }
 
     #[test]
