@@ -39,8 +39,10 @@
 //!   reference to the Store that it makes there lives longer than that use.
 //! - R5. All task futures are dropped before the Store is dropped. `Drop` enforces the order.
 //! - R6. No task future is leaked.
-//! - R7. The wasmtime version is pinned exactly (`=48.0.x`). An upgrade needs a green stress test
-//!   and a new reading of wasmtime's `fiber.rs`.
+//! - R7. The wasmtime version is pinned exactly (`=48.0.10`). An upgrade needs a green stress test
+//!   and a new reading of wasmtime's `fiber.rs` and of the places below, with and without the
+//!   `wash-runtime-features` feature (wasmtime's `gc` and component model, as wash-runtime builds
+//!   it).
 //!
 //! What the code enforces: R1 by a `PhantomData<*mut ()>`. R2 because `run` holds the only
 //! `poll`, on the one future it took out of `running`, and `&mut self` keeps `run` and `store`
@@ -68,7 +70,9 @@
 //!
 //! # What the argument rests on
 //!
-//! Read in wasmtime 48.0.8, paths under `src/runtime/`:
+//! Read in wasmtime 48.0.10, paths under `src/runtime/`. `fiber.rs`, `func.rs`, `func/typed.rs`,
+//! `linker.rs`, `vm/traphandlers.rs` and `store/gc_disabled.rs` are the same bytes as in 48.0.8,
+//! where this reading was first made:
 //!
 //! - `func/typed.rs:129-146`: `call_async` runs the call on a fiber (`fiber.rs:906-946`). The
 //!   future is a `FiberFuture`, which keeps a `&mut StoreOpaque` but uses it only in `poll` and
@@ -85,8 +89,26 @@
 //!   Store references, but no value read from the Store that another task changes: what they
 //!   use after the resume is the state that the resume put back.
 //! - `func.rs:2396`, `2414`: the GC root scope around an import call is state in the Store that
-//!   is not moved. It is empty here, because wasmtime is built without its `gc` feature
-//!   (`store/gc_disabled.rs:23-28`). Read this again before `gc` is turned on.
+//!   is not moved. Without `gc` it is nothing (`store/gc_disabled.rs:23-28`). With `gc` (the
+//!   `wash-runtime-features` feature) it is the length of the Store's LIFO root list, and leaving
+//!   a scope drops the roots above that mark (`store/gc.rs:974-983`,
+//!   `gc/enabled/rooting.rs:496-537`). Only host code that holds a GC reference pushes a LIFO
+//!   root (`Rooted::new`, `gc/enabled/rooting.rs:990-998`; a collection, `store/gc.rs:188-198`).
+//!   The kernel and the JIT modules hold none: they have funcref tables only (a funcref is a
+//!   `VMFuncRef` pointer, not a GC reference) and no `externref`, `anyref`, struct, array or
+//!   exception, which an engine without `gc` refuses to validate; the host's imports and calls
+//!   pass numbers only. So the list stays empty, every scope is 0, and a parked task's open scope
+//!   truncates nothing. Nor is the GC heap made: an instantiation makes it only for a module that
+//!   needs it (`instance.rs:311-314`).
+//! - With `component-model-async`, `FiberFuture` carries `on_release` (`fiber.rs:936`, `982`) and a
+//!   `ReleaseStore` yield is a `Pending` too (`fiber.rs:1011-1015`). Only the component model's
+//!   own concurrency yields `ReleaseStore`; an import's `block_on` yields `KeepStore`
+//!   (`fiber.rs:298-309`). A trap marks the Store trapped (`func.rs:1478-1481`), and the entry
+//!   trampoline's trap path resets the Store's `current_thread` (wasmtime-internal-cranelift's
+//!   `compiler.rs:1561`), which a switch does not move: only a component reads either. The
+//!   suspended fibers whose GC roots wasmtime traces (`fiber.rs:464-477`,
+//!   `vm/traphandlers.rs:1311-1330`) are those of that concurrency, never a parked task here,
+//!   whose stack holds no GC reference.
 //! - `fiber.rs:455-462`, `1020-1026`: a dropped future resumes its fiber once more, with an
 //!   error. The suspended import returns it (`fiber.rs:317-324`), the wasm frames unwind as a
 //!   trap, and the fiber stack goes back to the Store (`fiber.rs:759-766`). So a drop runs code
