@@ -8,10 +8,26 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-/// A side's one wake callback (design 6.3); item 8 puts a `Waker` here.
+/// A side's one wake callback (design 6.3); a poll front puts its `Waker` here.
 pub(crate) type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// A poll front over a `try_` call: `look`, else `arm` the wake slot with `cx`'s waker and look
+/// once more, since a hook fires only on an edge (empty to bytes, full to room, the end).
+pub(crate) fn poll_front<T>(
+    cx: &Context<'_>,
+    mut look: impl FnMut() -> Option<T>,
+    arm: impl FnOnce(WakeFn),
+) -> Poll<T> {
+    if let Some(v) = look() {
+        return Poll::Ready(v);
+    }
+    let waker = cx.waker().clone();
+    arm(Arc::new(move || waker.wake_by_ref()));
+    look().map_or(Poll::Pending, Poll::Ready)
+}
 
 /// How the writer ended the pipe; the reader gets it after the last byte.
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +143,24 @@ impl Shared {
             None
         };
         (n, hook)
+    }
+
+    /// A read's result under the lock, None while the pipe is empty and open; also the room hook.
+    fn read_step(
+        &self,
+        s: &mut State,
+        buf: &mut [u8],
+    ) -> (Option<io::Result<usize>>, Option<WakeFn>) {
+        let (n, hook) = self.take_out(s, buf);
+        if n > 0 {
+            return (Some(Ok(n)), hook);
+        }
+        let got = match &s.end {
+            Some(PipeEnd::Eof) => Some(Ok(0)),
+            Some(PipeEnd::Failed(kind, msg)) => Some(Err(io::Error::new(*kind, msg.clone()))),
+            None => None,
+        };
+        (got, hook)
     }
 
     /// The writer's end; the first one stays.
@@ -376,21 +410,27 @@ impl PipeRx {
         let deadline = deadline(limit);
         let mut s = self.0.lock();
         loop {
-            let (n, hook) = self.0.take_out(&mut s, buf);
-            if n > 0 {
+            if let (Some(got), hook) = self.0.read_step(&mut s, buf) {
                 drop(s);
                 if let Some(f) = hook {
                     f();
                 }
-                return Ok(n);
-            }
-            match &s.end {
-                Some(PipeEnd::Eof) => return Ok(0),
-                Some(PipeEnd::Failed(kind, msg)) => return Err(io::Error::new(*kind, msg.clone())),
-                None => {}
+                return got;
             }
             s = wait_until(&self.0.changed, s, deadline).ok_or_else(|| timed_out("read"))?;
         }
+    }
+
+    /// `read` that never waits: None while the pipe is empty and open.
+    pub(crate) fn try_read_into(&self, buf: &mut [u8]) -> Option<io::Result<usize>> {
+        if buf.is_empty() {
+            return Some(Ok(0));
+        }
+        let (got, hook) = self.0.read_step(&mut self.0.lock(), buf);
+        if let Some(f) = hook {
+            f();
+        }
+        got
     }
 
     #[cfg(test)]

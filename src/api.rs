@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ use crate::release::Lookup;
 use crate::shm::{ShmError, ShmFile, ShmOp, ShmShared, ShmStats};
 use crate::snapshot::{Snapshot, SnapshotError, SnapshotOptions};
 use crate::stream::{
-    Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, WrittenCount, oneshot, pipe,
+    Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, WrittenCount, oneshot, pipe, poll_front,
 };
 use crate::tty::{
     Cmd, End, Ends, Exec, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output, PIPES_SIZE,
@@ -1085,6 +1086,11 @@ impl SessionHandle {
     fn wait(&self) -> Result<End, SessionError> {
         end_of(self.ended.wait(None).unwrap_or(Err(Lost)))
     }
+
+    /// `try_wait` that wakes `cx` when the end comes.
+    fn poll_wait(&self, cx: &Context<'_>) -> Poll<Result<End, SessionError>> {
+        poll_front(cx, || self.try_wait(), |wake| self.ended.on_done(wake))
+    }
 }
 
 impl Drop for SessionHandle {
@@ -1113,6 +1119,16 @@ impl StreamReader {
     /// A read that waits longer than `d` fails with `TimedOut`; None waits without end.
     pub fn set_timeout(&mut self, d: Option<Duration>) {
         self.timeout = d;
+    }
+
+    /// `read` without a thread: Pending while the stream is empty, and `cx` is woken when bytes
+    /// or the end come; `Ok(0)` at the end. One poller per reader; the timeout does not apply.
+    pub fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        poll_front(
+            cx,
+            || self.rx.try_read_into(buf),
+            |wake| self.rx.on_data(wake),
+        )
     }
 }
 
@@ -1143,6 +1159,21 @@ impl StreamWriter {
 
     /// Ends the input: the program reads end of file.
     pub fn close(self) {}
+
+    /// `write` without a thread: Pending while the pipe is full, and `cx` is woken when it has
+    /// room or the program's side ends. One poller per writer; the timeout does not apply.
+    pub fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let Some(tx) = &self.tx else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        let look = || match tx.try_write(buf) {
+            Ok(0) if !buf.is_empty() => None,
+            Ok(n) => Some(Ok(n)),
+            Err(PipeEnd::Failed(kind, msg)) => Some(Err(io::Error::new(kind, msg))),
+            Err(PipeEnd::Eof) => Some(Err(io::ErrorKind::BrokenPipe.into())),
+        };
+        poll_front(cx, look, |wake| tx.on_room(wake))
+    }
 }
 
 impl io::Write for StreamWriter {
@@ -1206,6 +1237,12 @@ impl Process {
     /// The end, once it came.
     pub fn try_wait(&self) -> Option<Result<End, SessionError>> {
         self.session.try_wait()
+    }
+
+    /// `wait` without a thread: Pending until the end, and `cx` is woken when it comes. Unlike
+    /// `wait` it leaves stdin open: drop or close it when the input is done. One poller.
+    pub fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<Result<End, SessionError>> {
+        self.session.poll_wait(cx)
     }
 
     /// Closes stdin and reads both streams to their end, each under the output cap; past it the
@@ -1693,10 +1730,13 @@ fn ended(r: Result<Exit, Lost>) -> Exit {
 
 #[cfg(test)]
 mod tests {
+    use std::future::{Future, poll_fn};
     use std::io::{self, ErrorKind, Read as _};
     use std::net::TcpStream;
+    use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::mpsc;
+    use std::task::{Wake, Waker, ready};
     use std::time::Instant;
 
     use super::*;
@@ -2377,6 +2417,109 @@ mod tests {
         assert!(took >= grace && took < grace + SEC, "{took:?}");
         eventually("the hangup", SEC, || rig.kw.lock().unwrap().hangups == 1);
         assert!(rig.kw.lock().unwrap().signals.is_empty());
+    }
+
+    /// A waker that counts its wakes.
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn wake_counter() -> (Arc<Wakes>, Waker) {
+        let wakes = Arc::new(Wakes::default());
+        (wakes.clone(), Waker::from(wakes))
+    }
+
+    fn woken(w: &Wakes) -> usize {
+        w.0.load(SeqCst)
+    }
+
+    fn ready_error<T: std::fmt::Debug>(p: Poll<io::Result<T>>) -> ErrorKind {
+        match p {
+            Poll::Ready(Err(e)) => e.kind(),
+            other => panic!("not an error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn poll_read_is_pending_until_bytes_then_wakes() {
+        let (tx, rx) = pipe(8);
+        let mut r = StreamReader::new(rx);
+        let (wakes, waker) = wake_counter();
+        let mut cx = Context::from_waker(&waker);
+        let mut buf = [0u8; 8];
+        assert!(r.poll_read(&mut cx, &mut buf).is_pending());
+        let writer = thread::spawn(move || {
+            assert_eq!(tx.write(b"abc", Some(SEC)).unwrap(), 3);
+            tx
+        });
+        let tx = writer.join().unwrap();
+        assert_eq!(woken(&wakes), 1);
+        assert!(matches!(r.poll_read(&mut cx, &mut buf), Poll::Ready(Ok(3))));
+        assert_eq!(&buf[..3], b"abc");
+        assert!(r.poll_read(&mut cx, &mut buf).is_pending());
+        tx.end(PipeEnd::Eof);
+        assert_eq!(woken(&wakes), 2);
+        for _ in 0..2 {
+            assert!(matches!(r.poll_read(&mut cx, &mut buf), Poll::Ready(Ok(0))));
+        }
+
+        // As `read`: a writer that went away fails the reader.
+        let (tx, rx) = pipe(8);
+        let mut r = StreamReader::new(rx);
+        drop(tx);
+        let e = ready_error(r.poll_read(&mut cx, &mut buf));
+        assert_eq!(e, ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn poll_write_is_pending_when_full_and_wakes_on_room() {
+        let (tx, rx) = pipe(4);
+        let mut w = StreamWriter::new(tx);
+        let (wakes, waker) = wake_counter();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            w.poll_write(&mut cx, b"abcdef"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(w.poll_write(&mut cx, b"ef").is_pending());
+        let reader = thread::spawn(move || {
+            assert_eq!(rx.try_read(2), Read::Bytes(b"ab".to_vec()));
+            rx
+        });
+        let rx = reader.join().unwrap();
+        assert_eq!(woken(&wakes), 1);
+        assert!(matches!(w.poll_write(&mut cx, b"efg"), Poll::Ready(Ok(2))));
+        assert!(w.poll_write(&mut cx, b"g").is_pending());
+        drop(rx);
+        assert_eq!(woken(&wakes), 2);
+        let e = ready_error(w.poll_write(&mut cx, b"g"));
+        assert_eq!(e, ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn poll_wait_wakes_at_the_end() {
+        let rig = rig_of(|| Prog::Cat);
+        let mut p = spawned(&rig.machine, &Command::new("cat"));
+        let (wakes, waker) = wake_counter();
+        let mut cx = Context::from_waker(&waker);
+        assert!(p.poll_wait(&mut cx).is_pending());
+        // Unlike `wait`, a poll leaves stdin open: cat runs on.
+        thread::sleep(50 * MS);
+        assert!(p.poll_wait(&mut cx).is_pending());
+        assert_eq!(woken(&wakes), 0);
+        drop(p.stdin.take());
+        eventually("the wake at the end", SEC, || woken(&wakes) == 1);
+        assert_eq!(p.poll_wait(&mut cx), Poll::Ready(Ok(End::Exited(0))));
+        assert_eq!(woken(&wakes), 1);
     }
 
     /// A stream to the fake guest's TCP port 7000.
@@ -3196,6 +3339,71 @@ mod tests {
         assert!(t.elapsed() < 5 * SEC, "{:?}", t.elapsed());
         // The hangup's SIGHUP took the program's process group.
         until_it_prints(&m, "ps | grep -c '[s]leep 1000'", "0\n", 3 * SEC);
+        assert_eq!(m.stop(test_stop()), test_stop());
+    }
+
+    /// Polls `f` on this thread to its end, parked between wakes; a wake missing for `limit`
+    /// fails the test. Also gives the number of polls.
+    fn block_on<F: Future>(limit: Duration, f: F) -> (F::Output, usize) {
+        struct Unpark(thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut f = pin!(f);
+        let deadline = Instant::now() + limit;
+        let mut polls = 1;
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return (v, polls);
+            }
+            thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            assert!(Instant::now() < deadline, "no wake within {limit:?}");
+            polls += 1;
+        }
+    }
+
+    /// Reads `r` into `got` until it is empty; Ready at its end.
+    fn poll_drain(
+        r: &mut StreamReader,
+        cx: &mut Context<'_>,
+        got: &mut Vec<u8>,
+    ) -> Poll<io::Result<()>> {
+        let mut buf = [0u8; 4096];
+        loop {
+            match ready!(r.poll_read(cx, &mut buf))? {
+                0 => return Poll::Ready(Ok(())),
+                n => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_is_driven_by_polls_alone() {
+        let Some((m, _dir)) = real_machine() else {
+            return;
+        };
+        let mut p = m
+            .spawn(&sh("echo a; sleep 0.3; echo b >&2; exit 7"))
+            .expect("sh starts");
+        let (mut so, mut se) = (p.stdout.take().unwrap(), p.stderr.take().unwrap());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let polled = poll_fn(|cx| {
+            let o = poll_drain(&mut so, cx, &mut out);
+            let e = poll_drain(&mut se, cx, &mut err);
+            match (o, e, p.poll_wait(cx)) {
+                (Poll::Ready(o), Poll::Ready(e), Poll::Ready(w)) => Poll::Ready((o, e, w)),
+                _ => Poll::Pending,
+            }
+        });
+        let ((o, e, end), polls) = block_on(30 * SEC, polled);
+        eprintln!("driven by {polls} polls");
+        assert!(o.is_ok() && e.is_ok(), "{o:?} {e:?}");
+        assert_eq!(end, Ok(End::Exited(7)));
+        assert_eq!((out.as_slice(), err.as_slice()), (&b"a\n"[..], &b"b\n"[..]));
         assert_eq!(m.stop(test_stop()), test_stop());
     }
 
