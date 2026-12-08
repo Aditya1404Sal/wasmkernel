@@ -125,8 +125,8 @@ fn cache_dir_from(xdg: Option<PathBuf>, home: Option<PathBuf>, macos: bool) -> O
     Some(base.join("unkernel-wasmtime"))
 }
 
-/// `$XDG_CACHE_HOME/unkernel-wasmtime`, else `~/Library/Caches/unkernel-wasmtime` (macOS) or `~/.cache/unkernel-wasmtime`. None when there is no home.
-pub(crate) fn default_cache_dir() -> Option<PathBuf> {
+/// `$XDG_CACHE_HOME/unkernel-wasmtime`, else `~/Library/Caches/unkernel-wasmtime` (macOS) or `~/.cache/unkernel-wasmtime`. None when there is no home. The CLI's compile cache folder.
+pub fn default_cache_dir() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
     cache_dir_from(
         var("XDG_CACHE_HOME"),
@@ -354,6 +354,19 @@ mod tests {
         );
         assert_eq!(cache_dir_from(None, None, false), None);
     }
+    #[test]
+    fn default_cache_dir_is_the_clis() {
+        let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        let want = cache_dir_from(
+            var("XDG_CACHE_HOME"),
+            var("HOME"),
+            cfg!(target_os = "macos"),
+        );
+        assert_eq!(default_cache_dir(), want);
+        assert_eq!(crate::default_cache_dir(), want);
+        assert_eq!(crate::Options::default().cache_dir, want);
+    }
+
     #[test]
     fn the_cache_key_follows_the_unwind_setting() {
         let mut with_unwind = config();

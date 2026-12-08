@@ -243,6 +243,45 @@ fn disk_mismatch_texts_follow_node() {
 }
 
 #[test]
+fn the_stamp_mismatch_texts_are_nodes() {
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let distro = |stamp: Option<&str>| disk("d.erofs", "distro erofs size=1", 0, stamp);
+    let sha = |h: &str| distro(Some(&format!("sha256={h}")));
+    let mismatch = |saved: DiskState, now: DiskState| disk_mismatch(&[saved], &[Ok(now)]).unwrap();
+    assert_eq!(
+        mismatch(sha(&a), sha(&b)),
+        format!("disk wda (d.erofs) was given the SHA-256 {b}, the snapshot's image has {a}")
+    );
+    assert_eq!(
+        mismatch(sha(&a), distro(Some("size=1 mtime=2"))),
+        format!(
+            "disk wda (d.erofs): the snapshot knows this image by its SHA-256 ({a}): give that as the distro's sha256"
+        )
+    );
+    assert_eq!(
+        mismatch(distro(Some("size=1 mtime=2")), sha(&b)),
+        "disk wda (d.erofs) was given a SHA-256, but the snapshot knows this image by its source (size=1 mtime=2): restore without sha256"
+    );
+    assert_eq!(
+        mismatch(distro(None), sha(&b)),
+        "disk wda (d.erofs) was given a SHA-256, but the snapshot knows this image by its source (-): restore without sha256"
+    );
+    assert_eq!(
+        mismatch(
+            distro(Some("size=1 mtime=2")),
+            distro(Some("size=1 mtime=3"))
+        ),
+        "disk wda (d.erofs) was changed by another program after the snapshot (size=1 mtime=2, now size=1 mtime=3), or it is the same image from another file or URL (a snapshot taken with the image's sha256 restores from any copy)"
+    );
+    // A disk that is not a distro image keeps the plain text.
+    let plain = |stamp: &str| disk("d.img", "file", 0, Some(stamp));
+    assert_eq!(
+        mismatch(plain("s1"), plain("s2")),
+        "disk wda (d.img) was changed by another program after the snapshot (s1, now s2)"
+    );
+}
+
+#[test]
 fn device_mismatch_texts_follow_node() {
     let none = Present {
         vsock: false,

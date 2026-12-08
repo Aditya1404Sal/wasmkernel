@@ -3298,7 +3298,7 @@ mod tests {
             kernel: Some(k.into()),
             cache_dir: Some(dir.cache()),
             vsock: Some(Vsock::closed()),
-            distro: crate::machine::Distro::File(nouser_image(&dir)),
+            distro: crate::machine::Distro::file(nouser_image(&dir)),
             ..Options::default()
         };
         let (m, _, sink) = start(&opts);

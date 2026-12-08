@@ -707,3 +707,87 @@ fn restores_nodes_up_console_file() {
         reason: "test".into(),
     });
 }
+
+mod distro_hash {
+    use std::fs;
+
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::machine::Distro;
+
+    fn hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn image(path: PathBuf, sha256: Option<&str>) -> Distro {
+        Distro::File {
+            path,
+            sha256: sha256.map(str::to_string),
+        }
+    }
+
+    /// The exit reason of a refused restore of `snap` on `distro`.
+    fn refused_on(k: &Path, snap: &Arc<Snapshot>, distro: Distro, dir: &TempDir) -> String {
+        let opts = Options {
+            distro,
+            cpus: 0,
+            ..real(k, dir, Some(snap.clone()))
+        };
+        let (out, log) = (Sink::default(), Sink::default());
+        let exit = crate::machine::tests::run(&opts, Control::new(), Box::new(out), Box::new(log));
+        assert_eq!(exit.code, 1, "{exit:?}");
+        exit.reason
+    }
+
+    #[test]
+    fn a_snapshot_with_the_image_hash_restores_from_a_copy() {
+        let (Some(k), Some(images)) = (var("UNKERNEL_TEST_KERNEL"), var("UNKERNEL_TEST_IMAGES"))
+        else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL and UNKERNEL_TEST_IMAGES");
+            return;
+        };
+        let dir = TempDir::new();
+        let bytes = fs::read(images.join("alpine.erofs")).unwrap();
+        let sha = hex(&bytes);
+        let orig = images.join("alpine.erofs");
+        let boot = Options {
+            distro: image(orig, Some(&sha)),
+            ..real(&k, &dir, None)
+        };
+        let s = start(boot);
+        type_until(&s.ctl, &s.out, "echo ready-$((6*7))\n", "ready-42", LIMIT);
+        let stop = SnapshotOptions {
+            stop: true,
+            ..SnapshotOptions::default()
+        };
+        let snap = s.m.snapshot(stop).unwrap();
+        s.m.wait();
+        // The same bytes at another path and mtime.
+        let copy = dir.0.join("copy.erofs");
+        fs::write(&copy, &bytes).unwrap();
+        let r = start(Options {
+            distro: image(copy.clone(), Some(&sha)),
+            cpus: 0,
+            ..real(&k, &dir, Some(snap.clone()))
+        });
+        type_until(&r.ctl, &r.out, "echo ok-$((6*7))\n", "ok-42", LIMIT);
+        // Without the hash the snapshot's image is known by its hash only.
+        let why = refused_on(&k, &snap, image(copy.clone(), None), &dir);
+        assert!(why.contains("give that as the distro's sha256"), "{why}");
+        // Other bytes behind the same head, with their own hash.
+        let mut other = bytes.clone();
+        *other.last_mut().unwrap() ^= 1;
+        let changed = dir.0.join("changed.erofs");
+        fs::write(&changed, &other).unwrap();
+        let why = refused_on(&k, &snap, image(changed, Some(&hex(&other))), &dir);
+        assert!(why.contains("was given the SHA-256"), "{why}");
+        // Another distro altogether.
+        let debian = images.join("debian.erofs");
+        let why = refused_on(&k, &snap, image(debian, None), &dir);
+        assert!(why.contains("is not the disk of the snapshot"), "{why}");
+    }
+}

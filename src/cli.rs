@@ -407,7 +407,7 @@ fn distro_of(v: &str, exists: impl Fn(&str) -> bool) -> Distro {
         "none" => Distro::None,
         _ if v.starts_with("http://") || v.starts_with("https://") => Distro::Url(v.into()),
         _ if is_name(v) && !exists(v) => Distro::Name(v.into()),
-        _ => Distro::File(v.into()),
+        _ => Distro::file(v),
     }
 }
 
@@ -1095,9 +1095,9 @@ mod tests {
         );
         assert_eq!(
             distro(&["k", "--distro", "./d.erofs"]),
-            Distro::File("./d.erofs".into())
+            Distro::file("./d.erofs")
         );
-        assert_eq!(distro_of("alpine", |_| true), Distro::File("alpine".into()));
+        assert_eq!(distro_of("alpine", |_| true), Distro::file("alpine"));
         assert_eq!(distro_of("alpine", |_| false), name("alpine"));
         // With a distro, --disk keeps the bundle's initramfs (js/cli.ts:331-333).
         let o = run(&["k", "--distro", "alpine", "--disk", "a"]);

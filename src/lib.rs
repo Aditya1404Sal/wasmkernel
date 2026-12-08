@@ -100,6 +100,7 @@ pub use commands::{
     CommandInput, CommandOptions, CommandOutput, CommandSpec, Ttys,
 };
 pub use console::{Control, Exit, SyncEnd};
+pub use engine::default_cache_dir;
 pub use fetch::{
     FetchBody, FetchCode, FetchError, FetchRequest, FetchResponse, HTTP_MAX_HEADER_BYTES,
     ResponseBody, fetch_over,

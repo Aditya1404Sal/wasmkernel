@@ -55,8 +55,23 @@ pub enum Distro {
     /// `vendor/build/distro/NAME.{erofs,ext4}` under `Options::cwd`, else, outside a source
     /// checkout, the release's image, downloaded once.
     Name(String),
-    File(PathBuf),
+    /// An image file; `sha256` (64 lowercase hex digits) is its identity in a snapshot, so the
+    /// snapshot restores from any copy of the image.
+    File {
+        path: PathBuf,
+        sha256: Option<String>,
+    },
     Url(String),
+}
+
+impl Distro {
+    /// An image file known by its size and mtime, as a snapshot records it without a hash.
+    pub fn file(path: impl Into<PathBuf>) -> Distro {
+        Distro::File {
+            path: path.into(),
+            sha256: None,
+        }
+    }
 }
 
 /// A `--disk`: a file path or an http(s) URL, with its `:ro` suffix already removed.
@@ -1047,7 +1062,11 @@ fn open_disks(
     } else if let Some((file, shown)) =
         images::distro_file(&opts.distro, opts.distro_is_default, find, kernel, &log)?
     {
-        open.push(open_distro(&file, &shown, &done, &log)?);
+        let sha256 = match &opts.distro {
+            Distro::File { sha256, .. } => sha256.as_deref(),
+            _ => None,
+        };
+        open.push(open_distro(&file, &shown, sha256, &done, &log)?);
     }
     for d in &opts.disks {
         open.push(open_disk(d, opts.snapshot, &http_log)?);
@@ -1075,6 +1094,7 @@ fn open_disks(
 fn open_distro(
     file: &Path,
     shown: &str,
+    sha256: Option<&str>,
     done: &Arc<Completions>,
     log: &dyn Fn(&str),
 ) -> Result<Box<dyn Disk>, String> {
@@ -1083,7 +1103,7 @@ fn open_distro(
     disk.read(0, &mut head, Ticket(0), done)
         .map_err(|e| format!("cannot read the distro {shown}: {e}"))?;
     images::check_distro(&head, shown, log)?;
-    images::distro_disk(Box::new(disk), done)
+    images::distro_disk(Box::new(disk), shown, sha256, done)
 }
 
 /// A distro URL: strict and without an overlay, checked by the probe's chunk 0.
@@ -1092,7 +1112,7 @@ fn open_distro_url(url: &str, done: &Arc<Completions>, log: &Log) -> Result<Box<
     let disk = HttpDisk::open(url, true, &HttpConfig::default(), log.clone())
         .map_err(|e| format!("cannot open the distro {e}"))?;
     images::check_distro(disk.head(), url, &**log)?;
-    images::distro_disk(Box::new(disk), done)
+    images::distro_disk(Box::new(disk), url, None, done)
 }
 
 /// With `snapshot`, a writable file is opened read-only under an in-memory overlay. A URL is
@@ -2538,7 +2558,7 @@ pub(crate) mod tests {
         );
         // A distro without an initramfs is a read-only root (js/cli.ts:410), also with disks.
         let image = distro_file(&dir, "d.erofs");
-        let distro = |o: &mut Options| o.distro = Distro::File(image.clone());
+        let distro = |o: &mut Options| o.distro = Distro::file(image.clone());
         assert_eq!(line(&k, &distro), "console=hvc0 root=/dev/wda ro");
         assert_eq!(
             line(&k, &|o| {
@@ -2605,7 +2625,7 @@ pub(crate) mod tests {
     #[test]
     fn the_distro_is_disk_0_and_read_only() {
         let dir = TempDir::new();
-        distro_is_disk_0(Distro::File(distro_file(&dir, "d.erofs")), 65536);
+        distro_is_disk_0(Distro::file(distro_file(&dir, "d.erofs")), 65536);
     }
 
     #[test]
@@ -2621,7 +2641,7 @@ pub(crate) mod tests {
     #[test]
     fn a_missing_distro_file_exits_1() {
         let r = run_wasm(&wat(&tiny("", "(call $exit (i32.const 0))")), |o| {
-            o.distro = Distro::File(PathBuf::from("/nonexistent/d.erofs"))
+            o.distro = Distro::file(PathBuf::from("/nonexistent/d.erofs"))
         });
         assert_eq!(r.exit.code, 1, "{r:?}");
         assert_eq!(r.exit.reason, "--distro: no file /nonexistent/d.erofs");
@@ -2640,7 +2660,7 @@ pub(crate) mod tests {
         let zeros = Server::new(vec![0; 64 << 10], &[]);
         let rows = [
             (
-                Distro::File(junk.clone()),
+                Distro::file(junk.clone()),
                 &dir.0,
                 "is neither an erofs nor an ext4 image",
             ),
@@ -2860,7 +2880,7 @@ pub(crate) mod tests {
         let image = distro_file(&dir, "d.erofs");
         let f = dir.0.join("data.img");
         let want = "--distro, --disk, --data: 17 disks, but the kernel takes at most 16";
-        for (distro, n) in [(Distro::None, 16), (Distro::File(image.clone()), 15)] {
+        for (distro, n) in [(Distro::None, 16), (Distro::file(image.clone()), 15)] {
             let r = run_wasm(&k, |o| {
                 o.distro = distro.clone();
                 o.disks = vec![disk_arg(&img, true); n];
@@ -2871,7 +2891,7 @@ pub(crate) mod tests {
         }
         // 16 in all boot.
         let r = run_wasm(&k, |o| {
-            o.distro = Distro::File(image.clone());
+            o.distro = Distro::file(image.clone());
             o.disks = vec![disk_arg(&img, true); 14];
             o.data = Some(data_arg(&f));
         });
@@ -4954,7 +4974,7 @@ pub(crate) mod tests {
     /// shell; the test gives up after `secs`.
     fn boots_a_distro_from_a_file(file: &str, secs: u64) {
         if let Some((kernel, images)) = kernel_and_images() {
-            boot_a_distro(kernel, Distro::File(images.join(file)), secs);
+            boot_a_distro(kernel, Distro::file(images.join(file)), secs);
         }
     }
 

@@ -246,15 +246,50 @@ pub(crate) fn disk_mismatch(
             ));
         }
         if n.stamp.as_deref().unwrap_or("") != s.stamp.as_deref().unwrap_or("") {
-            return Some(format!(
-                "disk {w} ({}) was changed by another program after the snapshot ({}, now {})",
-                n.name,
-                s.stamp.as_deref().unwrap_or("-"),
-                n.stamp.as_deref().unwrap_or("-")
-            ));
+            return Some(stamp_mismatch(&format!("disk {w} ({})", n.name), s, n));
         }
     }
     None
+}
+
+/// Why a disk with the snapshot's identity and generation has another stamp. A distro image's
+/// stamp is the SHA-256 the caller gave, else the underlying disk's, which differs between a file
+/// and a URL of the same image (js/core/snapshot.ts stampMismatch).
+fn stamp_mismatch(disk: &str, s: &DiskState, now: &DiskState) -> String {
+    let hash = |d: &DiskState| {
+        d.stamp
+            .as_deref()
+            .and_then(|t| t.strip_prefix("sha256="))
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+    };
+    let (stamp, now_stamp) = (
+        s.stamp.as_deref().unwrap_or("-"),
+        now.stamp.as_deref().unwrap_or("-"),
+    );
+    match (hash(s), hash(now)) {
+        (Some(was), Some(is)) => {
+            format!("{disk} was given the SHA-256 {is}, the snapshot's image has {was}")
+        }
+        (Some(was), None) => format!(
+            "{disk}: the snapshot knows this image by its SHA-256 ({was}): give that as the distro's sha256"
+        ),
+        (None, Some(_)) => format!(
+            "{disk} was given a SHA-256, but the snapshot knows this image by its source ({stamp}): restore without sha256"
+        ),
+        (None, None) => {
+            let changed = format!(
+                "{disk} was changed by another program after the snapshot ({stamp}, now {now_stamp})"
+            );
+            if s.identity.starts_with("distro ") {
+                format!(
+                    "{changed}, or it is the same image from another file or URL (a snapshot taken with the image's sha256 restores from any copy)"
+                )
+            } else {
+                changed
+            }
+        }
+    }
 }
 
 pub(crate) fn device_mismatch(

@@ -168,9 +168,12 @@ pub(crate) fn fs_uuid(head: &[u8], fs: &str) -> Option<[u8; 16]> {
     head.get(at..at + 16)?.try_into().ok()
 }
 
-/// `inner` as a distro disk: read-only, with Node's content identity.
+/// `inner` as a distro disk: read-only, with Node's content identity. A `sha256` (the caller's
+/// word for the image's hash) replaces the underlying disk's stamp; `name` is for messages.
 pub(crate) fn distro_disk(
     mut inner: Box<dyn Disk>,
+    name: &str,
+    sha256: Option<&str>,
     done: &Arc<Completions>,
 ) -> Result<Box<dyn Disk>, String> {
     let mut head = vec![0; inner.size().min(HEAD) as usize];
@@ -181,6 +184,11 @@ pub(crate) fn distro_disk(
     }
     let (fs, label) =
         probe(&head).ok_or("the distro image is neither an erofs nor an ext4 image")?;
+    if let Some(h) = sha256
+        && !(h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        return Err(format!("{name}: sha256 must be 64 lowercase hex digits"));
+    }
     let fs = if fs == Fs::Erofs { "erofs" } else { "ext4" };
     let uuid: String = fs_uuid(&head, fs)
         .unwrap_or_default()
@@ -192,13 +200,18 @@ pub(crate) fn distro_disk(
         inner.size(),
         hash53(&head)
     );
-    Ok(Box::new(DistroDisk { inner, identity }))
+    Ok(Box::new(DistroDisk {
+        inner,
+        identity,
+        sha256: sha256.map(str::to_string),
+    }))
 }
 
 /// A distro image: its disk, read-only, with Node's content identity (js/core/distro.ts).
 struct DistroDisk {
     inner: Box<dyn Disk>,
     identity: String,
+    sha256: Option<String>,
 }
 
 impl Disk for DistroDisk {
@@ -228,7 +241,10 @@ impl Disk for DistroDisk {
                 .map_or("the distro image".into(), |s| s.name.clone()),
             identity: self.identity.clone(),
             generation: 0,
-            stamp: inner.and_then(|s| s.stamp.or(Some(s.identity))),
+            stamp: match &self.sha256 {
+                Some(h) => Some(format!("sha256={h}")),
+                None => inner.and_then(|s| s.stamp.or(Some(s.identity))),
+            },
         })
     }
     fn snapshot_seal(&mut self) -> Result<DiskState, String> {
@@ -306,8 +322,10 @@ pub(crate) fn distro_file(
 ) -> Result<Option<(PathBuf, String)>, String> {
     match distro {
         Distro::None | Distro::Url(_) => Ok(None),
-        Distro::File(f) if !f.exists() => Err(format!("--distro: no file {}", f.display())),
-        Distro::File(f) => Ok(Some((f.clone(), f.display().to_string()))),
+        Distro::File { path, .. } if !path.exists() => {
+            Err(format!("--distro: no file {}", path.display()))
+        }
+        Distro::File { path, .. } => Ok(Some((path.clone(), path.display().to_string()))),
         Distro::Name(n) => {
             let (how, none) = if default {
                 (
@@ -583,6 +601,53 @@ pub(crate) mod tests {
         );
     }
 
+    /// A read-only erofs distro disk of `head` padded to 64 KiB, with `sha256`.
+    fn distro_of_head(sha256: Option<&str>) -> Result<Box<dyn Disk>, String> {
+        let dir = TempDir::new();
+        let mut bytes = head(Fs::Erofs, "kwroot");
+        bytes.resize(65536, 0);
+        let path = dir.0.join("d.erofs");
+        fs::write(&path, bytes).unwrap();
+        let file = crate::disk::FileDisk::open(&path, true).unwrap();
+        distro_disk(
+            Box::new(file),
+            "d.erofs",
+            sha256,
+            &crate::disk::Completions::new(crate::console::Control::new()),
+        )
+    }
+
+    #[test]
+    fn a_distro_sha256_is_the_snapshot_stamp() {
+        let hash = "ab".repeat(32);
+        let d = distro_of_head(Some(&hash)).unwrap();
+        assert_eq!(
+            d.snapshot_state().unwrap().stamp,
+            Some(format!("sha256={hash}"))
+        );
+        let plain = distro_of_head(None).unwrap().snapshot_state().unwrap();
+        assert!(plain.stamp.unwrap().starts_with("size=65536 mtime="));
+        assert_eq!(plain.identity, d.snapshot_state().unwrap().identity);
+    }
+
+    #[test]
+    fn a_bad_distro_sha256_is_refused() {
+        for bad in [
+            "",
+            "AB",
+            &"AB".repeat(32),
+            &"ab".repeat(31),
+            &"ab".repeat(33),
+            &"zz".repeat(32),
+        ] {
+            let e = distro_of_head(Some(bad)).err().unwrap();
+            assert_eq!(
+                e, "d.erofs: sha256 must be 64 lowercase hex digits",
+                "{bad:?}"
+            );
+        }
+    }
+
     #[test]
     fn hash53_equals_nodes() {
         let v: serde_json::Value =
@@ -647,7 +712,7 @@ pub(crate) mod tests {
                 eprintln!("skipped {name}: its mtime is not the recorded one ({now}, {stamp})");
                 continue;
             }
-            let mut d = distro_disk(Box::new(file), &done).unwrap();
+            let mut d = distro_disk(Box::new(file), name, None, &done).unwrap();
             let got = d.snapshot_state().unwrap();
             assert_eq!(got.identity, want["identity"].as_str().unwrap(), "{name}");
             assert_eq!(got.stamp.as_deref(), Some(stamp), "{name}");
