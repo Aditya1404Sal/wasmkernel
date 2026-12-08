@@ -6,7 +6,7 @@
 
 mod common;
 
-use unkernel_wasmtime::{Options, process_rss_bytes};
+use wasmkernel::{Options, process_rss_bytes};
 
 #[test]
 fn twenty_guest_panics_leak_no_thread_or_memory() {

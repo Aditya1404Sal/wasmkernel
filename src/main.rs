@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use std::{process, thread};
 
 use cli::{Parsed, Step};
-use unkernel_wasmtime::{Control, Exit, Snapshot, SnapshotOptions, SyncEnd, run};
+use wasmkernel::{Control, Exit, Snapshot, SnapshotOptions, SyncEnd, run};
 
 /// How long a stop waits for the kernel to reach a stop point.
 const GRACE: Duration = Duration::from_secs(2);

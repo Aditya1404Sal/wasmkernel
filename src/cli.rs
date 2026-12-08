@@ -8,12 +8,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use unkernel_wasmtime::{
+use wasmkernel::{
     DataArg, Distro, ForwardSpec, HostDir, Initrd, MountOptions, MountSpec, Net, NetBackendKind,
     Options, Shm, Snapshot, Vsock, WasiOptions, disk_of, is_name, normalize_mount_path,
 };
 
-pub(crate) const USAGE: &str = r#"Usage: unkernel-wasmtime [kernel.wasm | --kernel kernel.wasm]
+pub(crate) const USAGE: &str = r#"Usage: wasmkernel [kernel.wasm | --kernel kernel.wasm]
        [--distro NAME|FILE|URL|none] [--disk FILE|URL[:ro]]... [--data FILE]
        [--data-template TPL] [--snapshot] [--initrd none|NAME|FILE]
        [--append "cmdline"] [--user NAME] [--aslr] [--mem MiB] [--timeout seconds]
@@ -838,7 +838,7 @@ pub(crate) fn parse_input_script(s: &str) -> Result<Vec<Step>, String> {
 mod tests {
     use super::*;
     use std::net::SocketAddr;
-    use unkernel_wasmtime::{
+    use wasmkernel::{
         ChannelLimits, DataArg, DiskArg, Distro, ForwardSpec, Initrd, Net, NetBackendKind, Shm,
         WasiOptions,
     };
@@ -1515,29 +1515,26 @@ mod tests {
 
     #[test]
     fn every_flag_of_js_cli_is_parsed_or_refused_by_name() {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-        let cli = std::path::Path::new(root).join("js/cli.ts");
-        match std::fs::read_to_string(&cli) {
-            Err(_) => println!("skipped: {} is not there", cli.display()),
-            Ok(text) => {
-                let mut found = std::collections::BTreeSet::new();
-                flags_in(&text, &mut found);
-                let ts = std::fs::read_to_string(
-                    std::path::Path::new(root).join("js/node/tailscale-args.ts"),
-                )
-                .expect("js/node/tailscale-args.ts");
-                let list = ts
-                    .split("TAILSCALE_FLAGS = [")
-                    .nth(1)
-                    .and_then(|l| l.split(']').next());
-                for n in list.expect("TAILSCALE_FLAGS").split(',') {
-                    found.insert(n.trim().trim_matches('"').to_string());
-                }
-                let want: std::collections::BTreeSet<String> =
-                    NODE_FLAGS.iter().map(|s| s.to_string()).collect();
-                assert_eq!(found, want, "js/cli.ts and NODE_FLAGS differ");
-            }
+        let root = std::env::var_os("UNKERNEL_DIR")
+            .expect("set UNKERNEL_DIR to an unkernel checkout (this test reads its js/cli.ts)");
+        let cli = std::path::Path::new(&root).join("js/cli.ts");
+        let text = std::fs::read_to_string(&cli)
+            .unwrap_or_else(|e| panic!("UNKERNEL_DIR: {}: {e}", cli.display()));
+        let mut found = std::collections::BTreeSet::new();
+        flags_in(&text, &mut found);
+        let ts =
+            std::fs::read_to_string(std::path::Path::new(&root).join("js/node/tailscale-args.ts"))
+                .expect("UNKERNEL_DIR: js/node/tailscale-args.ts");
+        let list = ts
+            .split("TAILSCALE_FLAGS = [")
+            .nth(1)
+            .and_then(|l| l.split(']').next());
+        for n in list.expect("TAILSCALE_FLAGS").split(',') {
+            found.insert(n.trim().trim_matches('"').to_string());
         }
+        let want: std::collections::BTreeSet<String> =
+            NODE_FLAGS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(found, want, "js/cli.ts and NODE_FLAGS differ");
         for n in NODE_FLAGS {
             if let Parsed::Refused(m) = p(&["k", &format!("--{n}"), "v"]) {
                 assert!(!m.starts_with("unknown flag"), "--{n}: {m}");
@@ -1608,7 +1605,7 @@ mod tests {
     fn help() {
         assert!(matches!(p(&["--help"]), Parsed::Help));
         assert!(matches!(p(&["k", "-h"]), Parsed::Help));
-        assert!(USAGE.starts_with("Usage: unkernel-wasmtime "));
+        assert!(USAGE.starts_with("Usage: wasmkernel "));
         // The network's flags, as js/cli.ts lists them; --no-net is not among the no-ops.
         assert!(USAGE.contains("[--no-net | --net-wisp URL] [--net-mtu N]"));
         assert_eq!(USAGE.matches("[--no-vsock]").count(), 1);

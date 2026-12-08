@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_unkernel-wasmtime");
+const BIN: &str = env!("CARGO_BIN_EXE_wasmkernel");
 
 /// A fresh directory (mode 0700) for one test; removed on drop.
 struct TempDir(PathBuf);
@@ -135,7 +135,7 @@ fn help_prints_usage() {
         Duration::from_secs(20),
     );
     assert_eq!(d.status.code(), Some(0), "{d:?}");
-    assert!(d.out.starts_with("Usage: unkernel-wasmtime "), "{d:?}");
+    assert!(d.out.starts_with("Usage: wasmkernel "), "{d:?}");
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn missing_kernel_file_exits_1() {
     );
     assert!(!d.err.contains("panicked"), "{d:?}");
     // The flags' defaults make no directory: only a boot that gets to the compile does.
-    assert!(!dir.0.join("unkernel-wasmtime").exists(), "{d:?}");
+    assert!(!dir.0.join("wasmkernel").exists(), "{d:?}");
 }
 
 #[test]
@@ -374,7 +374,7 @@ fn without_a_home_the_downloads_go_to_the_temp_folder() {
 
 /// The `.cwasm` files of the host's compile cache in `dir`.
 fn cached(dir: &TempDir) -> usize {
-    let cache = dir.0.join("unkernel-wasmtime");
+    let cache = dir.0.join("wasmkernel");
     fs::read_dir(cache).map_or(0, |d| {
         d.filter(|e| {
             e.as_ref()
@@ -781,7 +781,10 @@ fn exit_codes_on_the_real_kernel() {
         eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
         return;
     };
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // The rows ran from the root of an unkernel checkout.
+    let root = std::env::var_os("UNKERNEL_DIR")
+        .expect("set UNKERNEL_DIR to an unkernel checkout (the rows run in it)");
+    let root = Path::new(&root);
     let input = |cmd: &str| format!(r"{{3}}echo ok-$((6*7))\n{{1}}{cmd}\n");
     let (off, halt, reboot) = (input("poweroff -f"), input("halt -f"), input("reboot -f"));
     let rows: [(&str, Vec<&str>, i32, &str); 5] = [
@@ -1426,7 +1429,7 @@ fn the_exit_waits_for_the_file() {
         .position(|l| l.starts_with("[host] kernel exited: stopped after a snapshot"))
         .unwrap_or_else(|| panic!("{d:?}"));
     assert!(snap < exit, "{lines:?}");
-    let s = unkernel_wasmtime::Snapshot::read_file(&dir.0.join("big.kwsnap")).unwrap();
+    let s = wasmkernel::Snapshot::read_file(&dir.0.join("big.kwsnap")).unwrap();
     assert_eq!(s.memory_bytes(), 2048 << 20);
     assert!(
         fs::metadata(dir.0.join("big.kwsnap")).unwrap().len() > 300 << 20,

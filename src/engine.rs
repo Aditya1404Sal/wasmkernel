@@ -125,10 +125,10 @@ fn cache_dir_from(xdg: Option<PathBuf>, home: Option<PathBuf>, macos: bool) -> O
             }
         }
     };
-    Some(base.join("unkernel-wasmtime"))
+    Some(base.join("wasmkernel"))
 }
 
-/// `$XDG_CACHE_HOME/unkernel-wasmtime`, else `~/Library/Caches/unkernel-wasmtime` (macOS) or `~/.cache/unkernel-wasmtime`. None when there is no home. The CLI's compile cache folder.
+/// `$XDG_CACHE_HOME/wasmkernel`, else `~/Library/Caches/wasmkernel` (macOS) or `~/.cache/wasmkernel`. None when there is no home. The CLI's compile cache folder.
 pub fn default_cache_dir() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
     cache_dir_from(
@@ -357,16 +357,13 @@ mod tests {
         let p = |s: &str| Some(PathBuf::from(s));
         assert_eq!(
             cache_dir_from(p("rel/x"), p("/h"), false),
-            p("/h/.cache/unkernel-wasmtime")
+            p("/h/.cache/wasmkernel")
         );
         assert_eq!(
             cache_dir_from(p(""), p("/h"), true),
-            p("/h/Library/Caches/unkernel-wasmtime")
+            p("/h/Library/Caches/wasmkernel")
         );
-        assert_eq!(
-            cache_dir_from(p("/x"), p("/h"), false),
-            p("/x/unkernel-wasmtime")
-        );
+        assert_eq!(cache_dir_from(p("/x"), p("/h"), false), p("/x/wasmkernel"));
         assert_eq!(cache_dir_from(None, None, false), None);
     }
     #[test]

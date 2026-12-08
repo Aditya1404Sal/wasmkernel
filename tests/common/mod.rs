@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use unkernel_wasmtime::{
-    Command, Control, Exit, Initrd, Machine, Options, User, process_thread_count,
-};
+use wasmkernel::{Command, Control, Exit, Initrd, Machine, Options, User, process_thread_count};
 
 /// The log of one machine.
 #[derive(Clone, Default)]

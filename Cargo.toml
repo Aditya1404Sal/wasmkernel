@@ -2,7 +2,9 @@
 # Copyright (C) 2026 unkernel contributors
 
 [package]
-name = "unkernel-wasmtime"
+name = "wasmkernel"
+description = "Run unkernel's Linux kernel, compiled to wasm, on wasmtime"
+repository = "https://github.com/Aditya1404Sal/wasmkernel"
 version = "0.1.0"
 edition = "2024"
 # wasmtime 48.0.10 and Cranelift need 1.95.
