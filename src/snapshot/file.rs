@@ -17,6 +17,31 @@ use crate::tmpfile::Temp;
 const MAGIC: &[u8; 8] = b"KWSNAP1\n";
 const MAX_MEMORY: u64 = 4 << 30;
 
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+#[cfg(feature = "zstd")]
+fn unzstd(path: &Path, bytes: &[u8]) -> Result<Vec<u8>, SnapshotError> {
+    use std::io::Read;
+    // The memory's cap plus its chunk indexes and a header: a bigger stream is not a snapshot.
+    const LIMIT: u64 = MAX_MEMORY + (MAX_MEMORY >> 10) + (64 << 20);
+    let cannot = |e: io::Error| fail(format!("cannot read {}: {e}", path.display()));
+    let mut out = Vec::new();
+    zstd::Decoder::new(bytes)
+        .map_err(cannot)?
+        .take(LIMIT)
+        .read_to_end(&mut out)
+        .map_err(cannot)?;
+    Ok(out)
+}
+
+#[cfg(not(feature = "zstd"))]
+fn unzstd(path: &Path, _: &[u8]) -> Result<Vec<u8>, SnapshotError> {
+    Err(fail(format!(
+        "{}: a zstd-compressed snapshot needs the zstd feature",
+        path.display()
+    )))
+}
+
 fn fail(text: impl Into<String>) -> SnapshotError {
     SnapshotError::Failed(text.into())
 }
@@ -250,17 +275,41 @@ impl Snapshot {
         })
     }
 
+    /// A plain `KWSNAP1` file, or a zstd-compressed one (told by its first bytes).
     pub fn read_file(path: &Path) -> Result<Snapshot, SnapshotError> {
         let bytes = std::fs::read(path)
             .map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
+        if bytes.starts_with(&ZSTD_MAGIC) {
+            return Snapshot::decode(&unzstd(path, &bytes)?);
+        }
         Snapshot::decode(&bytes)
     }
 
     /// Through a temporary file in the same folder, a rename and a folder sync.
     pub fn write_file(&self, path: &Path) -> io::Result<u64> {
+        self.write_atomic(path, |w| self.write_to(w))
+    }
+
+    /// `write_file` with the bytes zstd-compressed at `level`; the size on disk.
+    #[cfg(feature = "zstd")]
+    pub fn write_file_zstd(&self, path: &Path, level: i32) -> io::Result<u64> {
+        self.write_atomic(path, |w| {
+            let mut enc = zstd::Encoder::new(w, level)?;
+            self.write_to(&mut enc)?;
+            enc.finish()?;
+            Ok(0)
+        })?;
+        Ok(std::fs::metadata(path)?.len())
+    }
+
+    fn write_atomic(
+        &self,
+        path: &Path,
+        body: impl FnOnce(&mut dyn Write) -> io::Result<u64>,
+    ) -> io::Result<u64> {
         let mut tmp = Temp::new(path, ".tmp-", 0o666)?;
         let mut w = BufWriter::new(tmp.file());
-        let n = self.write_to(&mut w)?;
+        let n = body(&mut w)?;
         w.flush()?;
         drop(w);
         tmp.file().sync_all()?;

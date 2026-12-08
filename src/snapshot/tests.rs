@@ -389,3 +389,104 @@ fn nodes_real_files_round_trip() {
         assert_eq!(Snapshot::decode(&again).unwrap().memory, s.memory);
     }
 }
+
+#[cfg(feature = "zstd")]
+mod zstd_files {
+    use super::*;
+
+    fn written(s: &Snapshot, dir: &TempDir) -> (std::path::PathBuf, u64) {
+        let path = dir.0.join("z.kwsnap");
+        let n = s.write_file_zstd(&path, 3).unwrap();
+        (path, n)
+    }
+
+    #[test]
+    fn a_zstd_file_reads_back_as_the_same_snapshot() {
+        let dir = TempDir::new();
+        for bytes in [UP, SMP] {
+            let s = Snapshot::decode(bytes).unwrap();
+            let (path, _) = written(&s, &dir);
+            assert_eq!(Snapshot::read_file(&path).unwrap().encode(), s.encode());
+        }
+    }
+
+    #[test]
+    fn a_zstd_file_starts_with_the_magic_and_is_smaller() {
+        let dir = TempDir::new();
+        let s = Snapshot::decode(UP).unwrap();
+        let (path, n) = written(&s, &dir);
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(raw[..4], [0x28, 0xB5, 0x2F, 0xFD]);
+        assert_eq!(n, raw.len() as u64);
+        assert!(n < s.encoded_len(), "{n} vs {}", s.encoded_len());
+    }
+
+    #[test]
+    fn a_cut_zstd_file_is_refused() {
+        let dir = TempDir::new();
+        let (path, _) = written(&Snapshot::decode(UP).unwrap(), &dir);
+        let raw = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &raw[..raw.len() / 2]).unwrap();
+        let t = failed(Snapshot::read_file(&path));
+        assert!(t.contains("cannot read"), "{t}");
+    }
+
+    #[test]
+    fn a_zstd_write_leaves_only_the_file() {
+        let dir = TempDir::new();
+        written(&Snapshot::decode(SMP).unwrap(), &dir);
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2); // cache, z.kwsnap
+    }
+
+    #[test]
+    fn a_real_snapshot_round_trips_through_zstd() {
+        use crate::api::Command;
+        use crate::restoretest::{LIMIT, real, start, type_until, var};
+        use std::sync::Arc;
+        let Some(k) = var("UNKERNEL_TEST_KERNEL") else {
+            eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
+            return;
+        };
+        let dir = TempDir::new();
+        let s = start(real(&k, &dir, None));
+        type_until(&s.ctl, &s.out, "echo ready-$((6*7))\n", "ready-42", LIMIT);
+        let stop = SnapshotOptions {
+            stop: true,
+            ..SnapshotOptions::default()
+        };
+        let snap = s.m.snapshot(stop).unwrap();
+        assert_eq!(s.m.wait().reason, "stopped after a snapshot");
+        let path = dir.0.join("real.kwsnap.zst");
+        let n = snap.write_file_zstd(&path, 3).unwrap();
+        eprintln!("raw {} zstd {n}", snap.encoded_len());
+        assert!(n < snap.encoded_len() / 2);
+        let back = Arc::new(Snapshot::read_file(&path).unwrap());
+        let r = start(real(&k, &dir, Some(back)));
+        let cmd = Command::new("echo").arg("ok");
+        let out =
+            r.m.exec(&cmd.open_timeout(std::time::Duration::from_secs(60)));
+        assert_eq!(out.unwrap().stdout, b"ok\n", "{}", r.log.text());
+    }
+}
+
+#[cfg(not(feature = "zstd"))]
+#[test]
+fn a_zstd_file_needs_the_feature() {
+    let dir = TempDir::new();
+    let path = dir.0.join("z.kwsnap");
+    std::fs::write(&path, [0x28, 0xB5, 0x2F, 0xFD, 0, 0, 0, 0]).unwrap();
+    let t = failed(Snapshot::read_file(&path));
+    assert!(
+        t.ends_with("a zstd-compressed snapshot needs the zstd feature"),
+        "{t}"
+    );
+}
+
+#[test]
+fn read_file_still_reads_plain_files() {
+    let dir = TempDir::new();
+    let path = dir.0.join("p.kwsnap");
+    let s = Snapshot::decode(SMP).unwrap();
+    s.write_file(&path).unwrap();
+    assert_eq!(Snapshot::read_file(&path).unwrap().encode(), s.encode());
+}
