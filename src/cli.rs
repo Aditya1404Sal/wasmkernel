@@ -219,8 +219,9 @@ Where this host differs from js/cli.ts:
   memory (js/cli.ts has no budget: V8 collects JIT code); --no-jit-reset
   runs later code on the interpreter instead.
 - The other CPUs end at stop points (also their clock reads), not by
-  terminating a worker. After a kernel panic they stay parked until the
-  process exits: "[host] CPU N did not stop within 100 ms; left running".
+  terminating a worker; after a kernel panic too. A kernel without the D7
+  fix (before 17d2448+d7.1) parks them there until the process exits:
+  "[host] CPU N did not stop within 2 s; left running".
 - A kernel that is not SMP, or whose memory is not shared, runs on one CPU
   with a line. A bundle's SMP patch that fails ends the boot with exit 1.
 - A restore that a check refuses (CPUs, mounts, disks, devices, kernel

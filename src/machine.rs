@@ -410,10 +410,9 @@ fn boot_and_run(
         }
     };
     let ran = ran.elapsed();
-    let panicked = exit.code == cpu::EXIT_PANIC;
     let (c, ends) = match &mut core {
         Some((cpu, smp)) => {
-            let ends = smp.as_ref().map(|s| s.end(panicked)).unwrap_or_default();
+            let ends = smp.as_ref().map(|s| s.end()).unwrap_or_default();
             (cpu.counts(), ends)
         }
         None => (Counts::default(), Vec::new()),
@@ -1879,7 +1878,7 @@ pub(crate) mod tests {
             "",
         );
         let (mut b, log, _dir) = boot_smp(&wat(&k), 2);
-        assert!(b.smp.as_ref().unwrap().end(false).is_empty());
+        assert!(b.smp.as_ref().unwrap().end().is_empty());
         let exit = b.cpu.run();
         assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
     }
@@ -1902,7 +1901,7 @@ pub(crate) mod tests {
             ctl.snapshot(stop).map(|s| s.cpus())
         });
         let exit = b.cpu.run();
-        let ends = smp.end(false);
+        let ends = smp.end();
         assert_eq!(asker.join().unwrap().ok(), Some(2), "{}", log.text());
         assert_eq!(
             (exit.code, exit.reason.as_str()),
@@ -2206,7 +2205,7 @@ pub(crate) mod tests {
         let (mut b, log, _dir) = boot_smp(&wat(&smp_kernel(&cpu0, &cpu1)), 2);
         let exit = b.cpu.run();
         assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
-        let ends = b.smp.as_ref().unwrap().end(false);
+        let ends = b.smp.as_ref().unwrap().end();
         assert_eq!(ends.len(), 1, "{}", log.text());
         assert_eq!((ends[0].cpu, ends[0].counts.switches), (1, 2));
         assert!(!log.text().contains("did not stop"), "{}", log.text());
@@ -2270,7 +2269,7 @@ pub(crate) mod tests {
         let exit = b.cpu.run();
         assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
         let t = Instant::now();
-        let ends = b.smp.as_ref().unwrap().end(false);
+        let ends = b.smp.as_ref().unwrap().end();
         let cpus: Vec<u32> = ends.iter().map(|e| e.cpu).collect();
         assert_eq!((cpus, log.text()), (vec![1], String::new()));
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
@@ -2294,7 +2293,7 @@ pub(crate) mod tests {
         let (mut b, log, _dir) = boot_smp(&wat(&smp_kernel(&cpu0, &cpu1)), 2);
         let exit = b.cpu.run();
         assert_eq!(exit.code, 0, "{exit:?} {}", log.text());
-        let ends = b.smp.as_ref().unwrap().end(false);
+        let ends = b.smp.as_ref().unwrap().end();
         let cpus: Vec<u32> = ends.iter().map(|e| e.cpu).collect();
         assert_eq!((cpus, log.text()), (vec![1], String::new()));
     }
@@ -2334,7 +2333,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_cpu_parked_outside_its_word_is_left_with_one_line() {
-        // As kw_ipi_stop parks the others after a panic: a wait on a private address (D7, B).
+        // As a kernel without the D7 fix parks the others after a panic: a wait on a private
+        // address that no notify reaches.
         let cpu0 =
             format!("{START_1} (call $wait0 (i32.const {DONE})) (call $exit (i32.const 253))");
         let cpu1 = format!(
@@ -2345,7 +2345,7 @@ pub(crate) mod tests {
         );
         let r = run_smp(2, &cpu0, &cpu1);
         assert_eq!(r.exit.code, 253, "{r:?}");
-        let line = "[host] CPU 1 did not stop within 100 ms; left running\n";
+        let line = "[host] CPU 1 did not stop within 2 s; left running\n";
         assert_eq!(r.log, format!("[host] kernel panic: \n{line}"), "{r:?}");
     }
 

@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! What the guest panic tests share: machines on `UNKERNEL_TEST_SMP_KERNEL` with the base shell
+//! beside it, one compile cache, and this process's thread count around each machine.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use unkernel_wasmtime::{
+    Command, Control, Exit, Initrd, Machine, Options, User, process_thread_count,
+};
+
+/// The log of one machine.
+#[derive(Clone, Default)]
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+impl Sink {
+    fn text(&self) -> String {
+        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Write for Sink {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let mut bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        bytes.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// This process's threads.
+fn threads() -> u32 {
+    process_thread_count().expect("this process's thread count")
+}
+
+/// This process's threads once the count has held for 500 ms (5 s at most): an ended machine's
+/// detached threads end just after its exit.
+pub fn settled_threads() -> u32 {
+    let end = Instant::now() + Duration::from_secs(5);
+    let (mut n, mut since) = (threads(), Instant::now());
+    while since.elapsed() < Duration::from_millis(500) && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+        let now = threads();
+        if now != n {
+            (n, since) = (now, Instant::now());
+        }
+    }
+    n
+}
+
+/// The SMP kernel, its base shell, and a compile cache that lives as long as this.
+pub struct Set {
+    kernel: PathBuf,
+    base: PathBuf,
+    cache: PathBuf,
+}
+
+impl Set {
+    /// None, after the skip line, without the variable or without `initramfs/base.cpio` beside it.
+    pub fn from_env() -> Option<Set> {
+        let Some(kernel) = std::env::var_os("UNKERNEL_TEST_SMP_KERNEL").map(PathBuf::from) else {
+            eprintln!("skipped: set UNKERNEL_TEST_SMP_KERNEL");
+            return None;
+        };
+        let base = kernel.with_file_name("initramfs").join("base.cpio");
+        if !base.is_file() {
+            eprintln!("skipped: no initramfs/base.cpio beside UNKERNEL_TEST_SMP_KERNEL");
+            return None;
+        }
+        let cache = std::env::temp_dir().join(format!("unk-panic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir(&cache).unwrap();
+        Some(Set {
+            kernel,
+            base,
+            cache,
+        })
+    }
+
+    fn start(&self, cpus: u32) -> (Machine, Sink) {
+        let opts = Options {
+            kernel: Some(self.kernel.clone()),
+            initrd: Initrd::File(self.base.clone()),
+            cache_dir: Some(self.cache.clone()),
+            cpus,
+            ..Options::default()
+        };
+        let log = Sink::default();
+        let (out, g) = (Box::new(io::sink()), Box::new(log.clone()));
+        let m = Machine::start(opts, Control::new(), out, g)
+            .unwrap_or_else(|e| panic!("the machine starts: {e:?} {}", log.text()));
+        (m, log)
+    }
+
+    /// A machine that runs a command and is stopped, so that what wasmtime keeps for the whole
+    /// process (its compile threads, macOS's exception port thread) is there before a count.
+    pub fn warm_up(&self, cpus: u32) {
+        let (m, log) = self.start(cpus);
+        let root = User::Name("root".into());
+        let done = m.exec(&Command::new("/bin/sh").args(["-c", "true"]).user(root));
+        assert!(done.is_ok(), "{done:?} {}", log.text());
+        let exit = Exit {
+            code: 0,
+            reason: "warmed up".into(),
+        };
+        assert_eq!(m.stop(exit).code, 0, "{}", log.text());
+    }
+
+    /// A machine on `cpus` CPUs whose guest panics (`echo c > /proc/sysrq-trigger` as root):
+    /// exit 253, no `did not stop` line, and within 3 s this process back at `baseline` threads.
+    /// The time from the exec to the exit. `what` names the round in the messages.
+    pub fn panic_round(&self, what: &str, cpus: u32, baseline: u32) -> Duration {
+        let (m, log) = self.start(cpus);
+        let root = User::Name("root".into());
+        let sysrq = Command::new("/bin/sh")
+            .args(["-c", "echo c > /proc/sysrq-trigger"])
+            .user(root);
+        let began = Instant::now();
+        // The exec ends only with the machine, which it ends: on a thread of its own.
+        let exec = thread::spawn({
+            let m = m.clone();
+            move || {
+                let _ = m.exec(&sysrq);
+            }
+        });
+        let exit = m.wait_timeout(Duration::from_secs(10));
+        let took = began.elapsed();
+        drop(m);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !exec.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            exec.is_finished(),
+            "{what}: the exec did not end: {}",
+            log.text()
+        );
+        exec.join().unwrap();
+        while threads() != baseline && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (now, text) = (threads(), log.text());
+        let left = i64::from(now) - i64::from(baseline);
+        assert_eq!(exit.map(|e| e.code), Some(253), "{what}: {text}");
+        assert!(
+            !text.contains("did not stop"),
+            "{what}: {left} threads more than before the start; the log:\n{text}"
+        );
+        assert_eq!(
+            now, baseline,
+            "{what}: threads after the end; the log:\n{text}"
+        );
+        took
+    }
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.cache);
+    }
+}

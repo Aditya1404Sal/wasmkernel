@@ -35,10 +35,8 @@ pub(crate) const PROF_FLAGS: u64 = 4;
 const PROF_WORDS: u64 = 56;
 /// -ENOSYS: the answer of `wasm_cpu_start` for a CPU that will not run.
 const ENOSYS: i32 = -38;
-/// How long the end waits for the other CPUs.
+/// How long the end waits for the other CPUs, also after a guest panic.
 const END_WAIT: Duration = Duration::from_secs(2);
-/// How long it waits after a guest panic, which parks them where no notify reaches (D7, B).
-const PANIC_WAIT: Duration = Duration::from_millis(100);
 /// How much longer the end waits for `irq0`.
 const WATCH_WAIT: Duration = Duration::from_millis(100);
 
@@ -267,18 +265,14 @@ impl Smp {
     }
 
     /// Ends the other CPUs after CPU 0's run returned: they stop at their next stop point (their
-    /// clock among them), and every 1 ms each CPU's word gets a kick and a notify; 2 s at most,
-    /// 100 ms after a guest panic (`panicked`). Their ends, by CPU; one line per CPU left.
-    pub(crate) fn end(&self, panicked: bool) -> Vec<CpuEnd> {
-        let (wait, said) = match panicked {
-            true => (PANIC_WAIT, "100 ms"),
-            false => (END_WAIT, "2 s"),
-        };
-        let ended = self.end_within(wait);
+    /// clock among them), and every 1 ms each CPU's word gets a kick and a notify; 2 s at most.
+    /// Their ends, by CPU; one line per CPU left (after a panic, a kernel without the D7 fix).
+    pub(crate) fn end(&self) -> Vec<CpuEnd> {
+        let ended = self.end_within(END_WAIT);
         let log = |line: &str| self.parts.shared.log_line(line);
         for cpu in &ended.left {
             log(&format!(
-                "[host] CPU {cpu} did not stop within {said}; left running"
+                "[host] CPU {cpu} did not stop within 2 s; left running"
             ));
         }
         if !ended.watcher {
