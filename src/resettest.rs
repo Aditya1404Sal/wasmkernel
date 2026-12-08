@@ -278,6 +278,29 @@ fn a_jit_reset_leaves_the_kernels_sampling_flags_alone() {
 }
 
 #[test]
+fn a_reset_wanted_while_cpu_0_is_busy_is_raised_at_its_next_clock_read() {
+    // Busy CPU 0 never yields or idles; the kernel reads the clock at every slice end.
+    let busy = r#"
+      (data (i32.const 0x1970) "busy-raised\n")
+      (data (i32.const 0x1980) "busy-not-raised\n")
+      (func $busy (local $n i32)
+        (loop $spin
+          (drop (call $now))
+          (if (i32.and (i32.load (i32.const 1024)) (i32.const 256))
+            (then (call $say (i32.const 0x1970) (i32.const 12)) (return)))
+          (local.set $n (i32.add (local.get $n) (i32.const 1)))
+          (br_if $spin (i32.lt_u (local.get $n) (i32.const 1000))))
+        (call $say (i32.const 0x1980) (i32.const 16)))"#;
+    let setup = format!("{WANT} (call $busy)");
+    let r = start(&reset_kernel(busy, &setup, POINT, EXIT_0), |_, _| {});
+    let exit = r.ended();
+    let (out, log) = (r.out.text(), r.log.text());
+    assert_eq!(code(&exit), halt(), "{out:?} {log}");
+    assert_eq!(out, "busy-raised\nbit8\nresumed word=2\n", "{log}");
+    assert_eq!(resets(&log), 1, "{log}");
+}
+
+#[test]
 fn a_user_request_goes_before_a_reset() {
     // The reset is wanted before the gate; the user's request is queued while the kernel waits
     // there, so CPU 0's next look finds both.

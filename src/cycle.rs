@@ -176,6 +176,18 @@ pub(crate) fn raise(c: &mut Caller<'_, HostState>) {
     h.cycle.raised = Some(Kind::User(req));
 }
 
+/// `raise` from CPU 0's clock read once a JIT reset is wanted, so a busy CPU 0 takes it at its
+/// next slice end. The back-off is looked at first: during one, a read takes no lock.
+pub(crate) fn raise_wanted_reset(c: &mut Caller<'_, HostState>) {
+    let h = c.data();
+    if h.cycle.raised.is_none()
+        && h.jit.budget().want_reset()
+        && h.cycle.backoff.allows(Instant::now())
+    {
+        raise(c);
+    }
+}
+
 /// Raises a wanted JIT reset (bit 8 alone) when no user request waits and no back-off runs.
 fn raise_reset(c: &mut Caller<'_, HostState>) {
     #[cfg(test)]

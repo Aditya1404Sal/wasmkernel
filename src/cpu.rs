@@ -297,6 +297,8 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
             if h.shm.hook_pending() && h.shm.serve(&mut m) {
                 set_irqs(&m, h.irqs, IRQ_SHM, 0);
             }
+            // So is a wanted JIT reset: at CPU 0's next idle, a task would have just begun a wait.
+            cycle::raise_wanted_reset(&mut c);
             Ok(r)
         },
     )?;
