@@ -987,6 +987,9 @@ fn a_reset_under_vsock_net_and_disk_traffic_loses_nothing() {
             ..real(k, &dir, false)
         };
         let sh = shell(k, opts);
+        // The console is not gated: wait for the machine's own mount as an exec does.
+        sh.m.exec(&Command::new("true"))
+            .unwrap_or_else(|e| panic!("{} CPUs: {e:?}: {}", k.cpus, sh.log.text()));
         let before = sh.resets();
         let (seq, sum, fetch) = thread::scope(|scope| {
             let seq = scope.spawn(|| {
