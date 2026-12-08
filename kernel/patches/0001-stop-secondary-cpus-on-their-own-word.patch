@@ -1,0 +1,69 @@
+From 0a785b2c8cb29b834f73ab2007c957dcf365ffca Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Tue, 8 Dec 2026 13:35:03 +0530
+Subject: [PATCH] kernel: stop secondary cpus on their own interrupt word so
+ the host can end them
+
+After a panic, secondary CPUs waited on a private static that no notify reaches, and wasmtime cannot end a thread in a wasm wait, so an embedding host kept their threads and the guest memory until it exited. Waiting on the CPU's own word and calling sched_yield after each wake gives the host's end path a stop point.
+---
+ ...dd-the-Wasm-WebAssembly-architecture.patch | 24 ++++++++++++-------
+ 1 file changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch b/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch
+index 1a010f7..f02207d 100644
+--- a/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch
++++ b/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch
+@@ -252,7 +252,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
+  arch/wasm/kernel/reboot.c                |   46 +
+  arch/wasm/kernel/setup.c                 |   70 ++
+  arch/wasm/kernel/signal.c                |  324 ++++++
+- arch/wasm/kernel/smp.c                   |  291 +++++
++ arch/wasm/kernel/smp.c                   |  299 +++++
+  arch/wasm/kernel/sync.c                  |   35 +
+  arch/wasm/kernel/sys.c                   |   27 +
+  arch/wasm/kernel/syscall_table.c         |   24 +
+@@ -8966,7 +8966,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+ new file mode 100644
+ --- /dev/null
+ +++ b/arch/wasm/kernel/smp.c
+-@@ -0,0 +1,291 @@
++@@ -0,0 +1,299 @@
+ +// SPDX-License-Identifier: GPL-2.0-only
+ +/*
+ + * SMP: one instance of the kernel module per CPU, each in its own host
+@@ -9200,9 +9200,10 @@ new file mode 100644
+ +
+ +static void __noreturn kw_ipi_stop(void)
+ +{
+-+	static int never;
+++	unsigned int cpu = smp_processor_id();
+++	u32 *word = kw_irq_word_of(cpu);
+ +
+-+	set_cpu_online(smp_processor_id(), false);
+++	set_cpu_online(cpu, false);
+ +	local_irq_disable();
+ +	for (;;) {
+ +		/*
+@@ -9214,11 +9215,18 @@ new file mode 100644
+ +		 * session ended) would end every wait at once, and the host,
+ +		 * resuming CPU 0 without end, would never get to that exit.
+ +		 */
+-+		if (smp_processor_id() == 0) {
+-+			xchg(kw_irq_word_of(0), 0);
+++		xchg(word, 0);
+++		if (cpu == 0) {
+ +			wasm_idle(-1);
+-+		} else
+-+			__builtin_wasm_memory_atomic_wait32(&never, 0, -1);
+++		} else {
+++			/*
+++			 * Wait on this CPU's own word, which the host knows from
+++			 * kw_prof and notifies when the machine ends, then call the
+++			 * host: that call is where the host ends this CPU's thread.
+++			 */
+++			__builtin_wasm_memory_atomic_wait32((int *)word, 0, -1);
+++			wasm_yield();	/* wasi sched_yield, a stop point */
+++		}
+ +	}
+ +}
+ +
