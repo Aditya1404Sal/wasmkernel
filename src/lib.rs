@@ -53,6 +53,7 @@ mod p9;
 #[cfg(test)]
 #[allow(dead_code)] // used by the 9p rule tests (Task 4)
 mod p9test;
+mod procinfo;
 mod release;
 #[cfg(test)]
 mod resettest;
@@ -123,6 +124,7 @@ pub use netsni::{
     NamePolicy, PolicyFn, PolicyInfo, SniffProtocol, Sniffed, Transport, Verdict, sniff_http,
     sniff_tls,
 };
+pub use procinfo::{process_rss_bytes, process_thread_count};
 pub use shm::{Shm, ShmClose, ShmCode, ShmError, ShmFile, ShmInfo, ShmOrigin, ShmStats};
 pub use snapshot::{DiskState, HoldDecision, Snapshot, SnapshotError, SnapshotOptions, TtySession};
 pub use tty::{End, Output, SessionCode, SessionError, Size, Stage, User};

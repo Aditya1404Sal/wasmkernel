@@ -182,6 +182,18 @@ pub(crate) fn record(shared: &Shared, exit: Exit) -> bool {
     shared.exit_once(exit)
 }
 
+/// A panic's text: its `&str` or `String` payload.
+pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    match (
+        payload.downcast_ref::<&str>(),
+        payload.downcast_ref::<String>(),
+    ) {
+        (Some(s), _) => (*s).to_string(),
+        (_, Some(s)) => s.clone(),
+        _ => "a panic without text".into(),
+    }
+}
+
 /// The guest memory and the Store data. Before the memory exists every access is a fault.
 pub(crate) fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a mut HostState) {
     let (base, len) = match &c.data().memory {
@@ -271,6 +283,15 @@ fn add_smp_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     tasks::add_stack_drop_import(linker)
 }
 
+/// `Options::panic_on_yield`: that CPU's `sched_yield` panics once every CPU runs.
+#[cfg(test)]
+fn panic_on_yield(h: &HostState) {
+    let every_cpu = h.smp.as_ref().is_none_or(|s| s.all_started());
+    if h.shared.panic_on_yield == Some(h.cpu) && every_cpu {
+        panic!("test panic");
+    }
+}
+
 /// Clocks, random, console output, yield, exit, the task switch, the JIT and the stack dump.
 fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.func_wrap(
@@ -344,6 +365,8 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
             c.data_mut().yields += 1;
             c.data_mut().write_jit_log();
             c.data().check_stop()?;
+            #[cfg(test)]
+            panic_on_yield(c.data());
             device_irqs(&mut c);
             Ok(wasi::ESUCCESS)
         },
@@ -1371,6 +1394,14 @@ mod tests {
             Stop::Error(wasmtime::Error::msg("boom")),
         );
         assert_eq!(trap.map(|e| e.code), Some(254));
+    }
+
+    #[test]
+    fn panic_text_reads_str_and_string_payloads() {
+        let text = |p: Box<dyn std::any::Any + Send>| panic_text(&*p);
+        assert_eq!(text(Box::new("a str")), "a str");
+        assert_eq!(text(Box::new(String::from("a string"))), "a string");
+        assert_eq!(text(Box::new(7_u32)), "a panic without text");
     }
 
     #[test]

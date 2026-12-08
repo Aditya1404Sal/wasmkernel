@@ -6,6 +6,7 @@
 
 use std::fmt::Display;
 use std::io::Write;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -127,6 +128,9 @@ pub struct Options {
     pub restore: Option<Arc<Snapshot>>,
     /// At the JIT budget, restart the kernel's code from a copy of its memory (D3.11). Default true.
     pub jit_reset: bool,
+    /// That CPU's next `sched_yield` once every CPU runs panics with "test panic".
+    #[cfg(test)]
+    pub(crate) panic_on_yield: Option<u32>,
 }
 
 impl Options {
@@ -170,6 +174,8 @@ impl Default for Options {
             cpus: 0,
             restore: None,
             jit_reset: true,
+            #[cfg(test)]
+            panic_on_yield: None,
         }
     }
 }
@@ -184,6 +190,9 @@ pub(crate) struct Shared {
     pub discard: AtomicBool,
     exit: Mutex<Option<Exit>>,
     log: Mutex<Box<dyn Write + Send>>,
+    /// `Options::panic_on_yield`.
+    #[cfg(test)]
+    pub panic_on_yield: Option<u32>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -203,6 +212,8 @@ impl Shared {
             discard: AtomicBool::new(false),
             exit: Mutex::new(None),
             log: Mutex::new(log),
+            #[cfg(test)]
+            panic_on_yield: None,
         }
     }
 
@@ -278,7 +289,13 @@ pub(crate) fn run_machine(
     on_boot: impl FnOnce(Result<Boot, &Exit>),
 ) -> Exit {
     let mut on_boot = Some(on_boot);
-    let shared = Arc::new(Shared::new(control.clone(), out, log));
+    let shared = Shared::new(control.clone(), out, log);
+    #[cfg(test)]
+    let shared = Shared {
+        panic_on_yield: opts.panic_on_yield,
+        ..shared
+    };
+    let shared = Arc::new(shared);
     // Before the kernel is read: listeners and forwards exist before it runs (M2).
     let chan =
         check_restore(opts).and_then(|()| start_channel(opts, &control, thread_log(&shared)));
@@ -363,9 +380,17 @@ fn boot_and_run(
     let mut core = Some((cpu, smp));
     let exit = loop {
         let Some((mut cpu, smp)) = core.take() else {
-            break reset_failed(shared, "jit reset: no core".into());
+            break fatal(shared, "jit reset: no core".into());
         };
-        match cpu.run_core() {
+        // A panic ends the machine; the end below still stops and joins the other CPUs (T5).
+        let ran = match panic::catch_unwind(AssertUnwindSafe(|| cpu.run_core())) {
+            Ok(ran) => ran,
+            Err(p) => Ran::Exit(fatal(
+                shared,
+                format!("CPU 0: host panic: {}", cpu::panic_text(&*p)),
+            )),
+        };
+        match ran {
             Ran::Exit(exit) => {
                 core = Some((cpu, smp));
                 break exit;
@@ -380,7 +405,7 @@ fn boot_and_run(
                         began.elapsed().as_millis()
                     ));
                 }
-                Err(why) => break reset_failed(shared, why),
+                Err(why) => break fatal(shared, why),
             },
         }
     };
@@ -429,8 +454,9 @@ fn boot_and_run(
     (exit, lines)
 }
 
-/// A JIT reset that cannot go on ends the machine: Node's fatal line, exit 255.
-fn reset_failed(shared: &Shared, why: String) -> Exit {
+/// A JIT reset that cannot go on, or a panic of CPU 0, ends the machine: Node's fatal line, exit
+/// 255; the machine's exit, which an earlier one keeps.
+fn fatal(shared: &Shared, why: String) -> Exit {
     shared.log_line(&format!("[host] fatal: {why}"));
     let exit = Exit {
         code: 255,
@@ -1305,6 +1331,7 @@ pub(crate) mod tests {
             cpus: 1,
             restore: None,
             jit_reset: true,
+            panic_on_yield: None,
         }
     }
 

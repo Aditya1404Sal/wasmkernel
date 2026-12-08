@@ -5,6 +5,7 @@
 //! CPUs, each on a thread of its own with its own Store, instance and task stacks on the kernel's
 //! shared memory. CPU 0 keeps every device and runs on the machine's thread.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -137,6 +138,15 @@ impl Smp {
         self.ending.load(Ordering::Relaxed)
     }
 
+    /// Every CPU other than 0 was started.
+    #[cfg(test)]
+    pub(crate) fn all_started(&self) -> bool {
+        self.started
+            .iter()
+            .skip(1)
+            .all(|s| s.load(Ordering::Relaxed))
+    }
+
     /// `irq0` watches CPU 0's word: CPU 0's idle waits also end on an IPI.
     pub(crate) fn watching(&self) -> bool {
         self.watching.load(Ordering::Relaxed)
@@ -176,7 +186,7 @@ impl Smp {
         let smp = self.clone();
         let spawned = thread::Builder::new()
             .name(format!("cpu-{n}"))
-            .spawn(move || run_secondary(smp, n, idle));
+            .spawn(move || cpu_thread(smp, n, idle));
         match spawned {
             Ok(t) => {
                 lock(&self.threads).push((n, t));
@@ -378,8 +388,21 @@ fn close_watcher(
     }
 }
 
-/// The thread of CPU `cpu`: builds it, runs it until the machine ends, drops it (rule T1).
-fn run_secondary(smp: Arc<Smp>, cpu: u32, idle: i64) -> CpuEnd {
+/// The thread of CPU `cpu`. A Rust panic on it is that CPU's fatal (255): the machine ends.
+fn cpu_thread(smp: Arc<Smp>, cpu: u32, idle: i64) -> CpuEnd {
+    let ran = panic::catch_unwind(AssertUnwindSafe(|| run_secondary(&smp, cpu, idle)));
+    ran.unwrap_or_else(|p| {
+        let recorded = smp.fatal(cpu, &format!("host panic: {}", cpu::panic_text(&*p)));
+        smp.stop_cpu0(recorded);
+        CpuEnd {
+            cpu,
+            counts: Counts::default(),
+        }
+    })
+}
+
+/// Builds CPU `cpu`, runs it until the machine ends, drops it (rule T1).
+fn run_secondary(smp: &Arc<Smp>, cpu: u32, idle: i64) -> CpuEnd {
     let mut end = CpuEnd {
         cpu,
         counts: Counts::default(),
@@ -387,7 +410,7 @@ fn run_secondary(smp: Arc<Smp>, cpu: u32, idle: i64) -> CpuEnd {
     if smp.ending() {
         return end;
     }
-    let recorded = match Cpu::secondary(&smp, cpu, idle) {
+    let recorded = match Cpu::secondary(smp, cpu, idle) {
         Ok(mut c) => {
             let recorded = c.run_secondary();
             end.counts = c.counts();
@@ -402,8 +425,14 @@ fn run_secondary(smp: Arc<Smp>, cpu: u32, idle: i64) -> CpuEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{Command, Machine};
     use crate::console::{Control, Wake};
+    use crate::machine::tests::{Sink, lookup};
+    use crate::machine::{Initrd, Options};
     use crate::mem::Ram;
+    use crate::testdir::TempDir;
+    use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use wasmtime::{MemoryType, Store};
 
@@ -594,6 +623,66 @@ mod tests {
         let irq0 = w.irq0.take().unwrap();
         w.ctl.close_watch();
         ends(irq0);
+    }
+
+    /// `UNKERNEL_TEST_SMP_KERNEL` with the base shell beside it on each of `counts` CPUs, CPU
+    /// `cpu`'s `sched_yield` panicking: the machine ends 255 with that text, every CPU stopped.
+    fn a_host_panic_ends_the_machine(cpu: u32, counts: &[u32]) {
+        let Some(kernel) = std::env::var_os("UNKERNEL_TEST_SMP_KERNEL").map(PathBuf::from) else {
+            eprintln!("skipped: set UNKERNEL_TEST_SMP_KERNEL");
+            return;
+        };
+        let base = kernel.with_file_name("initramfs").join("base.cpio");
+        if !base.is_file() {
+            eprintln!("skipped: no initramfs/base.cpio beside UNKERNEL_TEST_SMP_KERNEL");
+            return;
+        }
+        let dir = TempDir::new();
+        for &cpus in counts {
+            ends_255(&kernel, &base, &dir, cpus, cpu);
+        }
+    }
+
+    fn ends_255(kernel: &Path, base: &Path, dir: &TempDir, cpus: u32, cpu: u32) {
+        let opts = Options {
+            kernel: Some(kernel.to_path_buf()),
+            initrd: Initrd::File(base.to_path_buf()),
+            cache_dir: Some(dir.cache()),
+            cpus,
+            panic_on_yield: Some(cpu),
+            ..Options::default()
+        };
+        let log = Sink::default();
+        let (o, g) = (Box::new(io::sink()), Box::new(log.clone()));
+        let m = Machine::start_in(opts.clone(), lookup(&opts), Control::new(), o, g)
+            .unwrap_or_else(|e| panic!("the machine starts: {e:?} {}", log.text()));
+        // A busy loop per CPU: the panicking CPU runs user code, so it yields. The answer does
+        // not matter.
+        let each: Vec<String> = (1..=cpus).map(|n| n.to_string()).collect();
+        let busy = format!(
+            "for c in {}; do (i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done) & done; wait",
+            each.join(" ")
+        );
+        let limit = Duration::from_secs(180);
+        let cmd = Command::new("sh").args(["-c", busy.as_str()]);
+        let _ = m.exec(&cmd.open_timeout(limit).run_timeout(limit));
+        let exit = m.wait_timeout(Duration::from_secs(5));
+        let why = format!("CPU {cpu}: host panic: test panic");
+        let text = log.text();
+        let got = exit.map(|e| (e.code, e.reason));
+        assert_eq!(got, Some((255, why.clone())), "{cpus} CPUs: {text}");
+        assert!(text.contains(&format!("[host] fatal: {why}\n")), "{text}");
+        assert!(!text.contains("did not stop"), "{text}");
+    }
+
+    #[test]
+    fn a_host_panic_on_a_secondary_cpu_ends_the_machine() {
+        a_host_panic_ends_the_machine(1, &[2, 4]);
+    }
+
+    #[test]
+    fn a_host_panic_on_cpu_0_ends_the_machine() {
+        a_host_panic_ends_the_machine(0, &[1, 2, 4]);
     }
 
     fn count(asked: u32, smp: bool, shared: bool) -> (u32, String) {
