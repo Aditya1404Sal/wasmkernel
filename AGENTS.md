@@ -1,6 +1,6 @@
 # wasmkernel: the wasmtime host
 
-This repository was split out of unkernel's `rust/` folder, so it is the crate root now. Paths of the form `.agents/*.md`, `js/...` and `vendor/...` in this file and in the sources name unkernel's checkout (https://github.com/pithings/unkernel), not this repository; `UNKERNEL_DIR` names that checkout for the two tests that read it (`cli::tests::every_flag_of_js_cli_is_parsed_or_refused_by_name` and `exit_codes_on_the_real_kernel` in `tests/cli.rs`), which fail without it. The `kernel/` folder here holds the kernel fix and its build script (`kernel/README.md`).
+This repository was split out of unkernel's `rust/` folder, so the machine crate is `crates/wasmkernel` now (a workspace member under `crates/`). Paths of the form `.agents/*.md`, `js/...` and `vendor/...` in this file and in the sources name unkernel's checkout (https://github.com/pithings/unkernel), not this repository; `UNKERNEL_DIR` names that checkout for the two tests that read it (`cli::tests::every_flag_of_js_cli_is_parsed_or_refused_by_name` and `exit_codes_on_the_real_kernel` in `crates/wasmkernel/tests/cli.rs`), which fail without it. The `kernel/` folder here holds the kernel fix and its build script (`kernel/README.md`).
 
 `wasmkernel` is a second host for the kernel, beside the SDK: a
 Rust program that embeds wasmtime 48 and runs the same kernel file,
@@ -65,6 +65,8 @@ guest WebSocket client takes its key and accept functions) and
 `rustls` with `webpki-roots` (`wss://` with the TLS `ureq` already uses,
 ring and the bundled Mozilla roots; named at the versions `ureq` brings,
 so no second copy is built). No argument parser.
+
+Files below are in `crates/wasmkernel/src/`.
 
 | File | Duty |
 | --- | --- |
@@ -287,7 +289,7 @@ kernel's NR_CPUS).
   machine's: the kernel's stop IPI handler (`kw_ipi_stop`, with the D7 fix
   of set P, kernel `17d2448+d7.1`) yields to the host, so a CPU reaches a
   stop point and the end of 2 s above finds it. The guest-panic tests
-  (`tests/guest_panic.rs`, `tests/guest_panics_repeated.rs`) check the
+  (`crates/wasmkernel/tests/guest_panic.rs`, `crates/wasmkernel/tests/guest_panics_repeated.rs`) check the
   thread count back at its baseline after each of 20 panics at 4 CPUs and
   the RSS growing by less than the guest memory. Without the fix (a kernel
   before `17d2448+d7.1`, set N), the other CPUs are parked in the kernel's
@@ -2492,9 +2494,9 @@ cargo +stable fmt --check && cargo +stable test --all-features \
 `--all-features` turns on `zstd` and `wash-runtime-features`, so the tests
 and clippy see the build that wash-runtime makes; the last line checks the
 build without them. `cargo test` also runs the two test binaries of the
-guest-panic proof, `tests/guest_panic.rs` and
-`tests/guest_panics_repeated.rs` (with `tests/common/mod.rs`), beside the
-library's tests and `tests/cli.rs`; they print `skipped: set
+guest-panic proof, `crates/wasmkernel/tests/guest_panic.rs` and
+`crates/wasmkernel/tests/guest_panics_repeated.rs` (with `crates/wasmkernel/tests/common/mod.rs`), beside the
+library's tests and `crates/wasmkernel/tests/cli.rs`; they print `skipped: set
 UNKERNEL_TEST_SMP_KERNEL` without a kernel (and a skip line without
 `initramfs/base.cpio` beside it).
 

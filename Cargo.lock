@@ -1295,6 +1295,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmkernel-guest"
+version = "0.1.0"
+
+[[package]]
+name = "wasmkernel-sandbox"
+version = "0.1.0"
+
+[[package]]
+name = "wasmkernel-wit"
+version = "0.1.0"
+
+[[package]]
 name = "wasmparser"
 version = "0.254.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

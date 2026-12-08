@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+[package]
+name = "wasmkernel"
+description = "Run unkernel's Linux kernel, compiled to wasm, on wasmtime"
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "threads", "gc"] }
+libc = "0.2.191"
+sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde_json = "1"
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+mio = { version = "1", default-features = false, features = ["os-poll", "net"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+webpki-roots = "1"
+zstd = { version = "0.13", default-features = false, optional = true }
+
+[dev-dependencies]
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "threads", "wat"] }
+wat = "1"
+
+[features]
+# Zstd-compressed snapshot files (`Snapshot::write_file_zstd`).
+zstd = ["dep:zstd"]
+# The wasmtime features wash-runtime turns on (ea0de2cee), so the host's own tests run as the plugin's build does.
+wash-runtime-features = ["wasmtime/addr2line", "wasmtime/anyhow", "wasmtime/backtrace", "wasmtime/component-model",
+  "wasmtime/component-model-async", "wasmtime/demangle", "wasmtime/gc", "wasmtime/gc-copying", "wasmtime/gc-drc",
+  "wasmtime/gc-null", "wasmtime/pooling-allocator"]
