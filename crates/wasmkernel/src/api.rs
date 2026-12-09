@@ -122,7 +122,7 @@ impl Machine {
             .stack_size(CPU_STACK)
             .spawn(move || {
                 let on_boot = |b: Result<_, &Exit>| booted.complete(b.map_err(Exit::clone));
-                done.complete(run_machine(&opts, &l, c, out, log, on_boot));
+                done.complete(run_machine(opts, &l, c, out, log, on_boot));
             });
         if let Err(e) = spawned {
             let exit = Exit {

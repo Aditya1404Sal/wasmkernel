@@ -850,7 +850,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (c, o) = (ctl.clone(), Box::new(out.clone()));
         let cpu = thread::spawn(move || {
-            run_machine(&opts, &l, c, o, Box::new(Sink::default()), move |b| {
+            run_machine(opts, &l, c, o, Box::new(Sink::default()), move |b| {
                 let _ = tx.send(b.ok().and_then(|b| b.chan));
             })
         });

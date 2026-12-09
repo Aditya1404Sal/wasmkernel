@@ -668,6 +668,53 @@ fn every_cpu_is_online_by_the_first_exec() {
     }
 }
 
+/// An upper time bound, tripled in a debug build (as `tests/task_cap.rs`).
+fn slack(d: Duration) -> Duration {
+    if cfg!(debug_assertions) { d * 3 } else { d }
+}
+
+#[test]
+fn a_restore_does_not_keep_its_snapshot() {
+    for cpus in [1, 2] {
+        let dir = TempDir::new();
+        let Some(opts) = smp_options(&dir, cpus, None) else {
+            return;
+        };
+        let s = start(opts);
+        ready(&s);
+        let snap =
+            s.m.snapshot(SnapshotOptions::default())
+                .unwrap_or_else(|e| panic!("{cpus} CPUs: {e:?} {}", s.log.text()));
+        let r = start(smp_options(&dir, 0, Some(snap.clone())).unwrap());
+        assert_eq!(r.m.cpus(), cpus);
+        ready(&r);
+        let t = Instant::now();
+        while Arc::strong_count(&snap) > 1 && t.elapsed() < slack(Duration::from_secs(2)) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let held = Arc::strong_count(&snap);
+        assert!(
+            r.m.wait_timeout(Duration::ZERO).is_none(),
+            "{cpus} CPUs: the restored machine ended: {}",
+            r.log.text()
+        );
+        assert_eq!(
+            held, 1,
+            "{cpus} CPUs: references to the snapshot while the restored machine runs"
+        );
+        // A snapshot of the restored machine does not need the one it came from.
+        let again =
+            r.m.snapshot(stop_snapshot())
+                .unwrap_or_else(|e| panic!("{cpus} CPUs: {e:?} {}", r.log.text()));
+        assert_eq!(again.cpus(), cpus);
+        assert_stopped_after_the_snapshot(&ended(&r.m, LIMIT), &r.log.text());
+        s.m.stop(Exit {
+            code: 124,
+            reason: "test".into(),
+        });
+    }
+}
+
 #[test]
 fn a_snapshot_right_after_boot_sees_every_cpu() {
     let dir = TempDir::new();

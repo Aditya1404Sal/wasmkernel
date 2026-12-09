@@ -141,6 +141,7 @@ pub struct Options {
     /// (`Machine::cpus` tells what it got). 0 is not given (1 at a boot, the snapshot's at a restore).
     pub cpus: u32,
     /// Restores this snapshot instead of booting: `cpus` 0 takes its count; `mem_mib`, `initrd`, `append` do not apply.
+    /// `Machine::start` drops its reference once the restore is done, before it returns.
     pub restore: Option<Arc<Snapshot>>,
     /// At the JIT budget, restart the kernel's code from a copy of its memory (D3.11). Default true.
     pub jit_reset: bool,
@@ -287,7 +288,7 @@ pub(crate) fn run_in(
     out: Box<dyn Write + Send>,
     log: Box<dyn Write + Send>,
 ) -> Exit {
-    run_machine(opts, l, control, out, log, |_| {})
+    run_machine(opts.clone(), l, control, out, log, |_| {})
 }
 
 /// What a started machine hands its embedder: the channel's API and the shm device's shared part
@@ -306,7 +307,7 @@ pub(crate) struct Boot {
 /// Starts the channel, boots, runs and ends one machine on the calling thread. `on_boot` is called once: with the `Boot`
 /// when the kernel is loaded, compiled and instantiated, or with the exit when the start failed.
 pub(crate) fn run_machine(
-    opts: &Options,
+    mut opts: Options,
     l: &Lookup,
     control: Arc<Control>,
     out: Box<dyn Write + Send>,
@@ -326,7 +327,7 @@ pub(crate) fn run_machine(
     let shared = Arc::new(shared);
     // Before the kernel is read: listeners and forwards exist before it runs (M2).
     let chan =
-        check_restore(opts).and_then(|()| start_channel(opts, &control, thread_log(&shared)));
+        check_restore(&opts).and_then(|()| start_channel(&opts, &control, thread_log(&shared)));
     let (exit, stats) = match chan {
         Err(reason) => (Exit { code: 1, reason }, None),
         Ok(mut chan) => {
@@ -355,7 +356,7 @@ pub(crate) fn run_machine(
                     }));
                 }
             };
-            let ran = boot_and_run(opts, l, &shared, vsock, booted);
+            let ran = boot_and_run(&mut opts, l, &shared, vsock, booted);
             // After the CPUs have ended and their counts are read, and when the boot failed.
             if let Some(c) = &mut chan {
                 c.handle.stop();
@@ -384,7 +385,7 @@ pub(crate) fn run_machine(
 /// `--stats` lines when asked. `booted` is called before the first task runs, with the CPU count.
 /// A JIT reset ends one core and makes the next (D3.11); the counters add up over the cores.
 fn boot_and_run(
-    opts: &Options,
+    opts: &mut Options,
     l: &Lookup,
     shared: &Arc<Shared>,
     vsock: VsockDevice,
@@ -402,6 +403,8 @@ fn boot_and_run(
         Ok(booted) => booted,
         Err(reason) => return (Exit { code: 1, reason }, None),
     };
+    // The restore has copied the snapshot in and no CPU reads it again: drop the machine's reference.
+    opts.restore = None;
     // The CLI's --timeout and --input clocks start here, as in js/cli.ts.
     shared.control.mark_started();
     booted(shm, cpus);
@@ -3643,7 +3646,7 @@ pub(crate) mod tests {
                 let _ = tx.send(b.ok().and_then(|b| b.shm));
             };
             run_machine(
-                &opts,
+                opts,
                 &l,
                 control,
                 Box::new(io::sink()),
@@ -3748,7 +3751,7 @@ pub(crate) mod tests {
             let _ = tx.send(b.ok().and_then(|b| b.shm));
         };
         run_machine(
-            &opts,
+            opts,
             &l,
             Control::new(),
             Box::new(io::sink()),
