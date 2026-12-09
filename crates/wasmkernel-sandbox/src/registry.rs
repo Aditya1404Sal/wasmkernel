@@ -2,7 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The shared state of a `Sandboxes`: its owners, the slot counts, the start permits and the
-//! base; open, the calls' lookup, close, list and shutdown (§6.6).
+//! base; open, the calls' lookup (a suspended sandbox restored first), close, list and shutdown
+//! (§6.6). The ops that save a sandbox are in `save.rs`.
 //!
 //! Locks are taken in the order registry, owner table, slot (SB2), and none is held across a
 //! machine call (SB1).
@@ -14,9 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use wasmkernel::{
-    Control, Exit as MachineExit, KernelSet, Machine, Snapshot, SnapshotError, SnapshotOptions,
-};
+use wasmkernel::{Control, Exit as MachineExit, KernelSet, Machine, Snapshot};
 
 use crate::base::{self, BaseCell};
 use crate::command::end_reason;
@@ -36,12 +35,12 @@ const DEFAULT_OWNER: &str = "default";
 /// What the handles of one `Sandboxes` share.
 pub(crate) struct Inner {
     pub(crate) config: Config,
-    set: KernelSet,
-    paths: Option<Paths>,
-    registry: Mutex<Registry>,
-    permits: Permits,
+    pub(crate) set: KernelSet,
+    pub(crate) paths: Option<Paths>,
+    pub(crate) registry: Mutex<Registry>,
+    pub(crate) permits: Permits,
     base: BaseCell,
-    live: AtomicUsize,
+    pub(crate) live: AtomicUsize,
     bases_built: AtomicUsize,
     pub(crate) default_owner: Arc<OwnerState>,
     pub(crate) keeper: Keeper,
@@ -54,12 +53,12 @@ impl Drop for Inner {
     }
 }
 
-struct Registry {
+pub(crate) struct Registry {
     /// `shutdown` ran: no new owner, no open.
     shut: bool,
     /// Slots taken across the owners.
     slots: usize,
-    owners: HashMap<u64, Arc<OwnerState>>,
+    pub(crate) owners: HashMap<u64, Arc<OwnerState>>,
     next_owner: u64,
 }
 
@@ -68,20 +67,20 @@ pub(crate) struct OwnerState {
     id: u64,
     pub(crate) key: String,
     /// The folder name of this owner's saved states.
-    okey: String,
-    spec: OwnerSpec,
-    table: Mutex<OwnerTable>,
+    pub(crate) okey: String,
+    pub(crate) spec: OwnerSpec,
+    pub(crate) table: Mutex<OwnerTable>,
 }
 
 #[derive(Default)]
-struct OwnerTable {
-    closed: bool,
-    live: HashMap<String, Arc<Slot>>,
+pub(crate) struct OwnerTable {
+    pub(crate) closed: bool,
+    pub(crate) live: HashMap<String, Arc<Slot>>,
     ended: EndedTable,
     /// Slots this owner holds: its starting and running sandboxes.
     slots: usize,
     /// Names being saved now, which count against `max_saved_per_owner` before their file is there.
-    saving: HashSet<String>,
+    pub(crate) saving: HashSet<String>,
 }
 
 impl OwnerTable {
@@ -93,15 +92,15 @@ impl OwnerTable {
 }
 
 /// `concurrent_starts` permits: starts, restores, saves, forks and suspends.
-struct Permits {
+pub(crate) struct Permits {
     free: Mutex<usize>,
     freed: Condvar,
 }
 
-struct Permit<'a>(&'a Permits);
+pub(crate) struct Permit<'a>(&'a Permits);
 
 impl Permits {
-    fn acquire(&self) -> Permit<'_> {
+    pub(crate) fn acquire(&self) -> Permit<'_> {
         let mut free = lock(&self.free);
         while *free == 0 {
             free = self
@@ -148,7 +147,7 @@ fn take_slot(reg: &mut Registry, table: &mut OwnerTable, l: &HostLimits) -> Resu
 }
 
 /// Moves a running slot whose machine has ended to `Ended`: its reason and its machine.
-fn end_if_ended(state: &mut SlotState) -> Option<(String, Machine)> {
+pub(crate) fn end_if_ended(state: &mut SlotState) -> Option<(String, Machine)> {
     let Phase::Running(machine) = &state.phase else {
         return None;
     };
@@ -156,59 +155,6 @@ fn end_if_ended(state: &mut SlotState) -> Option<(String, Machine)> {
     match std::mem::replace(&mut state.phase, Phase::Ended(reason.clone())) {
         Phase::Running(machine) => Some((reason, machine)),
         _ => None,
-    }
-}
-
-/// A name in its owner's `saving` set until this drops.
-struct Saving<'a> {
-    owner: &'a OwnerState,
-    name: String,
-}
-
-impl Drop for Saving<'_> {
-    fn drop(&mut self) {
-        lock(&self.owner.table).saving.remove(&self.name);
-    }
-}
-
-/// Clears the slot's op when the call ends, also by a panic.
-struct OpGuard<'a>(&'a Slot);
-
-impl Drop for OpGuard<'_> {
-    fn drop(&mut self) {
-        self.0.lock().op = None;
-        self.0.notify();
-    }
-}
-
-/// How often a snapshot that packets in flight refuse is tried, and the wait between tries.
-const SNAPSHOT_TRIES: u32 = 3;
-const SNAPSHOT_RETRY: Duration = Duration::from_millis(50);
-
-/// A snapshot of the running machine with the caches dropped; blocks.
-fn snapshot_now(machine: &Machine) -> Result<Arc<Snapshot>, Error> {
-    let mut tries = 0;
-    loop {
-        let opts = SnapshotOptions {
-            stop: false,
-            drop_caches: Some(true),
-            ..SnapshotOptions::default()
-        };
-        match machine.snapshot(opts) {
-            Ok(snap) => return Ok(snap),
-            Err(SnapshotError::Failed(text))
-                if text.ends_with(" in flight") && tries < SNAPSHOT_TRIES =>
-            {
-                tries += 1;
-                thread::sleep(SNAPSHOT_RETRY);
-            }
-            Err(e) => {
-                if let Some(exit) = machine.wait_timeout(Duration::ZERO) {
-                    return Err(Error::SandboxEnded(end_reason(&exit)));
-                }
-                return Err(Error::Other(format!("the save failed: {e}")));
-            }
-        }
     }
 }
 
@@ -302,7 +248,7 @@ impl Inner {
     }
 
     /// Gives back a slot of `owner` and its host slot.
-    fn release(&self, owner: &OwnerState) {
+    pub(crate) fn release(&self, owner: &OwnerState) {
         let mut reg = lock(&self.registry);
         let mut table = lock(&owner.table);
         reg.slots = reg.slots.saturating_sub(1);
@@ -331,7 +277,7 @@ impl Inner {
                 }
             };
             let slot = match found {
-                Found::New(slot) => return self.start(owner, &slot),
+                Found::New(slot) => return self.start(owner, &slot, false),
                 Found::Old(slot) => slot,
             };
             let mut state = slot.ready();
@@ -340,23 +286,54 @@ impl Inner {
                 self.record_end(owner, &slot, &reason, machine);
                 return Err(Error::SandboxEnded(reason));
             }
+            if matches!(state.phase, Phase::Suspended) {
+                drop(state);
+                match self.wake(owner, &slot)? {
+                    Some(opened) => return Ok(opened),
+                    None => continue,
+                }
+            }
             match &state.phase {
-                Phase::Running(_) => return Ok(Opened::Running),
+                Phase::Running(_) => {
+                    slot.touch();
+                    return Ok(Opened::Running);
+                }
                 Phase::Ended(reason) => return Err(Error::SandboxEnded(reason.clone())),
                 // Closed while this call waited: the name is free again.
-                Phase::Closed | Phase::Starting => continue,
+                Phase::Closed | Phase::Starting | Phase::Suspended => continue,
             }
         }
     }
 
-    /// Starts `slot` (in its owner's table, its slots taken) from the base.
-    fn start(&self, owner: &OwnerState, slot: &Arc<Slot>) -> Result<Opened, Error> {
-        match self.start_machine(owner, slot) {
+    /// Restores the suspended `slot` from its saved file, taking its slots; None when it is no
+    /// longer suspended (another call woke it).
+    fn wake(&self, owner: &OwnerState, slot: &Arc<Slot>) -> Result<Option<Opened>, Error> {
+        {
+            let mut reg = lock(&self.registry);
+            let mut table = lock(&owner.table);
+            if reg.shut || table.closed {
+                return Err(Error::OwnerClosed);
+            }
+            let mut state = slot.lock();
+            if !matches!(state.phase, Phase::Suspended) || !table.holds(slot) {
+                return Ok(None);
+            }
+            take_slot(&mut reg, &mut table, &self.config.limits)?;
+            state.phase = Phase::Starting;
+        }
+        self.start(owner, slot, true).map(Some)
+    }
+
+    /// Starts `slot` (in its owner's table, its slots taken) from its saved state, else from the
+    /// base unless `restore`.
+    fn start(&self, owner: &OwnerState, slot: &Arc<Slot>, restore: bool) -> Result<Opened, Error> {
+        match self.start_machine(owner, slot, restore) {
             Ok((machine, opened)) => {
                 {
                     let table = lock(&owner.table);
                     if !table.closed && table.holds(slot) {
                         slot.lock().phase = Phase::Running(machine);
+                        slot.touch();
                         self.live.fetch_add(1, Ordering::SeqCst);
                         slot.notify();
                         return Ok(opened);
@@ -389,8 +366,14 @@ impl Inner {
         self.release(owner);
     }
 
-    /// The machine of `slot`: from its saved state if it has one, else from the base.
-    fn start_machine(&self, owner: &OwnerState, slot: &Slot) -> Result<(Machine, Opened), Error> {
+    /// The machine of `slot`: from its saved state if it has one, else from the base unless
+    /// `restore` (a suspended sandbox's file must be there).
+    fn start_machine(
+        &self,
+        owner: &OwnerState,
+        slot: &Slot,
+        restore: bool,
+    ) -> Result<(Machine, Opened), Error> {
         let saved = self
             .paths
             .as_ref()
@@ -398,6 +381,9 @@ impl Inner {
             .filter(|file| file.is_file());
         let source = match saved {
             Some(file) => Source::Saved(file),
+            None if restore => {
+                return Err(Error::RestoreFailed("the saved state is missing".into()));
+            }
             None => Source::Base(self.base()?),
         };
         let _permit = self.permits.acquire();
@@ -405,10 +391,7 @@ impl Inner {
             Source::Saved(file) => (Arc::new(store::read_saved(&file)?), Opened::Restored),
             Source::Base(base) => (base, Opened::Fresh),
         };
-        let net = egress::net(&self.config, &owner.key, slot.name());
-        let (out, log) = slot.writers();
-        let opts = options(&self.config, &self.set, net, Some(snap));
-        let machine = Machine::start(opts, Control::new(), out, log).map_err(|e| {
+        let machine = self.boot(owner, slot, snap).map_err(|e| {
             if opened == Opened::Restored {
                 return Error::RestoreFailed(format!("exit {}: {}", e.code, e.reason));
             }
@@ -422,7 +405,20 @@ impl Inner {
         Ok((machine, opened))
     }
 
-    fn find(&self, owner: &OwnerState, name: &str) -> Result<Arc<Slot>, Error> {
+    /// A machine for `slot` that starts from `snap`; the caller holds a start permit.
+    pub(crate) fn boot(
+        &self,
+        owner: &OwnerState,
+        slot: &Slot,
+        snap: Arc<Snapshot>,
+    ) -> Result<Machine, MachineExit> {
+        let net = egress::net(&self.config, &owner.key, slot.name());
+        let (out, log) = slot.writers();
+        let opts = options(&self.config, &self.set, net, Some(snap));
+        Machine::start(opts, Control::new(), out, log)
+    }
+
+    pub(crate) fn find(&self, owner: &OwnerState, name: &str) -> Result<Arc<Slot>, Error> {
         let table = lock(&owner.table);
         if table.closed {
             return Err(Error::OwnerClosed);
@@ -436,7 +432,8 @@ impl Inner {
         }
     }
 
-    /// The sandbox and its machine, once no start and no op holds it.
+    /// The sandbox and its machine, once no start and no op holds it; a suspended one is
+    /// restored first. The call is a use.
     pub(crate) fn running(
         &self,
         owner: &OwnerState,
@@ -450,15 +447,22 @@ impl Inner {
                 self.record_end(owner, &slot, &reason, machine);
                 return Err(Error::SandboxEnded(reason));
             }
+            if matches!(state.phase, Phase::Suspended) {
+                drop(state);
+                self.wake(owner, &slot)?;
+                continue;
+            }
             match &state.phase {
                 Phase::Running(machine) => {
+                    // Under the slot's lock, so the idle sweep sees this use before it claims.
+                    slot.touch();
                     let machine = machine.clone();
                     drop(state);
                     return Ok((slot, machine));
                 }
                 Phase::Ended(reason) => return Err(Error::SandboxEnded(reason.clone())),
                 // Closed while this call waited: look the name up again.
-                Phase::Closed | Phase::Starting => continue,
+                Phase::Closed | Phase::Starting | Phase::Suspended => continue,
             }
         }
     }
@@ -489,7 +493,13 @@ impl Inner {
     }
 
     /// After `end_if_ended`, with no slot lock held: the name to the ended table, the slots back.
-    fn record_end(&self, owner: &OwnerState, slot: &Arc<Slot>, reason: &str, machine: Machine) {
+    pub(crate) fn record_end(
+        &self,
+        owner: &OwnerState,
+        slot: &Arc<Slot>,
+        reason: &str,
+        machine: Machine,
+    ) {
         slot.notify();
         {
             let mut table = lock(&owner.table);
@@ -551,6 +561,7 @@ impl Inner {
             };
             let shown = match &state.phase {
                 Phase::Starting | Phase::Running(_) => Ok(State::Running),
+                Phase::Suspended => Ok(State::Suspended),
                 Phase::Ended(reason) => Ok(State::Ended(reason.clone())),
                 Phase::Closed => Err(Error::NoSuchSandbox),
             };
@@ -562,7 +573,8 @@ impl Inner {
         state
     }
 
-    /// The owner's sandboxes by name: running and ended ones; it waits for no op.
+    /// The owner's sandboxes by name: running, suspended and ended ones, and saved states; it
+    /// waits for no op.
     pub(crate) fn list(&self, owner: &OwnerState) -> Result<Vec<Info>, Error> {
         let (slots, ended) = {
             let table = lock(&owner.table);
@@ -588,6 +600,7 @@ impl Inner {
                 };
                 let view = match &state.phase {
                     Phase::Running(_) => Some(StateView::Running),
+                    Phase::Suspended => Some(StateView::Suspended),
                     Phase::Ended(_) => Some(StateView::Ended),
                     Phase::Starting | Phase::Closed => None,
                 };
@@ -621,113 +634,28 @@ impl Inner {
             .collect())
     }
 
+    /// Removes the saved state of `name`; a suspended sandbox is closed first, as it has no
+    /// other state.
     pub(crate) fn delete_saved(&self, owner: &OwnerState, name: &str) -> Result<(), Error> {
         check_name(name)?;
-        if lock(&owner.table).closed {
-            return Err(Error::OwnerClosed);
-        }
+        let live = {
+            let table = lock(&owner.table);
+            if table.closed {
+                return Err(Error::OwnerClosed);
+            }
+            table.live.get(name).cloned()
+        };
         let paths = self.save_paths()?;
+        if let Some(slot) = live {
+            let _ = self.close_slot(owner, &slot, "its saved state was deleted", true);
+        }
         store::delete_saved(paths, &owner.okey, name)
     }
 
-    fn save_paths(&self) -> Result<&Paths, Error> {
+    pub(crate) fn save_paths(&self) -> Result<&Paths, Error> {
         self.paths
             .as_ref()
             .ok_or_else(|| Error::NotSupported("save-dir is not set".into()))
-    }
-
-    /// Takes `op` on the running sandbox `name` once no start and no op holds it; `Busy` while a
-    /// command runs (a saved state never holds a half-run command).
-    fn begin_op(
-        &self,
-        owner: &OwnerState,
-        name: &str,
-        op: Op,
-    ) -> Result<(Arc<Slot>, Machine), Error> {
-        loop {
-            let slot = self.find(owner, name)?;
-            let mut state = slot.ready();
-            if let Some((reason, machine)) = end_if_ended(&mut state) {
-                drop(state);
-                self.record_end(owner, &slot, &reason, machine);
-                return Err(Error::SandboxEnded(reason));
-            }
-            match &state.phase {
-                Phase::Running(machine) => {
-                    let machine = machine.clone();
-                    if !slot.jobs().is_empty() {
-                        return Err(Error::Busy("a command is running".into()));
-                    }
-                    state.op = Some(op);
-                    drop(state);
-                    return Ok((slot, machine));
-                }
-                Phase::Ended(reason) => return Err(Error::SandboxEnded(reason.clone())),
-                Phase::Closed | Phase::Starting => continue,
-            }
-        }
-    }
-
-    /// Saves the sandbox `name` now (op `Save`); the machine runs on; the size on disk.
-    pub(crate) fn save(&self, owner: &OwnerState, name: &str) -> Result<u64, Error> {
-        let paths = self.save_paths()?;
-        let (slot, machine) = self.begin_op(owner, name, Op::Save)?;
-        let done = {
-            let _op = OpGuard(&slot);
-            self.write_state(paths, owner, name, &machine)
-        };
-        if let Err(Error::SandboxEnded(_)) = &done {
-            let ended = end_if_ended(&mut slot.lock());
-            if let Some((reason, machine)) = ended {
-                self.record_end(owner, &slot, &reason, machine);
-            }
-        }
-        done
-    }
-
-    /// The limit check, then the snapshot and the files, under a start permit.
-    fn write_state(
-        &self,
-        paths: &Paths,
-        owner: &OwnerState,
-        name: &str,
-        machine: &Machine,
-    ) -> Result<u64, Error> {
-        let _saving = self.reserve_saved(paths, owner, name)?;
-        let _permit = self.permits.acquire();
-        let snap = snapshot_now(machine)?;
-        store::write_saved(
-            paths,
-            &owner.spec,
-            name,
-            &self.config,
-            &self.set,
-            &snap,
-            None,
-        )
-        .map_err(|e| Error::Other(format!("the save failed: {e}")))
-    }
-
-    /// Counts `name` against `max_saved_per_owner` (the files there and the saves under way)
-    /// until the returned guard drops; a name that is saved already is replaced, not counted twice.
-    fn reserve_saved<'a>(
-        &self,
-        paths: &Paths,
-        owner: &'a OwnerState,
-        name: &str,
-    ) -> Result<Saving<'a>, Error> {
-        let mut table = lock(&owner.table);
-        let mut names: HashSet<String> =
-            store::saved_names(paths, &owner.okey).into_iter().collect();
-        names.extend(table.saving.iter().cloned());
-        if names.len() >= self.config.limits.max_saved_per_owner && !names.contains(name) {
-            return Err(Error::LimitReached(Limit::SavedPerOwner));
-        }
-        table.saving.insert(name.to_string());
-        Ok(Saving {
-            owner,
-            name: name.to_string(),
-        })
     }
 
     /// Stops the sandbox `name`; its name is free.
@@ -748,13 +676,23 @@ impl Inner {
                 }
             }
         };
-        self.close_slot(owner, &slot, "closed")
+        self.close_slot(owner, &slot, "closed", false)
     }
 
-    /// Op `Close`: waits for a start or an op, frees the name, then stops the machine.
-    fn close_slot(&self, owner: &OwnerState, slot: &Arc<Slot>, why: &str) -> Result<(), Error> {
+    /// Op `Close`: waits for a start or an op, frees the name, then stops the machine. With
+    /// `suspended_only`, a sandbox that is not suspended stays as it is.
+    fn close_slot(
+        &self,
+        owner: &OwnerState,
+        slot: &Arc<Slot>,
+        why: &str,
+        suspended_only: bool,
+    ) -> Result<(), Error> {
         {
             let mut state = slot.ready();
+            if suspended_only && !matches!(state.phase, Phase::Suspended) {
+                return Ok(());
+            }
             match state.phase {
                 Phase::Closed => return Err(Error::NoSuchSandbox),
                 Phase::Ended(_) => {
@@ -762,7 +700,7 @@ impl Inner {
                     lock(&owner.table).ended.remove(slot.name());
                     return Ok(());
                 }
-                Phase::Starting | Phase::Running(_) => {}
+                Phase::Starting | Phase::Running(_) | Phase::Suspended => {}
             }
             state.op = Some(Op::Close);
         }
@@ -827,7 +765,7 @@ impl Inner {
         thread::scope(|scope| {
             for (owner, slot) in &slots {
                 let close = || {
-                    let _ = self.close_slot(owner, slot, why);
+                    let _ = self.close_slot(owner, slot, why, false);
                 };
                 let spawned = thread::Builder::new()
                     .name("wks-job".into())

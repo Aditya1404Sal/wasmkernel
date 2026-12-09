@@ -3,7 +3,8 @@
 
 //! Named sandboxes on the wasmkernel machine: each starts from one prepared base, runs commands,
 //! takes files in and out as bytes, and closes; owners keep their sandboxes apart. One keeper
-//! thread per `Sandboxes` holds the time limits, whether or not anyone drives a command.
+//! thread per `Sandboxes` holds the time limits, whether or not anyone drives a command, and
+//! suspends idle sandboxes, which the next call restores.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +18,7 @@ mod names;
 mod options;
 mod registry;
 mod running;
+mod save;
 mod shell;
 mod slot;
 mod store;
@@ -55,9 +57,10 @@ impl Sandboxes {
         config.check()?;
         let set = config::resolve(&config)?;
         let inner = Arc::new(Inner::new(config, set));
+        let idle = inner.config.idle.timeout;
         inner
             .keeper
-            .start(Arc::downgrade(&inner))
+            .start(Arc::downgrade(&inner), idle)
             .map_err(|e| Error::Other(format!("no keeper thread: {e}")))?;
         Ok(Sandboxes { inner })
     }
@@ -140,7 +143,8 @@ impl Owner {
         &self.state.key
     }
 
-    /// A live sandbox as it is, else a fresh one from the base.
+    /// A live sandbox as it is (a suspended one restored), else its saved state, else a fresh
+    /// one from the base.
     pub fn open(&self, name: &str) -> Result<Sandbox, Error> {
         let opened = self.inner.open(&self.state, name)?;
         Ok(Sandbox {
@@ -154,6 +158,7 @@ impl Owner {
         self.inner.list(&self.state)
     }
 
+    /// Removes the saved state of `name`; a suspended sandbox goes with it.
     pub fn delete_saved(&self, name: &str) -> Result<(), Error> {
         self.inner.delete_saved(&self.state, name)
     }
@@ -234,7 +239,8 @@ impl Sandbox {
         self.call(|at| command::read_file(&at, path, who))
     }
 
-    /// Saves now (zstd, caches dropped); the machine runs on; the size on disk.
+    /// Saves now (zstd, caches dropped); the machine runs on; the size on disk. A suspended
+    /// sandbox is saved already: its file's size, and it stays suspended.
     pub fn save(&self) -> Result<u64, Error> {
         self.owner.inner.save(&self.owner.state, &self.name)
     }
@@ -243,7 +249,7 @@ impl Sandbox {
         self.owner.inner.state(&self.owner.state, &self.name)
     }
 
-    /// Stops the machine; its saved state stays.
+    /// Stops the machine (a suspended sandbox has none); its saved state stays.
     pub fn close(&self) -> Result<(), Error> {
         self.owner.inner.close(&self.owner.state, &self.name)
     }

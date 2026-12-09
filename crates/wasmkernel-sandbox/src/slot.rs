@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! One sandbox: its phase, the op that holds it, its job table and console ring; an owner's ended names.
+//! One sandbox: its phase, the op that holds it, its job table, its last use and console ring; an
+//! owner's ended names.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use wasmkernel::Machine;
 
@@ -28,6 +30,8 @@ pub(crate) enum Phase {
     /// Its machine starts; calls that need it wait.
     Starting,
     Running(Machine),
+    /// Saved and stopped while idle: no machine, no slot; a call restores it first.
+    Suspended,
     /// Ended by itself; the name is in its owner's ended table.
     Ended(String),
     /// Closed, or its start failed: no longer in its owner's table, the name is free.
@@ -36,7 +40,7 @@ pub(crate) enum Phase {
 
 /// The one op a running sandbox has at a time; commands and other ops wait for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Fork, Snapshot and Suspend come with those calls
+#[allow(dead_code)] // Fork and Snapshot come with those calls
 pub(crate) enum Op {
     Save,
     Fork,
@@ -59,6 +63,8 @@ pub(crate) struct Slot {
     changed: Condvar,
     ring: Arc<Ring>,
     jobs: Mutex<Jobs>,
+    /// The last call or command end; the idle sweep counts from it.
+    last_use: Mutex<Instant>,
 }
 
 /// The commands running in a sandbox, from admission to their end (SB5).
@@ -82,6 +88,7 @@ impl Slot {
             changed: Condvar::new(),
             ring: Arc::new(Ring::default()),
             jobs: Mutex::new(Jobs::default()),
+            last_use: Mutex::new(Instant::now()),
         })
     }
 
@@ -136,14 +143,28 @@ impl Slot {
         Ok(job)
     }
 
+    /// Out of the table; the command's end is a use.
     pub(crate) fn dismiss(&self, id: u64) {
         let gone = lock(&self.jobs).running.remove(&id);
-        drop(gone);
+        if gone.is_some() {
+            self.touch();
+        }
     }
 
     /// The commands in the table now.
     pub(crate) fn jobs(&self) -> Vec<Arc<Job>> {
         lock(&self.jobs).running.values().cloned().collect()
+    }
+
+    /// A call used the sandbox now.
+    pub(crate) fn touch(&self) {
+        *lock(&self.last_use) = Instant::now();
+    }
+
+    /// Unused for `idle` or longer at `now`, with no command in its table.
+    pub(crate) fn idle_at(&self, now: Instant, idle: Duration) -> bool {
+        let last = *lock(&self.last_use);
+        now.saturating_duration_since(last) >= idle && lock(&self.jobs).running.is_empty()
     }
 }
 

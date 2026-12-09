@@ -2,8 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The keeper: one thread per `Sandboxes` that holds the timers (time limits, a poller's wake),
-//! settles machines that ended by themselves, and closes owners dropped without `close`. It only
-//! wakes wakers and starts job threads (SB3).
+//! settles machines that ended by themselves, hands idle sandboxes to a suspend, and closes owners
+//! dropped without `close`. It only wakes wakers and starts job threads (SB3).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -12,12 +12,19 @@ use std::task::Waker;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use wasmkernel::Machine;
+
 use crate::registry::{Inner, OwnerState};
 use crate::running::{self, Job, Stop};
-use crate::slot::lock;
+use crate::slot::{Slot, lock};
 
 /// How often the keeper looks for machines that ended by themselves (Ruling 12).
 const ENDED_SWEEP: Duration = Duration::from_secs(1);
+
+/// How often the keeper looks for idle sandboxes: a quarter of the timeout, 250 ms to 30 s.
+pub(crate) fn sweep_interval(idle: Duration) -> Duration {
+    (idle / 4).clamp(Duration::from_millis(250), Duration::from_secs(30))
+}
 
 /// The keeper of one `Sandboxes`. Its thread holds no strong handle of it, so dropping every
 /// handle stops it; so does `shutdown`.
@@ -62,12 +69,13 @@ impl Keeper {
         }
     }
 
-    /// Starts the thread `wks-keeper` for the `Sandboxes` behind `inner`.
-    pub(crate) fn start(&self, inner: Weak<Inner>) -> io::Result<()> {
+    /// Starts the thread `wks-keeper` for the `Sandboxes` behind `inner`; with `idle`, it also
+    /// looks for idle sandboxes.
+    pub(crate) fn start(&self, inner: Weak<Inner>, idle: Option<Duration>) -> io::Result<()> {
         let shared = self.shared.clone();
         let handle = thread::Builder::new()
             .name("wks-keeper".into())
-            .spawn(move || run(&inner, &shared))?;
+            .spawn(move || run(&inner, &shared, idle))?;
         *lock(&self.thread) = Some(handle);
         Ok(())
     }
@@ -194,9 +202,15 @@ fn next(shared: &Shared, sweep_at: Instant) -> Option<Work> {
 }
 
 /// The keeper's loop. It never calls a blocking machine method (SB3).
-fn run(inner: &Weak<Inner>, shared: &Shared) {
-    let mut sweep_at = Instant::now() + ENDED_SWEEP;
-    while let Some(work) = next(shared, sweep_at) {
+fn run(inner: &Weak<Inner>, shared: &Shared, idle: Option<Duration>) {
+    let start = Instant::now();
+    let mut ended_at = start + ENDED_SWEEP;
+    let mut idle_at = idle.map(|d| start + sweep_interval(d));
+    loop {
+        let sweep_at = idle_at.map_or(ended_at, |at| at.min(ended_at));
+        let Some(work) = next(shared, sweep_at) else {
+            return;
+        };
         for due in work.due {
             match due {
                 Due::Deadline(job) => {
@@ -218,8 +232,14 @@ fn run(inner: &Weak<Inner>, shared: &Shared) {
         }
         if work.sweep {
             let now = Instant::now();
-            sweep(&inner, now);
-            sweep_at = now + ENDED_SWEEP;
+            if now >= ended_at {
+                ended_at = now + ENDED_SWEEP;
+            }
+            let due = idle.filter(|_| idle_at.is_some_and(|at| now >= at));
+            if let Some(d) = due {
+                idle_at = Some(now + sweep_interval(d));
+            }
+            sweep(&inner, now, due);
         }
     }
 }
@@ -236,9 +256,33 @@ fn close_later(inner: &Arc<Inner>, owner: Arc<OwnerState>) {
     }
 }
 
-/// The keeper's periodic pass: a machine that ended by itself gives its slot back (Ruling 12).
-pub(crate) fn sweep(inner: &Inner, _now: Instant) {
+/// The keeper's periodic pass: a machine that ended by itself gives its slot back (Ruling 12);
+/// with `idle`, each sandbox unused that long is claimed with op `Suspend` for a job thread.
+pub(crate) fn sweep(inner: &Arc<Inner>, now: Instant, idle: Option<Duration>) {
     inner.settle_ended();
+    let Some(idle) = idle else {
+        return;
+    };
+    for (owner, slot, machine) in inner.claim_idle(now, idle) {
+        suspend_later(inner, owner, slot, machine);
+    }
+}
+
+/// The claimed suspend on a `wks-job` thread; without one the op is given back.
+fn suspend_later(inner: &Arc<Inner>, owner: Arc<OwnerState>, slot: Arc<Slot>, machine: Machine) {
+    let job = inner.clone();
+    let claimed = slot.clone();
+    let spawned = thread::Builder::new()
+        .name("wks-job".into())
+        .spawn(move || job.suspend(&owner, &claimed, machine));
+    if let Err(e) = spawned {
+        inner.unclaim(&slot);
+        tracing::warn!(
+            "{}: no thread to suspend {}: {e}",
+            inner.config.log_prefix,
+            slot.name()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -262,7 +306,7 @@ mod tests {
     #[test]
     fn wakes_come_at_their_time_and_stop_wakes_the_rest() {
         let keeper = Keeper::new();
-        keeper.start(Weak::new()).unwrap();
+        keeper.start(Weak::new(), None).unwrap();
         let (soon, late) = (
             Arc::new(Count(AtomicUsize::new(0))),
             Arc::new(Count(AtomicUsize::new(0))),
@@ -282,6 +326,19 @@ mod tests {
         assert_eq!(woken(&late), 1, "stop wakes the pollers it held");
         keeper.wake_at(now + Duration::from_secs(60), Waker::from(late.clone()));
         assert_eq!(woken(&late), 2, "a stopped keeper wakes at once");
+    }
+
+    #[test]
+    fn the_sweep_interval_is_clamped() {
+        let secs = Duration::from_secs;
+        assert_eq!(sweep_interval(secs(2)), Duration::from_millis(500));
+        assert_eq!(sweep_interval(secs(1)), Duration::from_millis(250));
+        assert_eq!(
+            sweep_interval(Duration::from_millis(10)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(sweep_interval(secs(60)), secs(15));
+        assert_eq!(sweep_interval(secs(1800)), secs(30));
     }
 
     #[test]
