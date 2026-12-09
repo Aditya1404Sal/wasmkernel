@@ -530,10 +530,16 @@ pub(crate) fn exit_here(job: &Job, end: &Result<End, SessionError>) -> Result<Ex
 pub(crate) struct LostWait {
     until: Instant,
     otherwise: Error,
+    look: Option<Duration>,
+}
+
+/// The delay after `prev`: 1 ms doubling up to `LOST_LOOK`, since the first look misses by microseconds.
+fn next_look(prev: Option<Duration>) -> Duration {
+    prev.map_or(Duration::from_millis(1), |p| (p * 2).min(LOST_LOOK))
 }
 
 impl LostWait {
-    fn poll(&self, cx: &Context<'_>, machine: &Machine, keeper: &Keeper) -> Poll<Error> {
+    fn poll(&mut self, cx: &Context<'_>, machine: &Machine, keeper: &Keeper) -> Poll<Error> {
         if let Some(ended) = ended_now(machine) {
             return Poll::Ready(ended);
         }
@@ -541,7 +547,9 @@ impl LostWait {
         if now >= self.until {
             return Poll::Ready(self.otherwise.clone());
         }
-        keeper.wake_at((now + LOST_LOOK).min(self.until), cx.waker().clone());
+        let look = next_look(self.look);
+        self.look = Some(look);
+        keeper.wake_at((now + look).min(self.until), cx.waker().clone());
         Poll::Pending
     }
 }
@@ -560,6 +568,7 @@ pub(crate) fn poll_exit(
             let wait = lost.get_or_insert_with(|| LostWait {
                 until: Instant::now() + MACHINE_END_WAIT,
                 otherwise,
+                look: None,
             });
             Err(ready!(wait.poll(cx, &job.machine, keeper)))
         }
@@ -711,6 +720,18 @@ pub(crate) fn read_file(at: &Place<'_>, path: &str, who: Who) -> Result<Vec<u8>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_wait_looks_again_after_1_2_4_8_16_then_20_ms() {
+        let mut prev = None;
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            let next = next_look(prev);
+            seen.push(next.as_millis());
+            prev = Some(next);
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 16, 20, 20]);
+    }
 
     #[test]
     fn the_time_limit_is_the_default_or_within_the_max() {
