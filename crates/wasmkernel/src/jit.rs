@@ -311,7 +311,7 @@ impl JitBudget {
     /// Takes one module of the budget; false when it is used up.
     fn take(&self) -> bool {
         self.kept
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |k| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |k| {
                 (k < self.limit).then_some(k + 1)
             })
             .is_ok()

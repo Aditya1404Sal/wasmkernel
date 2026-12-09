@@ -297,7 +297,7 @@ impl Link {
             return;
         }
         let sub = |w: usize| Some(w.saturating_sub(n));
-        let Ok(old) = self.waiting.fetch_update(AcqRel, Acquire, sub) else {
+        let Ok(old) = self.waiting.try_update(AcqRel, Acquire, sub) else {
             return;
         };
         if old >= WAITING_MAX && old.saturating_sub(n) < WAITING_MAX {
@@ -308,7 +308,7 @@ impl Link {
     /// `n` bytes were written to the socket; held TCP data may go.
     fn written(&self, n: usize, sink: &EventSink) {
         let sub = |u: usize| Some(u.saturating_sub(n));
-        let Ok(old) = self.unsent.fetch_update(AcqRel, Acquire, sub) else {
+        let Ok(old) = self.unsent.try_update(AcqRel, Acquire, sub) else {
             return;
         };
         if old >= UNSENT_MAX && old.saturating_sub(n) < UNSENT_MAX {

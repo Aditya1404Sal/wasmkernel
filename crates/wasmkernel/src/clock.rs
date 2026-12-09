@@ -55,7 +55,7 @@ impl MachineClock {
         let _ = self
             .0
             .offset_ns
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |o| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |o| {
                 Some(o.saturating_add(ns))
             });
     }

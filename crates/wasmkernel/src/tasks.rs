@@ -268,7 +268,7 @@ impl LiveTasks {
     fn try_enter(self: &Arc<Self>) -> Result<Live, TooManyTasks> {
         let max = self.max.unwrap_or(u32::MAX);
         self.count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < max).then_some(n + 1)
             })
             .map(|_| Live(self.clone()))
