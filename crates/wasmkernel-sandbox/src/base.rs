@@ -39,7 +39,6 @@ pub(crate) fn guest_threads_max(max_tasks: u32) -> u32 {
 }
 
 /// The base's name: SHA-256 hex of §6.9's text.
-#[allow(dead_code)] // the base's file is named by it once saves come
 pub(crate) fn base_key(cfg: &Config, set: &KernelSet) -> String {
     let text = format!(
         "wasmkernel-sandbox base v1\nkernel {}\nimage {}\ncpus {}\nmemory-mib {}\nstate-dir {}\n\

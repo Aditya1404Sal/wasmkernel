@@ -36,7 +36,7 @@ pub(crate) enum Phase {
 
 /// The one op a running sandbox has at a time; commands and other ops wait for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Save, Fork, Snapshot and Suspend come with those calls
+#[allow(dead_code)] // Fork, Snapshot and Suspend come with those calls
 pub(crate) enum Op {
     Save,
     Fork,

@@ -19,6 +19,7 @@ mod registry;
 mod running;
 mod shell;
 mod slot;
+mod store;
 
 use std::fmt;
 use std::sync::Arc;
@@ -231,6 +232,11 @@ impl Sandbox {
     /// default time limit.
     pub fn read_file(&self, path: &str, who: Who) -> Result<Vec<u8>, Error> {
         self.call(|at| command::read_file(&at, path, who))
+    }
+
+    /// Saves now (zstd, caches dropped); the machine runs on; the size on disk.
+    pub fn save(&self) -> Result<u64, Error> {
+        self.owner.inner.save(&self.owner.state, &self.name)
     }
 
     pub fn state(&self) -> Result<State, Error> {
