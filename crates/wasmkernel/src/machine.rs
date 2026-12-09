@@ -26,6 +26,7 @@ use crate::release::Lookup;
 use crate::shm::{Shm, ShmDevice, ShmShared};
 use crate::smp::{self, CpuEnd, Smp, SmpParts};
 use crate::snapshot::{self, MemImage, Present, Snapshot};
+use crate::tasks::LiveTasks;
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
@@ -143,6 +144,9 @@ pub struct Options {
     pub restore: Option<Arc<Snapshot>>,
     /// At the JIT budget, restart the kernel's code from a copy of its memory (D3.11). Default true.
     pub jit_reset: bool,
+    /// The most guest task stacks the CPUs hold at once: a new task past it ends the machine with
+    /// 255, `the guest has more than N tasks (max_tasks)`. None: no cap.
+    pub max_tasks: Option<u32>,
     /// That CPU's next `sched_yield` once every CPU runs panics with "test panic".
     #[cfg(test)]
     pub(crate) panic_on_yield: Option<u32>,
@@ -189,6 +193,7 @@ impl Default for Options {
             cpus: 0,
             restore: None,
             jit_reset: true,
+            max_tasks: None,
             #[cfg(test)]
             panic_on_yield: None,
         }
@@ -203,6 +208,8 @@ pub(crate) struct Shared {
     /// Past a snapshot's copy that the machine must not run beyond: every CPU's run until its
     /// next stop point is thrown away (discard mode).
     pub discard: AtomicBool,
+    /// Every CPU's task stacks, and `Options::max_tasks`.
+    pub live: Arc<LiveTasks>,
     exit: Mutex<Option<Exit>>,
     log: Mutex<Box<dyn Write + Send>>,
     /// `Options::panic_on_yield`.
@@ -225,6 +232,7 @@ impl Shared {
             output: Output::new(out),
             clock: MachineClock::new(),
             discard: AtomicBool::new(false),
+            live: LiveTasks::new(None),
             exit: Mutex::new(None),
             log: Mutex::new(log),
             #[cfg(test)]
@@ -291,6 +299,8 @@ pub(crate) struct Boot {
     pub cpus: u32,
     /// Some when a distro boots over the vsock channel: where to warn that its image has no account `user`.
     pub watch_user: Option<Log>,
+    /// The task count of `Machine::live_tasks`.
+    pub live: Arc<LiveTasks>,
 }
 
 /// Starts the channel, boots, runs and ends one machine on the calling thread. `on_boot` is called once: with the `Boot`
@@ -304,7 +314,10 @@ pub(crate) fn run_machine(
     on_boot: impl FnOnce(Result<Boot, &Exit>),
 ) -> Exit {
     let mut on_boot = Some(on_boot);
-    let shared = Shared::new(control.clone(), out, log);
+    let shared = Shared {
+        live: LiveTasks::new(opts.max_tasks),
+        ..Shared::new(control.clone(), out, log)
+    };
     #[cfg(test)]
     let shared = Shared {
         panic_on_yield: opts.panic_on_yield,
@@ -329,6 +342,7 @@ pub(crate) fn run_machine(
             let mut shm = None;
             let watch_user =
                 (opts.distro != Distro::None && api.is_some()).then(|| thread_log(&shared));
+            let live = shared.live.clone();
             let booted = |s: Option<Arc<ShmShared>>, cpus: u32| {
                 shm = s.clone();
                 if let Some(f) = on_boot.take() {
@@ -337,6 +351,7 @@ pub(crate) fn run_machine(
                         shm: s,
                         cpus,
                         watch_user,
+                        live,
                     }));
                 }
             };
@@ -1350,6 +1365,7 @@ pub(crate) mod tests {
             cpus: 1,
             restore: None,
             jit_reset: true,
+            max_tasks: None,
             panic_on_yield: None,
         }
     }

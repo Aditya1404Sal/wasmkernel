@@ -17,8 +17,8 @@ use wasmtime::{
 };
 
 use super::{
-    Entry, HasSwitch, HostError, MAX_DROPS, Stop, SwitchState, Tasks, add_stack_drop_import,
-    add_switch_import,
+    Entry, HasSwitch, HostError, LiveTasks, MAX_DROPS, Stop, SwitchState, Tasks,
+    add_stack_drop_import, add_switch_import,
 };
 use crate::engine;
 
@@ -224,6 +224,13 @@ struct Model {
     live_stacks: Arc<AtomicUsize>,
     /// How often `pick` saw another number of fiber stacks than the model allows.
     stack_miscounts: u64,
+    /// The machine's live task count, which the driver keeps.
+    live: Arc<LiveTasks>,
+    /// How often `pick` saw a live count other than the parked tasks + 1, and the largest seen.
+    live_miscounts: u64,
+    peak_live: u32,
+    /// `choose` starts a new task only while the parked tasks + 1 are fewer than this.
+    room: usize,
     picks: u64,
     switches: u64,
     notes: u64,
@@ -276,6 +283,10 @@ impl Model {
             fresh: Some(1),
             live_stacks: Arc::default(),
             stack_miscounts: 0,
+            live: LiveTasks::new(None),
+            live_miscounts: 0,
+            peak_live: 0,
+            room: MAX_STACKS,
             picks: 0,
             switches: 0,
             notes: 0,
@@ -338,6 +349,12 @@ impl Model {
         if !(self.parked.len() + 1..=self.parked.len() + 2).contains(&stacks) {
             self.stack_miscounts += 1;
         }
+        // The live count has no reuse slack: each parked task and `me`, exactly.
+        let live = self.live.count();
+        self.peak_live = self.peak_live.max(live);
+        if live as usize != self.parked.len() + 1 {
+            self.live_miscounts += 1;
+        }
         if self.switches == self.limit.switches {
             return Err(wasmtime::Error::new(Done));
         }
@@ -384,7 +401,7 @@ impl Model {
         let dead = self.rand().is_multiple_of(8);
         let behind =
             self.tasks_started + (self.limit.switches - self.switches) <= self.limit.min_tasks;
-        let room = self.parked.len() + 1 < MAX_STACKS;
+        let room = self.parked.len() + 1 < self.room;
         let (next, is_new) = if self.parked.is_empty() || behind || (roll < 3 && room) {
             (self.fresh_id(), true)
         } else {
@@ -560,6 +577,7 @@ fn boot(model: Model, start: &str) -> Tasks<Model> {
             })
         })
         .unwrap();
+    let live = model.live.clone();
     let mut store = Store::new(&engine, model);
     let instance = ready(linker.instantiate_async(&mut store, &module)).unwrap();
     store.data_mut().table = instance.get_table(&mut store, "__indirect_function_table");
@@ -569,7 +587,7 @@ fn boot(model: Model, start: &str) -> Tasks<Model> {
     let ret_from_fork = instance
         .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
         .unwrap();
-    Tasks::new(store, Entry::Start(start), ret_from_fork)
+    Tasks::new(store, Entry::Start(start), ret_from_fork, live)
 }
 
 struct Outcome {
@@ -593,6 +611,12 @@ struct Outcome {
     revived: u64,
     /// By task id: how often each task started.
     starts: Vec<u32>,
+    /// The model's `live_miscounts` and `peak_live`.
+    live_miscounts: u64,
+    peak_live: u32,
+    /// The live task count at the stop, and after `Tasks` was dropped.
+    live_at_stop: u32,
+    live_after_drop: u32,
 }
 
 fn run_model(seed: Seed, limit: Limit) -> Outcome {
@@ -604,8 +628,14 @@ fn run_model_with(seed: Seed, inject: Inject) -> Outcome {
 }
 
 fn run(seed: Seed, limit: Limit, inject: Inject) -> Outcome {
-    let model = Model::new(seed, limit, inject);
+    run_of(Model::new(seed, limit, inject))
+}
+
+/// Boots `model` at `_start`, runs it to its stop, checks it, and drops it.
+fn run_of(model: Model) -> Outcome {
+    let (limit, inject) = (model.limit, model.inject);
     let live_stacks = model.live_stacks.clone();
+    let live = model.live.clone();
     let mut tasks = boot(model, "_start");
     let stop = tasks.run();
     let (switches, parked_at_end, dropped) = (tasks.switches(), tasks.parked(), tasks.dropped());
@@ -640,21 +670,31 @@ fn run(seed: Seed, limit: Limit, inject: Inject) -> Outcome {
         model_drops: model.drops,
         revived: model.revived,
         starts: model.tasks.iter().map(|t| t.starts).collect(),
+        live_miscounts: model.live_miscounts,
+        peak_live: model.peak_live,
+        live_at_stop: live.count(),
+        live_after_drop: 0,
     };
     // Unwinds every parked task, then frees the Store.
     drop(tasks);
     outcome.stacks_after_drop = live_stacks.load(Ordering::Relaxed);
+    outcome.live_after_drop = live.count();
     outcome
 }
 
 /// Runs `script` and stops at the pick after its last switch.
 fn run_script(script: &'static [Step]) -> Outcome {
+    run_of(script_model(script))
+}
+
+/// The model of `run_script`.
+fn script_model(script: &'static [Step]) -> Model {
     let limit = Limit {
         switches: script.len() as u64,
         min_tasks: 0,
         max_depth: 50,
     };
-    run(Seed(13), limit, Inject::Script(script))
+    Model::new(Seed(13), limit, Inject::Script(script))
 }
 
 fn run_export(name: &str) -> Stop {
@@ -688,6 +728,8 @@ fn stress_100k_switches_10k_tasks() {
     // R6: no stack of a dead or restarted task was kept during the run, and none after the drop
     assert_eq!(r.stack_miscounts, 0);
     assert_eq!(r.stacks_after_drop, 0);
+    // the live count followed every start and every drop
+    assert_eq!((r.live_miscounts, r.live_after_drop), (0, 0));
 }
 
 #[test]
@@ -894,7 +936,12 @@ fn a_secondary_entry_gets_its_idle_argument() {
     let ret_from_fork = instance
         .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
         .unwrap();
-    let mut tasks = Tasks::new(store, Entry::Secondary(entry, 1234), ret_from_fork);
+    let mut tasks = Tasks::new(
+        store,
+        Entry::Secondary(entry, 1234),
+        ret_from_fork,
+        LiveTasks::new(None),
+    );
     assert!(matches!(tasks.run(), Stop::Returned { entry: false }));
     // the idle task saw its argument; the task it started saw it as the one that switched
     assert_eq!(tasks.store().data().seen, [(1234, 0), (2, 1234)]);
@@ -938,7 +985,98 @@ fn stress_with_stack_drops_agrees_with_the_model() {
         assert!(r.model_drops >= 1_000 && r.revived >= 100);
         assert_eq!(r.stack_miscounts, 0);
         assert_eq!(r.stacks_after_drop, 0);
+        // dead, dropped and restarted stacks each gave their place back
+        assert_eq!((r.live_miscounts, r.live_after_drop), (0, 0));
     }
+}
+
+/// The text of a run's stop: an error's, else empty.
+fn stop_text(stop: &Stop) -> String {
+    match stop {
+        Stop::Error(e) => e.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 1 starts 2 to 10 in turn; all stay parked.
+const NINE_STARTS: &[Step] = &[
+    Step::new(2),
+    Step::new(3),
+    Step::new(4),
+    Step::new(5),
+    Step::new(6),
+    Step::new(7),
+    Step::new(8),
+    Step::new(9),
+    Step::new(10),
+];
+
+#[test]
+fn a_new_task_past_the_cap_stops_the_run() {
+    let mut model = script_model(NINE_STARTS);
+    model.live = LiveTasks::new(Some(8));
+    let r = run_of(model);
+    assert_eq!(
+        stop_text(&r.stop),
+        "the guest has more than 8 tasks (max_tasks)"
+    );
+    // 7 starts made 8 live tasks (1 to 8); the start of 9 stopped the run
+    assert_eq!(r.switches, 7);
+    assert_eq!((r.live_at_stop, r.parked_at_end), (8, 8));
+    assert_eq!(r.live_miscounts, 0);
+    assert_eq!((r.live_after_drop, r.stacks_after_drop), (0, 0));
+}
+
+#[test]
+fn dropped_tasks_give_their_place_back() {
+    let limit = Limit {
+        switches: 100_000,
+        min_tasks: 0,
+        max_depth: 50,
+    };
+    // Dead, dropped and restarted tasks; the model starts a task only while fewer than 8 live.
+    let mut model = Model::new(Seed(31), limit, Inject::Drop);
+    (model.live, model.room) = (LiveTasks::new(Some(8)), 8);
+    let r = run_of(model);
+    assert!(
+        matches!(&r.stop, Stop::Error(e) if e.is::<Done>()),
+        "{}",
+        stop_text(&r.stop)
+    );
+    assert!(r.tasks_started >= 10_000, "{} tasks", r.tasks_started);
+    assert_eq!(r.peak_live, 8);
+    assert_eq!(r.live_miscounts, 0);
+    assert_eq!((r.live_after_drop, r.stacks_after_drop), (0, 0));
+}
+
+#[test]
+fn the_count_is_shared_by_two_cpus() {
+    const FIVE: &[Step] = &[
+        Step::new(2),
+        Step::new(3),
+        Step::new(4),
+        Step::new(5),
+        Step::new(6),
+    ];
+    let live = LiveTasks::new(Some(8));
+    let on = |live: &Arc<LiveTasks>| {
+        let mut model = script_model(FIVE);
+        model.live = live.clone();
+        boot(model, "_start")
+    };
+    // CPU a: 1 to 5 stay parked; 6 ended with the model's last pick
+    let mut a = on(&live);
+    assert!(matches!(a.run(), Stop::Error(e) if e.is::<Done>()));
+    assert_eq!(live.count(), 5);
+    // CPU b: its 1 is the 6th, its 2 and 3 the 7th and 8th; its 4 would be the 9th
+    let mut b = on(&live);
+    let stop = b.run();
+    assert!(stop_text(&stop).contains("more than 8 tasks"));
+    assert_eq!((b.switches(), live.count()), (2, 8));
+    drop(b);
+    assert_eq!(live.count(), 5);
+    drop(a);
+    assert_eq!(live.count(), 0);
 }
 
 const NOTES_WAT: &str = r#"(module
@@ -976,7 +1114,7 @@ fn notes_tasks(entry: impl FnOnce(&mut Store<Notes>, &Instance) -> Entry) -> Tas
         .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
         .unwrap();
     let entry = entry(&mut store, &instance);
-    Tasks::new(store, entry, ret_from_fork)
+    Tasks::new(store, entry, ret_from_fork, LiveTasks::new(None))
 }
 
 #[test]

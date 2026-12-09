@@ -30,6 +30,7 @@ use crate::snapshot::{Snapshot, SnapshotError, SnapshotOptions};
 use crate::stream::{
     Lost, PipeEnd, PipeRx, PipeTx, Read, Waiter, WakeFn, WrittenCount, oneshot, pipe, poll_front,
 };
+use crate::tasks::LiveTasks;
 use crate::tty::{
     Cmd, End, Ends, Exec, OPEN_TIMEOUT, OpenOpts, OpenSpec, Opening, Output, PIPES_SIZE,
     SessionCode, SessionError, Sink, Size, TTY_PORT, User, aborted, kernel_gone, new_session_id,
@@ -60,6 +61,7 @@ struct Inner {
     cpus: u32,
     exit: Waiter<Exit>,
     default_user: Option<Arc<DefaultUser>>,
+    live: Arc<LiveTasks>,
 }
 
 /// The guest's default account (kwtty.c DEFAULT_USER); kwtty runs as root where /etc/passwd lacks it.
@@ -143,6 +145,7 @@ impl Machine {
                         settled: AtomicBool::new(false),
                     })
                 }),
+                live: boot.live,
             }))),
             Some(Ok(Err(e))) => Err(e),
             // The thread ended before its boot was told.
@@ -164,6 +167,11 @@ impl Machine {
     /// within what the kernel takes (one without SMP, at most 16), as the log's line about it says.
     pub fn cpus(&self) -> u32 {
         self.0.cpus
+    }
+
+    /// Live guest task stacks across the CPUs now.
+    pub fn live_tasks(&self) -> u32 {
+        self.0.live.count()
     }
 
     /// Stops the machine with `exit` unless it has ended or another stop came first; its exit.
@@ -658,6 +666,7 @@ impl Machine {
             cpus: 1,
             exit,
             default_user: None,
+            live: LiveTasks::new(None),
         }))
     }
 
@@ -679,6 +688,7 @@ impl Machine {
             cpus: 1,
             exit,
             default_user: None,
+            live: LiveTasks::new(None),
         }))
     }
 
@@ -700,6 +710,7 @@ impl Machine {
                 log,
                 settled: AtomicBool::new(false),
             })),
+            live: LiveTasks::new(None),
         }))
     }
 }

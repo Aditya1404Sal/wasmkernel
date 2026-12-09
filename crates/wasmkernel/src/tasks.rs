@@ -25,6 +25,9 @@
 //! `wasm_stack_drop` only records the id: dropping a parked future runs code on the Store, which
 //! must not happen inside another task's poll (R2). At most [`MAX_DROPS`] wait for one switch.
 //!
+//! Every task future is counted in the machine's [`LiveTasks`], shared by the CPUs, from when it
+//! is made until it is dropped. A new task past its cap stops the run ([`TooManyTasks`]).
+//!
 //! # Rules
 //!
 //! This is the only module with `unsafe` that depends on wasmtime internals. The `unsafe` is
@@ -119,6 +122,8 @@ use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use wasmtime::{AsContextMut, Caller, Linker, Store, StoreContextMut, TypedFunc, WasmParams};
@@ -233,9 +238,69 @@ impl std::fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+/// The task futures of one machine, counted across its CPUs, and the cap on them.
+pub(crate) struct LiveTasks {
+    count: AtomicU32,
+    /// None: no cap.
+    max: Option<u32>,
+}
+
+impl LiveTasks {
+    pub(crate) fn new(max: Option<u32>) -> Arc<LiveTasks> {
+        Arc::new(LiveTasks {
+            count: AtomicU32::new(0),
+            max,
+        })
+    }
+
+    /// The task futures that exist now, on every CPU.
+    pub(crate) fn count(&self) -> u32 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Counts a CPU's first task, which the cap never refuses.
+    fn enter(self: &Arc<Self>) -> Live {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        Live(self.clone())
+    }
+
+    /// Counts a new task, unless the count is at the cap.
+    fn try_enter(self: &Arc<Self>) -> Result<Live, TooManyTasks> {
+        let max = self.max.unwrap_or(u32::MAX);
+        self.count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .map(|_| Live(self.clone()))
+            .map_err(|_| TooManyTasks(max))
+    }
+}
+
+/// One counted task future; its drop gives the place back.
+struct Live(Arc<LiveTasks>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A new task past the machine's cap (`Options::max_tasks`): the machine ends with exit 255.
+#[derive(Debug)]
+pub(crate) struct TooManyTasks(pub u32);
+
+impl std::fmt::Display for TooManyTasks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the guest has more than {} tasks (max_tasks)", self.0)
+    }
+}
+
+impl std::error::Error for TooManyTasks {}
+
 /// Why `Tasks::run` returned.
 pub(crate) enum Stop {
-    /// A task's call ended with an error: a trap, or an error an import returned.
+    /// A task's call ended with an error (a trap, or an error an import returned), or a new task
+    /// passed the cap ([`TooManyTasks`]).
     Error(wasmtime::Error),
     /// A task returned: the CPU's entry (`entry`), or `ret_from_fork`.
     Returned { entry: bool },
@@ -259,23 +324,28 @@ pub(crate) struct Tasks<T: 'static> {
     switches: u64,
     /// Parked stacks freed because `wasm_stack_drop` named them.
     dropped: u64,
+    /// The machine's count, which every task future of this CPU is in.
+    live: Arc<LiveTasks>,
     /// R1: not `Send`, not `Sync`.
     _one_thread: PhantomData<*mut ()>,
 }
 
 impl<T: HasSwitch + 'static> Tasks<T> {
     /// Takes the Store of one CPU. The first task, a call of `entry`, runs on the first `run`.
+    /// Its task futures are counted in `live`.
     pub(crate) fn new(
         store: Store<T>,
         entry: Entry,
         ret_from_fork: TypedFunc<(i64, i64), ()>,
+        live: Arc<LiveTasks>,
     ) -> Self {
         let store = NonNull::from(Box::leak(Box::new(store)));
+        let one = live.enter();
         let first = match entry {
-            Entry::Start(start) => Self::task(store, start, (), true),
-            Entry::Secondary(secondary, idle) => Self::task(store, secondary, idle, true),
-            Entry::Resume(resume) => Self::task(store, resume, (), true),
-            Entry::SecondaryResume(resume, idle) => Self::task(store, resume, idle, true),
+            Entry::Start(start) => Self::task(store, start, (), true, one),
+            Entry::Secondary(secondary, idle) => Self::task(store, secondary, idle, true, one),
+            Entry::Resume(resume) => Self::task(store, resume, (), true, one),
+            Entry::SecondaryResume(resume, idle) => Self::task(store, resume, idle, true, one),
         };
         Tasks {
             running: Some(first),
@@ -284,17 +354,25 @@ impl<T: HasSwitch + 'static> Tasks<T> {
             ret_from_fork,
             switches: 0,
             dropped: 0,
+            live,
             _one_thread: PhantomData,
         }
     }
 
     /// Makes the future of a task that calls `func`, the CPU's entry when `entry`; it ends with
-    /// `entry`. Nothing runs before its first poll.
-    fn task<P>(store: NonNull<Store<T>>, func: TypedFunc<P, ()>, params: P, entry: bool) -> Task
+    /// `entry`. Nothing runs before its first poll. It holds `live` until it is dropped.
+    fn task<P>(
+        store: NonNull<Store<T>>,
+        func: TypedFunc<P, ()>,
+        params: P,
+        entry: bool,
+        live: Live,
+    ) -> Task
     where
         P: WasmParams + Sync + 'static,
     {
         Box::pin(async move {
+            let _live = live;
             // SAFETY: the Store outlives this future (R5, R6). The reference is used only while the
             // future is polled or dropped, one at a time on one thread (R1, R2); the known gap.
             let store = unsafe { &mut *store.as_ptr() };
@@ -340,8 +418,13 @@ impl<T: HasSwitch + 'static> Tasks<T> {
             let next = if switch.is_new {
                 // A task that starts again on a fresh stack never resumes its old one.
                 drop(self.parked.remove(&switch.next));
+                // After every drop above, so a stack that went gave its place to this one.
+                let live = match self.live.try_enter() {
+                    Ok(live) => live,
+                    Err(cap) => return Stop::Error(wasmtime::Error::new(cap)),
+                };
                 let params = (switch.prev, switch.next);
-                Self::task(self.store, self.ret_from_fork.clone(), params, false)
+                Self::task(self.store, self.ret_from_fork.clone(), params, false, live)
             } else {
                 let Some(next) = self.parked.remove(&switch.next) else {
                     return Stop::Protocol("switch to a task with no stack");

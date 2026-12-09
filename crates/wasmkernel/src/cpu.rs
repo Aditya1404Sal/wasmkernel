@@ -35,7 +35,7 @@ use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::shm::{IRQ_SHM, ShmDevice};
 use crate::smp::{self, Smp};
 use crate::snapshot::{self, DeviceStates, MemImage, Snapshot};
-use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks};
+use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks, TooManyTasks};
 use crate::vsock::{IRQ_VSOCK, VsockDevice, VsockStats};
 use crate::wasi::{self, WasiState};
 
@@ -790,6 +790,8 @@ fn exit_of(shared: &Shared, cpu: u32, entry: &str, stop: Stop) -> Option<Exit> {
     };
     match stop {
         Stop::Error(e) if e.is::<ExitNow>() => None,
+        // The cap counts the machine's tasks, not this CPU's: no `CPU N: `.
+        Stop::Error(e) if e.is::<TooManyTasks>() => Some(fatal(e.to_string())),
         Stop::Error(e) => match e.downcast_ref::<HostError>() {
             Some(host) => Some(fatal(on_cpu(host.0))),
             None => {
@@ -1163,7 +1165,7 @@ impl Cpu {
             (None, Begin::Start) => return Err(no_export("_start", "a function () -> ()")),
         };
         Ok(Cpu {
-            tasks: Tasks::new(store, entry, ret_from_fork),
+            tasks: Tasks::new(store, entry, ret_from_fork, shared.live.clone()),
             shared,
             engine,
             module,
@@ -1240,7 +1242,7 @@ impl Cpu {
             .ok_or_else(|| no_export("__indirect_function_table", "a table"))?;
         store.data_mut().jit.attach(ram, table);
         Ok(Cpu {
-            tasks: Tasks::new(store, entry, ret_from_fork),
+            tasks: Tasks::new(store, entry, ret_from_fork, p.shared.live.clone()),
             shared: p.shared.clone(),
             engine: p.engine.clone(),
             module: p.module.clone(),
@@ -1394,6 +1396,17 @@ mod tests {
             Stop::Error(wasmtime::Error::msg("boom")),
         );
         assert_eq!(trap.map(|e| e.code), Some(254));
+    }
+
+    #[test]
+    fn the_task_cap_ends_the_machine_with_255_on_any_cpu() {
+        let shared = Shared::new(Control::new(), Box::new(io::sink()), Box::new(io::sink()));
+        let why = "the guest has more than 128 tasks (max_tasks)";
+        for cpu in [0, 3] {
+            let stop = Stop::Error(wasmtime::Error::new(TooManyTasks(128)));
+            let exit = exit_of(&shared, cpu, "_start", stop);
+            assert_eq!(exit.map(|e| (e.code, e.reason)), Some((255, why.into())));
+        }
     }
 
     #[test]

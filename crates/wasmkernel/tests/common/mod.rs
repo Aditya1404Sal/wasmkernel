@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! What the guest panic tests share: machines on `UNKERNEL_TEST_SMP_KERNEL` with the base shell
-//! beside it, one compile cache, and this process's thread count around each machine.
+//! What the guest panic and task cap tests share: machines on `UNKERNEL_TEST_SMP_KERNEL` with the
+//! base shell beside it, one compile cache, and this process's thread count around each machine.
 
 use std::fs;
 use std::io::{self, Write};
@@ -15,10 +15,10 @@ use wasmkernel::{Command, Control, Exit, Initrd, Machine, Options, User, process
 
 /// The log of one machine.
 #[derive(Clone, Default)]
-struct Sink(Arc<Mutex<Vec<u8>>>);
+pub struct Sink(Arc<Mutex<Vec<u8>>>);
 
 impl Sink {
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         String::from_utf8_lossy(&bytes).into_owned()
     }
@@ -85,14 +85,16 @@ impl Set {
         })
     }
 
-    fn start(&self, cpus: u32) -> (Machine, Sink) {
-        let opts = Options {
+    /// A machine on `cpus` CPUs with the base shell, its options changed by `tweak`, and its log.
+    pub fn start(&self, cpus: u32, tweak: impl FnOnce(&mut Options)) -> (Machine, Sink) {
+        let mut opts = Options {
             kernel: Some(self.kernel.clone()),
             initrd: Initrd::File(self.base.clone()),
             cache_dir: Some(self.cache.clone()),
             cpus,
             ..Options::default()
         };
+        tweak(&mut opts);
         let log = Sink::default();
         let (out, g) = (Box::new(io::sink()), Box::new(log.clone()));
         let m = Machine::start(opts, Control::new(), out, g)
@@ -103,7 +105,7 @@ impl Set {
     /// A machine that runs a command and is stopped, so that what wasmtime keeps for the whole
     /// process (its compile threads, macOS's exception port thread) is there before a count.
     pub fn warm_up(&self, cpus: u32) {
-        let (m, log) = self.start(cpus);
+        let (m, log) = self.start(cpus, |_| {});
         let root = User::Name("root".into());
         let done = m.exec(&Command::new("/bin/sh").args(["-c", "true"]).user(root));
         assert!(done.is_ok(), "{done:?} {}", log.text());
@@ -118,7 +120,7 @@ impl Set {
     /// exit 253, no `did not stop` line, and within 3 s this process back at `baseline` threads.
     /// The time from the exec to the exit. `what` names the round in the messages.
     pub fn panic_round(&self, what: &str, cpus: u32, baseline: u32) -> Duration {
-        let (m, log) = self.start(cpus);
+        let (m, log) = self.start(cpus, |_| {});
         let root = User::Name("root".into());
         let sysrq = Command::new("/bin/sh")
             .args(["-c", "echo c > /proc/sysrq-trigger"])
