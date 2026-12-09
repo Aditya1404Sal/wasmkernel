@@ -1,12 +1,288 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The wasmkernel wit crate.
+//! The `wasmkernel:sandbox@0.1.0` WIT and its host binding: a wasmtime component calls the
+//! sandbox library through `<namespace>:sandbox/sandboxes@0.1.0`. Calls that block run on tokio's
+//! blocking pool; a running command holds no thread.
 
 #![forbid(unsafe_code)]
 
+mod bytes;
+mod convert;
+
+use std::future::poll_fn;
+
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+use wasmkernel_sandbox::{Error, Limit, Owner, Running};
+use wasmtime::component::{Accessor, FutureReader, Linker, StreamReader};
+
+use bindings::wasmkernel::sandbox::types::{Command, Error as WitError, Exit};
+use bytes::ByteProducer;
+
 /// The WIT of `wasmkernel:sandbox@0.1.0`.
 pub const WIT: &str = include_str!("../wit/sandbox.wit");
+
+mod bindings {
+    // Only the types: the functions are registered by hand under any namespace.
+    wasmtime::component::bindgen!({
+        path: "wit/sandbox.wit",
+        world: "sandbox",
+        additional_derives: [PartialEq, Eq],
+    });
+}
+
+/// How an embedder serves the interface.
+pub struct Binding<T> {
+    /// The package namespace: `wasmkernel` by default.
+    pub namespace: &'static str,
+    /// The calling component's owner, from the store's data; None answers `other(gone)`.
+    pub owner: fn(&mut T) -> Option<Owner>,
+    /// The text of `limit-reached` for each host limit.
+    pub limit_name: fn(Limit) -> &'static str,
+    /// The text of `other` once the owner is closed or gone.
+    pub gone: &'static str,
+    /// Serve `fork`: true by default; false leaves it out of the linker (C6).
+    pub fork: bool,
+}
+
+impl<T> Clone for Binding<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Binding<T> {}
+
+impl<T> Binding<T> {
+    /// `wasmkernel` names: `max-sandboxes`, `max-sandboxes-per-owner`, ..., `max-time-limit-s`;
+    /// `vm.max_map_count` for `MapCount`; `fork` served.
+    pub fn new(owner: fn(&mut T) -> Option<Owner>) -> Binding<T> {
+        Binding {
+            namespace: "wasmkernel",
+            owner,
+            limit_name: convert::limit_name,
+            gone: "the owner is closed",
+            fork: true,
+        }
+    }
+}
+
+impl<T: 'static> Binding<T> {
+    fn owner_in(&self, store: &Accessor<T>) -> Result<Owner, Error> {
+        store
+            .with(|mut access| (self.owner)(access.get()))
+            .ok_or(Error::OwnerClosed)
+    }
+
+    fn answer<R>(&self, result: Result<R, Error>) -> Result<R, WitError> {
+        result.map_err(|e| convert::error(e, self.limit_name, self.gone))
+    }
+}
+
+/// Adds `<namespace>:sandbox/sandboxes@0.1.0` to `linker`. Needs
+/// `Config::wasm_component_model_async(true)` and a tokio runtime.
+pub fn add_to_linker<T: Send + 'static>(
+    linker: &mut Linker<T>,
+    binding: Binding<T>,
+) -> wasmtime::Result<()> {
+    let b = binding;
+    let mut inst = linker.instance(&format!("{}:sandbox/sandboxes@0.1.0", b.namespace))?;
+
+    inst.func_wrap_concurrent("open", move |store, (name,): (String,)| {
+        Box::pin(async move {
+            let owner = b.owner_in(store);
+            let opened = blocking(move || owner?.open(&name).map(|sb| sb.opened())).await;
+            Ok((b.answer(opened.map(convert::opened)),))
+        })
+    })?;
+
+    inst.func_wrap_concurrent("run", move |store, (name, cmd): (String, Command)| {
+        Box::pin(async move {
+            let ran = async {
+                let mut running = spawn(b.owner_in(store), name, cmd).await?;
+                poll_fn(|cx| running.poll_output(cx)).await
+            };
+            Ok((b.answer(ran.await.map(convert::output)),))
+        })
+    })?;
+
+    inst.func_wrap_concurrent(
+        "run-streaming",
+        move |store, (name, cmd): (String, Command)| {
+            Box::pin(async move {
+                let started = async {
+                    let runtime = runtime()?;
+                    let running = spawn(b.owner_in(store), name, cmd).await?;
+                    streaming(running, &runtime)
+                };
+                match started.await {
+                    Ok(started) => streams(store, started, b),
+                    Err(e) => Ok((b.answer(Err(e)),)),
+                }
+            })
+        },
+    )?;
+
+    inst.func_wrap_concurrent("interrupt", move |store, (name,): (String,)| {
+        Box::pin(async move {
+            let owner = b.owner_in(store);
+            Ok((b.answer(blocking(move || owner?.named(&name).interrupt()).await),))
+        })
+    })?;
+
+    inst.func_wrap_concurrent(
+        "write-file",
+        move |store, (name, path, data, root): (String, String, Vec<u8>, bool)| {
+            Box::pin(async move {
+                let owner = b.owner_in(store);
+                let who = convert::who(root);
+                let wrote = blocking(move || owner?.named(&name).write_file(&path, &data, who));
+                Ok((b.answer(wrote.await),))
+            })
+        },
+    )?;
+
+    inst.func_wrap_concurrent(
+        "read-file",
+        move |store, (name, path, root): (String, String, bool)| {
+            Box::pin(async move {
+                let owner = b.owner_in(store);
+                let who = convert::who(root);
+                let read = blocking(move || owner?.named(&name).read_file(&path, who));
+                Ok((b.answer(read.await),))
+            })
+        },
+    )?;
+
+    inst.func_wrap_concurrent("save", move |store, (name,): (String,)| {
+        Box::pin(async move {
+            let owner = b.owner_in(store);
+            Ok((b.answer(blocking(move || owner?.named(&name).save()).await),))
+        })
+    })?;
+
+    if b.fork {
+        inst.func_wrap_concurrent("fork", move |store, (name, new_name): (String, String)| {
+            Box::pin(async move {
+                let owner = b.owner_in(store);
+                let forked = blocking(move || owner?.named(&name).fork(&new_name).map(drop));
+                Ok((b.answer(forked.await),))
+            })
+        })?;
+    }
+
+    inst.func_wrap_concurrent("close", move |store, (name,): (String,)| {
+        Box::pin(async move {
+            let owner = b.owner_in(store);
+            Ok((b.answer(blocking(move || owner?.named(&name).close()).await),))
+        })
+    })?;
+
+    inst.func_wrap_concurrent("delete-saved", move |store, (name,): (String,)| {
+        Box::pin(async move {
+            let owner = b.owner_in(store);
+            Ok((b.answer(blocking(move || owner?.delete_saved(&name)).await),))
+        })
+    })?;
+
+    inst.func_wrap_concurrent("list", move |store, (): ()| {
+        Box::pin(async move {
+            let owner = b.owner_in(store);
+            let infos = blocking(move || owner?.list()).await;
+            Ok((b.answer(infos.map(|i| i.into_iter().map(convert::info).collect::<Vec<_>>())),))
+        })
+    })?;
+    Ok(())
+}
+
+fn runtime() -> Result<Handle, Error> {
+    Handle::try_current().map_err(|e| Error::Other(format!("no tokio runtime: {e}")))
+}
+
+/// A bounded library call on tokio's blocking pool.
+async fn blocking<R: Send + 'static>(
+    call: impl FnOnce() -> Result<R, Error> + Send + 'static,
+) -> Result<R, Error> {
+    runtime()?
+        .spawn_blocking(call)
+        .await
+        .map_err(|e| Error::Other(format!("the call's thread failed: {e}")))?
+}
+
+/// Starts `cmd` in sandbox `name` of `owner`; the spawn is a blocking call.
+async fn spawn(owner: Result<Owner, Error>, name: String, cmd: Command) -> Result<Running, Error> {
+    let (cmd, limits) = convert::command(cmd)?;
+    let owner = owner?;
+    blocking(move || owner.named(&name).spawn(cmd, limits)).await
+}
+
+type Streams = (
+    StreamReader<u8>,
+    StreamReader<u8>,
+    FutureReader<Result<Exit, WitError>>,
+);
+
+/// A started command's two streams, its guard and its end.
+struct Streaming {
+    stdout: ByteProducer,
+    stderr: ByteProducer,
+    guard: wasmkernel_sandbox::Guard,
+    end: oneshot::Receiver<Result<wasmkernel_sandbox::Exit, Error>>,
+}
+
+/// Takes the streams and the guard; a task drives stdin and the end, holding no guard.
+fn streaming(mut running: Running, runtime: &Handle) -> Result<Streaming, Error> {
+    let guard = running.take_guard();
+    let (Some(stdout), Some(stderr)) = (running.take_stdout(), running.take_stderr()) else {
+        return Err(Error::Other("the command has no output streams".into()));
+    };
+    let (tx, end) = oneshot::channel();
+    runtime.spawn(async move {
+        let exit = poll_fn(|cx| running.poll_wait(cx)).await;
+        let _ = tx.send(exit);
+    });
+    Ok(Streaming {
+        stdout: ByteProducer::new(stdout),
+        stderr: ByteProducer::new(stderr),
+        guard,
+        end,
+    })
+}
+
+/// The guest's two streams and end future; the guard goes with the end, so dropping all three
+/// kills the command.
+fn streams<T: Send + 'static>(
+    store: &Accessor<T>,
+    started: Streaming,
+    b: Binding<T>,
+) -> wasmtime::Result<(Result<Streams, WitError>,)> {
+    let Streaming {
+        stdout,
+        stderr,
+        guard,
+        end,
+    } = started;
+    let (limit_name, gone) = (b.limit_name, b.gone);
+    let ended = async move {
+        let _guard = guard;
+        let exit = end.await.unwrap_or_else(|_| {
+            Err(Error::Other(
+                "the command's task ended without an exit".into(),
+            ))
+        });
+        let exit = exit
+            .map(convert::exit)
+            .map_err(|e| convert::error(e, limit_name, gone));
+        Ok::<_, wasmtime::Error>(exit)
+    };
+    store.with(|mut access| {
+        let stdout = StreamReader::new(&mut access, stdout)?;
+        let stderr = StreamReader::new(&mut access, stderr)?;
+        let end = FutureReader::new(&mut access, ended)?;
+        Ok((Ok((stdout, stderr, end)),))
+    })
+}
 
 #[cfg(test)]
 mod tests {

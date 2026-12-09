@@ -168,9 +168,10 @@ async fn op(name: &str, args: &[String], data: Vec<u8>) -> Result<Vec<u8>, Strin
             Ok(b"dropped".to_vec())
         }
         "cancel-run" => {
-            let (cmd, limits) = cmd_of(args)?;
+            // The host's default time limit: only the cancel may end it.
+            let cmd = Cmd::new(arg(args, 1, "script")?);
             let after = number(args, 2, "after")?.unwrap_or(0);
-            let run = std::pin::pin!(sb.run(cmd, limits));
+            let run = std::pin::pin!(sb.run(cmd, Limits::default()));
             let wait = std::pin::pin!(monotonic_clock::wait_for(after.saturating_mul(1_000_000)));
             match select(run, wait).await {
                 Either::Left((Ok(_), _)) => Ok(b"finished".to_vec()),
