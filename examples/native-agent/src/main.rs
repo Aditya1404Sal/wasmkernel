@@ -68,10 +68,10 @@ fn ms(since: Instant) -> u128 {
 fn how(sb: &Sandbox) -> &'static str {
     // The one place that reads the open result.
     match sb.opened() {
-        Opened::Fresh => "fresh",
-        Opened::Restored => "restored",
-        Opened::Running => "running",
-        Opened::Forked => "forked",
+        Some(Opened::Fresh) => "fresh",
+        Some(Opened::Restored) => "restored",
+        Some(Opened::Running) => "running",
+        Some(Opened::Forked) => "forked",
         _ => "other",
     }
 }
