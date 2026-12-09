@@ -1,0 +1,50 @@
+# wasmkernel-sandbox
+
+Named Linux sandboxes with no async runtime. Each sandbox is a wasmkernel machine with 1 to 16 CPUs. It starts from one prepared base, runs commands with time limits and streamed output, takes files in and out as bytes, saves, and comes back after a restart. `fork` branches a running sandbox into a new one, and both run on. Owners keep their sandboxes apart.
+
+```rust
+use std::time::Duration;
+use wasmkernel_sandbox::{Config, Egress, KernelSet, Kernels, Limits, Sandboxes};
+
+let sandboxes = Sandboxes::new(Config {
+    kernels: Kernels::Set(KernelSet::from_dir("kernels/17d2448-d7.1")?),
+    cpus: 4,
+    prepare: "/etc/kw-apk-enable && apk add python3 git".into(),
+    egress: Egress::allow_hosts(["dl-cdn.alpinelinux.org"]),
+    save_dir: Some("saves".into()),
+    ..Default::default()
+})?;
+let sb = sandboxes.open("task-42")?;            // about 35 ms from the base in memory (N3)
+let out = sb.run("python3 -c 'print(1)'", Limits::time(Duration::from_secs(5)))?;
+let try_b = sb.fork("task-42-b")?;              // the parent pauses 16 to 79 ms (M1)
+sb.save()?;                                     // survives a restart
+```
+
+The numbers and their sources are in the [top README](../../README.md#what-it-costs) and in the crate docs (`cargo doc -p wasmkernel-sandbox --open`).
+
+## Config
+
+- `kernels`: `Kernels::Set(KernelSet)` for files you have, or `Kernels::Download(Download)` for the pinned set.
+- `cpus`: 1 to 16. The default is 2.
+- `memory_mib`: 256 to 4096. The default is 512.
+- `prepare`: run once as root in the base, exactly as given. The library adds nothing before it, so a `prepare` that uses `apk` starts with `/etc/kw-apk-enable &&`. The default is empty.
+- `egress`: `Egress::None` (the default: no connection and no DNS), `Egress::allow_hosts([...])` (exact names, or `*.` for subdomains) or `Egress::Policy(..)`, a closure that runs on the machine's `net-policy` threads and must not block. `prepare` needs `egress` to reach the package mirror.
+- `save_dir`: where `save` writes. Without it, nothing is saved, an idle sandbox is stopped, and each process builds its base again.
+- `cache_dir`: the compiled kernel and downloaded sets. The default is the wasmkernel cache folder.
+- `guest_state_dir`: where the shell state lives in the guest. The default is `/run/wasmkernel-sandbox`. The wasmCloud plugin sets `/run/wasmcloud-sandbox`.
+- `log_prefix`: the first word of the library's log lines. The default is `wasmkernel-sandbox`. The wasmCloud plugin sets `wasmcloud-sandbox`.
+- `limits`: `HostLimits`, the host's caps on sandboxes, saved states, running commands, time, output, file size, guest tasks (`max_tasks`, 512 by default) and more.
+- `idle`: after 30 minutes (the default) an idle sandbox is suspended: it is saved and its machine stops. The next call restores it.
+
+## Owners
+
+`Sandboxes::open`, `list` and `delete_saved` act for a default owner. For several tenants, make an owner per tenant with `Sandboxes::owner(OwnerSpec { save_key, labels })`. A sandbox name in one owner is not reachable from another. Saved states are kept under the owner's `save_key`, so the same key finds them in a later process.
+
+## Operators
+
+- A failed save of an idle sandbox keeps the sandbox running, and the library logs `<log_prefix>: <name> idle: <why>; it keeps running`.
+- A suspended sandbox whose saved file is missing answers `restore-failed`. `delete_saved` clears it.
+
+## Rules for the code
+
+No `unsafe`, no async runtime, no panic hook, and no panic on a guest, file or network byte. The thread and lock rules are in [AGENTS.md](../../AGENTS.md) (SB1 to SB6).

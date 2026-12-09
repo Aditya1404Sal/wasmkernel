@@ -1,11 +1,79 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Named sandboxes on the wasmkernel machine: each starts from one prepared base, runs commands,
-//! takes files in and out as bytes, and closes; owners keep their sandboxes apart. One keeper
-//! thread per `Sandboxes` holds the time limits, whether or not anyone drives a command, and
-//! suspends idle sandboxes, which the next call restores. A fork branches a sandbox into a new
-//! one, and both run on.
+//! Named sandboxes on the wasmkernel machine. Each sandbox is a Linux machine with 1 to 16 CPUs.
+//! It starts from one prepared base, runs commands, takes files in and out as bytes, saves, and
+//! comes back after a restart. A fork branches a running sandbox into a new one, and both run on.
+//! Owners keep their sandboxes apart. There is no async runtime: calls block, and one keeper
+//! thread per `Sandboxes` holds the time limits and suspends idle sandboxes, which the next call
+//! restores.
+//!
+//! # Open, fork, save
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use wasmkernel_sandbox::{Config, Egress, KernelSet, Kernels, Limits, Sandboxes};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let sandboxes = Sandboxes::new(Config {
+//!     kernels: Kernels::Set(KernelSet::from_dir("kernels/17d2448-d7.1")?),
+//!     cpus: 4,
+//!     prepare: "/etc/kw-apk-enable && apk add python3 git".into(),
+//!     egress: Egress::allow_hosts(["dl-cdn.alpinelinux.org"]),
+//!     save_dir: Some("saves".into()),
+//!     ..Default::default()
+//! })?;
+//! let sb = sandboxes.open("task-42")?;            // about 35 ms from the base in memory (N3)
+//! let out = sb.run("python3 -c 'print(1)'", Limits::time(Duration::from_secs(5)))?;
+//! let try_b = sb.fork("task-42-b")?;              // the parent pauses 16 to 79 ms (M1)
+//! sb.save()?;                                     // survives a restart
+//! # let _ = (out, try_b);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What it costs
+//!
+//! Measured on an Apple M5 Pro Mac and on an arm64 Linux VM, with the pinned kernel set, at 1, 2
+//! and 4 CPUs. A prepared sandbox is 118 to 137 MB when its memory is saved raw.
+//!
+//! | What | Time | Source |
+//! |---|---|---|
+//! | The parent's pause during `fork` (the live snapshot) | 16 to 79 ms | M1, the release CLI's live save, at that size |
+//! | A start from the base in memory (`open`) | 31 to 38 ms, median | N3, later starts in the wasmCloud plugin |
+//! | `save` | 0.25 to 0.41 s | N8, a save in the wasmCloud plugin; 33 to 35 MB on disk (zstd) |
+//! | A restore after a restart | about 0.11 s (0.104 to 0.127 s) | N9, a restore in the wasmCloud plugin |
+//!
+//! # CPUs
+//!
+//! `Config::cpus` is 1 to 16 (the default is 2). Each CPU is a thread of the host. An idle
+//! sandbox adds 3, 5 and 7 threads at 1, 2 and 4 CPUs.
+//!
+//! # Kernel set
+//!
+//! `Kernels::Set` takes a folder you already have. `Kernels::Download` fetches the pinned set
+//! ([`SET_P`]) once, checks its SHA-256 and keeps it in the cache folder. With
+//! `Download::offline(true)` it never opens a connection.
+//!
+//! # Prepare, egress and state folders
+//!
+//! - `Config::prepare` runs once as root in the base, exactly as given. The library adds nothing
+//!   before it, so a `prepare` that uses `apk` starts with `/etc/kw-apk-enable &&`.
+//! - `prepare` needs `Config::egress` to reach the package mirror. The default is `Egress::None`:
+//!   no connection and no DNS.
+//! - `Config::guest_state_dir` is where the shell state lives in the guest. The default is
+//!   `/run/wasmkernel-sandbox`. `Config::log_prefix` is the first word of the library's log lines.
+//!   The default is `wasmkernel-sandbox`. The wasmCloud plugin sets `/run/wasmcloud-sandbox` and
+//!   `wasmcloud-sandbox`.
+//! - `Config::save_dir` is where `save` writes. Without it, nothing is saved, an idle sandbox is
+//!   stopped, and each process builds its base again.
+//!
+//! # Compared with unkernel-rs
+//!
+//! unkernel-rs is another Rust host for the same kernel on wasmtime. Its README describes its own
+//! snapshot files (`.ukram`, `.uksnap`). Here a snapshot is the whole running machine, taken at the
+//! kernel's consistent point, in Node's KWSNAP1 format in both directions. `fork` branches a
+//! running sandbox. At 1 to 16 CPUs the results were measured equal to Node's host.
 
 #![forbid(unsafe_code)]
 

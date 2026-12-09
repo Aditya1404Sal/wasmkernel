@@ -33,9 +33,59 @@ From the root of a source checkout these boot its bundle and its
 `vendor/build/distro/` images; elsewhere the kernel and the images come
 from the GitHub release (Distro images and the default kernel, below).
 
+## Workspace and dependency rules
+
+```text
+Cargo.toml            virtual workspace: members, [workspace.package], [workspace.dependencies], profiles
+Cargo.lock  README.md  AGENTS.md  LICENSE  .gitignore
+kernel/               the D7 patch (GPL-2.0-only), build.sh, SHA256SUMS, README
+crates/
+  wasmkernel/         the machine and the `wasmkernel` command
+  wasmkernel-sandbox/ named sandboxes, no async runtime
+  wasmkernel-wit/     wit/sandbox.wit, the host binding, fixtures/agent-p3 (a guest component for tests)
+  wasmkernel-guest/   the guest API for wasm agents; wit-wasmcloud/sandbox.wit (the same WIT under the wasmcloud name)
+examples/
+  native-agent/       its own [workspace], path dependencies
+  wasm-agent/         a guest component, its own [workspace]
+  wasm-host/          a plain wasmtime host, its own [workspace]
+```
+
+- One `wasmtime = "=48.0.10"` in `[workspace.dependencies]` is the exact pin (R7) for every crate.
+- `default-members` holds the three host crates. The guest crate is a member that is built with `--target wasm32-wasip2`, because its imports exist only in wasm.
+- The examples are separate workspaces with path dependencies, so each builds as a user's project would and their own dependencies (wasmtime-wasi, tokio) stay out of the library's lock.
+
+| Crate | Depends on | Never |
+|---|---|---|
+| `wasmkernel` | wasmtime, libc, sha2, flate2, serde_json, ureq (rustls), mio, tungstenite, rustls, webpki-roots, zstd (optional) | tokio, async-std, smol, futures-executor, any wash or wasmcloud crate |
+| `wasmkernel-sandbox` | `wasmkernel` (feature `zstd`), `tracing` (features `std`, `log`), serde_json, sha2 | the same |
+| `wasmkernel-wit` | `wasmkernel-sandbox`, wasmtime (`component-model`, `component-model-async`), tokio (`rt`, `sync`) | any wash or wasmcloud crate |
+| `wasmkernel-guest` | wit-bindgen 0.60 (`async-spawn`, `inter-task-wakeup`), futures | |
+
+The check enforces the first two rows: for `wasmkernel` and `wasmkernel-sandbox`, `cargo tree -p <crate> -e normal,build --prefix none --format '{p}'` piped through `grep -E '^(tokio|async-std|smol|futures-executor|wash|wasmcloud)'` must print nothing. It also fails on any `async fn` in `crates/wasmkernel-sandbox/src`.
+
+`wasmkernel-sandbox` and `wasmkernel-wit` have `#![forbid(unsafe_code)]`. The library never panics on a guest, file or network byte, never calls `process::exit` and sets no panic hook.
+
+## Sandbox library rules (SB1 to SB6)
+
+- SB1. No lock is held across a machine call (start, snapshot, exec, spawn, stop) or an embedder callback.
+- SB2. Lock order: the `Sandboxes` registry, then an owner's table, then a sandbox's slot.
+- SB3. The keeper never calls a blocking machine method. It starts a job thread for that.
+- SB4. Embedder code runs in two places only. The egress callback runs on `net-policy` threads, and must not block or do a lookup (rule N1). A `run_with` or `drive` callback runs on the caller's thread, and a slow one only slows that command (its pipe fills and the guest waits).
+- SB5. Every command is in its sandbox's job table from admission to its end. Its guard is held by every handle that can see it.
+- SB6. The library sets no panic hook. A panic in the egress callback is caught by the host (N5). A panic in a `run_with` callback unwinds the caller, and the guard kills the command.
+
+## The WIT and its copies
+
+`crates/wasmkernel-wit/wit/sandbox.wit` is the source of `wasmkernel:sandbox@0.1.0`. Its copies must not drift:
+
+- `crates/wasmkernel-guest/wit-wasmcloud/sandbox.wit` is the same file with the first line `package wasmcloud:sandbox@0.1.0;`. The test `the_wasmcloud_copy_differs_only_in_the_package_line` in `wasmkernel-wit` fails on any other difference.
+- The wasmCloud checkout keeps its own copies under the wasmcloud name, in `crates/wash-runtime/wit/deps/wasmcloud-sandbox-0.1.0/package.wit`, `crates/wash-runtime/tests/fixtures/p3-wit-deps/wasmcloud-sandbox-0.1.0/package.wit` and `wit/sandbox/wit/{types,sandboxes}.wit`. A change to `sandbox.wit` is made in each of them in the same step.
+
+`wasmkernel_wit::WIT` holds the text. Its unit test checks the 11 functions of the `sandboxes` interface.
+
 ## Parts
 
-One Cargo package, a library and the binary. All files are MIT (SPDX
+The machine crate (`crates/wasmkernel`) is one Cargo package, a library and the binary. All files are MIT (SPDX
 header and copyright line). Runtime dependencies: `wasmtime` (default
 features off; `cranelift`, `runtime`, `async`, `std`,
 `parallel-compilation`, `threads` (the shared memory of an SMP kernel) and
@@ -377,6 +427,8 @@ kernel's NR_CPUS).
   start with `CPU N: `, as Node's.
 - **No host-memory check** for many CPUs (Node has none). The 16-CPU runs
   use `--mem 2048`, as Node's `--firefox` case does with 4.
+
+- **Task cap.** `Options::max_tasks` (`None`: no cap) bounds the guest task stacks the CPUs hold at once. Each task holds a fiber stack and its guard, 2.4 to 2.8 mappings measured, so an uncapped fork bomb could pass an embedder's share of `vm.max_map_count`. A new task past the cap ends that machine alone with exit 255 and the reason `the guest has more than N tasks (max_tasks)`. The sandbox library sets 512 by default, sets the guest's `kernel.threads-max` 32 below it so that a fork bomb stops at an `EAGAIN` before the host cap, and counts 3 mappings per task in the map budget of `wasmkernel_sandbox::maps::sandbox_budget`.
 
 ## Loading, imports, exit
 
@@ -2469,30 +2521,30 @@ file and not restored, so snapshots from Node still restore here).
 - An idle CPU that has more than 4,096 parked tasks moved away and dropped
   before its next task switch ends the machine with a host error: the list
   of ids to drop is bounded.
-- A cap on the mappings one machine makes. On Linux each live JIT module
-  maps its image in 3 pieces (2.0 to 2.2 measured, where neighbours merge),
-  each kernel task's fiber stack and its guard 2.4 to 2.8, and a busy
-  machine's threads and memory 100 to 205 at 1 to 4 CPUs. The budget
-  (`jit_budget`) bounds the modules, but nothing bounds live tasks, so a
-  guest that forks many tasks can pass an embedder's estimate of its share
-  of `vm.max_map_count` (65,530 by default). A cap on live tasks would be a
-  host change.
 - Routes answer GET and HEAD only (Node's contract). A host call with a
   payload needs a POST with a body: an extension of that contract, to be
   designed with its first user and offered upstream.
 
 ## Checks
 
-For a change (`UNKERNEL_DIR` set to an unkernel checkout):
+For a change (`UNKERNEL_DIR` set to an unkernel checkout), from the workspace root:
 
 ```sh
-cargo +stable fmt --check && cargo +stable test --all-features \
-  && cargo +stable clippy --all-targets --all-features -- -D warnings \
-  && cargo +stable clippy --all-targets -- -D warnings
+cargo +stable fmt --all --check
+cargo +stable clippy --workspace --exclude wasmkernel-guest --all-targets -- -D warnings
+cargo +stable clippy --workspace --exclude wasmkernel-guest --all-targets --all-features -- -D warnings
+cargo +stable build -p wasmkernel-guest --target wasm32-wasip2
+cargo +stable build -p wasmkernel-guest --target wasm32-wasip2 --features wasmcloud-names
+cargo +stable test --release -p wasmkernel-sandbox -p wasmkernel-wit --all-features -- --show-output --test-threads=2
+cargo +stable test --workspace --exclude wasmkernel-guest --all-features -- --show-output --test-threads=4
 ```
 
+Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
+
+The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set P's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
+
 `--all-features` turns on `zstd` and `wash-runtime-features`, so the tests
-and clippy see the build that wash-runtime makes; the last line checks the
+and clippy see the build that wash-runtime makes; the first clippy line checks the
 build without them. `cargo test` also runs the two test binaries of the
 guest-panic proof, `crates/wasmkernel/tests/guest_panic.rs` and
 `crates/wasmkernel/tests/guest_panics_repeated.rs` (with `crates/wasmkernel/tests/common/mod.rs`), beside the

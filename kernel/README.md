@@ -27,3 +27,33 @@ e0a744178498fb00c1db690867447adc3a0bcdb0e47f83249ed30d9a1472a024  alpine.erofs
 ```
 
 The tests find the set through `UNKERNEL_TEST_KERNEL` (the bundle) and the related `UNKERNEL_TEST_*` variables listed in [AGENTS.md](../AGENTS.md).
+
+## Downloading the set
+
+A program does not have to build the set. `wasmkernel::SET_P` pins the two files a sandbox needs, by size and SHA-256 (version `17d2448+d7.1`):
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `smp.wasm` | 12,231,447 bytes | `dc80cbf124e081ebce5d874739050a407d0c92cedf3837fa79a8a10539b40942` |
+| `alpine.erofs` | 4,046,848 bytes | `e0a744178498fb00c1db690867447adc3a0bcdb0e47f83249ed30d9a1472a024` |
+
+These are the same sums as in [SHA256SUMS](SHA256SUMS), and a test keeps them equal. In Rust:
+
+```rust
+use wasmkernel_sandbox::{Config, Download, Kernels};
+
+let config = Config {
+    kernels: Kernels::Download(Download::pinned().cache_dir("cache")),
+    ..Default::default()
+};
+```
+
+- **Where it comes from.** `Download::pinned()` fetches from `https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-17d2448-d7.1/`. `.url(folder)` names another folder.
+- **The cache folder.** The files are kept in `<cache>/sets/17d2448+d7.1`. `.cache_dir(dir)` names the cache. Without it the default is `$XDG_CACHE_HOME/wasmkernel`, else `~/Library/Caches/wasmkernel` on macOS or `~/.cache/wasmkernel`.
+- **Checked.** A file is used only if it is the pinned one. A download is moved into place only after its size and SHA-256 match.
+- **Offline.** `.offline(true)` never opens a connection: a file that is not in the cache is an error.
+- **Without the download.** `KernelSet::from_dir(dir)` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both.
+
+## The source
+
+The kernel is GPL-2.0-only. Its source, and the source of the packages in the Alpine image, is at https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-17d2448-d7.1. A download logs this pointer the first time it fetches a file. The build script and the patch in this folder produce the kernel from unkernel at 17d2448.
