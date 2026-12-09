@@ -20,6 +20,7 @@ use crate::command::end_reason;
 use crate::config::{Config, HostLimits, Stats};
 use crate::egress;
 use crate::error::{Error, Limit};
+use crate::keeper::Keeper;
 use crate::names::check_name;
 use crate::options::options;
 use crate::slot::{EndedTable, Op, Phase, Slot, SlotState, lock};
@@ -38,6 +39,14 @@ pub(crate) struct Inner {
     live: AtomicUsize,
     bases_built: AtomicUsize,
     pub(crate) default_owner: Arc<OwnerState>,
+    pub(crate) keeper: Keeper,
+}
+
+impl Drop for Inner {
+    /// The last handle's drop stops the keeper; the machines stop without waiting.
+    fn drop(&mut self) {
+        self.keeper.stop();
+    }
 }
 
 struct Registry {
@@ -172,6 +181,7 @@ impl Inner {
             live: AtomicUsize::new(0),
             bases_built: AtomicUsize::new(0),
             default_owner,
+            keeper: Keeper::new(),
         }
     }
 
@@ -353,10 +363,10 @@ impl Inner {
         &self,
         owner: &OwnerState,
         name: &str,
-        f: impl FnOnce(&Arc<Slot>, Machine, &Config) -> Result<T, Error>,
+        f: impl FnOnce(&Arc<Slot>, Machine) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let (slot, machine) = self.running(owner, name)?;
-        let done = f(&slot, machine, &self.config);
+        let done = f(&slot, machine);
         if let Err(Error::SandboxEnded(_)) = &done {
             let ended = {
                 let mut state = slot.lock();
@@ -396,6 +406,28 @@ impl Inner {
         drop(machine);
         self.live.fetch_sub(1, Ordering::SeqCst);
         self.release(owner);
+    }
+
+    /// Moves every running sandbox whose machine has ended to `Ended`, without a call; it waits
+    /// for no op and blocks on nothing (the keeper's sweep).
+    pub(crate) fn settle_ended(&self) {
+        let owners: Vec<Arc<OwnerState>> = lock(&self.registry).owners.values().cloned().collect();
+        for owner in owners {
+            let slots: Vec<Arc<Slot>> = lock(&owner.table).live.values().cloned().collect();
+            for slot in slots {
+                let ended = {
+                    let mut state = slot.lock();
+                    if state.op.is_none() {
+                        end_if_ended(&mut state)
+                    } else {
+                        None
+                    }
+                };
+                if let Some((reason, machine)) = ended {
+                    self.record_end(&owner, &slot, &reason, machine);
+                }
+            }
+        }
     }
 
     /// The sandbox's state; it waits for no op.
@@ -556,7 +588,8 @@ impl Inner {
         self.close_all(all, "the owner is closed");
     }
 
-    /// Closes every owner's sandboxes without saving; returns once the machines have ended.
+    /// Closes every owner's sandboxes without saving and stops the keeper; returns once the
+    /// machines have ended.
     pub(crate) fn shutdown(&self) {
         let owners: Vec<Arc<OwnerState>> = {
             let mut reg = lock(&self.registry);
@@ -568,6 +601,7 @@ impl Inner {
             .flat_map(|o| Self::drain(o).into_iter().map(|s| (o.clone(), s)))
             .collect();
         self.close_all(all, "shut down");
+        self.keeper.stop();
     }
 
     /// Closes the sandboxes in parallel, each on a scoped thread, and waits for them all.

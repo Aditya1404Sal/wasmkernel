@@ -5,10 +5,15 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::future::Future;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
+use std::pin::pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
 use wasmkernel_sandbox::{Cmd, Config, Exit, KernelSet, Kernels, Limits, Sandbox};
 
@@ -88,4 +93,39 @@ pub fn stdout(sb: &Sandbox, cmd: impl Into<Cmd>) -> String {
     let out = sb.run(cmd, Limits::default()).unwrap();
     assert_eq!(out.exit, Exit::Status(0), "{out:?}");
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// True once `done` holds, checked every 20 ms; false once `limit` has passed.
+pub fn eventually(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Polls `f` on this thread until it is ready, parked in between; its waker unparks the thread.
+pub fn block_on<F: Future>(f: F) -> F::Output {
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut f = pin!(f);
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+        thread::park();
+    }
 }

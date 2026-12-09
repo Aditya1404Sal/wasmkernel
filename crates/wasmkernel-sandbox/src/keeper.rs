@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! The keeper: one thread per `Sandboxes` that holds the timers (time limits, a poller's wake),
+//! settles machines that ended by themselves, and closes owners dropped without `close`. It only
+//! wakes wakers and starts job threads (SB3).
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::task::Waker;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::registry::{Inner, OwnerState};
+use crate::running::{self, Job, Stop};
+use crate::slot::lock;
+
+/// How often the keeper looks for machines that ended by themselves (Ruling 12).
+const ENDED_SWEEP: Duration = Duration::from_secs(1);
+
+/// The keeper of one `Sandboxes`. Its thread holds no strong handle of it, so dropping every
+/// handle stops it; so does `shutdown`.
+pub(crate) struct Keeper {
+    shared: Arc<Shared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    stopped: bool,
+    next: u64,
+    timers: BTreeMap<(Instant, u64), Due>,
+    /// Owners whose last handle went without `close`.
+    dropped: Vec<Arc<OwnerState>>,
+}
+
+enum Due {
+    /// A command's time limit.
+    Deadline(Weak<Job>),
+    /// A poller to wake.
+    Wake(Waker),
+}
+
+/// A timer that can be cancelled.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TimerKey(Instant, u64);
+
+impl Keeper {
+    pub(crate) fn new() -> Keeper {
+        Keeper {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+            }),
+            thread: Mutex::new(None),
+        }
+    }
+
+    /// Starts the thread `wks-keeper` for the `Sandboxes` behind `inner`.
+    pub(crate) fn start(&self, inner: Weak<Inner>) -> io::Result<()> {
+        let shared = self.shared.clone();
+        let handle = thread::Builder::new()
+            .name("wks-keeper".into())
+            .spawn(move || run(&inner, &shared))?;
+        *lock(&self.thread) = Some(handle);
+        Ok(())
+    }
+
+    /// Adds a timer; Err gives `due` back once the keeper has stopped.
+    fn add(&self, at: Instant, due: Due) -> Result<TimerKey, Due> {
+        let mut state = lock(&self.shared.state);
+        if state.stopped {
+            return Err(due);
+        }
+        state.next = state.next.wrapping_add(1);
+        let key = (at, state.next);
+        let first = state.timers.keys().next().is_none_or(|k| *k > key);
+        state.timers.insert(key, due);
+        drop(state);
+        if first {
+            self.shared.changed.notify_all();
+        }
+        Ok(TimerKey(key.0, key.1))
+    }
+
+    /// At `at` the keeper stops `job` as `TimedOut` (§6.7).
+    pub(crate) fn deadline(&self, at: Instant, job: &Arc<Job>) -> Option<TimerKey> {
+        self.add(at, Due::Deadline(Arc::downgrade(job))).ok()
+    }
+
+    /// Wakes `waker` at `at`; at once when the keeper has stopped.
+    pub(crate) fn wake_at(&self, at: Instant, waker: Waker) {
+        if let Err(Due::Wake(waker)) = self.add(at, Due::Wake(waker)) {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn cancel(&self, key: TimerKey) {
+        let gone = lock(&self.shared.state).timers.remove(&(key.0, key.1));
+        drop(gone);
+    }
+
+    /// The handle every `Owner` of `owner` shares: the last one's drop has the keeper close it.
+    pub(crate) fn alive(&self, owner: Arc<OwnerState>) -> Arc<OwnerAlive> {
+        Arc::new(OwnerAlive {
+            shared: self.shared.clone(),
+            owner,
+        })
+    }
+
+    /// Stops the thread and waits for it, unless this is it; wakes the pollers it held.
+    pub(crate) fn stop(&self) {
+        let (timers, dropped) = {
+            let mut state = lock(&self.shared.state);
+            state.stopped = true;
+            (
+                std::mem::take(&mut state.timers),
+                std::mem::take(&mut state.dropped),
+            )
+        };
+        self.shared.changed.notify_all();
+        for due in timers.into_values() {
+            if let Due::Wake(waker) = due {
+                waker.wake();
+            }
+        }
+        drop(dropped);
+        let handle = lock(&self.thread).take();
+        if let Some(handle) = handle
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Shared by the handles of an owner made with `Sandboxes::owner`.
+pub(crate) struct OwnerAlive {
+    shared: Arc<Shared>,
+    owner: Arc<OwnerState>,
+}
+
+impl Drop for OwnerAlive {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.shared.state);
+            if state.stopped {
+                return;
+            }
+            state.dropped.push(self.owner.clone());
+        }
+        self.shared.changed.notify_all();
+    }
+}
+
+/// The work that came: due timers, dropped owners, and whether the sweep is due.
+struct Work {
+    due: Vec<Due>,
+    dropped: Vec<Arc<OwnerState>>,
+    sweep: bool,
+}
+
+/// Waits for the next work; None once the keeper has stopped.
+fn next(shared: &Shared, sweep_at: Instant) -> Option<Work> {
+    let mut state = lock(&shared.state);
+    loop {
+        if state.stopped {
+            return None;
+        }
+        let now = Instant::now();
+        let first = state.timers.keys().next().map(|k| k.0);
+        if first.is_some_and(|at| at <= now) || !state.dropped.is_empty() || now >= sweep_at {
+            let later = state.timers.split_off(&(now, u64::MAX));
+            let due = std::mem::replace(&mut state.timers, later);
+            return Some(Work {
+                due: due.into_values().collect(),
+                dropped: std::mem::take(&mut state.dropped),
+                sweep: now >= sweep_at,
+            });
+        }
+        let until = first.map_or(sweep_at, |at| at.min(sweep_at));
+        state = shared
+            .changed
+            .wait_timeout(state, until - now)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+}
+
+/// The keeper's loop. It never calls a blocking machine method (SB3).
+fn run(inner: &Weak<Inner>, shared: &Shared) {
+    let mut sweep_at = Instant::now() + ENDED_SWEEP;
+    while let Some(work) = next(shared, sweep_at) {
+        for due in work.due {
+            match due {
+                Due::Deadline(job) => {
+                    if let Some(job) = job.upgrade() {
+                        running::stop(&job, Stop::TimedOut);
+                    }
+                }
+                Due::Wake(waker) => waker.wake(),
+            }
+        }
+        if work.dropped.is_empty() && !work.sweep {
+            continue;
+        }
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        for owner in work.dropped {
+            close_later(&inner, owner);
+        }
+        if work.sweep {
+            let now = Instant::now();
+            sweep(&inner, now);
+            sweep_at = now + ENDED_SWEEP;
+        }
+    }
+}
+
+/// Closes an owner whose last handle went without `close`, on a `wks-job` thread.
+fn close_later(inner: &Arc<Inner>, owner: Arc<OwnerState>) {
+    let prefix = inner.config.log_prefix.clone();
+    let inner = inner.clone();
+    let spawned = thread::Builder::new()
+        .name("wks-job".into())
+        .spawn(move || inner.close_owner(&owner));
+    if let Err(e) = spawned {
+        tracing::warn!("{prefix}: no thread to close a dropped owner: {e}");
+    }
+}
+
+/// The keeper's periodic pass: a machine that ended by itself gives its slot back (Ruling 12).
+pub(crate) fn sweep(inner: &Inner, _now: Instant) {
+    inner.settle_ended();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn woken(count: &Arc<Count>) -> usize {
+        count.0.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn wakes_come_at_their_time_and_stop_wakes_the_rest() {
+        let keeper = Keeper::new();
+        keeper.start(Weak::new()).unwrap();
+        let (soon, late) = (
+            Arc::new(Count(AtomicUsize::new(0))),
+            Arc::new(Count(AtomicUsize::new(0))),
+        );
+        let now = Instant::now();
+        keeper.wake_at(now + Duration::from_secs(60), Waker::from(late.clone()));
+        keeper.wake_at(now + Duration::from_millis(50), Waker::from(soon.clone()));
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!((woken(&soon), woken(&late)), (0, 0));
+        let end = Instant::now() + Duration::from_secs(5);
+        while woken(&soon) == 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(now.elapsed() >= Duration::from_millis(50));
+        assert_eq!((woken(&soon), woken(&late)), (1, 0));
+        keeper.stop();
+        assert_eq!(woken(&late), 1, "stop wakes the pollers it held");
+        keeper.wake_at(now + Duration::from_secs(60), Waker::from(late.clone()));
+        assert_eq!(woken(&late), 2, "a stopped keeper wakes at once");
+    }
+
+    #[test]
+    fn a_cancelled_timer_never_fires() {
+        let keeper = Keeper::new();
+        let Ok(key) = keeper.add(Instant::now(), Due::Deadline(Weak::new())) else {
+            panic!("the keeper has not stopped");
+        };
+        keeper.cancel(key);
+        assert!(lock(&keeper.shared.state).timers.is_empty());
+    }
+}

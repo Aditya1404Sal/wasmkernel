@@ -2,7 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! Named sandboxes on the wasmkernel machine: each starts from one prepared base, runs commands,
-//! takes files in and out as bytes, and closes; owners keep their sandboxes apart.
+//! takes files in and out as bytes, and closes; owners keep their sandboxes apart. One keeper
+//! thread per `Sandboxes` holds the time limits, whether or not anyone drives a command.
 
 #![forbid(unsafe_code)]
 
@@ -11,9 +12,11 @@ mod command;
 mod config;
 mod egress;
 mod error;
+mod keeper;
 mod names;
 mod options;
 mod registry;
+mod running;
 mod shell;
 mod slot;
 
@@ -24,11 +27,14 @@ pub use command::{Cmd, Exit, Limits, Output, Stream, Who};
 pub use config::{Config, HostLimits, Idle, IdleAction, Kernels, MapShare, Stats};
 pub use egress::{Egress, EgressRequest};
 pub use error::{Error, Limit};
+pub use running::{Guard, OutputStream, Running};
 pub use wasmkernel::{Download, KernelSet, PinnedSet, SET_P, Snapshot};
 
+use command::Place;
+use keeper::OwnerAlive;
 use registry::{Inner, OwnerState};
 
-/// Every sandbox of one config: the base and the limits. Clones share them.
+/// Every sandbox of one config: the base, the limits and the keeper thread. Clones share them.
 #[derive(Clone)]
 pub struct Sandboxes {
     inner: Arc<Inner>,
@@ -43,13 +49,16 @@ impl fmt::Debug for Sandboxes {
 }
 
 impl Sandboxes {
-    /// Checks the config and verifies (or fetches) the kernel set.
+    /// Checks the config, verifies (or fetches) the kernel set, and starts the keeper.
     pub fn new(config: Config) -> Result<Sandboxes, Error> {
         config.check()?;
         let set = config::resolve(&config)?;
-        Ok(Sandboxes {
-            inner: Arc::new(Inner::new(config, set)),
-        })
+        let inner = Arc::new(Inner::new(config, set));
+        inner
+            .keeper
+            .start(Arc::downgrade(&inner))
+            .map_err(|e| Error::Other(format!("no keeper thread: {e}")))?;
+        Ok(Sandboxes { inner })
     }
 
     /// Builds the base (boot, `prepare`, save) unless it is there; `open` calls it when needed.
@@ -70,12 +79,15 @@ impl Sandboxes {
         self.default_owner().delete_saved(name)
     }
 
-    /// A new live space; its saved states are kept under `spec.save_key`.
+    /// A new live space; its saved states are kept under `spec.save_key`. Dropping every handle
+    /// of it without `close` closes it in the background.
     pub fn owner(&self, spec: OwnerSpec) -> Result<Owner, Error> {
         let state = self.inner.add_owner(spec)?;
+        let alive = self.inner.keeper.alive(state.clone());
         Ok(Owner {
             inner: self.inner.clone(),
             state,
+            _alive: Some(alive),
         })
     }
 
@@ -83,8 +95,8 @@ impl Sandboxes {
         self.inner.stats()
     }
 
-    /// Closes every sandbox without saving; returns once the machines have ended. Later calls
-    /// answer `OwnerClosed`.
+    /// Closes every sandbox without saving and stops the keeper; returns once the machines have
+    /// ended. Later calls answer `OwnerClosed`.
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }
@@ -93,6 +105,7 @@ impl Sandboxes {
         Owner {
             inner: self.inner.clone(),
             state: self.inner.default_owner.clone(),
+            _alive: None,
         }
     }
 }
@@ -111,6 +124,8 @@ pub struct OwnerSpec {
 pub struct Owner {
     inner: Arc<Inner>,
     state: Arc<OwnerState>,
+    /// Shared by an owner's handles (not the default owner's): the last drop closes it.
+    _alive: Option<Arc<OwnerAlive>>,
 }
 
 impl fmt::Debug for Owner {
@@ -176,20 +191,46 @@ impl Sandbox {
         self.opened
     }
 
-    /// Runs to the end on this thread; keeps each stream up to the output cap.
+    /// Runs to the end, the time limit or an interrupt on this thread; keeps each stream up to
+    /// the output cap.
     pub fn run(&self, cmd: impl Into<Cmd>, limits: Limits) -> Result<Output, Error> {
         let cmd = cmd.into();
-        self.call(|slot, machine, cfg| command::run(slot, machine, cfg, cmd, limits))
+        self.call(|at| command::run(&at, cmd, limits))
     }
 
-    /// Writes `data` to `path` (relative: from the user's home) as `who`.
+    /// The same, handing each chunk to `on_output` on this thread as it comes.
+    pub fn run_with(
+        &self,
+        cmd: impl Into<Cmd>,
+        limits: Limits,
+        mut on_output: impl FnMut(Stream, &[u8]),
+    ) -> Result<Exit, Error> {
+        let cmd = cmd.into();
+        self.call(|at| command::run_with(&at, cmd, limits, &mut on_output))
+    }
+
+    /// Starts the command and returns at once; its time limit holds whether or not it is driven.
+    pub fn spawn(&self, cmd: impl Into<Cmd>, limits: Limits) -> Result<Running, Error> {
+        let cmd = cmd.into();
+        self.call(|at| command::spawn(&at, cmd, limits))
+    }
+
+    /// Ends every command running in the sandbox (its whole process group), from any thread;
+    /// how many. Each answers `Interrupted`; the kills run on job threads.
+    pub fn interrupt(&self) -> Result<u32, Error> {
+        self.call(|at| Ok(command::interrupt(at.slot)))
+    }
+
+    /// Writes `data` to `path` (relative: from the user's home) as `who`, under the default
+    /// time limit.
     pub fn write_file(&self, path: &str, data: &[u8], who: Who) -> Result<(), Error> {
-        self.call(|slot, machine, cfg| command::write_file(slot, machine, cfg, path, data, who))
+        self.call(|at| command::write_file(&at, path, data, who))
     }
 
-    /// Reads `path` (relative: from the user's home) as `who`, up to `max_file_bytes`.
+    /// Reads `path` (relative: from the user's home) as `who`, up to `max_file_bytes`, under the
+    /// default time limit.
     pub fn read_file(&self, path: &str, who: Who) -> Result<Vec<u8>, Error> {
-        self.call(|slot, machine, cfg| command::read_file(slot, machine, cfg, path, who))
+        self.call(|at| command::read_file(&at, path, who))
     }
 
     pub fn state(&self) -> Result<State, Error> {
@@ -201,11 +242,15 @@ impl Sandbox {
         self.owner.inner.close(&self.owner.state, &self.name)
     }
 
-    fn call<T>(
-        &self,
-        f: impl FnOnce(&Arc<slot::Slot>, wasmkernel::Machine, &Config) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        self.owner.inner.call(&self.owner.state, &self.name, f)
+    fn call<T>(&self, f: impl FnOnce(Place<'_>) -> Result<T, Error>) -> Result<T, Error> {
+        let owner = &self.owner;
+        owner.inner.call(&owner.state, &self.name, |slot, machine| {
+            f(Place {
+                owner,
+                slot,
+                machine,
+            })
+        })
     }
 }
 

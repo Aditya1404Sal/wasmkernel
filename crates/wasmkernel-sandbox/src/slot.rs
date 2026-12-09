@@ -9,8 +9,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use wasmkernel::Machine;
 
-use crate::command::Job;
 use crate::error::{Error, Limit};
+use crate::running::Job;
 
 /// The console bytes kept per live sandbox.
 const OUT_RING_BYTES: usize = 64 << 10;
@@ -89,11 +89,6 @@ impl Slot {
         &self.name
     }
 
-    /// The config's log prefix.
-    pub(crate) fn prefix(&self) -> &Arc<str> {
-        &self.prefix
-    }
-
     pub(crate) fn lock(&self) -> MutexGuard<'_, SlotState> {
         lock(&self.state)
     }
@@ -129,19 +124,26 @@ impl Slot {
     }
 
     /// A new command of `machine` in the table, unless `max` run already.
-    pub(crate) fn admit(&self, max: usize, machine: Machine) -> Result<Arc<Job>, Error> {
+    pub(crate) fn admit(self: &Arc<Self>, max: usize, machine: Machine) -> Result<Arc<Job>, Error> {
         let mut jobs = lock(&self.jobs);
         if jobs.running.len() >= max {
             return Err(Error::LimitReached(Limit::RunningPerSandbox));
         }
         jobs.next = jobs.next.wrapping_add(1);
-        let job = Arc::new(Job::new(jobs.next, machine));
+        let slot = Arc::downgrade(self);
+        let job = Arc::new(Job::new(jobs.next, machine, slot, self.prefix.clone()));
         jobs.running.insert(job.id(), job.clone());
         Ok(job)
     }
 
     pub(crate) fn dismiss(&self, id: u64) {
-        lock(&self.jobs).running.remove(&id);
+        let gone = lock(&self.jobs).running.remove(&id);
+        drop(gone);
+    }
+
+    /// The commands in the table now.
+    pub(crate) fn jobs(&self) -> Vec<Arc<Job>> {
+        lock(&self.jobs).running.values().cloned().collect()
     }
 }
 

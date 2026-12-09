@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Commands and files in a sandbox: the call's types, the job and its guard, the poll driver run on
-//! the caller's thread, and the group kill.
+//! Commands and files in a sandbox: the call's types and checks, the start (admission, deadline,
+//! spawn), the poll driver run on the caller's thread, the answer, the group kill, and the files.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Wake, Waker};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker, ready};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
@@ -14,13 +14,18 @@ use wasmkernel::{
     StreamWriter, User,
 };
 
+use crate::Owner;
 use crate::config::Config;
 use crate::error::{Error, Limit};
+use crate::keeper::Keeper;
+use crate::running::{EndGuard, Job, Running, Stop, end_later, stop};
 use crate::shell;
 use crate::slot::Slot;
 
 /// How long a lost session waits for its machine's end to show.
 const MACHINE_END_WAIT: Duration = Duration::from_secs(3);
+/// How often a poller that waits for a lost session's machine end looks again.
+const LOST_LOOK: Duration = Duration::from_millis(20);
 /// The group kill's bound for reaching kwtty and for running.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 /// One read of a command's output.
@@ -198,6 +203,12 @@ pub(crate) fn checked(cfg: &Config, cmd: &Cmd, limits: &Limits) -> Result<Durati
     Ok(limit)
 }
 
+/// The cap of each stream: the host's, or the call's when lower.
+fn output_cap(limits: &Limits, cfg: &Config) -> usize {
+    let max = cfg.limits.max_output_bytes;
+    limits.output_bytes.map_or(max, |n| n.min(max))
+}
+
 /// Kills process group `pid` with a second exec as root. Blocks until it ran; a group that has
 /// gone already is no error.
 pub(crate) fn group_kill(machine: &Machine, pid: u32) -> Result<(), SessionError> {
@@ -210,7 +221,7 @@ pub(crate) fn group_kill(machine: &Machine, pid: u32) -> Result<(), SessionError
     machine.exec(&kill).map(drop)
 }
 
-fn kill_now(machine: &Machine, pid: u32, prefix: &str) {
+pub(crate) fn kill_now(machine: &Machine, pid: u32, prefix: &str) {
     if let Err(e) = group_kill(machine, pid)
         && machine.wait_timeout(Duration::ZERO).is_none()
     {
@@ -218,101 +229,59 @@ fn kill_now(machine: &Machine, pid: u32, prefix: &str) {
     }
 }
 
-/// `kill_now` on a `wks-job` thread; never waits.
-fn kill_later(machine: Machine, pid: u32, prefix: Arc<str>) {
-    let shown = prefix.clone();
-    let spawned = thread::Builder::new()
-        .name("wks-job".into())
-        .spawn(move || kill_now(&machine, pid, &prefix));
-    if let Err(e) = spawned {
-        tracing::warn!(pid, "{shown}: no thread for a group kill: {e}");
+/// Where a call runs: the handle's owner, the sandbox's slot and its machine.
+pub(crate) struct Place<'a> {
+    pub(crate) owner: &'a Owner,
+    pub(crate) slot: &'a Arc<Slot>,
+    pub(crate) machine: Machine,
+}
+
+impl Place<'_> {
+    fn cfg(&self) -> &Config {
+        &self.owner.inner.config
+    }
+
+    fn keeper(&self) -> &Keeper {
+        &self.owner.inner.keeper
     }
 }
 
-/// A command in its sandbox's job table.
-pub(crate) struct Job {
-    id: u64,
-    machine: Machine,
-    progress: Mutex<Progress>,
+/// A command admitted and spawned: its job, its guard, its pid and its streams.
+pub(crate) struct Started {
+    pub(crate) job: Arc<Job>,
+    pub(crate) guard: EndGuard,
+    pub(crate) pid: u32,
+    pub(crate) io: Drive,
 }
 
-#[derive(Default)]
-struct Progress {
-    /// Known once the spawn returned.
-    pid: Option<u32>,
-    ended: bool,
-    /// Every handle that could see it went away.
-    abandoned: bool,
-}
-
-/// What the spawn does once it knows the pid.
-enum Begin {
-    Go,
-    /// Abandoned during the spawn: kill the group now.
-    Kill,
-}
-
-impl Job {
-    pub(crate) fn new(id: u64, machine: Machine) -> Job {
-        Job {
-            id,
-            machine,
-            progress: Mutex::new(Progress::default()),
-        }
+/// Admits `cmd` with its deadline from now (to the keeper), then spawns it on this thread.
+fn start(
+    at: &Place<'_>,
+    cmd: &Command,
+    stdin: Option<Vec<u8>>,
+    limit: Duration,
+) -> Result<Started, Error> {
+    let cfg = at.cfg();
+    let job = at
+        .slot
+        .admit(cfg.limits.max_running_per_sandbox, at.machine.clone())?;
+    let timer = at.keeper().deadline(Instant::now() + limit, &job);
+    let guard = EndGuard::new(at.owner.clone(), job.clone(), timer);
+    let mut process = job
+        .machine
+        .spawn(cmd)
+        .map_err(|e| session_failed(&job.machine, e))?;
+    let pid = process.pid();
+    let io = Drive::new(&mut process, stdin);
+    if let Some(pid) = job.begin(process) {
+        end_later(job.clone(), pid);
     }
-
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
-    fn progress(&self) -> MutexGuard<'_, Progress> {
-        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn started(&self, pid: u32) -> Begin {
-        let mut p = self.progress();
-        p.pid = Some(pid);
-        if p.abandoned { Begin::Kill } else { Begin::Go }
-    }
-
-    fn end(&self) {
-        self.progress().ended = true;
-    }
-
-    /// The pid to kill, if the command runs.
-    fn abandon(&self) -> Option<u32> {
-        let mut p = self.progress();
-        p.abandoned = true;
-        p.pid.filter(|_| !p.ended)
-    }
-}
-
-/// Kills the command's group if the last holder goes before its end; takes it out of the table.
-pub(crate) struct EndGuard {
-    slot: Arc<Slot>,
-    job: Arc<Job>,
-}
-
-impl Drop for EndGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.job.abandon() {
-            kill_later(self.job.machine.clone(), pid, self.slot.prefix().clone());
-        }
-        self.slot.dismiss(self.job.id());
-    }
-}
-
-/// The spawn; an abandon by the time the pid is known kills the group at once.
-fn spawn(job: &Job, cmd: &Command, prefix: &str) -> Result<Process, Error> {
-    match job.machine.spawn(cmd) {
-        Ok(process) => {
-            if let Begin::Kill = job.started(process.pid()) {
-                kill_now(&job.machine, process.pid(), prefix);
-            }
-            Ok(process)
-        }
-        Err(e) => Err(session_failed(&job.machine, e)),
-    }
+    Ok(Started {
+        job,
+        guard,
+        pid,
+        io,
+    })
 }
 
 /// `SandboxEnded` once the machine shows its end within `MACHINE_END_WAIT`, else `otherwise`.
@@ -323,15 +292,17 @@ fn machine_ended(machine: &Machine, otherwise: Error) -> Error {
     }
 }
 
+fn ended_now(machine: &Machine) -> Option<Error> {
+    let exit = machine.wait_timeout(Duration::ZERO)?;
+    Some(Error::SandboxEnded(end_reason(&exit)))
+}
+
 fn session_failed(machine: &Machine, e: SessionError) -> Error {
     let text = Error::Other(format!("{}: {}", e.code.name(), e.message));
     if e.code == SessionCode::Econnaborted {
         return machine_ended(machine, text);
     }
-    match machine.wait_timeout(Duration::ZERO) {
-        Some(exit) => Error::SandboxEnded(end_reason(&exit)),
-        None => text,
-    }
+    ended_now(machine).unwrap_or(text)
 }
 
 /// Wakes the thread that drives.
@@ -378,53 +349,32 @@ pub(crate) fn block_on_until<T>(
     }
 }
 
-/// One output stream, kept up to a cap; the rest is read and dropped.
-struct Collect {
-    reader: Option<StreamReader>,
-    buf: Vec<u8>,
-    cap: usize,
-    truncated: bool,
+/// Output kept up to a cap per stream; the rest is dropped.
+pub(crate) struct Keep {
+    pub(crate) out: Vec<u8>,
+    pub(crate) err: Vec<u8>,
+    caps: (usize, usize),
+    pub(crate) truncated: bool,
 }
 
-impl Collect {
-    fn new(reader: Option<StreamReader>, cap: usize) -> Collect {
-        Collect {
-            reader,
-            buf: Vec::new(),
-            cap,
+impl Keep {
+    pub(crate) fn new(caps: (usize, usize)) -> Keep {
+        Keep {
+            out: Vec::new(),
+            err: Vec::new(),
+            caps,
             truncated: false,
         }
     }
 
-    /// Reads what is there; true at the stream's end.
-    fn poll(&mut self, cx: &mut Context<'_>, scratch: &mut [u8]) -> bool {
-        let Collect {
-            reader,
-            buf,
-            cap,
-            truncated,
-        } = self;
-        let Some(r) = reader else {
-            return true;
+    pub(crate) fn take(&mut self, which: Stream, bytes: &[u8]) {
+        let (buf, cap) = match which {
+            Stream::Stdout => (&mut self.out, self.caps.0),
+            Stream::Stderr => (&mut self.err, self.caps.1),
         };
-        for _ in 0..READS_PER_POLL {
-            match r.poll_read(cx, scratch) {
-                // A failed stream ends too: the session's end tells why.
-                Poll::Ready(Ok(0) | Err(_)) => {
-                    *reader = None;
-                    return true;
-                }
-                Poll::Ready(Ok(n)) => {
-                    let bytes = scratch.get(..n).unwrap_or_default();
-                    let take = bytes.len().min(cap.saturating_sub(buf.len()));
-                    buf.extend_from_slice(bytes.get(..take).unwrap_or_default());
-                    *truncated |= take < bytes.len();
-                }
-                Poll::Pending => return false,
-            }
-        }
-        cx.waker().wake_by_ref();
-        false
+        let take = bytes.len().min(cap.saturating_sub(buf.len()));
+        buf.extend_from_slice(bytes.get(..take).unwrap_or_default());
+        self.truncated |= take < bytes.len();
     }
 }
 
@@ -452,60 +402,79 @@ impl Input {
     }
 }
 
-/// A spawned command, driven by polls: its input, its output and its end.
-struct Drive {
-    watch: Option<usize>,
-    process: Process,
+/// Reads what `reader` has into `sink`; true at the stream's end.
+fn pump(
+    reader: &mut Option<StreamReader>,
+    which: Stream,
+    cx: &mut Context<'_>,
+    scratch: &mut [u8],
+    sink: &mut dyn FnMut(Stream, &[u8]),
+) -> bool {
+    let Some(r) = reader else {
+        return true;
+    };
+    for _ in 0..READS_PER_POLL {
+        match r.poll_read(cx, scratch) {
+            // A failed stream ends too: the session's end tells why.
+            Poll::Ready(Ok(0) | Err(_)) => {
+                *reader = None;
+                return true;
+            }
+            Poll::Ready(Ok(n)) => sink(which, scratch.get(..n).unwrap_or_default()),
+            Poll::Pending => return false,
+        }
+    }
+    cx.waker().wake_by_ref();
+    false
+}
+
+/// A spawned command as its driver sees it: its stdin bytes and the streams not taken.
+pub(crate) struct Drive {
     input: Input,
-    out: Collect,
-    err: Collect,
+    pub(crate) out: Option<StreamReader>,
+    pub(crate) err: Option<StreamReader>,
     scratch: Vec<u8>,
     end: Option<Result<End, SessionError>>,
 }
 
 impl Drive {
-    /// Without `stdin` the input ends at once. `watch`: the stdout size past which the drive ends
-    /// at once (`over`).
-    fn new(
-        mut process: Process,
-        stdin: Option<Vec<u8>>,
-        caps: (usize, usize),
-        watch: Option<usize>,
-    ) -> Drive {
+    /// Without `stdin` the input ends at once.
+    fn new(process: &mut Process, stdin: Option<Vec<u8>>) -> Drive {
         let writer = process.stdin.take();
-        let input = Input {
-            writer: writer.filter(|_| stdin.is_some()),
-            data: stdin.unwrap_or_default(),
-            at: 0,
-        };
-        let out = Collect::new(process.stdout.take(), caps.0);
-        let err = Collect::new(process.stderr.take(), caps.1);
         Drive {
-            watch,
-            process,
-            input,
-            out,
-            err,
-            scratch: vec![0; READ_CHUNK],
+            input: Input {
+                writer: writer.filter(|_| stdin.is_some()),
+                data: stdin.unwrap_or_default(),
+                at: 0,
+            },
+            out: process.stdout.take(),
+            err: process.stderr.take(),
+            scratch: Vec::new(),
             end: None,
         }
     }
 
-    /// Stdout went past the watched size.
-    fn over(&self) -> bool {
-        self.watch.is_some_and(|max| self.out.buf.len() > max)
+    /// Drops the streams not taken: the rest of their output is discarded.
+    pub(crate) fn discard(&mut self) {
+        self.out = None;
+        self.err = None;
     }
 
-    /// The end, once both collected streams have ended too.
-    fn poll_end(&mut self, cx: &mut Context<'_>) -> Poll<Result<End, SessionError>> {
+    /// Writes stdin and hands the streams' bytes to `sink`; the end, once both streams ended too.
+    pub(crate) fn poll_end(
+        &mut self,
+        cx: &mut Context<'_>,
+        job: &Job,
+        sink: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Poll<Result<End, SessionError>> {
         self.input.poll(cx);
-        let out = self.out.poll(cx, &mut self.scratch);
-        let err = self.err.poll(cx, &mut self.scratch);
-        if self.over() {
-            return Poll::Ready(Ok(End::Closed));
+        if self.scratch.is_empty() && (self.out.is_some() || self.err.is_some()) {
+            self.scratch = vec![0; READ_CHUNK];
         }
+        let out = pump(&mut self.out, Stream::Stdout, cx, &mut self.scratch, sink);
+        let err = pump(&mut self.err, Stream::Stderr, cx, &mut self.scratch, sink);
         if self.end.is_none()
-            && let Poll::Ready(end) = self.process.poll_wait(cx)
+            && let Poll::Ready(end) = job.poll_end(cx)
         {
             self.end = Some(end);
         }
@@ -516,92 +485,194 @@ impl Drive {
     }
 }
 
-fn exit_of_end(end: Result<End, SessionError>, machine: &Machine) -> Result<Exit, Error> {
+/// What a session's end says, unless it waits for the machine's end.
+enum Said {
+    Now(Result<Exit, Error>),
+    Lost(Error),
+}
+
+fn said(end: &Result<End, SessionError>, machine: &Machine) -> Said {
     match end {
-        Ok(End::Exited(n)) => Ok(Exit::Status(n)),
-        Ok(End::Signaled { signal, .. }) => Ok(Exit::Signal(signal)),
-        Ok(End::Closed) => Err(Error::Other("the command's session was closed".into())),
-        Ok(End::Lost) => {
-            let lost = Error::Other("the command's session was lost".into());
-            Err(machine_ended(machine, lost))
+        Ok(End::Exited(n)) => Said::Now(Ok(Exit::Status(*n))),
+        Ok(End::Signaled { signal, .. }) => Said::Now(Ok(Exit::Signal(*signal))),
+        Ok(End::Closed) => Said::Now(Err(Error::Other("the command's session was closed".into()))),
+        Ok(End::Lost) => Said::Lost(Error::Other("the command's session was lost".into())),
+        Err(e) => {
+            let text = Error::Other(format!("{}: {}", e.code.name(), e.message));
+            if e.code == SessionCode::Econnaborted {
+                return Said::Lost(text);
+            }
+            Said::Now(Err(ended_now(machine).unwrap_or(text)))
         }
-        Err(e) => Err(session_failed(machine, e)),
     }
 }
 
-/// Runs `cmd` to its end on this thread, keeping up to the output cap of each stream.
-pub(crate) fn run(
-    slot: &Arc<Slot>,
-    machine: Machine,
-    cfg: &Config,
-    cmd: Cmd,
-    limits: Limits,
-) -> Result<Output, Error> {
-    checked(cfg, &cmd, &limits)?;
-    let job = slot.admit(cfg.limits.max_running_per_sandbox, machine)?;
-    let _guard = EndGuard {
-        slot: slot.clone(),
-        job: job.clone(),
+/// The answer: the machine's end wins, then a stop, then the command's own end (part 1's order).
+fn settle(stop: Option<Stop>, said: Result<Exit, Error>) -> Result<Exit, Error> {
+    match (stop, said) {
+        (_, Err(Error::SandboxEnded(reason))) => Err(Error::SandboxEnded(reason)),
+        (Some(Stop::TimedOut), _) => Ok(Exit::TimedOut),
+        (Some(Stop::Interrupted), _) => Ok(Exit::Interrupted),
+        (None, said) => said,
+    }
+}
+
+/// The exit, waiting on this thread up to `MACHINE_END_WAIT` for a lost session's machine end.
+pub(crate) fn exit_here(job: &Job, end: &Result<End, SessionError>) -> Result<Exit, Error> {
+    let said = match said(end, &job.machine) {
+        Said::Now(said) => said,
+        Said::Lost(otherwise) => Err(machine_ended(&job.machine, otherwise)),
     };
-    let wrapped = shell::wrapped(&cmd, &cfg.guest_state_dir);
-    let process = spawn(&job, &wrapped, slot.prefix())?;
-    let max = cfg.limits.max_output_bytes;
-    let cap = limits.output_bytes.map_or(max, |n| n.min(max));
-    let mut drive = Drive::new(process, cmd.stdin, (cap, cap), None);
-    let end = block_on(|cx| drive.poll_end(cx));
-    let exit = exit_of_end(end, &job.machine);
-    job.end();
-    let Drive { out, err, .. } = drive;
+    settle(job.stopped(), said)
+}
+
+/// A lost session's wait for its machine's end, polled: a keeper timer wakes the poller.
+pub(crate) struct LostWait {
+    until: Instant,
+    otherwise: Error,
+}
+
+impl LostWait {
+    fn poll(&self, cx: &Context<'_>, machine: &Machine, keeper: &Keeper) -> Poll<Error> {
+        if let Some(ended) = ended_now(machine) {
+            return Poll::Ready(ended);
+        }
+        let now = Instant::now();
+        if now >= self.until {
+            return Poll::Ready(self.otherwise.clone());
+        }
+        keeper.wake_at((now + LOST_LOOK).min(self.until), cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// The exit, polled: a lost session waits in `lost` for its machine's end.
+pub(crate) fn poll_exit(
+    job: &Job,
+    end: &Result<End, SessionError>,
+    lost: &mut Option<LostWait>,
+    cx: &Context<'_>,
+    keeper: &Keeper,
+) -> Poll<Result<Exit, Error>> {
+    let said = match said(end, &job.machine) {
+        Said::Now(said) => said,
+        Said::Lost(otherwise) => {
+            let wait = lost.get_or_insert_with(|| LostWait {
+                until: Instant::now() + MACHINE_END_WAIT,
+                otherwise,
+            });
+            Err(ready!(wait.poll(cx, &job.machine, keeper)))
+        }
+    };
+    Poll::Ready(settle(job.stopped(), said))
+}
+
+/// Starts `cmd` in its user's shell state and drives it to its end on this thread.
+fn drive_here(
+    at: &Place<'_>,
+    cmd: Cmd,
+    limit: Duration,
+    sink: &mut dyn FnMut(Stream, &[u8]),
+) -> Result<Exit, Error> {
+    let wrapped = shell::wrapped(&cmd, &at.cfg().guest_state_dir);
+    let Started {
+        job,
+        guard: _guard,
+        mut io,
+        ..
+    } = start(at, &wrapped, cmd.stdin, limit)?;
+    let end = block_on(|cx| io.poll_end(cx, &job, sink));
+    exit_here(&job, &end)
+}
+
+/// Runs `cmd` to its end, its time limit or an interrupt on this thread, keeping up to the
+/// output cap of each stream.
+pub(crate) fn run(at: &Place<'_>, cmd: Cmd, limits: Limits) -> Result<Output, Error> {
+    let limit = checked(at.cfg(), &cmd, &limits)?;
+    let cap = output_cap(&limits, at.cfg());
+    let mut keep = Keep::new((cap, cap));
+    let exit = drive_here(at, cmd, limit, &mut |which, bytes| keep.take(which, bytes))?;
     Ok(Output {
-        exit: exit?,
-        truncated: out.truncated || err.truncated,
-        stdout: out.buf,
-        stderr: err.buf,
+        exit,
+        truncated: keep.truncated,
+        stdout: keep.out,
+        stderr: keep.err,
     })
 }
 
-/// Runs a file command; its stdout, kept up to `max_file_bytes + 1` when `read`. A non-zero exit
-/// is `FileError(stderr)`.
+/// `run`, handing each chunk to `on_output` on this thread as it comes.
+pub(crate) fn run_with(
+    at: &Place<'_>,
+    cmd: Cmd,
+    limits: Limits,
+    on_output: &mut dyn FnMut(Stream, &[u8]),
+) -> Result<Exit, Error> {
+    let limit = checked(at.cfg(), &cmd, &limits)?;
+    drive_here(at, cmd, limit, on_output)
+}
+
+/// Starts `cmd` and returns at once; the keeper holds its time limit.
+pub(crate) fn spawn(at: &Place<'_>, cmd: Cmd, limits: Limits) -> Result<Running, Error> {
+    let cfg = at.cfg();
+    let limit = checked(cfg, &cmd, &limits)?;
+    let cap = output_cap(&limits, cfg);
+    let wrapped = shell::wrapped(&cmd, &cfg.guest_state_dir);
+    let started = start(at, &wrapped, cmd.stdin, limit)?;
+    Ok(Running::new(at.owner.clone(), started, cap))
+}
+
+/// Stops every command of the sandbox as `Interrupted`; how many were running.
+pub(crate) fn interrupt(slot: &Slot) -> u32 {
+    let mut count = 0u32;
+    for job in slot.jobs() {
+        if stop(&job, Stop::Interrupted) {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Runs a file command under the default time limit; its stdout, kept up to
+/// `max_file_bytes + 1` when `read`. A non-zero exit is `FileError(stderr)`.
 fn file_command(
-    slot: &Arc<Slot>,
-    machine: Machine,
-    cfg: &Config,
+    at: &Place<'_>,
     cmd: Command,
     stdin: Option<Vec<u8>>,
     read: bool,
 ) -> Result<Vec<u8>, Error> {
-    let job = slot.admit(cfg.limits.max_running_per_sandbox, machine)?;
-    let _guard = EndGuard {
-        slot: slot.clone(),
-        job: job.clone(),
-    };
-    let process = spawn(&job, &cmd, slot.prefix())?;
-    let pid = process.pid();
+    let cfg = at.cfg();
+    let Started {
+        job,
+        guard: _guard,
+        mut io,
+        ..
+    } = start(at, &cmd, stdin, cfg.limits.default_time_limit)?;
     let max = cfg.limits.max_file_bytes;
     let (out_cap, watch) = if read {
         (max.saturating_add(1), Some(max))
     } else {
         (0, None)
     };
-    let mut drive = Drive::new(
-        process,
-        stdin,
-        (out_cap, cfg.limits.max_output_bytes),
-        watch,
-    );
-    let end = block_on(|cx| drive.poll_end(cx));
-    if drive.over() {
-        kill_now(&job.machine, pid, slot.prefix());
-        drive.process.close();
-        job.end();
+    let mut keep = Keep::new((out_cap, cfg.limits.max_output_bytes));
+    let end = block_on(|cx| {
+        let end = io.poll_end(cx, &job, &mut |which, bytes| keep.take(which, bytes));
+        if watch.is_some_and(|max| keep.out.len() > max) {
+            return Poll::Ready(None);
+        }
+        end.map(Some)
+    });
+    let Some(end) = end else {
+        // Past the cap: the rest is not read.
+        if let Some(pid) = job.claim_kill() {
+            kill_now(&job.machine, pid, &job.prefix);
+        }
+        job.hang_up();
         return Err(Error::FileTooLarge);
-    }
-    let exit = exit_of_end(end, &job.machine);
-    job.end();
-    match exit? {
-        Exit::Status(0) => Ok(drive.out.buf),
-        Exit::Status(n) => Err(file_error(&drive.err.buf, format!("exit status {n}"))),
-        Exit::Signal(n) => Err(file_error(&drive.err.buf, format!("signal {n}"))),
+    };
+    match exit_here(&job, &end)? {
+        Exit::Status(0) => Ok(keep.out),
+        Exit::Status(n) => Err(file_error(&keep.err, format!("exit status {n}"))),
+        Exit::Signal(n) => Err(file_error(&keep.err, format!("signal {n}"))),
         Exit::TimedOut => Err(Error::FileError("timed out".into())),
         Exit::Interrupted => Err(Error::FileError("interrupted".into())),
     }
@@ -619,35 +690,22 @@ fn file_error(stderr: &[u8], otherwise: String) -> Error {
 }
 
 /// Writes `data` to `path` (from the user's home when relative) with `cat`.
-pub(crate) fn write_file(
-    slot: &Arc<Slot>,
-    machine: Machine,
-    cfg: &Config,
-    path: &str,
-    data: &[u8],
-    who: Who,
-) -> Result<(), Error> {
-    if data.len() > cfg.limits.max_file_bytes {
+pub(crate) fn write_file(at: &Place<'_>, path: &str, data: &[u8], who: Who) -> Result<(), Error> {
+    if data.len() > at.cfg().limits.max_file_bytes {
         return Err(Error::FileTooLarge);
     }
     let cmd = Command::new("/bin/sh")
         .args(["-c", r#"cat > "$1""#, "sh", path])
         .user(user_of(who));
-    file_command(slot, machine, cfg, cmd, Some(data.to_vec()), false).map(drop)
+    file_command(at, cmd, Some(data.to_vec()), false).map(drop)
 }
 
 /// Reads `path` (from the user's home when relative) with `cat`, up to `max_file_bytes`.
-pub(crate) fn read_file(
-    slot: &Arc<Slot>,
-    machine: Machine,
-    cfg: &Config,
-    path: &str,
-    who: Who,
-) -> Result<Vec<u8>, Error> {
+pub(crate) fn read_file(at: &Place<'_>, path: &str, who: Who) -> Result<Vec<u8>, Error> {
     let cmd = Command::new("/bin/cat")
         .args(["--", path])
         .user(user_of(who));
-    file_command(slot, machine, cfg, cmd, None, true)
+    file_command(at, cmd, None, true)
 }
 
 #[cfg(test)]
@@ -694,5 +752,57 @@ mod tests {
             checked(&cfg, &big, &Limits::default()),
             Err(Error::FileTooLarge)
         );
+    }
+
+    #[test]
+    fn the_end_order_is_part_1s() {
+        let ended = || Err(Error::SandboxEnded("exit 0: halt".into()));
+        let closed = || Err(Error::Other("the command's session was closed".into()));
+        let cases = [
+            (Some(Stop::TimedOut), ended(), ended()),
+            (None, ended(), ended()),
+            (
+                Some(Stop::TimedOut),
+                Ok(Exit::Signal(9)),
+                Ok(Exit::TimedOut),
+            ),
+            (Some(Stop::Interrupted), closed(), Ok(Exit::Interrupted)),
+            (
+                Some(Stop::Interrupted),
+                Ok(Exit::Status(0)),
+                Ok(Exit::Interrupted),
+            ),
+            (None, Ok(Exit::Status(3)), Ok(Exit::Status(3))),
+            (None, closed(), closed()),
+        ];
+        for (stop, said, want) in cases {
+            assert_eq!(settle(stop, said.clone()), want, "{stop:?} {said:?}");
+        }
+    }
+
+    #[test]
+    fn keep_holds_each_stream_to_its_cap() {
+        let mut keep = Keep::new((3, 1));
+        keep.take(Stream::Stdout, b"ab");
+        assert!(!keep.truncated);
+        keep.take(Stream::Stdout, b"cd");
+        keep.take(Stream::Stderr, b"xy");
+        assert_eq!(
+            (keep.out, keep.err, keep.truncated),
+            (b"abc".to_vec(), b"x".to_vec(), true)
+        );
+    }
+
+    #[test]
+    fn the_handles_cross_threads() {
+        fn send<T: Send>() {}
+        fn shared<T: Send + Sync>() {}
+        send::<Running>();
+        send::<crate::OutputStream>();
+        send::<crate::Guard>();
+        shared::<Job>();
+        shared::<crate::Sandboxes>();
+        shared::<crate::Sandbox>();
+        shared::<crate::Owner>();
     }
 }
