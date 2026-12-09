@@ -18,7 +18,8 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 use wasmkernel_sandbox::{
-    Config, Error, Exit, Idle, IdleAction, Info, Limits, Opened, Sandboxes, State, StateView, Who,
+    Config, Error, Exit, Idle, IdleAction, Info, Limits, Opened, OwnerSpec, Sandboxes, State,
+    StateView, Who,
 };
 
 const IDLE: Duration = Duration::from_secs(2);
@@ -166,7 +167,7 @@ fn idle_action_stop_ends_the_sandbox() {
         Err(Error::SandboxEnded("idle".into()))
     );
     assert_eq!(a.state().unwrap(), State::Ended("idle".into()));
-    assert_eq!(sbs.open("a").unwrap().opened(), Opened::Fresh);
+    assert_eq!(sbs.open("a").unwrap().opened(), Some(Opened::Fresh));
     sbs.shutdown();
 }
 
@@ -218,7 +219,7 @@ fn the_idle_suspend_replaces_the_last_save() {
 
     let second = sandboxes(&set, Some(&dir.0), |_| {});
     let a = second.open("a").unwrap();
-    assert_eq!(a.opened(), Opened::Restored);
+    assert_eq!(a.opened(), Some(Opened::Restored));
     assert_eq!(stdout(&a, "cat f"), "v2\n");
     second.shutdown();
 }
@@ -301,13 +302,37 @@ fn save_close_and_delete_saved_of_a_suspended_sandbox() {
     b.close().unwrap();
     assert_eq!(listed(&sbs, "b"), Some(StateView::SavedOnly));
     let b = sbs.open("b").unwrap();
-    assert_eq!(b.opened(), Opened::Restored);
+    assert_eq!(b.opened(), Some(Opened::Restored));
     assert_eq!(stdout(&b, "cat f"), "kept\n");
 
     // `delete_saved` takes the suspended sandbox with its state.
     sbs.delete_saved("a").unwrap();
     assert_eq!(listed(&sbs, "a"), None);
     assert_eq!(a.run("true", Limits::default()), Err(Error::NoSuchSandbox));
-    assert_eq!(sbs.open("a").unwrap().opened(), Opened::Fresh);
+    assert_eq!(sbs.open("a").unwrap().opened(), Some(Opened::Fresh));
+    sbs.shutdown();
+}
+
+#[test]
+fn a_named_handle_restores_a_suspended_sandbox() {
+    let Some(set) = test_set() else { return };
+    let dir = TempDir::new();
+    let sbs = sandboxes(&set, Some(&dir.0), |_| {});
+    let spec = OwnerSpec {
+        save_key: "named".into(),
+        labels: Vec::new(),
+    };
+    let owner = sbs.owner(spec).unwrap();
+    stdout(&owner.open("a").unwrap(), "echo kept > f");
+    let a = owner.named("a");
+    let limit = slack(Duration::from_secs(5));
+    assert!(
+        eventually(limit, || a.state() == Ok(State::Suspended)),
+        "a not suspended within {limit:?}"
+    );
+    assert_eq!(sbs.stats().live, 0);
+    assert_eq!(stdout(&a, "cat f"), "kept\n");
+    assert_eq!(a.state(), Ok(State::Running));
+    assert_eq!(sbs.stats().live, 1);
     sbs.shutdown();
 }

@@ -56,7 +56,7 @@ fn save_close_open_is_restored_with_its_files() {
     );
     a.close().unwrap();
     let again = sbs.open("a").unwrap();
-    assert_eq!(again.opened(), Opened::Restored);
+    assert_eq!(again.opened(), Some(Opened::Restored));
     assert_eq!(again.read_file("note.txt", Who::User).unwrap(), b"kept");
     sbs.shutdown();
 }
@@ -76,9 +76,9 @@ fn a_saved_sandbox_comes_back_in_a_new_sandboxes() {
 
     let second = sandboxes(&set, Some(&dir.0), |_| {});
     let a = second.open("a").unwrap();
-    assert_eq!(a.opened(), Opened::Restored);
+    assert_eq!(a.opened(), Some(Opened::Restored));
     assert_eq!(a.read_file("note.txt", Who::User).unwrap(), b"across");
-    assert_eq!(second.open("b").unwrap().opened(), Opened::Fresh);
+    assert_eq!(second.open("b").unwrap().opened(), Some(Opened::Fresh));
     assert_eq!(second.stats().bases_built, 0, "the base came from the file");
     second.shutdown();
 }
@@ -128,7 +128,7 @@ fn delete_saved_removes_the_state() {
     sbs.delete_saved("a").unwrap();
     assert!(!folder.join("a.kwsnap.zst").exists());
     assert!(!folder.join("a.json").exists());
-    assert_eq!(sbs.open("a").unwrap().opened(), Opened::Fresh);
+    assert_eq!(sbs.open("a").unwrap().opened(), Some(Opened::Fresh));
     sbs.open("a").unwrap().close().unwrap();
     assert_eq!(sbs.delete_saved("a"), Err(Error::NoSavedState));
     sbs.shutdown();
@@ -339,7 +339,7 @@ fn a_failed_save_keeps_the_previous_file() {
     );
     a.close().unwrap();
     let again = sbs.open("a").unwrap();
-    assert_eq!(again.opened(), Opened::Restored);
+    assert_eq!(again.opened(), Some(Opened::Restored));
     assert_eq!(again.read_file("note.txt", Who::User).unwrap(), b"first");
     sbs.shutdown();
 }
@@ -372,7 +372,7 @@ fn a_save_from_another_cpu_count_is_restore_failed_and_kept() {
     // The file stays, so the right config restores it.
     second.shutdown();
     let third = sandboxes(&set, Some(&dir.0), |_| {});
-    assert_eq!(third.open("a").unwrap().opened(), Opened::Restored);
+    assert_eq!(third.open("a").unwrap().opened(), Some(Opened::Restored));
     third.shutdown();
 }
 
@@ -401,7 +401,7 @@ fn the_state_comes_back_after_save_and_restore() {
     a.save().unwrap();
     a.close().unwrap();
     let again = sbs.open("a").unwrap();
-    assert_eq!(again.opened(), Opened::Restored);
+    assert_eq!(again.opened(), Some(Opened::Restored));
     assert_eq!(stdout(&again, "pwd; echo $KEPT"), "/tmp\nyes\n");
     sbs.shutdown();
 }

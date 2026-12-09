@@ -156,7 +156,7 @@ fn fork_to_a_saved_name_is_busy() {
         Error::Busy("b has a saved state".into())
     );
     assert_eq!(sbs.stats().live, 1);
-    assert_eq!(sbs.open("b").unwrap().opened(), Opened::Restored);
+    assert_eq!(sbs.open("b").unwrap().opened(), Some(Opened::Restored));
     sbs.shutdown();
 }
 
@@ -173,7 +173,7 @@ fn fork_past_max_sandboxes_per_owner_is_limit_reached() {
     assert_eq!(sbs.stats().live, 2);
     b.close().unwrap();
     let c = a.fork("c").unwrap();
-    assert_eq!(c.opened(), Opened::Forked);
+    assert_eq!(c.opened(), Some(Opened::Forked));
     assert_eq!(sbs.stats().live, 2);
     sbs.shutdown();
 }
@@ -201,7 +201,7 @@ fn a_suspended_parents_fork_starts_from_the_saved_state() {
     assert_eq!(sbs.stats().live, 0);
 
     let b = a.fork("b").unwrap();
-    assert_eq!(b.opened(), Opened::Forked);
+    assert_eq!(b.opened(), Some(Opened::Forked));
     assert_eq!(a.state().unwrap(), State::Suspended);
     assert_eq!(stdout(&b, "cat f"), "saved\n");
     assert_eq!(a.state().unwrap(), State::Suspended);
@@ -233,10 +233,10 @@ fn the_childs_opened_is_forked() {
     let sbs = sandboxes(&set, None, |_| {});
     let a = sbs.open("a").unwrap();
     let b = a.fork("b").unwrap();
-    assert_eq!(b.opened(), Opened::Forked);
+    assert_eq!(b.opened(), Some(Opened::Forked));
     assert_eq!(b.name(), "b");
     assert_eq!(b.state().unwrap(), State::Running);
-    assert_eq!(sbs.open("b").unwrap().opened(), Opened::Running);
+    assert_eq!(sbs.open("b").unwrap().opened(), Some(Opened::Running));
     sbs.shutdown();
 }
 
@@ -252,7 +252,7 @@ fn snapshot_and_open_from_make_a_branch() {
     assert_eq!(snap.cpus(), set.cpus);
 
     let b = o.open_from("b", snap.clone()).unwrap();
-    assert_eq!(b.opened(), Opened::Forked);
+    assert_eq!(b.opened(), Some(Opened::Forked));
     assert_eq!(stdout(&b, "cat f"), "before\n");
     assert_eq!(has(&b, "g"), "no\n");
     // The same snapshot makes another branch; a name in use is refused.
@@ -283,7 +283,7 @@ fn a_forked_child_comes_back_with_forked_from() {
 
     let second = sandboxes(&set, Some(&dir.0), |_| {});
     let b = second.open("b").unwrap();
-    assert_eq!(b.opened(), Opened::Restored);
+    assert_eq!(b.opened(), Some(Opened::Restored));
     assert_eq!(stdout(&b, "cat f"), "branched\n");
     assert_eq!(sidecar(&dir.0, "default", "b")["forked_from"], "a");
     // A later save of the restored child keeps the key.
@@ -310,7 +310,7 @@ fn fork_and_save_at_once_both_finish() {
     assert_eq!(stdout(&a, "cat f"), "kept\n");
     a.close().unwrap();
     let a = sbs.open("a").unwrap();
-    assert_eq!(a.opened(), Opened::Restored);
+    assert_eq!(a.opened(), Some(Opened::Restored));
     assert_eq!(stdout(&a, "cat f"), "kept\n");
     sbs.shutdown();
 }
@@ -357,7 +357,7 @@ fn close_during_a_fork_waits_for_it() {
             Ok(b) => b,
             Err(e) => panic!("the fork failed: {e}"),
         };
-        assert_eq!(b.opened(), Opened::Forked);
+        assert_eq!(b.opened(), Some(Opened::Forked));
         assert_eq!(stdout(&b, "cat f"), "kept\n");
         assert_eq!(a.run("true", Limits::default()), Err(Error::NoSuchSandbox));
         assert_eq!(sbs.stats().live, 1);

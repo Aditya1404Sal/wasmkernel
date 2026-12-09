@@ -30,8 +30,8 @@ fn sandboxes(edit: impl FnOnce(&mut Config)) -> Option<Sandboxes> {
 fn open_starts_fresh_then_answers_running() {
     let Some(sbs) = sandboxes(|_| {}) else { return };
     let a = sbs.open("a").unwrap();
-    assert_eq!((a.name(), a.opened()), ("a", Opened::Fresh));
-    assert_eq!(sbs.open("a").unwrap().opened(), Opened::Running);
+    assert_eq!((a.name(), a.opened()), ("a", Some(Opened::Fresh)));
+    assert_eq!(sbs.open("a").unwrap().opened(), Some(Opened::Running));
     assert_eq!(
         sbs.list().unwrap(),
         [Info {
@@ -57,9 +57,12 @@ fn concurrent_opens_start_one_machine() {
             })
         })
         .collect();
-    let opened: Vec<Opened> = threads.into_iter().map(|t| t.join().unwrap()).collect();
-    let fresh = opened.iter().filter(|o| **o == Opened::Fresh).count();
-    let running = opened.iter().filter(|o| **o == Opened::Running).count();
+    let opened: Vec<Option<Opened>> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let fresh = opened.iter().filter(|o| **o == Some(Opened::Fresh)).count();
+    let running = opened
+        .iter()
+        .filter(|o| **o == Some(Opened::Running))
+        .count();
     assert_eq!((fresh, running), (1, 7), "{opened:?}");
     assert_eq!(sbs.stats().live, 1);
     sbs.shutdown();
@@ -71,13 +74,13 @@ fn past_max_sandboxes_per_owner_is_limit_reached() {
         return;
     };
     let a = sbs.open("a").unwrap();
-    assert_eq!(sbs.open("b").unwrap().opened(), Opened::Fresh);
+    assert_eq!(sbs.open("b").unwrap().opened(), Some(Opened::Fresh));
     assert_eq!(
         sbs.open("c").unwrap_err(),
         Error::LimitReached(Limit::SandboxesPerOwner)
     );
     a.close().unwrap();
-    assert_eq!(sbs.open("c").unwrap().opened(), Opened::Fresh);
+    assert_eq!(sbs.open("c").unwrap().opened(), Some(Opened::Fresh));
     assert_eq!(sbs.stats().live, 2);
     sbs.shutdown();
 }
@@ -107,12 +110,33 @@ fn another_owner_cannot_reach_a_sandbox() {
     a.write_file("/tmp/f", b"A", Who::User).unwrap();
     assert_eq!(two.list().unwrap(), []);
     let b = two.open("a").unwrap();
-    assert_eq!(b.opened(), Opened::Fresh);
+    assert_eq!(b.opened(), Some(Opened::Fresh));
     let Err(Error::FileError(text)) = b.read_file("/tmp/f", Who::User) else {
         panic!("the other owner's sandbox has the file");
     };
     assert!(text.contains("No such file"), "{text}");
     assert_eq!(a.read_file("/tmp/f", Who::User).unwrap(), b"A");
+    sbs.shutdown();
+}
+
+#[test]
+fn a_named_handle_finds_a_sandbox_and_opens_none() {
+    let Some(sbs) = sandboxes(|_| {}) else { return };
+    let owner = sbs.owner(spec("named")).unwrap();
+    let b = owner.named("b");
+    assert_eq!((b.name(), b.opened()), ("b", None));
+    assert_eq!(b.run("true", Limits::default()), Err(Error::NoSuchSandbox));
+    assert_eq!(b.state(), Err(Error::NoSuchSandbox));
+    assert_eq!(b.close(), Err(Error::NoSuchSandbox));
+    assert_eq!(owner.list().unwrap(), []);
+    assert_eq!(sbs.stats().live, 0);
+
+    let a = owner.open("a").unwrap();
+    assert_eq!(a.opened(), Some(Opened::Fresh));
+    assert_eq!(stdout(&owner.named("a"), "echo hi"), "hi\n");
+    owner.named("a").close().unwrap();
+    assert_eq!(a.run("true", Limits::default()), Err(Error::NoSuchSandbox));
+    assert_eq!(sbs.stats().live, 0);
     sbs.shutdown();
 }
 
@@ -131,7 +155,7 @@ fn close_frees_the_slot_and_the_name() {
         Error::NoSuchSandbox
     );
     assert_eq!(old.close().unwrap_err(), Error::NoSuchSandbox);
-    assert_eq!(sbs.open("a").unwrap().opened(), Opened::Fresh);
+    assert_eq!(sbs.open("a").unwrap().opened(), Some(Opened::Fresh));
     assert_eq!(
         sbs.open("b").unwrap_err(),
         Error::LimitReached(Limit::SandboxesPerOwner)
@@ -159,7 +183,7 @@ fn a_powered_off_sandbox_answers_sandbox_ended_then_reopens() {
             saved_bytes: None
         }]
     );
-    assert_eq!(sbs.open("a").unwrap().opened(), Opened::Fresh);
+    assert_eq!(sbs.open("a").unwrap().opened(), Some(Opened::Fresh));
     assert_eq!(stdout(&a, "echo back"), "back\n");
     sbs.shutdown();
 }

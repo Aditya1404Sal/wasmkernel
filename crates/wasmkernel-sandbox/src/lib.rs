@@ -158,7 +158,7 @@ impl Owner {
         Ok(Sandbox {
             owner: self.clone(),
             name: name.to_string(),
-            opened,
+            opened: Some(opened),
         })
     }
 
@@ -169,8 +169,20 @@ impl Owner {
         Ok(Sandbox {
             owner: self.clone(),
             name: name.to_string(),
-            opened,
+            opened: Some(opened),
         })
+    }
+
+    /// A handle without a call: names are handles.
+    ///
+    /// Each call finds `name` as it is then: a name that is not live answers `NoSuchSandbox`,
+    /// and a suspended sandbox is restored first. Unlike `open`, it starts nothing.
+    pub fn named(&self, name: &str) -> Sandbox {
+        Sandbox {
+            owner: self.clone(),
+            name: name.to_string(),
+            opened: None,
+        }
     }
 
     pub fn list(&self) -> Result<Vec<Info>, Error> {
@@ -193,7 +205,7 @@ impl Owner {
 pub struct Sandbox {
     owner: Owner,
     name: String,
-    opened: Opened,
+    opened: Option<Opened>,
 }
 
 impl fmt::Debug for Sandbox {
@@ -211,8 +223,9 @@ impl Sandbox {
         &self.name
     }
 
-    /// How the `open`, `open_from` or `fork` that made this handle found the sandbox.
-    pub fn opened(&self) -> Opened {
+    /// How the `open`, `open_from` or `fork` that made this handle found the sandbox; None for
+    /// a handle from `Owner::named`.
+    pub fn opened(&self) -> Option<Opened> {
         self.opened
     }
 
@@ -272,7 +285,7 @@ impl Sandbox {
         Ok(Sandbox {
             owner: owner.clone(),
             name: new_name.to_string(),
-            opened,
+            opened: Some(opened),
         })
     }
 
