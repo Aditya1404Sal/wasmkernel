@@ -2,8 +2,9 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! Measurements run by hand (`-- --ignored --nocapture`): the room between the host's task count
-//! and the guest's (`headroom`, Ruling 10), and the mappings of a busy sandbox (`maps_at_cpus`,
-//! L17, Linux).
+//! and the guest's (`headroom`, Ruling 10), the mappings of a busy sandbox (`maps_at_cpus`,
+//! L17, Linux) and the acceptance numbers F1 to F9, F11 (`numbers`) and F12 (`numbers_idle`, in
+//! its own process: run each with `--exact`).
 
 mod common;
 
@@ -273,5 +274,275 @@ fn maps_at_cpus() {
     );
     assert!(over <= sandbox_budget(cpus, 2048, 512), "{over}");
     assert!(other <= 512u64.max(384 + 32 * u64::from(cpus)), "{other}");
+    sbs.shutdown();
+}
+
+mod numbers {
+    use std::fmt;
+    use std::path::Path;
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::time::Instant;
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    /// The INFO messages that hold a `fork` line.
+    pub static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    struct Recorder;
+
+    #[derive(Default)]
+    struct Message(String);
+
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl Subscriber for Recorder {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::INFO
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut m = Message::default();
+            event.record(&mut m);
+            if m.0.contains(": fork ") {
+                lines().push(m.0);
+            }
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    pub fn lines() -> MutexGuard<'static, Vec<String>> {
+        LINES.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn install() {
+        static INSTALLED: OnceLock<()> = OnceLock::new();
+        INSTALLED.get_or_init(|| tracing::subscriber::set_global_default(Recorder).unwrap());
+    }
+
+    /// `(snapshot ms, start ms)` of a fork line.
+    pub fn fork_ms(line: &str) -> Option<(f64, f64)> {
+        let rest = line.split(": snapshot ").nth(1)?;
+        let (snap, rest) = rest.split_once(" ms, start ")?;
+        let (start, _) = rest.split_once(" ms")?;
+        Some((snap.parse().ok()?, start.parse().ok()?))
+    }
+
+    pub fn ms(since: Instant) -> f64 {
+        since.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// `median / p95 / n` of a list of values.
+    pub fn stat(label: &str, unit: &str, mut v: Vec<f64>) {
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[(((v.len() - 1) as f64) * q).ceil() as usize];
+        println!(
+            "NUMBERS {label}: median {:.1} p95 {:.1} min {:.1} max {:.1} {unit} (n={})",
+            at(0.5),
+            at(0.95),
+            v[0],
+            v[v.len() - 1],
+            v.len()
+        );
+    }
+
+    /// `(RSS KiB, threads, maps)` of this process; maps only on Linux.
+    pub fn proc() -> (u64, u64, Option<u64>) {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            let field = |k: &str| {
+                status
+                    .lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .and_then(|v| v.split_whitespace().next()?.parse().ok())
+                    .unwrap_or(0)
+            };
+            let maps = std::fs::read_to_string("/proc/self/maps")
+                .ok()
+                .map(|m| m.lines().count() as u64);
+            return (field("VmRSS:"), field("Threads:"), maps);
+        }
+        let pid = std::process::id().to_string();
+        let ps = |args: &[&str]| {
+            let out = std::process::Command::new("ps")
+                .args(args)
+                .arg("-p")
+                .arg(&pid)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let rss = ps(&["-o", "rss="]).trim().parse().unwrap_or(0);
+        let threads = ps(&["-M"]).lines().count().saturating_sub(1) as u64;
+        (rss, threads, None)
+    }
+
+    /// The `raw_bytes` of the sidecar `<name>.json` somewhere under `dir`.
+    pub fn raw_bytes(dir: &Path, name: &str) -> Option<u64> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(n) = raw_bytes(&path, name) {
+                    return Some(n);
+                }
+            } else if path.file_name()?.to_str()? == format!("{name}.json") {
+                let v: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+                return v.get("raw_bytes")?.as_u64();
+            }
+        }
+        None
+    }
+}
+
+#[test]
+#[ignore = "F1 to F9, F11, F12: prints the numbers, run by hand"]
+fn numbers() {
+    use numbers::{fork_ms, install, lines, ms, proc, raw_bytes, stat};
+    use std::time::Instant;
+
+    let Some(set) = test_set() else { return };
+    install();
+    let cpus = set.cpus;
+    println!("NUMBERS cpus={cpus}");
+    let save_dir = common::TempDir::new();
+    let mut c = config(&set);
+    c.limits.max_sandboxes_per_owner = 16;
+    c.save_dir = Some(save_dir.0.clone());
+    let sbs = Sandboxes::new(c.clone()).unwrap();
+    sbs.prepare().unwrap();
+    let parent = sbs.open("parent").unwrap();
+    parent.run("true", Limits::default()).unwrap();
+
+    // F1 to F4 and F5: forks of a prepared sandbox.
+    let (mut f1, mut f2, mut f3, mut f4) = (vec![], vec![], vec![], vec![]);
+    lines().clear();
+    for i in 0..20 {
+        let t = Instant::now();
+        let child = parent.fork(&format!("c{i}")).unwrap();
+        f1.push(ms(t));
+        let t = Instant::now();
+        child.run("true", Limits::default()).unwrap();
+        f4.push(ms(t));
+        child.close().unwrap();
+    }
+    for l in lines().iter() {
+        if let Some((snap, start)) = fork_ms(l) {
+            f2.push(snap);
+            f3.push(start);
+        }
+    }
+    stat("F1 fork call to return", "ms", f1);
+    stat("F2 parent snapshot pause (logged)", "ms", f2);
+    stat("F3 child start (logged)", "ms", f3);
+    stat("F4 first true in a new child", "ms", f4);
+    let (rss1, threads1, maps1) = proc();
+    let child = parent.fork("idle-child").unwrap();
+    child.run("true", Limits::default()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let (rss2, threads2, maps2) = proc();
+    println!(
+        "NUMBERS F5 one idle child adds: rss {} KiB, threads {}, maps {:?} (process before {rss1} KiB, {threads1} threads, maps {maps1:?})",
+        rss2 as i64 - rss1 as i64,
+        threads2 as i64 - threads1 as i64,
+        maps2.zip(maps1).map(|(a, b)| a as i64 - b as i64)
+    );
+    child.close().unwrap();
+
+    // F6: open from the base in memory.
+    let mut f6 = vec![];
+    for i in 0..20 {
+        let t = Instant::now();
+        let sb = sbs.open(&format!("o{i}")).unwrap();
+        f6.push(ms(t));
+        sb.close().unwrap();
+    }
+    stat("F6 open from the base in memory", "ms", f6);
+
+    // F7: warm true and echo.
+    for (label, script) in [("true", "true"), ("echo", "echo x")] {
+        let mut v = vec![];
+        for _ in 0..100 {
+            let t = Instant::now();
+            parent.run(script, Limits::default()).unwrap();
+            v.push(ms(t));
+        }
+        stat(&format!("F7 warm {label}"), "ms", v);
+    }
+
+    // F8: save time, stored and raw bytes.
+    let (mut f8, mut stored, mut raw) = (vec![], vec![], vec![]);
+    for _ in 0..5 {
+        let t = Instant::now();
+        let bytes = parent.save().unwrap();
+        f8.push(ms(t));
+        stored.push(bytes as f64);
+        raw.push(raw_bytes(&save_dir.0, "parent").unwrap_or(0) as f64);
+    }
+    stat("F8 save time", "ms", f8);
+    stat("F8 save stored bytes", "bytes", stored);
+    stat("F8 save raw bytes", "bytes", raw);
+    sbs.shutdown();
+    drop(parent);
+    drop(sbs);
+
+    // F9: restore in a new Sandboxes (the base is not built).
+    let mut f9 = vec![];
+    for _ in 0..5 {
+        let sbs = Sandboxes::new(c.clone()).unwrap();
+        let t = Instant::now();
+        let sb = sbs.open("parent").unwrap();
+        f9.push(ms(t));
+        assert_eq!(sb.opened(), Some(wasmkernel_sandbox::Opened::Restored));
+        sbs.shutdown();
+    }
+    stat("F9 restore in a new Sandboxes", "ms", f9);
+
+    // F11: new with a BYO set.
+    let mut f11 = vec![];
+    for _ in 0..5 {
+        let t = Instant::now();
+        let sbs = Sandboxes::new(config(&set)).unwrap();
+        f11.push(ms(t));
+        drop(sbs);
+    }
+    stat("F11 new with a BYO set", "ms", f11);
+}
+
+/// F12 has its own process (`--exact`): RSS after the other probes would show their leftovers.
+#[test]
+#[ignore = "F12: prints the idle footprint, run by hand in its own process"]
+fn numbers_idle() {
+    use numbers::proc;
+
+    let Some(set) = test_set() else { return };
+    println!("NUMBERS cpus={}", set.cpus);
+    let mut c12 = config(&set);
+    c12.limits.max_sandboxes_per_owner = 16;
+    c12.limits.max_sandboxes = 16;
+    let sbs = Sandboxes::new(c12).unwrap();
+    sbs.prepare().unwrap();
+    let mut held = Vec::new();
+    for n in [0usize, 1, 16] {
+        while held.len() < n {
+            let sb = sbs.open(&format!("i{}", held.len())).unwrap();
+            sb.run("true", Limits::default()).unwrap();
+            held.push(sb);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let (rss, threads, maps) = proc();
+        println!("NUMBERS F12 idle={n}: rss {rss} KiB, threads {threads}, maps {maps:?}");
+    }
     sbs.shutdown();
 }
