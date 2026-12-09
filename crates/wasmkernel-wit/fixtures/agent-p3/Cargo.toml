@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+[package]
+name = "agent-p3"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wasmkernel-guest = { path = "../../../wasmkernel-guest" }
+wit-bindgen = { version = "0.60", features = ["async-spawn", "inter-task-wakeup"] }
+futures = { version = "0.3", default-features = false, features = ["alloc", "async-await"] }
+
+[features]
+wasmcloud-names = ["wasmkernel-guest/wasmcloud-names"]
+
+[workspace]

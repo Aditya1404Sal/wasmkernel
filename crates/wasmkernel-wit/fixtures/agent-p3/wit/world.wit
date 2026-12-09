@@ -1,0 +1,11 @@
+package wasmkernel:agent-p3@0.1.0;
+
+interface ops {
+  /// One op through wasmkernel-guest; the error is `<case>` or `<case>: <text>` (kebab case).
+  call: async func(op: string, args: list<string>, data: list<u8>) -> result<list<u8>, string>;
+}
+
+world agent-p3 {
+  import wasi:clocks/monotonic-clock@0.3.0;
+  export ops;
+}

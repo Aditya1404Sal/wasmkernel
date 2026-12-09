@@ -1,0 +1,78 @@
+package wasmkernel:sandbox@0.1.0;
+
+interface types {
+  /// 1 to 63 of a-z, 0-9, '.', '_', '-'; the first is a letter or digit.
+  type sandbox-name = string;
+
+  /// How a command ended: its exit status, the Linux signal that ended it, its time limit (the host
+  /// killed it), or `interrupt`.
+  variant exit { status(u8), signal(u8), timed-out, interrupted }
+
+  /// One command, run by `/bin/sh` in the sandbox's shell state: it starts in the working folder and with
+  /// the variables that the last command of the same user left, and its own end state is kept for the next.
+  record command {
+    script: string,
+    fresh: bool,                       // ignore the kept state for this command (a way out of a broken one)
+    cwd: option<string>,               // default: the user's home
+    env: list<tuple<string, string>>,
+    root: bool,                        // run as root, not as the image's user `user`
+    stdin: option<list<u8>>,           // at most the host's max-file-bytes
+    timeout-ms: option<u32>,           // default and maximum come from the host
+  }
+
+  /// `truncated`: output past the host's cap was dropped.
+  record output { exit: exit, stdout: list<u8>, stderr: list<u8>, truncated: bool }
+
+  enum opened { running, restored, fresh }
+  enum state { running, suspended, ended, saved-only }
+  record sandbox-info { name: sandbox-name, state: state, saved-bytes: option<u64> }
+
+  /// Errors are named cases; bindings are non-exhaustive, so callers keep a catch-all arm.
+  variant error {
+    invalid-name(string),
+    no-such-sandbox,                   // not opened by this workload, or closed
+    limit-reached(string),             // which host limit
+    busy(string),                      // e.g. save while a command runs
+    sandbox-ended(string),             // its machine ended (power-off, panic, host error); the reason
+    no-saved-state,
+    restore-failed(string),            // the host's text; the saved file is kept
+    not-supported(string),             // e.g. save without a save-dir
+    file-error(string),                // the guest's text (no such file, a directory, ...)
+    file-too-large,
+    other(string),
+  }
+}
+
+interface sandboxes {
+  use types.{sandbox-name, command, output, exit, opened, sandbox-info, error};
+
+  /// A live sandbox as it is, else its saved state, else a fresh one from the base.
+  open: async func(name: sandbox-name) -> result<opened, error>;
+  /// Runs to the end, the time limit or an interrupt; output up to the host's cap per stream.
+  run: async func(name: sandbox-name, cmd: command) -> result<output, error>;
+  /// Output while it runs. Read both streams or drop one: a dropped stream is discarded, a stream
+  /// neither read nor dropped stalls the command (256 KiB) until its time limit.
+  /// Dropping all three ends the command.
+  run-streaming: async func(name: sandbox-name, cmd: command)
+    -> result<tuple<stream<u8>, stream<u8>, future<result<exit, error>>>, error>;
+  /// Ends every command running in the sandbox; returns how many.
+  interrupt: async func(name: sandbox-name) -> result<u32, error>;
+  /// As the image's user `user` unless `root`; a new file belongs to that user.
+  write-file: async func(name: sandbox-name, path: string, data: list<u8>, root: bool) -> result<_, error>;
+  read-file: async func(name: sandbox-name, path: string, root: bool) -> result<list<u8>, error>;
+  /// Saves the running sandbox; it runs on. Returns the size on disk.
+  save: async func(name: sandbox-name) -> result<u64, error>;
+  /// A new sandbox `new-name` of this owner, branched from this sandbox's state now; both run on.
+  /// `busy` while a command runs, or when `new-name` is open or has a saved state.
+  fork: async func(name: sandbox-name, new-name: sandbox-name) -> result<_, error>;
+  /// Stops and frees it. Its saved state stays.
+  close: async func(name: sandbox-name) -> result<_, error>;
+  delete-saved: async func(name: sandbox-name) -> result<_, error>;
+  /// This workload's sandboxes, live and saved.
+  %list: async func() -> result<list<sandbox-info>, error>;
+}
+
+world sandbox {
+  import types;
+  import sandboxes;
+}
