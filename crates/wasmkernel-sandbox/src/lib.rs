@@ -16,6 +16,7 @@ mod egress;
 mod error;
 mod fork;
 mod keeper;
+pub mod maps;
 mod names;
 mod options;
 mod registry;
@@ -54,10 +55,15 @@ impl fmt::Debug for Sandboxes {
 }
 
 impl Sandboxes {
-    /// Checks the config, verifies (or fetches) the kernel set, and starts the keeper.
-    pub fn new(config: Config) -> Result<Sandboxes, Error> {
+    /// Checks the config, lowers `max_sandboxes` to what `vm.max_map_count` holds (Linux),
+    /// verifies (or fetches) the kernel set, and starts the keeper.
+    pub fn new(mut config: Config) -> Result<Sandboxes, Error> {
         config.check()?;
+        let share = maps::cap_max_sandboxes(&mut config)?;
         let set = config::resolve(&config)?;
+        if let Some(share) = share {
+            maps::register(share);
+        }
         let inner = Arc::new(Inner::new(config, set));
         let idle = inner.config.idle.timeout;
         inner
@@ -283,6 +289,12 @@ impl Sandbox {
     /// Stops the machine (a suspended sandbox has none); its saved state stays.
     pub fn close(&self) -> Result<(), Error> {
         self.owner.inner.close(&self.owner.state, &self.name)
+    }
+
+    /// The machine's live guest tasks now, for the headroom and map probes (Ruling 19).
+    #[doc(hidden)]
+    pub fn live_tasks(&self) -> Result<u32, Error> {
+        self.call(|at| Ok(at.machine.live_tasks()))
     }
 
     fn call<T>(&self, f: impl FnOnce(Place<'_>) -> Result<T, Error>) -> Result<T, Error> {

@@ -27,6 +27,7 @@ pub(crate) fn options(
         jit: true,
         jit_budget: Some(cfg.limits.jit_budget),
         jit_reset: true,
+        max_tasks: Some(cfg.limits.max_tasks),
         aslr: false,
         vsock: Some(Vsock::closed()),
         shm: None,

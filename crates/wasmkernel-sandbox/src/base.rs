@@ -17,10 +17,12 @@ use crate::command::{READ_CHUNK, READS_PER_POLL, block_on_until, group_kill};
 use crate::config::Config;
 use crate::egress;
 use crate::error::Error;
+use crate::maps::{self, Reservation};
 use crate::options::options;
 use crate::slot::{LogLines, Ring, RingWriter, last_line, lock, split_lines};
 
-/// The guest's `threads-max` stays this far below `max_tasks` (Ruling 10).
+/// The guest's `threads-max` stays this far below `max_tasks`: at most 5 more host tasks than guest
+/// threads were seen at 1, 2 and 4 CPUs, plus 16, rounded up to 16, at least 32 (Ruling 10).
 pub(crate) const THREADS_MAX_HEADROOM: u32 = 32;
 /// The base's first commands also wait for the guest's kwtty to come up.
 const BASE_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -145,6 +147,8 @@ pub(crate) fn build(cfg: &Config, set: &KernelSet) -> Result<Arc<Snapshot>, Erro
     let ring = Arc::new(Ring::default());
     // The base belongs to no owner and is no sandbox: its egress requests name neither.
     let net = egress::net(cfg, "", "");
+    // Its machine maps as much as a sandbox's, until it is dropped below.
+    let _maps = Reservation::take(maps::budget_of(cfg))?;
     let machine = Machine::start(
         options(cfg, set, net, None),
         Control::new(),

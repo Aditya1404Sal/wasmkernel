@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Measurements run by hand (`-- --ignored --nocapture`): the room between the host's task count
+//! and the guest's (`headroom`, Ruling 10), and the mappings of a busy sandbox (`maps_at_cpus`,
+//! L17, Linux).
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use common::{config, test_set};
+use wasmkernel_sandbox::{Cmd, Limits, Sandboxes, Stream};
+
+/// A root bomb up to `threads-max` 480 (512 less the first headroom), printing the guest's thread
+/// count (`/proc/loadavg`'s 4th field) before each fork; builtins only, so the count is the bomb's.
+const HEADROOM_BOMB: &str = r#"echo 480 > /proc/sys/kernel/threads-max; i=0
+while [ $i -lt 1000 ]; do read l < /proc/loadavg; echo "$l"; sleep 60 & i=$((i+1)); done"#;
+
+/// The guest's thread count in a `/proc/loadavg` line: the total of its 4th field.
+fn guest_threads(line: &str) -> Option<u32> {
+    line.split_whitespace()
+        .nth(3)?
+        .split_once('/')?
+        .1
+        .parse()
+        .ok()
+}
+
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn headroom() {
+    let Some(set) = test_set() else { return };
+    for cpus in [1, 2, 4] {
+        let mut c = config(&set);
+        c.cpus = cpus;
+        // Far above the bomb's 480, so the host's cap cannot end it.
+        c.limits.max_tasks = 1024;
+        let sbs = Sandboxes::new(c).unwrap();
+        let sb = sbs.open("h").unwrap();
+        let (refused, done, most) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+        );
+        // Samples the host's count every millisecond; a second after the refused fork, kills.
+        let sampler = thread::spawn({
+            let (sb, refused, done, most) =
+                (sb.clone(), refused.clone(), done.clone(), most.clone());
+            move || {
+                let mut left = None;
+                while !done.load(Ordering::Acquire) {
+                    if let Ok(n) = sb.live_tasks() {
+                        most.fetch_max(n, Ordering::AcqRel);
+                    }
+                    if refused.load(Ordering::Acquire) {
+                        let left = left.get_or_insert(1000u32);
+                        *left -= 1;
+                        if *left == 0 {
+                            let _ = sb.interrupt();
+                            return;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let mut running = sb
+            .spawn(
+                Cmd::new(HEADROOM_BOMB).root(),
+                Limits::time(Duration::from_secs(120)),
+            )
+            .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let exit = running.drive(|stream, bytes| match stream {
+            Stream::Stdout => out.extend_from_slice(bytes),
+            Stream::Stderr => {
+                err.extend_from_slice(bytes);
+                refused.store(true, Ordering::Release);
+            }
+        });
+        done.store(true, Ordering::Release);
+        sampler.join().unwrap();
+        let out = String::from_utf8_lossy(&out);
+        let g = out.lines().filter_map(guest_threads).max().unwrap_or(0);
+        let h = most.load(Ordering::Acquire);
+        println!("HEADROOM cpus={cpus} guest_threads={g} host_tasks={h}");
+        println!(
+            "  exit {exit:?}; stderr: {}",
+            String::from_utf8_lossy(&err).trim()
+        );
+        assert!(g >= 470, "the bomb did not reach threads-max: {g}");
+        sbs.shutdown();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use wasmkernel_sandbox::Sandbox;
+
+    /// Part 1's busy load (`integration_sandbox_maps`).
+    pub const BUSY: &str = "i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done; \
+                            find / -xdev > /dev/null; sha256sum /bin/busybox";
+
+    /// Part 1's many programs for `SECS` seconds, so kwemu compiles many blocks.
+    pub const JIT: &str = r#"end=$(( $(date +%s) + SECS )); n=0
+while [ "$(date +%s)" -lt "$end" ]; do
+  n=$((n+1)); seq 1 4000 > /tmp/j
+  awk '{s+=$1*$1; t=t substr($1,1,1)} END{print s, length(t)}' /tmp/j
+  sort -rn /tmp/j | sort -n | uniq -c | tail -n 1
+  sed -e 's/1/one/g' -e 's/[25]/x/g' /tmp/j | grep -c x
+  gzip -9 -c /tmp/j | gunzip -c | md5sum
+  base64 /tmp/j | base64 -d | sha1sum
+  sha256sum /tmp/j; sha512sum /tmp/j; cksum /tmp/j
+  tar cf - /etc /lib 2>/dev/null | od -A x -t x1 | tail -n 1
+  find / -xdev -name '*.so*' | wc -l
+  echo "2 $((100+n)) ^ p" | dc
+  factor $((1000003 * (n+7)))
+  head -c 2000 /dev/urandom | hexdump -C | tail -n 1
+  ls -laR /usr | wc -l
+  apk info -vv | wc -l
+done > /dev/null 2>&1; echo $n"#;
+
+    /// wasmtime's async stack size in wasmkernel (`engine.rs`).
+    const FIBER_STACK: u64 = 4 << 20;
+
+    /// One reading of `/proc/self/maps`, as part 1 parsed it, and the fiber stacks.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct Maps {
+        pub total: u64,
+        /// Anonymous executable mappings: the code of each compiled module.
+        pub code: u64,
+        /// Those and the anonymous read-only pieces right beside them.
+        pub code_with_image: u64,
+        /// Fiber-stack mappings: each guard page and the stack above it.
+        pub stacks: u64,
+    }
+
+    /// `(start, end, perms, anonymous)` of one line.
+    fn parse(line: &str) -> Option<(u64, u64, &str, bool)> {
+        let mut fields = line.split_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let perms = fields.next()?;
+        let inode = fields.nth(2)?;
+        Some((
+            u64::from_str_radix(start, 16).ok()?,
+            u64::from_str_radix(end, 16).ok()?,
+            perms,
+            inode == "0" && fields.next().is_none(),
+        ))
+    }
+
+    pub fn maps() -> Maps {
+        let text = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let lines: Vec<_> = text.lines().filter_map(parse).collect();
+        let image_at = |j: usize, at: u64| {
+            lines.get(j).is_some_and(|&(start, end, perms, anon)| {
+                anon && perms == "r--p" && (end == at || start == at)
+            })
+        };
+        // A piece between two modules counts once.
+        let mut image = BTreeSet::new();
+        let (mut code, mut stacks) = (0, 0);
+        for (i, &(start, end, perms, anon)) in lines.iter().enumerate() {
+            if anon && perms == "r-xp" {
+                code += 1;
+                image.insert(i);
+                if let Some(j) = i.checked_sub(1).filter(|&j| image_at(j, start)) {
+                    image.insert(j);
+                }
+                if image_at(i + 1, end) {
+                    image.insert(i + 1);
+                }
+            }
+            // wasmtime's fiber stack: a guard page, then the stack right above it.
+            let stack_above = lines
+                .get(i + 1)
+                .is_some_and(|&(s, e, p, a)| a && p == "rw-p" && s == end && e - s == FIBER_STACK);
+            if anon && perms == "---p" && stack_above {
+                stacks += 2;
+            }
+        }
+        Maps {
+            total: text.lines().count() as u64,
+            code,
+            code_with_image: image.len() as u64,
+            stacks,
+        }
+    }
+
+    /// Reads `/proc/self/maps` and the sandbox's live tasks every 5 ms until finished.
+    pub struct Sampler {
+        stop: Arc<AtomicBool>,
+        thread: JoinHandle<Vec<(Maps, u32)>>,
+    }
+
+    impl Sampler {
+        pub fn start(sb: Sandbox) -> Sampler {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let thread = thread::spawn(move || {
+                let mut samples = Vec::new();
+                while !flag.load(Ordering::Acquire) {
+                    let tasks = sb.live_tasks().unwrap_or(0);
+                    samples.push((maps(), tasks));
+                    thread::sleep(Duration::from_millis(5));
+                }
+                samples
+            });
+            Sampler { stop, thread }
+        }
+
+        pub fn finish(self) -> Vec<(Maps, u32)> {
+            self.stop.store(true, Ordering::Release);
+            self.thread.join().unwrap()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a measurement, run by hand (Linux)"]
+fn maps_at_cpus() {
+    use linux::{BUSY, JIT, Sampler, maps};
+    use wasmkernel_sandbox::{Exit, maps::sandbox_budget};
+
+    let Some(set) = test_set() else { return };
+    let cpus = set.cpus;
+    let sbs = Sandboxes::new(config(&set)).unwrap();
+    sbs.prepare().unwrap();
+    let host = maps();
+    let sb = sbs.open("m").unwrap();
+    let sampler = Sampler::start(sb.clone());
+    let busy = sb
+        .run(BUSY, Limits::time(Duration::from_secs(110)))
+        .unwrap();
+    assert_eq!(busy.exit, Exit::Status(0), "{busy:?}");
+    let script = JIT.replace("SECS", "20");
+    let jit = sb
+        .run(script, Limits::time(Duration::from_secs(55)))
+        .unwrap();
+    assert_eq!(jit.exit, Exit::Status(0), "{jit:?}");
+    let samples = sampler.finish();
+    let (peak, tasks) = samples
+        .iter()
+        .copied()
+        .max_by_key(|(m, _)| m.total)
+        .unwrap();
+    let code_with_image = peak.code_with_image.saturating_sub(host.code_with_image);
+    let stacks = peak.stacks.saturating_sub(host.stacks);
+    let over = peak.total.saturating_sub(host.total);
+    let other = over.saturating_sub(code_with_image + stacks);
+    println!(
+        "MAPS cpus={cpus} host={} busy={} code_with_image={code_with_image} tasks={tasks} \
+         other={other}",
+        host.total, peak.total
+    );
+    println!(
+        "  stacks={stacks} code={} samples={} most_tasks={} rounds={}",
+        peak.code.saturating_sub(host.code),
+        samples.len(),
+        samples.iter().map(|(_, t)| *t).max().unwrap_or(0),
+        String::from_utf8_lossy(&jit.stdout).trim()
+    );
+    assert!(over <= sandbox_budget(cpus, 2048, 512), "{over}");
+    assert!(other <= 512u64.max(384 + 32 * u64::from(cpus)), "{other}");
+    sbs.shutdown();
+}

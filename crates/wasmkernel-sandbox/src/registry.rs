@@ -19,10 +19,11 @@ use wasmkernel::{Control, Exit as MachineExit, KernelSet, Machine, Snapshot};
 
 use crate::base::{self, BaseCell};
 use crate::command::end_reason;
-use crate::config::{Config, HostLimits, Stats};
+use crate::config::{Config, Stats};
 use crate::egress;
 use crate::error::{Error, Limit};
 use crate::keeper::Keeper;
+use crate::maps;
 use crate::names::check_name;
 use crate::options::options;
 use crate::slot::{EndedTable, Op, Phase, Slot, SlotState, lock};
@@ -47,9 +48,17 @@ pub(crate) struct Inner {
 }
 
 impl Drop for Inner {
-    /// The last handle's drop stops the keeper; the machines stop without waiting.
+    /// The last handle's drop stops the keeper and gives back the map budget of the machines it
+    /// drops; they stop without waiting.
     fn drop(&mut self) {
         self.keeper.stop();
+        let slots = self
+            .registry
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots;
+        let slots = u64::try_from(slots).unwrap_or(u64::MAX);
+        maps::give_back(maps::budget_of(&self.config).saturating_mul(slots));
     }
 }
 
@@ -133,14 +142,16 @@ enum Found {
     Old(Arc<Slot>),
 }
 
-/// A host slot and one of the owner's, else the limit that refuses.
-fn take_slot(reg: &mut Registry, table: &mut OwnerTable, l: &HostLimits) -> Result<(), Error> {
+/// A host slot, one of the owner's and the machine's map budget, else the limit that refuses.
+fn take_slot(reg: &mut Registry, table: &mut OwnerTable, cfg: &Config) -> Result<(), Error> {
+    let l = &cfg.limits;
     if table.slots >= l.max_sandboxes_per_owner {
         return Err(Error::LimitReached(Limit::SandboxesPerOwner));
     }
     if reg.slots >= l.max_sandboxes {
         return Err(Error::LimitReached(Limit::Sandboxes));
     }
+    maps::take(maps::budget_of(cfg))?;
     reg.slots += 1;
     table.slots += 1;
     Ok(())
@@ -247,12 +258,13 @@ impl Inner {
         Ok(owner)
     }
 
-    /// Gives back a slot of `owner` and its host slot.
+    /// Gives back a slot of `owner`, its host slot and its machine's map budget.
     pub(crate) fn release(&self, owner: &OwnerState) {
         let mut reg = lock(&self.registry);
         let mut table = lock(&owner.table);
         reg.slots = reg.slots.saturating_sub(1);
         table.slots = table.slots.saturating_sub(1);
+        maps::give_back(maps::budget_of(&self.config));
     }
 
     /// A live sandbox as it is, else a fresh one from the base.
@@ -307,7 +319,7 @@ impl Inner {
         owner: &OwnerState,
         name: &str,
     ) -> Result<Arc<Slot>, Error> {
-        take_slot(reg, table, &self.config.limits)?;
+        take_slot(reg, table, &self.config)?;
         let slot = Slot::new(&owner.key, name, &self.config.log_prefix);
         table.live.insert(name.to_string(), slot.clone());
         table.ended.remove(name);
@@ -327,7 +339,7 @@ impl Inner {
             if !matches!(state.phase, Phase::Suspended) || !table.holds(slot) {
                 return Ok(None);
             }
-            take_slot(&mut reg, &mut table, &self.config.limits)?;
+            take_slot(&mut reg, &mut table, &self.config)?;
             state.phase = Phase::Starting;
         }
         self.start(owner, slot, true).map(Some)
