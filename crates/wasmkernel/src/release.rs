@@ -92,7 +92,7 @@ pub(crate) fn cache_roots(
     (home, Some(temp))
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -150,7 +150,7 @@ impl Release {
 }
 
 /// Makes `dir` (0700) when it is missing; one that others could change is refused.
-fn safe_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn safe_dir(dir: &Path) -> Result<(), String> {
     engine::make_cache_dir(dir);
     if engine::dir_is_safe(dir) {
         return Ok(());
@@ -406,13 +406,13 @@ pub(crate) fn release(l: &Lookup, log: &dyn Fn(&str)) -> Result<Release, String>
 const DISTROS: &str = "distros.json";
 const PAGE: &str = "page.json";
 /// The tag of a download's part file, `FILE.part-<pid>-<nonce>`.
-const PART: &str = ".part-";
+pub(crate) const PART: &str = ".part-";
 
 /// A file that an index lists.
-struct Entry {
-    file: String,
-    size: u64,
-    sha256: String,
+pub(crate) struct Entry {
+    pub(crate) file: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
 }
 
 /// `Number.MAX_SAFE_INTEGER`.
@@ -497,14 +497,14 @@ fn recorded(file: &Path, md: &std::fs::Metadata, e: &Entry) -> bool {
 
 /// Records, in Node's format, that `file` with the stats `md` has the SHA-256 `sha256`. A failure
 /// is not logged: the next run hashes again, and a cache of root's would log on every run.
-fn record(file: &Path, md: &std::fs::Metadata, sha256: &str) {
+pub(crate) fn record(file: &Path, md: &std::fs::Metadata, sha256: &str) {
     let (size, ns) = (md.len(), mtime_ns(md));
     let text = format!(r#"{{"size":{size},"mtimeNs":"{ns}","sha256":"{sha256}"}}"#);
     let _ = engine::store(&suffixed(file, VERIFIED), text.as_bytes());
 }
 
 /// What the cache holds under a file's name.
-enum Cached {
+pub(crate) enum Cached {
     Missing,
     /// `whole`, and its SHA-256 is the entry's: by its record, else by a hash.
     Checked,
@@ -512,7 +512,7 @@ enum Cached {
     Failed(u64),
 }
 
-fn cache_state(file: &Path, e: &Entry) -> Cached {
+pub(crate) fn cache_state(file: &Path, e: &Entry) -> Cached {
     let Ok(md) = std::fs::symlink_metadata(file) else {
         return Cached::Missing;
     };
@@ -544,13 +544,13 @@ fn cache_state(file: &Path, e: &Entry) -> Cached {
 }
 
 /// Removes `file` while it is still the inode `ino`, not a file another host has put there since.
-fn remove_if_still(file: &Path, ino: u64) {
+pub(crate) fn remove_if_still(file: &Path, ino: u64) {
     if std::fs::symlink_metadata(file).is_ok_and(|m| m.ino() == ino) {
         let _ = std::fs::remove_file(file);
     }
 }
 
-fn sha256_of(mut f: File) -> Option<String> {
+pub(crate) fn sha256_of(mut f: File) -> Option<String> {
     let mut h = Sha256::new();
     std::io::copy(&mut f, &mut h).ok()?;
     Some(hex(&h.finalize()))
@@ -690,7 +690,7 @@ fn release_file(
 /// Streams `url` to a part file of its own (`FILE.part-<pid>-<nonce>`, see `tmpfile`), hashing
 /// it, renames it to `file` when its size and SHA-256 are the entry's and records the check
 /// (js/node/distro-fetch.ts:293-330). Returns the bytes.
-fn download(
+pub(crate) fn download(
     agent: &ureq::Agent,
     url: &str,
     file: &Path,

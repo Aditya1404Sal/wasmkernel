@@ -29,6 +29,7 @@ mod hostdir;
 mod http;
 mod images;
 mod jit;
+mod kernelset;
 mod kpatch;
 mod kwsparse;
 mod limits;
@@ -112,6 +113,7 @@ pub use fs::{
 pub use hostdir::HostDir;
 pub use images::is_name;
 pub use jit::JitTuning;
+pub use kernelset::{Download, KernelSet, KernelSetError, PinnedFile, PinnedSet, SET_P};
 pub use limits::ChannelLimits;
 pub use machine::{DataArg, DiskArg, Distro, Initrd, Options, disk_of, run};
 pub use memfs::{ChangeKind, ListenerId, MemChange, MemFs, RmOptions};
