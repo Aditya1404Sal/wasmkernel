@@ -4,7 +4,8 @@
 //! Named sandboxes on the wasmkernel machine: each starts from one prepared base, runs commands,
 //! takes files in and out as bytes, and closes; owners keep their sandboxes apart. One keeper
 //! thread per `Sandboxes` holds the time limits, whether or not anyone drives a command, and
-//! suspends idle sandboxes, which the next call restores.
+//! suspends idle sandboxes, which the next call restores. A fork branches a sandbox into a new
+//! one, and both run on.
 
 #![forbid(unsafe_code)]
 
@@ -13,6 +14,7 @@ mod command;
 mod config;
 mod egress;
 mod error;
+mod fork;
 mod keeper;
 mod names;
 mod options;
@@ -154,6 +156,17 @@ impl Owner {
         })
     }
 
+    /// A new sandbox `name` started from `snapshot` (the second half of a fork), `Forked`; a
+    /// snapshot that does not fit this config is `RestoreFailed`.
+    pub fn open_from(&self, name: &str, snapshot: Arc<Snapshot>) -> Result<Sandbox, Error> {
+        let opened = self.inner.open_from(&self.state, name, snapshot)?;
+        Ok(Sandbox {
+            owner: self.clone(),
+            name: name.to_string(),
+            opened,
+        })
+    }
+
     pub fn list(&self) -> Result<Vec<Info>, Error> {
         self.inner.list(&self.state)
     }
@@ -192,7 +205,7 @@ impl Sandbox {
         &self.name
     }
 
-    /// How the `open` that made this handle found the sandbox.
+    /// How the `open`, `open_from` or `fork` that made this handle found the sandbox.
     pub fn opened(&self) -> Opened {
         self.opened
     }
@@ -245,6 +258,24 @@ impl Sandbox {
         self.owner.inner.save(&self.owner.state, &self.name)
     }
 
+    /// A new sandbox `new_name` of the same owner, branched from this one's state now. Both run
+    /// on; a suspended one stays suspended.
+    pub fn fork(&self, new_name: &str) -> Result<Sandbox, Error> {
+        let owner = &self.owner;
+        let opened = owner.inner.fork(&owner.state, &self.name, new_name)?;
+        Ok(Sandbox {
+            owner: owner.clone(),
+            name: new_name.to_string(),
+            opened,
+        })
+    }
+
+    /// A live copy of the state, for an embedder that keeps snapshots itself. The machine runs on
+    /// (no caches dropped); a suspended one stays suspended.
+    pub fn snapshot(&self) -> Result<Arc<Snapshot>, Error> {
+        self.owner.inner.snapshot(&self.owner.state, &self.name)
+    }
+
     pub fn state(&self) -> Result<State, Error> {
         self.owner.inner.state(&self.owner.state, &self.name)
     }
@@ -266,7 +297,7 @@ impl Sandbox {
     }
 }
 
-/// How `open` found the sandbox.
+/// How `open` found the sandbox; `Forked` for one that `fork` or `open_from` made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Opened {

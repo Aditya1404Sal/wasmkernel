@@ -55,7 +55,7 @@ impl Drop for Inner {
 
 pub(crate) struct Registry {
     /// `shutdown` ran: no new owner, no open.
-    shut: bool,
+    pub(crate) shut: bool,
     /// Slots taken across the owners.
     slots: usize,
     pub(crate) owners: HashMap<u64, Arc<OwnerState>>,
@@ -267,13 +267,7 @@ impl Inner {
                 }
                 match table.live.get(name) {
                     Some(slot) => Found::Old(slot.clone()),
-                    None => {
-                        take_slot(&mut reg, &mut table, &self.config.limits)?;
-                        let slot = Slot::new(&owner.key, name, &self.config.log_prefix);
-                        table.live.insert(name.to_string(), slot.clone());
-                        table.ended.remove(name);
-                        Found::New(slot)
-                    }
+                    None => Found::New(self.add_slot(&mut reg, &mut table, owner, name)?),
                 }
             };
             let slot = match found {
@@ -305,6 +299,21 @@ impl Inner {
         }
     }
 
+    /// Takes the slots of a new sandbox `name` and puts it in the owner's table, `Starting`.
+    pub(crate) fn add_slot(
+        &self,
+        reg: &mut Registry,
+        table: &mut OwnerTable,
+        owner: &OwnerState,
+        name: &str,
+    ) -> Result<Arc<Slot>, Error> {
+        take_slot(reg, table, &self.config.limits)?;
+        let slot = Slot::new(&owner.key, name, &self.config.log_prefix);
+        table.live.insert(name.to_string(), slot.clone());
+        table.ended.remove(name);
+        Ok(slot)
+    }
+
     /// Restores the suspended `slot` from its saved file, taking its slots; None when it is no
     /// longer suspended (another call woke it).
     fn wake(&self, owner: &OwnerState, slot: &Arc<Slot>) -> Result<Option<Opened>, Error> {
@@ -327,7 +336,19 @@ impl Inner {
     /// Starts `slot` (in its owner's table, its slots taken) from its saved state, else from the
     /// base unless `restore`.
     fn start(&self, owner: &OwnerState, slot: &Arc<Slot>, restore: bool) -> Result<Opened, Error> {
-        match self.start_machine(owner, slot, restore) {
+        let started = self.start_machine(owner, slot, restore);
+        self.finish_start(owner, slot, started)
+    }
+
+    /// Makes `slot` `Running` with its started machine, unless the owner closed meanwhile; a
+    /// failed start frees the name and gives its slots back.
+    pub(crate) fn finish_start(
+        &self,
+        owner: &OwnerState,
+        slot: &Arc<Slot>,
+        started: Result<(Machine, Opened), Error>,
+    ) -> Result<Opened, Error> {
+        match started {
             Ok((machine, opened)) => {
                 {
                     let table = lock(&owner.table);
@@ -380,7 +401,12 @@ impl Inner {
             .map(|p| p.snapshot(&owner.okey, slot.name()))
             .filter(|file| file.is_file());
         let source = match saved {
-            Some(file) => Source::Saved(file),
+            Some(file) => {
+                if let Some(parent) = store::forked_from(&file) {
+                    slot.set_forked_from(&parent);
+                }
+                Source::Saved(file)
+            }
             None if restore => {
                 return Err(Error::RestoreFailed("the saved state is missing".into()));
             }
@@ -490,6 +516,14 @@ impl Inner {
             }
         }
         done
+    }
+
+    /// Moves `slot` to `Ended` if its machine has ended, after an op that saw the end.
+    pub(crate) fn settle(&self, owner: &OwnerState, slot: &Arc<Slot>) {
+        let ended = end_if_ended(&mut slot.lock());
+        if let Some((reason, machine)) = ended {
+            self.record_end(owner, slot, &reason, machine);
+        }
     }
 
     /// After `end_if_ended`, with no slot lock held: the name to the ended table, the slots back.

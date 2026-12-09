@@ -8,6 +8,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
@@ -76,10 +77,13 @@ fn sidecar(snapshot: &Path) -> PathBuf {
     ))
 }
 
-/// Writes through a temporary file and a rename, so a failure keeps the old file.
+/// Writes through a temporary file and a rename, so a failure keeps the old file. Each write has
+/// its own temporary name: two sandboxes of one owner write the marker at once.
 fn write_json(path: &Path, value: &Value) -> io::Result<()> {
+    static N: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let text = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
@@ -191,6 +195,13 @@ pub(crate) fn read_saved(path: &Path) -> Result<Snapshot, Error> {
     Snapshot::read_file(path).map_err(|e| Error::RestoreFailed(e.to_string()))
 }
 
+/// The `forked_from` of a saved file's sidecar; None without the key or a readable sidecar.
+pub(crate) fn forked_from(snapshot: &Path) -> Option<String> {
+    let text = std::fs::read(sidecar(snapshot)).ok()?;
+    let meta: Value = serde_json::from_slice(&text).ok()?;
+    meta.get("forked_from")?.as_str().map(String::from)
+}
+
 pub(crate) fn saved_bytes(paths: &Paths, okey: &str, name: &str) -> Option<u64> {
     std::fs::metadata(paths.snapshot(okey, name))
         .ok()
@@ -250,6 +261,49 @@ mod tests {
         // 2000-03-01 00:00:00 UTC, after a century leap year's February.
         let t = UNIX_EPOCH + Duration::from_secs(951_868_800);
         assert_eq!(rfc3339_utc(t), "2000-03-01T00:00:00Z");
+    }
+
+    #[test]
+    fn writes_of_one_json_file_at_once_all_succeed() {
+        let dir = std::env::temp_dir().join(format!("wks-json-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(MARKER);
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let marker = &marker;
+                s.spawn(move || {
+                    for _ in 0..50 {
+                        write_json(marker, &json!({ "n": n })).unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read(&marker).unwrap();
+        let meta: Value = serde_json::from_slice(&text).unwrap();
+        assert!(meta.get("n").is_some(), "{meta}");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(left.len(), 1, "temporary files left: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forked_from_is_read_back_from_the_sidecar() {
+        let dir = std::env::temp_dir().join(format!("wks-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap = dir.join("b.kwsnap.zst");
+        assert_eq!(forked_from(&snap), None);
+        let pairs = [
+            (json!({"sandbox": "b", "forked_from": "a"}), Some("a")),
+            (json!({"sandbox": "b"}), None),
+            (json!({"forked_from": 7}), None),
+        ];
+        for (meta, want) in pairs {
+            write_json(&sidecar(&snap), &meta).unwrap();
+            assert_eq!(forked_from(&snap).as_deref(), want, "{meta}");
+        }
+        std::fs::write(sidecar(&snap), b"not json").unwrap();
+        assert_eq!(forked_from(&snap), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

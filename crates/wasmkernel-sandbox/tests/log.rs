@@ -196,6 +196,35 @@ fn a_failing_prepare_keeps_its_stderr_tail() {
 }
 
 #[test]
+fn a_fork_logs_its_snapshot_and_start() {
+    let _one = serial();
+    let Some(sbs) = sandboxes(|_| {}) else {
+        return;
+    };
+    let a = sbs.open("a").unwrap();
+    a.fork("b").unwrap();
+    let start = "wasmkernel-sandbox: fork a -> b: snapshot ";
+    let forks: Vec<String> = lines("wasmkernel-sandbox")
+        .into_iter()
+        .map(|l| l.message)
+        .filter(|m| m.contains(": fork "))
+        .collect();
+    let [line] = &forks[..] else {
+        panic!("not one fork line: {forks:#?}");
+    };
+    let times = line
+        .strip_prefix(start)
+        .and_then(|t| t.strip_suffix(" ms"))
+        .and_then(|t| t.split_once(" ms, start "));
+    let Some((snapshot, started)) = times else {
+        panic!("{line}");
+    };
+    let (snapshot, started): (u64, u64) = (snapshot.parse().unwrap(), started.parse().unwrap());
+    eprintln!("FORK logged: snapshot {snapshot} ms, start {started} ms");
+    sbs.shutdown();
+}
+
+#[test]
 fn a_prepare_past_its_time_limit_is_killed() {
     let _one = serial();
     let Some(sbs) = sandboxes(|c| {

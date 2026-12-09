@@ -2,7 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The ops that write a running sandbox's state to disk: `Save`, and the idle `Suspend` the
-//! keeper claims (§6.6, §6.10). Each holds the slot's op while it runs.
+//! keeper claims (§6.6, §6.10). Each holds the slot's op while it runs. `begin_op` and
+//! `snapshot_now` serve the fork too.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use crate::slot::{Op, Phase, Slot, lock};
 use crate::store::{self, Paths};
 
 /// What `begin_op` found.
-enum Held {
+pub(crate) enum Held {
     /// Running, with the op taken.
     Running(Arc<Slot>, Machine),
     /// Suspended: its saved file is its state; no op is taken.
@@ -49,7 +50,7 @@ impl Drop for Saving<'_> {
 }
 
 /// Clears the slot's op when the call ends, also by a panic.
-struct OpGuard<'a>(&'a Slot);
+pub(crate) struct OpGuard<'a>(pub(crate) &'a Slot);
 
 impl Drop for OpGuard<'_> {
     fn drop(&mut self) {
@@ -65,13 +66,19 @@ const SNAPSHOT_RETRY: Duration = Duration::from_millis(50);
 /// The reason an idle stop gives, and the next call's `SandboxEnded`.
 const IDLE: &str = "idle";
 
-/// A snapshot of the running machine with the caches dropped; `stop` ends it there. Blocks.
-fn snapshot_now(machine: &Machine, stop: bool) -> Result<Arc<Snapshot>, Error> {
+/// A snapshot of the running machine; `stop` ends it there, `drop_caches` syncs and drops the
+/// guest's caches first. `what` names the op in an error. Blocks.
+pub(crate) fn snapshot_now(
+    machine: &Machine,
+    stop: bool,
+    drop_caches: bool,
+    what: &str,
+) -> Result<Arc<Snapshot>, Error> {
     let mut tries = 0;
     loop {
         let opts = SnapshotOptions {
             stop,
-            drop_caches: Some(true),
+            drop_caches: Some(drop_caches),
             ..SnapshotOptions::default()
         };
         match machine.snapshot(opts) {
@@ -86,7 +93,7 @@ fn snapshot_now(machine: &Machine, stop: bool) -> Result<Arc<Snapshot>, Error> {
                 if let Some(exit) = machine.wait_timeout(Duration::ZERO) {
                     return Err(Error::SandboxEnded(end_reason(&exit)));
                 }
-                return Err(Error::Other(format!("the save failed: {e}")));
+                return Err(Error::Other(format!("the {what} failed: {e}")));
             }
         }
     }
@@ -95,7 +102,7 @@ fn snapshot_now(machine: &Machine, stop: bool) -> Result<Arc<Snapshot>, Error> {
 impl Inner {
     /// Takes `op` on the running sandbox `name` once no start and no op holds it; `Busy` while a
     /// command runs (a saved state never holds a half-run command). A suspended one takes no op.
-    fn begin_op(&self, owner: &OwnerState, name: &str, op: Op) -> Result<Held, Error> {
+    pub(crate) fn begin_op(&self, owner: &OwnerState, name: &str, op: Op) -> Result<Held, Error> {
         loop {
             let slot = self.find(owner, name)?;
             let mut state = slot.ready();
@@ -135,13 +142,10 @@ impl Inner {
         };
         let done = {
             let _op = OpGuard(&slot);
-            self.write_state(paths, owner, name, &machine)
+            self.write_state(paths, owner, &slot, &machine)
         };
         if let Err(Error::SandboxEnded(_)) = &done {
-            let ended = end_if_ended(&mut slot.lock());
-            if let Some((reason, machine)) = ended {
-                self.record_end(owner, &slot, &reason, machine);
-            }
+            self.settle(owner, &slot);
         }
         done
     }
@@ -151,31 +155,31 @@ impl Inner {
         &self,
         paths: &Paths,
         owner: &OwnerState,
-        name: &str,
+        slot: &Slot,
         machine: &Machine,
     ) -> Result<u64, Error> {
-        let _saving = self.reserve_saved(paths, owner, name)?;
+        let _saving = self.reserve_saved(paths, owner, slot.name())?;
         let _permit = self.permits.acquire();
-        let snap = snapshot_now(machine, false)?;
-        self.write_saved(paths, owner, name, &snap)
+        let snap = snapshot_now(machine, false, true, "save")?;
+        self.write_saved(paths, owner, slot, &snap)
     }
 
-    /// The snapshot file of `name` and its sidecar; the size on disk.
+    /// The snapshot file of the sandbox and its sidecar; the size on disk.
     fn write_saved(
         &self,
         paths: &Paths,
         owner: &OwnerState,
-        name: &str,
+        slot: &Slot,
         snap: &Snapshot,
     ) -> Result<u64, Error> {
         store::write_saved(
             paths,
             &owner.spec,
-            name,
+            slot.name(),
             &self.config,
             &self.set,
             snap,
-            None,
+            slot.forked_from(),
         )
         .map_err(|e| Error::Other(format!("the save failed: {e}")))
     }
@@ -297,7 +301,7 @@ impl Inner {
             return Idled::Runs(None);
         };
         let _permit = self.permits.acquire();
-        let snap = match snapshot_now(machine, true) {
+        let snap = match snapshot_now(machine, true, true, "save") {
             Ok(snap) => snap,
             Err(Error::SandboxEnded(reason)) => return Idled::Ended(reason),
             Err(e) => {
@@ -305,7 +309,7 @@ impl Inner {
                 return Idled::Runs(None);
             }
         };
-        let written = self.write_saved(paths, owner, name, &snap);
+        let written = self.write_saved(paths, owner, slot, &snap);
         // It stopped at the snapshot; this waits for its end.
         machine.stop(MachineExit {
             code: 0,

@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Fork, snapshot and open_from (§6.8): the parent's state now, from a live snapshot with no
+//! cache drop or from a suspended parent's file, and a new sandbox started from it.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use wasmkernel::Snapshot;
+
+use crate::Opened;
+use crate::command::end_reason;
+use crate::error::Error;
+use crate::names::check_name;
+use crate::registry::{Inner, OwnerState};
+use crate::save::{Held, OpGuard, snapshot_now};
+use crate::slot::{Op, Slot, lock};
+use crate::store;
+
+impl Inner {
+    /// Forks the sandbox `parent` into the new sandbox `child` of the same owner; both run on.
+    pub(crate) fn fork(
+        &self,
+        owner: &OwnerState,
+        parent: &str,
+        child: &str,
+    ) -> Result<Opened, Error> {
+        let slot = self.claim_new(owner, child)?;
+        slot.set_forked_from(parent);
+        let held = match self.begin_op(owner, parent, Op::Fork) {
+            Ok(held) => held,
+            Err(e) => return self.finish_start(owner, &slot, Err(e)),
+        };
+        let permit = self.permits.acquire();
+        let began = Instant::now();
+        let snap = match self.state_now(owner, parent, held, "fork") {
+            Ok(snap) => snap,
+            Err(e) => {
+                drop(permit);
+                return self.finish_start(owner, &slot, Err(e));
+            }
+        };
+        let paused = began.elapsed();
+        let began = Instant::now();
+        // The snapshot moves into the child's options: the fork keeps no handle of it (step 6).
+        let booted = self.boot(owner, &slot, snap);
+        let started = began.elapsed();
+        drop(permit);
+        let booted = booted
+            .map(|machine| (machine, Opened::Forked))
+            .map_err(|e| {
+                Error::Other(format!(
+                    "the fork failed: {}; the console's end: {}",
+                    end_reason(&e),
+                    slot.console_end()
+                ))
+            });
+        let opened = self.finish_start(owner, &slot, booted)?;
+        tracing::info!(
+            owner = %owner.key,
+            sandbox = child,
+            "{}: fork {parent} -> {child}: snapshot {} ms, start {} ms",
+            self.config.log_prefix,
+            paused.as_millis(),
+            started.as_millis()
+        );
+        Ok(opened)
+    }
+
+    /// A live copy of the sandbox `name`'s state, by fork's rule; the machine runs on.
+    pub(crate) fn snapshot(&self, owner: &OwnerState, name: &str) -> Result<Arc<Snapshot>, Error> {
+        let held = self.begin_op(owner, name, Op::Snapshot)?;
+        let _permit = self.permits.acquire();
+        self.state_now(owner, name, held, "snapshot")
+    }
+
+    /// A new sandbox `name` started from `snap`; a start that fails is `RestoreFailed`.
+    pub(crate) fn open_from(
+        &self,
+        owner: &OwnerState,
+        name: &str,
+        snap: Arc<Snapshot>,
+    ) -> Result<Opened, Error> {
+        let slot = self.claim_new(owner, name)?;
+        let booted = {
+            let _permit = self.permits.acquire();
+            self.boot(owner, &slot, snap)
+        };
+        let booted = booted
+            .map(|machine| (machine, Opened::Forked))
+            .map_err(|e| Error::RestoreFailed(end_reason(&e)));
+        self.finish_start(owner, &slot, booted)
+    }
+
+    /// The new sandbox `name` of a fork or an open_from, `Starting` with its slots taken; a name
+    /// in use or with a saved state is `Busy`.
+    fn claim_new(&self, owner: &OwnerState, name: &str) -> Result<Arc<Slot>, Error> {
+        check_name(name)?;
+        let saved = self
+            .paths
+            .as_ref()
+            .is_some_and(|p| p.snapshot(&owner.okey, name).is_file());
+        let mut reg = lock(&self.registry);
+        let mut table = lock(&owner.table);
+        if reg.shut || table.closed {
+            return Err(Error::OwnerClosed);
+        }
+        if table.live.contains_key(name) {
+            return Err(Error::Busy(format!("{name} is open")));
+        }
+        if saved {
+            return Err(Error::Busy(format!("{name} has a saved state")));
+        }
+        self.add_slot(&mut reg, &mut table, owner, name)
+    }
+
+    /// The state of `name` now: a snapshot with no cache drop under its op (cleared on return),
+    /// or a suspended one's saved file. The caller holds a start permit.
+    fn state_now(
+        &self,
+        owner: &OwnerState,
+        name: &str,
+        held: Held,
+        what: &str,
+    ) -> Result<Arc<Snapshot>, Error> {
+        let (slot, machine) = match held {
+            Held::Running(slot, machine) => (slot, machine),
+            Held::Suspended => {
+                let file = self.save_paths()?.snapshot(&owner.okey, name);
+                return store::read_saved(&file).map(Arc::new).map_err(|e| match e {
+                    Error::RestoreFailed(text) => {
+                        Error::Other(format!("the {what} failed: {text}"))
+                    }
+                    e => e,
+                });
+            }
+        };
+        let taken = {
+            let _op = OpGuard(&slot);
+            snapshot_now(&machine, false, false, what)
+        };
+        if let Err(Error::SandboxEnded(_)) = &taken {
+            self.settle(owner, &slot);
+        }
+        taken
+    }
+}

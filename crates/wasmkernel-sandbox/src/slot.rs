@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use wasmkernel::Machine;
@@ -40,7 +40,6 @@ pub(crate) enum Phase {
 
 /// The one op a running sandbox has at a time; commands and other ops wait for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Fork and Snapshot come with those calls
 pub(crate) enum Op {
     Save,
     Fork,
@@ -65,6 +64,8 @@ pub(crate) struct Slot {
     jobs: Mutex<Jobs>,
     /// The last call or command end; the idle sweep counts from it.
     last_use: Mutex<Instant>,
+    /// The parent of a sandbox a fork made, for its sidecar.
+    forked_from: OnceLock<String>,
 }
 
 /// The commands running in a sandbox, from admission to their end (SB5).
@@ -89,11 +90,21 @@ impl Slot {
             ring: Arc::new(Ring::default()),
             jobs: Mutex::new(Jobs::default()),
             last_use: Mutex::new(Instant::now()),
+            forked_from: OnceLock::new(),
         })
     }
 
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn forked_from(&self) -> Option<&str> {
+        self.forked_from.get().map(String::as_str)
+    }
+
+    /// Records the parent once; a later call keeps the first.
+    pub(crate) fn set_forked_from(&self, parent: &str) {
+        let _ = self.forked_from.set(parent.to_string());
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, SlotState> {
