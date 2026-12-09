@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Helpers the real-kernel tests share.
+#![allow(dead_code)]
+
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use wasmkernel_sandbox::{Config, KernelSet, Kernels};
+
+pub struct TestSet {
+    pub dir: PathBuf,
+    pub cpus: u32,
+    pub cache: PathBuf,
+}
+
+/// The set named by `WASMKERNEL_TEST_SET`, or None after printing the skip line CHECK looks for.
+pub fn test_set() -> Option<TestSet> {
+    let Some(dir) = std::env::var_os("WASMKERNEL_TEST_SET") else {
+        eprintln!("skipped: set WASMKERNEL_TEST_SET");
+        return None;
+    };
+    let cpus = std::env::var("WASMKERNEL_TEST_CPUS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let cache = match std::env::var_os("WASMKERNEL_TEST_CACHE") {
+        Some(c) => PathBuf::from(c),
+        None => {
+            let t = TempDir::new();
+            let p = t.0.clone();
+            std::mem::forget(t);
+            p
+        }
+    };
+    Some(TestSet {
+        dir: PathBuf::from(dir),
+        cpus,
+        cache,
+    })
+}
+
+pub fn config(set: &TestSet) -> Config {
+    Config {
+        kernels: Kernels::Set(KernelSet::from_dir(&set.dir).unwrap()),
+        cpus: set.cpus,
+        cache_dir: Some(set.cache.clone()),
+        ..Config::default()
+    }
+}
+
+/// A fresh folder (mode 0700), removed on drop.
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new() -> TempDir {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("wks-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        TempDir(d)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An upper bound: `d` in release, 3 x `d` in debug.
+pub fn slack(d: Duration) -> Duration {
+    if cfg!(debug_assertions) { d * 3 } else { d }
+}
