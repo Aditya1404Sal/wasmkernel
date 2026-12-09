@@ -1,0 +1,6 @@
+package wasmkernel:wasm-agent@0.1.0;
+
+world agent {
+  import wasi:cli/environment@0.3.0;
+  export wasi:cli/run@0.3.0;
+}
