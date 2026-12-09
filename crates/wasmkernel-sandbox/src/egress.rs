@@ -29,7 +29,6 @@ impl Egress {
         Egress::AllowHosts(hosts.into_iter().map(Into::into).collect())
     }
 
-    #[allow(dead_code)] // used by the sandbox tasks that follow
     fn allows(&self, req: &EgressRequest<'_>) -> bool {
         match self {
             Egress::None => false,
@@ -62,7 +61,6 @@ pub struct EgressRequest<'a> {
     pub sandbox: &'a str,
 }
 
-#[allow(dead_code)] // used by the sandbox tasks that follow
 fn host_matches(pattern: &str, host: &str) -> bool {
     let (pattern, host) = (pattern.to_ascii_lowercase(), host.to_ascii_lowercase());
     match pattern.strip_prefix("*.") {
@@ -74,7 +72,6 @@ fn host_matches(pattern: &str, host: &str) -> bool {
 }
 
 /// Asks the egress by the sniffed name, else by the looked-up name; no name refuses unasked.
-#[allow(dead_code)] // used by the sandbox tasks that follow
 pub(crate) fn decide(egress: &Egress, info: &PolicyInfo, owner: &str, sandbox: &str) -> Verdict {
     let (scheme, host) = match (
         info.protocol,
@@ -105,7 +102,6 @@ pub(crate) fn decide(egress: &Egress, info: &PolicyInfo, owner: &str, sandbox: &
 
 /// The sandbox's network: direct backend, closed, capped; connects by the sniffed name so a rule by
 /// name holds against a guest that lies about it. `owner` is the owner's save key.
-#[allow(dead_code)] // used by the sandbox tasks that follow
 pub(crate) fn net(cfg: &Config, owner: &str, sandbox: &str) -> Net {
     let mut net = Net::cli(NetBackendKind::Direct, None);
     net.policy = Policy {

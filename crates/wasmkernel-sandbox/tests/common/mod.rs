@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use wasmkernel_sandbox::{Config, KernelSet, Kernels};
+use wasmkernel_sandbox::{Cmd, Config, Exit, KernelSet, Kernels, Limits, Sandbox};
 
 pub struct TestSet {
     pub dir: PathBuf,
@@ -76,4 +76,16 @@ impl Drop for TempDir {
 /// An upper bound: `d` in release, 3 x `d` in debug.
 pub fn slack(d: Duration) -> Duration {
     if cfg!(debug_assertions) { d * 3 } else { d }
+}
+
+/// The guest's processes (`ps -o args` as root), one per line.
+pub fn ps(sb: &Sandbox) -> String {
+    stdout(sb, Cmd::new("ps -o args").root())
+}
+
+/// The stdout of `cmd`, which must end with status 0.
+pub fn stdout(sb: &Sandbox, cmd: impl Into<Cmd>) -> String {
+    let out = sb.run(cmd, Limits::default()).unwrap();
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }

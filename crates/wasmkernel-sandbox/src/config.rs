@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The config and its checks, and `Sandboxes::new`.
+//! The config and its checks, and the kernel set it resolves to.
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use wasmkernel::{Download, KernelSet};
@@ -218,60 +216,10 @@ pub(crate) fn resolve(cfg: &Config) -> Result<KernelSet, Error> {
     }
 }
 
-struct Inner {
-    // Read by the later tasks that open sandboxes.
-    #[allow(dead_code)]
-    config: Config,
-    #[allow(dead_code)]
-    kernels: KernelSet,
-    live: AtomicUsize,
-    bases_built: AtomicUsize,
-}
-
-/// Every sandbox of one config. Clones share them.
-#[derive(Clone)]
-pub struct Sandboxes {
-    inner: Arc<Inner>,
-}
-
-impl std::fmt::Debug for Sandboxes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sandboxes")
-            .field("stats", &self.stats())
-            .finish()
-    }
-}
-
-impl Sandboxes {
-    /// Checks the config and verifies (or fetches) the kernel set.
-    pub fn new(config: Config) -> Result<Sandboxes, Error> {
-        config.check()?;
-        let kernels = resolve(&config)?;
-        let inner = Inner {
-            config,
-            kernels,
-            live: AtomicUsize::new(0),
-            bases_built: AtomicUsize::new(0),
-        };
-        Ok(Sandboxes {
-            inner: Arc::new(inner),
-        })
-    }
-
-    pub fn stats(&self) -> Stats {
-        Stats {
-            live: self.inner.live.load(Ordering::SeqCst),
-            bases_built: self.inner.bases_built.load(Ordering::SeqCst),
-            max_sandboxes: self.inner.config.limits.max_sandboxes,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
+    use crate::Sandboxes;
 
     #[test]
     fn defaults_are_the_specs() {

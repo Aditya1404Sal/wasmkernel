@@ -6,7 +6,6 @@
 use crate::error::Error;
 
 /// 1 to 63 of `a-z 0-9 . _ -`, the first a letter or a digit.
-#[allow(dead_code)] // used by the sandbox tasks that follow
 pub(crate) fn check_name(name: &str) -> Result<(), Error> {
     let ok = (1..=63).contains(&name.len())
         && name.bytes().all(|b| {
