@@ -23,9 +23,9 @@
 //!     save_dir: Some("saves".into()),
 //!     ..Default::default()
 //! })?;
-//! let sb = sandboxes.open("task-42")?;            // about 35 ms from the base in memory (N3)
+//! let sb = sandboxes.open("task-42")?;            // about 25 ms from the base in memory
 //! let out = sb.run("python3 -c 'print(1)'", Limits::time(Duration::from_secs(5)))?;
-//! let try_b = sb.fork("task-42-b")?;              // the parent pauses 16 to 79 ms (M1)
+//! let try_b = sb.fork("task-42-b")?;              // about 35 ms; the parent pauses about 10 ms
 //! sb.save()?;                                     // survives a restart
 //! # let _ = (out, try_b);
 //! # Ok(())
@@ -35,14 +35,27 @@
 //! # What it costs
 //!
 //! Measured on an Apple M5 Pro Mac and on an arm64 Linux VM, with the pinned kernel set, at 1, 2
-//! and 4 CPUs. A prepared sandbox is 118 to 137 MB when its memory is saved raw.
+//! and 4 CPUs. Each figure is a median, and the range covers both machines and the three CPU
+//! counts. To measure your own machine, run `cargo test --release -p wasmkernel-sandbox --test
+//! probes numbers -- --exact --ignored --nocapture` with `WASMKERNEL_TEST_CPUS` set to the CPU
+//! count.
 //!
-//! | What | Time | Source |
-//! |---|---|---|
-//! | The parent's pause during `fork` (the live snapshot) | 16 to 79 ms | M1, the release CLI's live save, at that size |
-//! | A start from the base in memory (`open`) | 31 to 38 ms, median | N3, later starts in the wasmCloud plugin |
-//! | `save` | 0.25 to 0.41 s | N8, a save in the wasmCloud plugin; 33 to 35 MB on disk (zstd) |
-//! | A restore after a restart | about 0.11 s (0.104 to 0.127 s) | N9, a restore in the wasmCloud plugin |
+//! | What | Median |
+//! |---|---|
+//! | `Sandboxes::new` with a kernel set you have | 27 to 29 ms |
+//! | `open` from the base in memory | about 25 ms |
+//! | `fork`, call to return | 34 to 38 ms |
+//! | The parent's pause during `fork` (the live snapshot) | 9 to 11 ms |
+//! | The first command in a new fork | 23 ms at 1 CPU, 6 to 7 ms at 2 and 4 CPUs |
+//! | A command in a warm sandbox (`true`) | 3.5 to 4.3 ms |
+//! | `save`, empty `prepare` | 37 to 64 ms; 3.3 to 4.7 MB on disk (zstd), 28 to 50 MB raw |
+//! | `save`, with Python, git, curl and jq | 0.22 to 0.34 s (all runs); 33 to 35 MB on disk, 118 to 139 MB raw |
+//! | A restore in a new `Sandboxes`, empty `prepare` | 35 to 49 ms |
+//! | A restore in a new `Sandboxes`, with Python, git, curl and jq | 0.12 to 0.13 s |
+//! | One idle sandbox adds | 3, 5 and 7 threads at 1, 2 and 4 CPUs; 48 to 100 MiB of RSS |
+//!
+//! At 2 CPUs and more, the first `fork` right after a command takes 80 to 170 ms: the kernel is
+//! still finishing the grace periods that the command started. Later forks take the time above.
 //!
 //! # CPUs
 //!

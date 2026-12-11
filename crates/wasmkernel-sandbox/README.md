@@ -14,9 +14,9 @@ let sandboxes = Sandboxes::new(Config {
     save_dir: Some("saves".into()),
     ..Default::default()
 })?;
-let sb = sandboxes.open("task-42")?;            // about 35 ms from the base in memory (N3)
+let sb = sandboxes.open("task-42")?;            // about 25 ms from the base in memory
 let out = sb.run("python3 -c 'print(1)'", Limits::time(Duration::from_secs(5)))?;
-let try_b = sb.fork("task-42-b")?;              // the parent pauses 16 to 79 ms (M1)
+let try_b = sb.fork("task-42-b")?;              // about 35 ms; the parent pauses about 10 ms
 sb.save()?;                                     // survives a restart
 ```
 
