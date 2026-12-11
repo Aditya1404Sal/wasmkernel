@@ -344,16 +344,18 @@ mod numbers {
         since.elapsed().as_secs_f64() * 1000.0
     }
 
-    /// `median / p95 / n` of a list of values.
+    /// `median / p95 / n` and the first value of a list of values.
     pub fn stat(label: &str, unit: &str, mut v: Vec<f64>) {
+        let first = v[0];
         v.sort_by(f64::total_cmp);
         let at = |q: f64| v[(((v.len() - 1) as f64) * q).ceil() as usize];
         println!(
-            "NUMBERS {label}: median {:.1} p95 {:.1} min {:.1} max {:.1} {unit} (n={})",
+            "NUMBERS {label}: median {:.1} p95 {:.1} min {:.1} max {:.1} first {:.1} {unit} (n={})",
             at(0.5),
             at(0.95),
             v[0],
             v[v.len() - 1],
+            first,
             v.len()
         );
     }
