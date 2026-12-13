@@ -548,3 +548,45 @@ fn numbers_idle() {
     }
     sbs.shutdown();
 }
+
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn forks_right_after_a_command() {
+    let Some(set) = test_set() else { return };
+    let n: usize = std::env::var("WASMKERNEL_FORK_LOOP_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(150);
+    let mut c = config(&set);
+    c.limits.max_sandboxes_per_owner = 16;
+    let cpus = c.cpus;
+    let sbs = Sandboxes::new(c).unwrap();
+    sbs.prepare().unwrap();
+    let (mut failed, mut slow) = (0, 0);
+    for k in 0..n {
+        let parent = sbs.open(&format!("p{k}")).unwrap();
+        parent.run("true", Limits::default()).unwrap();
+        let child = match parent.fork(&format!("c{k}")) {
+            Ok(child) => child,
+            Err(e) => {
+                println!("fork {k} failed: {e}");
+                failed += 1;
+                parent.close().unwrap();
+                continue;
+            }
+        };
+        let t = std::time::Instant::now();
+        let r = child.run("true", Limits::default());
+        if t.elapsed() > Duration::from_millis(50) {
+            slow += 1;
+        }
+        if let Err(e) = r {
+            println!("fork {k}: the child's command failed: {e}");
+            failed += 1;
+        }
+        let _ = child.close();
+        let _ = parent.close();
+    }
+    println!("FORKLOOP cpus={cpus} forks={n} failed={failed} slow={slow}");
+    assert_eq!(failed, 0);
+}

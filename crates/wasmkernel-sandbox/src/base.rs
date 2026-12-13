@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use wasmkernel::{
     Command, Control, End, Exit as MachineExit, KernelSet, Machine, Process, SessionError,
-    Snapshot, SnapshotOptions, StreamReader, User,
+    Snapshot, StreamReader, User,
 };
 
 use crate::command::{READ_CHUNK, READS_PER_POLL, block_on_until, group_kill};
@@ -19,6 +19,7 @@ use crate::egress;
 use crate::error::Error;
 use crate::maps::{self, Reservation};
 use crate::options::options;
+use crate::save::snapshot_now;
 use crate::slot::{LogLines, Ring, RingWriter, last_line, lock, split_lines};
 
 /// The guest's `threads-max` stays this far below `max_tasks`: at most 5 more host tasks than guest
@@ -215,13 +216,11 @@ fn make(cfg: &Config, machine: &Machine) -> Result<Arc<Snapshot>, String> {
     if !cfg.prepare.is_empty() {
         run_prepare(cfg, machine)?;
     }
-    machine
-        .snapshot(SnapshotOptions {
-            stop: true,
-            drop_caches: Some(true),
-            ..SnapshotOptions::default()
-        })
-        .map_err(|e| format!("base: the snapshot failed: {e}"))
+    // Retried while packets are in flight, as a save's and a fork's snapshot are.
+    snapshot_now(machine, true, true, "snapshot").map_err(|e| match e {
+        Error::Other(text) => format!("base: {text}"),
+        e => format!("base: the snapshot failed: {e}"),
+    })
 }
 
 /// One stream of `prepare`, logged line by line as it comes; stderr keeps its tail.
