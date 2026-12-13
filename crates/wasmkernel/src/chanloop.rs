@@ -650,6 +650,7 @@ impl ChanLoop {
         given: Vec<MountSpec>,
         now: Instant,
     ) -> Result<Vec<(u32, u32)>, String> {
+        self.host.restored();
         let (table, _, mut lp) = self.parts();
         let Restored { keep, rest } = table.restore(saved, given, &mut lp, now)?;
         self.boot_mounts(rest);

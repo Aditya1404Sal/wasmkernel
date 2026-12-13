@@ -497,6 +497,17 @@ impl VsockHost {
         }
     }
 
+    /// A restored kernel may still hold the snapshot host's sockets on the first ports, and their
+    /// late packets would hit new connections there: this host connects from a random port on.
+    pub(crate) fn restored(&mut self) {
+        let mut b = [0u8; 4];
+        // SAFETY: `b` is valid for writes of its 4 bytes, under getentropy's 256.
+        if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } == 0 {
+            self.next_port =
+                FIRST_HOST_PORT + u32::from_ne_bytes(b) % (LAST_PORT - FIRST_HOST_PORT);
+        }
+    }
+
     /// The kernel's driver started: its CID, and the largest packet it takes.
     pub(crate) fn device_ready(&mut self, guest_cid: u32, rx_max: u32) {
         self.guest_cid = u64::from(guest_cid);
@@ -2796,5 +2807,14 @@ mod tests {
         assert_eq!(all, [(9, FIRST_HOST_PORT), (1000, 7)]);
         assert_eq!(w.host.ports(c), Some((FIRST_HOST_PORT, 9)));
         assert_eq!(w.host.ports(id), Some((7, 1000)));
+    }
+
+    #[test]
+    fn a_restored_host_connects_from_another_port() {
+        let mut w = wire();
+        assert_eq!(w.host.next_port, FIRST_HOST_PORT);
+        w.host.restored();
+        assert!((FIRST_HOST_PORT..LAST_PORT).contains(&w.host.next_port));
+        assert_ne!(w.host.next_port, FIRST_HOST_PORT);
     }
 }
