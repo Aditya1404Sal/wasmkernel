@@ -1702,13 +1702,15 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   `[host] forward to guest port G: more than N connections; resetting new
   ones` (once per forward), `[host] vsock: poll failed: why` and
   `[host] vsock: the channel thread did not stop within 2 s; left
-  running`. A start that fails ends with `cannot forward ADDR to guest
-  port G: why` or `cannot start the guest channel: why` (exit 1).
+  running`. A start that fails ends with `command name "NAME": ...` (a
+  boot command's name that is not valid, as Node's `CommandError`),
+  `cannot forward ADDR to guest port G: why` or `cannot start the guest
+  channel: why` (exit 1).
 - Log lines of the services, on stderr: `[host] command NAME failed: ERR`
   (a handler's error or panic; the guest's bytes escaped as `\xNN`),
-  `[host] host commands: ...` (a sync that failed or a boot name that is
-  invalid), `[host] shm: ...` (a bad page list, a request buffer outside
-  memory, an export past the 4,096, late CLOSEs dropped), and `[wasi] ...`:
+  `[host] host commands: ...` (a sync that failed), `[host] shm: ...` (a
+  bad page list, a request buffer outside memory, an export past the 4,096,
+  late CLOSEs dropped), and `[wasi] ...`:
   `bad first frame`, `bad START frame: WHY`, `NAME: ...; connection reset`,
   `cannot start a thread: ERR`, `wasi_snapshot_preview1.NAME is not
   implemented (ENOSYS)` (once per import and program),

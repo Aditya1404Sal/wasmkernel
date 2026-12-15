@@ -30,7 +30,7 @@ use crate::tasks::LiveTasks;
 use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
-use crate::{engine, images, kpatch, kwsparse, load, mounts, netroutes};
+use crate::{commands, engine, images, kpatch, kwsparse, load, mounts, netroutes};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
 /// bundle has a command line, or there are disks and no initramfs.
@@ -682,6 +682,10 @@ pub(crate) fn start_channel(
     let Some(v) = &opts.vsock else {
         return Ok(None);
     };
+    // Node's createKernel checks the names before it boots (`parseCommands`).
+    for c in &v.commands {
+        commands::check_command_name(&c.name).map_err(|e| e.message)?;
+    }
     let cannot = |e: std::io::Error| format!("cannot start the guest channel: {e}");
     let (mut lp, shared, api) =
         ChanLoop::new(&v.limits, control.clone(), log.clone()).map_err(cannot)?;
@@ -3910,6 +3914,26 @@ pub(crate) mod tests {
 
     fn quiet(_: &mut CommandContext) -> Result<CommandExit, CommandFailure> {
         Ok(CommandExit::Status(0))
+    }
+
+    #[test]
+    fn a_bad_boot_command_name_fails_the_start_before_the_kernel_is_read() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let r = run_wasm(b"", |o| {
+            o.kernel = Some(PathBuf::from("/nonexistent/kernel.wasm"));
+            o.vsock = Some(Vsock {
+                commands: vec![
+                    CommandSpec::new("ok", quiet),
+                    CommandSpec::new("a b", quiet),
+                ],
+                // The names are checked before anything binds.
+                ..forwarding(taken.local_addr().unwrap())
+            });
+        });
+        assert_eq!(r.exit.code, 1, "{r:?}");
+        let want = "command name \"a b\": 1 to 64 letters, digits, ";
+        assert!(r.exit.reason.starts_with(want), "{r:?}");
+        assert_eq!(r.log, "", "{r:?}");
     }
 
     #[test]
