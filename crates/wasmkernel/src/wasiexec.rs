@@ -1737,6 +1737,39 @@ mod tests {
         t.join().unwrap();
     }
 
+    /// Node makes a non-shared env.memory from the import's limits; with no memory at all a
+    /// program exits 126 at its start, as Node's.
+    #[test]
+    fn an_imported_memory_is_made_and_a_module_with_none_is_refused() {
+        let rig = rig();
+        let _server = serve(&rig, &WasiOptions::closed());
+        let wat = |s: &str| wat::parse_str(s).unwrap();
+        let exit7 = wat(
+            r#"(module (import "env" "memory" (memory 1)) (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (func (export "_start") (call $exit (i32.const 7))))"#,
+        );
+        assert_eq!(
+            refused(&rig, &start_of(&exit7, 1), &exit7),
+            (7, String::new())
+        );
+        // The program's calls use that memory: its data segment is printed from it.
+        let print = wat(
+            r#"(module (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32))) (import "env" "memory" (memory 1 2)) (data (i32.const 16) "hi") (func (export "_start") (i32.store (i32.const 0) (i32.const 16)) (i32.store (i32.const 4) (i32.const 2)) (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#,
+        );
+        let (_, r) = run(&rig, &start_of(&print, 2), &print);
+        assert_eq!(
+            (r.exit, r.stdout),
+            (Some((0, String::new())), b"hi".to_vec())
+        );
+        let none = wat(
+            r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (func (export "_start") (call $exit (i32.const 0))))"#,
+        );
+        let text = "kwwasi: /w/prog.wasm: exports no memory";
+        assert_eq!(
+            refused(&rig, &start_of(&none, 3), &none),
+            (126, text.into())
+        );
+    }
+
     /// The EXIT a START gets for `module` under `st`.
     fn refused(rig: &ApiRig, st: &WasiStart, module: &[u8]) -> (u32, String) {
         run(rig, st, module).1.exit.expect("an EXIT")

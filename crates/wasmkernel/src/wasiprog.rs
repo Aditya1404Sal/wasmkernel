@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use wasmtime::{
-    Caller, Config, Engine, ExternType, FuncType, Linker, Memory, Module, SharedMemory, Store,
-    Trap, UpdateDeadline, Val, ValType,
+    Caller, Config, Engine, ExternType, FuncType, Linker, Memory, MemoryType, Module, SharedMemory,
+    Store, Trap, UpdateDeadline, Val, ValType,
 };
 
 use crate::mem::{Fault, GuestMem};
@@ -1591,7 +1591,17 @@ pub(crate) fn run_program(
     run_entry(engine, module, linker, st, Entry::Start)
 }
 
-/// Instantiates the module (on the program's env.memory when it is shared) and runs `entry`.
+/// The env.memory a module imports when it is not shared.
+fn own_memory_import(module: &Module) -> Option<MemoryType> {
+    module.imports().find_map(|i| match i.ty() {
+        ExternType::Memory(t) if i.module() == "env" && i.name() == "memory" && !t.is_shared() => {
+            Some(t)
+        }
+        _ => None,
+    })
+}
+
+/// Instantiates the module (on the program's env.memory when it imports one) and runs `entry`.
 pub(crate) fn run_entry(
     engine: &Engine,
     module: &Module,
@@ -1622,8 +1632,8 @@ pub(crate) fn run_entry(
     }
     let killed = |store: &Store<ProgState>| store.data().kill.load(Ordering::Acquire);
     let with_memory;
-    let linker = match store.data().shared.clone() {
-        Some(m) => {
+    let linker = match (store.data().shared.clone(), own_memory_import(module)) {
+        (Some(m), _) => {
             let mut l = linker.clone();
             if let Err(e) = l.define(&store, "env", "memory", m) {
                 return Ending::Refused(e.root_cause().to_string());
@@ -1631,7 +1641,21 @@ pub(crate) fn run_entry(
             with_memory = l;
             &with_memory
         }
-        None => linker,
+        // An env.memory that is not shared is the program's own, made from the import's limits.
+        (None, Some(ty)) => {
+            let made = Memory::new(&mut store, ty);
+            let mut l = linker.clone();
+            let m = match made.and_then(|m| l.define(&store, "env", "memory", m).map(|_| m)) {
+                Ok(m) => m,
+                Err(e) => {
+                    return Ending::Refused(format!("cannot make its memory: {}", e.root_cause()));
+                }
+            };
+            store.data_mut().memory = Some(m);
+            with_memory = l;
+            &with_memory
+        }
+        (None, None) => linker,
     };
     let instance = match linker.instantiate(&mut store, module) {
         Ok(i) => i,
@@ -1645,9 +1669,14 @@ pub(crate) fn run_entry(
             };
         }
     };
-    store.data_mut().memory = instance.get_memory(&mut store, "memory");
     if killed(&store) {
         return Ending::Killed;
+    }
+    if store.data().memory.is_none() && store.data().shared.is_none() {
+        match instance.get_memory(&mut store, "memory") {
+            Some(m) => store.data_mut().memory = Some(m),
+            None => return Ending::Refused("exports no memory".into()),
+        }
     }
     let called = match entry {
         Entry::Start => instance
@@ -2075,6 +2104,7 @@ mod tests {
         // A type that returns anything else than one i32 or nothing traps when called.
         let wat = r#"(module
             (import "wasi_snapshot_preview1" "odd" (func $odd (result i64)))
+            (memory (export "memory") 1)
             (func (export "_start") (drop (call $odd))))"#;
         let (end, _) = run(wat.into(), start(&[], &[]), Box::new(echo));
         assert!(matches!(end, Ending::Trap(_)), "{end:?}");
@@ -2120,7 +2150,7 @@ mod tests {
     #[test]
     fn a_trap_reads_in_v8_words() {
         let t = |body: &str| {
-            run(format!("(module (memory 1) (type $t (func)) (table 2 funcref) (func $r (call $r)) (func (export \"_start\") {body}))"), start(&[], &[]), Box::new(echo)).0
+            run(format!("(module (memory (export \"memory\") 1) (type $t (func)) (table 2 funcref) (func $r (call $r)) (func (export \"_start\") {body}))"), start(&[], &[]), Box::new(echo)).0
         };
         let say = |s: &str| Ending::Trap(s.to_string());
         assert_eq!(t("unreachable"), say("unreachable"));
@@ -2173,7 +2203,7 @@ mod tests {
             .spawn(move || {
                 let module = Module::new(
                     &engine,
-                    "(module (func (export \"_start\") (loop $l (br $l))))",
+                    "(module (memory (export \"memory\") 1) (func (export \"_start\") (loop $l (br $l))))",
                 )
                 .unwrap();
                 let l = linker(&engine, &module).unwrap();
