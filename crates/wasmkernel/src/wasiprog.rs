@@ -1490,7 +1490,8 @@ fn define_unknown(
     Ok(())
 }
 
-/// wasi-threads' thread-spawn: SPAWN, whose reply is the new thread's tid; an errno is -errno.
+/// wasi-threads' thread-spawn: SPAWN, whose reply is the new thread's tid; an errno is minus
+/// its WASI number, as Node's.
 fn define_spawn(l: &mut Linker<ProgState>) -> wasmtime::Result<()> {
     l.func_wrap(
         "wasi",
@@ -1499,7 +1500,7 @@ fn define_spawn(l: &mut Linker<ProgState>) -> wasmtime::Result<()> {
             alive(c.data())?;
             let r = c.data_mut().link.call(R_SPAWN, &arg.to_le_bytes(), &[])?;
             if r.err != 0 {
-                return Ok(-(r.err.min(4095) as i32));
+                return Ok(-i32::from(wasi_errno(r.err)));
             }
             Ok(data_u32(&r.data).map_or(-5, |t| t as i32))
         },
@@ -2137,6 +2138,21 @@ mod tests {
         ] {
             assert_eq!(wasi_errno(linux), wasi, "{linux}");
         }
+    }
+
+    /// Node's thread-spawn returns `-wasiErrno(e)`: Linux EAGAIN (11) is WASI's 6.
+    #[test]
+    fn a_refused_thread_spawn_returns_a_negative_wasi_errno() {
+        let wat = r#"(module (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (func (export "_start") (call $exit (i32.sub (i32.const 0) (call $spawn (i32.const 0))))))"#;
+        let script: Script = Box::new(|op, _| {
+            let err = if op == R_SPAWN { 11 } else { 0 };
+            Ok(Reply { err, data: vec![] })
+        });
+        let (end, _) = run(wat.to_string(), start(&[], &[]), script);
+        assert_eq!(end, Ending::Exit(6));
     }
 
     #[test]
