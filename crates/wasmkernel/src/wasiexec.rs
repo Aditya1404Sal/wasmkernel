@@ -1307,6 +1307,9 @@ struct CacheShared {
     count: usize,
     limit: u64,
     identities: usize,
+    /// Runs once in the next compile, before the compiler.
+    #[cfg(test)]
+    before_compile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl CacheShared {
@@ -1398,6 +1401,8 @@ impl ModuleCache {
             count: count.max(1),
             limit: bytes,
             identities: identities.max(1),
+            #[cfg(test)]
+            before_compile: Mutex::new(None),
         }))
     }
 
@@ -1478,10 +1483,23 @@ impl ModuleCache {
         });
         g.bytes += bytes.len() as u64;
         drop(g);
+        let mut slot = SlotGuard {
+            sh,
+            key,
+            armed: true,
+        };
+        #[cfg(test)]
+        {
+            let hook = lock(&sh.before_compile).take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
         let compiled = match own_memory_refusal(bytes) {
             Some(text) => Err(text.to_string()),
             None => Module::new(engine, bytes).map_err(|e| e.root_cause().to_string()),
         };
+        slot.armed = false;
         let mut g = sh.state();
         let at = g.modules.iter().position(|c| c.key == key);
         let result = match (compiled, at) {
@@ -1499,12 +1517,12 @@ impl ModuleCache {
                 Err(text)
             }
         };
-        // The newest stays even when it alone is over a limit.
+        // The module just compiled stays, even when it alone is over a limit.
         while g.modules.len() > 1 && (g.modules.len() > sh.count || g.bytes > sh.limit) {
             let Some(i) = g
                 .modules
                 .iter()
-                .position(|c| matches!(c.slot, Slot::Ready(_)))
+                .position(|c| matches!(c.slot, Slot::Ready(_)) && c.key != key)
             else {
                 break;
             };
@@ -1514,6 +1532,29 @@ impl ModuleCache {
         drop(g);
         sh.changed.notify_all();
         (key, result)
+    }
+}
+
+/// Frees a compiling slot when the compiler panics, so later compiles of the bytes do not wait.
+struct SlotGuard<'a> {
+    sh: &'a CacheShared,
+    key: Key,
+    armed: bool,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut g = self.sh.state();
+        let at = g.modules.iter().position(|c| c.key == self.key);
+        if let Some(i) = at.filter(|&i| matches!(g.modules[i].slot, Slot::Compiling)) {
+            let c = g.modules.remove(i);
+            g.bytes -= c.bytes;
+        }
+        drop(g);
+        self.sh.changed.notify_all();
     }
 }
 
@@ -2052,6 +2093,59 @@ mod tests {
         assert_eq!(server.stats().cached, 1);
         assert_eq!(run(&rig, &start_of(&ms[1], 2), &ms[1]).0, Some(false));
         assert_eq!(run(&rig, &start_of(&ms[0], 1), &ms[0]).0, Some(true));
+    }
+
+    fn cache_of(count: usize) -> (Arc<super::ModuleCache>, wasmtime::Engine) {
+        let engine = crate::wasiprog::program_engine(false).unwrap();
+        (
+            Arc::new(super::ModuleCache::new(count, 1 << 30, 16)),
+            engine,
+        )
+    }
+
+    fn ready(cache: &super::ModuleCache) -> usize {
+        let g = cache.0.state();
+        let ready = g
+            .modules
+            .iter()
+            .filter(|c| matches!(c.slot, super::Slot::Ready(_)));
+        ready.count()
+    }
+
+    #[test]
+    fn a_compile_that_panics_frees_its_slot() {
+        let (cache, engine) = cache_of(4);
+        let m = hello_wasm();
+        *cache.0.before_compile.lock().unwrap() = Some(Box::new(|| panic!("a compiler panic")));
+        let (c, e, b) = (cache.clone(), engine.clone(), m.clone());
+        assert!(thread::spawn(move || c.compile(&e, &b)).join().is_err());
+        assert_eq!(cache.len(), 0, "no slot is left behind");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = cache.clone();
+        thread::spawn(move || tx.send(c.compile(&engine, &m).1.is_ok()));
+        assert_eq!(
+            rx.recv_timeout(5 * SEC),
+            Ok(true),
+            "the next compile of the bytes"
+        );
+    }
+
+    #[test]
+    fn the_module_just_compiled_stays_while_older_ones_compile() {
+        let (cache, engine) = cache_of(1);
+        let (x, y) = (padded(&hello_wasm(), 10, 1), padded(&hello_wasm(), 10, 2));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        *cache.0.before_compile.lock().unwrap() = Some(Box::new(move || {
+            let _ = wait.recv();
+        }));
+        let (c, e) = (cache.clone(), engine.clone());
+        let held = thread::spawn(move || c.compile(&e, &x).1.is_ok());
+        eventually("x compiles", SEC, || cache.len() == 1);
+        assert!(cache.compile(&engine, &y).1.is_ok());
+        assert_eq!(ready(&cache), 1, "y is kept");
+        go.send(()).unwrap();
+        assert!(held.join().unwrap());
+        assert_eq!((cache.len(), ready(&cache)), (1, 1), "x, the newest, alone");
     }
 
     #[test]
