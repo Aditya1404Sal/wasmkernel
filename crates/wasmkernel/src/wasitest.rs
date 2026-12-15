@@ -214,6 +214,7 @@ pub(crate) type Dial = Arc<dyn Fn() -> Arc<GuestEnd> + Send + Sync>;
 pub(crate) struct KwThread {
     pub tid: u32,
     pub run: Option<JoinHandle<WasiRun>>,
+    pub end: Arc<GuestEnd>,
 }
 
 /// kwwasi's threads: SPAWN dials a connection of its own, sends THREAD there, and a thread
@@ -248,6 +249,7 @@ impl KwThreads {
                 let end = (self.dial)();
                 end.write(&frame(OP_THREAD, &thread_payload(&self.token, tid, arg)));
                 let kt = self.clone();
+                let ours = end.clone();
                 let run = thread::spawn(move || {
                     let k = FakeKwwasi::over(OwnedEnd(end.clone()));
                     let r = k.serve(|op, p| {
@@ -260,6 +262,7 @@ impl KwThreads {
                 self.lock().push(KwThread {
                     tid,
                     run: Some(run),
+                    end: ours,
                 });
                 (0, tid.to_le_bytes().to_vec())
             }

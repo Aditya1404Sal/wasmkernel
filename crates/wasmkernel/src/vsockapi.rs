@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::api::{Connection, SessionHandle};
@@ -174,6 +174,17 @@ impl fmt::Debug for VsockListener {
 }
 
 /// A raw vsock connection with the shape of std's `TcpStream`; the last clone's drop closes it.
+/// Resets a connection without a stream of it (`VsockStream::resetter`).
+pub(crate) struct Resetter(Weak<Connection>);
+
+impl Resetter {
+    pub(crate) fn reset(&self) {
+        if let Some(c) = self.0.upgrade() {
+            c.session.iter().for_each(|s| s.command(Cmd::Reset));
+        }
+    }
+}
+
 pub struct VsockStream {
     conn: Arc<Connection>,
     local: u32,
@@ -248,6 +259,11 @@ impl VsockStream {
     /// An RST: later reads and writes fail with `ConnectionReset`.
     pub fn reset(&self) {
         self.conn.session.iter().for_each(|s| s.command(Cmd::Reset));
+    }
+
+    /// A handle that resets the connection while one of its streams lives; it keeps none alive.
+    pub(crate) fn resetter(&self) -> Resetter {
+        Resetter(Arc::downgrade(&self.conn))
     }
 
     /// Another handle of the same connection; the timeouts are shared.

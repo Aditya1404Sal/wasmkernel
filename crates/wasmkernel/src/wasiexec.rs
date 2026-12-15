@@ -24,7 +24,7 @@ use wasmtime::{Engine, ExternType, Linker, MemoryType, Module, SharedMemory};
 use crate::chanloop::{ChanApi, Request};
 use crate::disk::Log;
 use crate::stream::{PipeEnd, WakeFn};
-use crate::vsockapi::{ConnSink, ListenerId, RawParts, VsockStream};
+use crate::vsockapi::{ConnSink, ListenerId, RawParts, Resetter, VsockStream};
 use crate::wasiprog::{
     Ending, Entry, Killed, Link, OP_DATA, OP_END, OP_EXIT, OP_MODULE, OP_REPLY, OP_START,
     OP_THREAD, ProgState, ProgramCpu, ProgramStart, Reply, WASI_MODULES, WASI_PROTOCOL_VERSION,
@@ -872,6 +872,8 @@ pub(crate) struct ProgramShared {
     cpu: Arc<ProgramCpu>,
     /// The main connection, for EXIT: the main's requests are written under this lock too.
     main: Mutex<Option<VsockStream>>,
+    /// Resets the main connection without its lock, so a kill never waits for a stuck write.
+    main_reset: Resetter,
     parts: Mutex<Parts>,
     reaping: AtomicBool,
 }
@@ -917,6 +919,7 @@ impl ProgramShared {
             linker,
             start,
             cpu: Arc::new(ProgramCpu::default()),
+            main_reset: main.resetter(),
             main: Mutex::new(Some(main)),
             parts: Mutex::new(Parts::default()),
             reaping: AtomicBool::new(false),
@@ -1030,6 +1033,9 @@ impl ProgramShared {
         };
         self.core.engine.increment_epoch();
         lock(&self.core.programs).retain(|p| p.token != self.token);
+        if status.is_none() {
+            self.main_reset.reset();
+        }
         let mut main = lock(&self.main);
         match (status, main.take()) {
             (Some((code, text)), Some(s)) => finish(&s, &self.core, code, &text),
@@ -1641,7 +1647,7 @@ mod tests {
     use crate::ttytest::{ApiRig, FakeKwtty, GuestEnd, GuestEndState, Prog};
     use crate::vsocktest::Rng;
     use crate::wasiprog::{
-        OP_DATA, OP_END, OP_EXIT, OP_MODULE, OP_START, OP_THREAD, R_READ, R_WRITE,
+        OP_DATA, OP_END, OP_EXIT, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, R_READ, R_WRITE,
     };
     use crate::wasitest::{
         Dial, FakeKwwasi, KwThreads, OwnedEnd, WasiRun, WasiStart, frame, hello_wasm, identity,
@@ -2384,6 +2390,33 @@ mod tests {
         eventually("all end", SEC, || quiet(&server));
         kt.join();
         assert_eq!(server.stats().failed, 1);
+    }
+
+    /// A thread's connection ends while the main thread's 1 MiB write waits for kwwasi's
+    /// credit under the main lock: the kill resets the main connection first, so it is swept.
+    #[test]
+    fn a_kill_is_swept_while_the_main_write_waits_for_credit() {
+        let rig = rig();
+        let server = serve(&rig, &threads_on());
+        let m = threaded_wasm(
+            "17 17",
+            "(drop (call $spawn (i32.const 64)))
+             (i32.store (i32.const 0x100) (i32.const 0)) (i32.store (i32.const 0x104) (i32.const 0x100000))
+             (drop (call $write (i32.const 1) (i32.const 0x100) (i32.const 1) (i32.const 0x108)))",
+            "(call $park (local.get $arg))",
+        );
+        let end = guest(&rig).dial(1021);
+        let k = FakeKwwasi::start(OwnedEnd(end.clone()), &start_of(&m, 1), &m);
+        let kt = KwThreads::new(dial_of(&rig), k.token().expect("MODULE brings the token"));
+        let (op, p) = read_frame(&mut OwnedEnd(end.clone())).expect("SPAWN");
+        let (err, data) = kt.answer(op, &p);
+        end.hold();
+        end.write(&frame(OP_REPLY, &[&err.to_le_bytes()[..], &data].concat()));
+        eventually("the thread runs", 5 * SEC, || server.stats().threads == 1);
+        thread::sleep(Duration::from_millis(200));
+        kt.threads.lock().unwrap()[0].end.reset();
+        eventually("the program is swept", SEC, || quiet(&server));
+        assert_eq!(kt.join().len(), 1);
     }
 
     #[test]

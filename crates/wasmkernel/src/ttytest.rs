@@ -441,6 +441,8 @@ struct EndInner {
     reset: bool,
     /// Bytes the host sent, taken by the program.
     inbox: VecDeque<u8>,
+    /// The program takes no more of the host's bytes, so the host's credit runs out.
+    held: bool,
     eof: bool,
     state: Option<GuestEndState>,
 }
@@ -488,6 +490,11 @@ impl GuestEnd {
     /// An RST to the host.
     pub(crate) fn reset(&self) {
         self.inner().reset = true;
+    }
+
+    /// Takes no more of the host's bytes from now: a host write then waits for credit.
+    pub(crate) fn hold(&self) {
+        self.inner().held = true;
     }
 
     pub(crate) fn state(&self) -> GuestEndState {
@@ -585,7 +592,7 @@ impl RawSock {
         let mut g = self.end.inner();
         match p.h.op {
             OP_RESPONSE => g.state = Some(GuestEndState::Open),
-            OP_RW => {
+            OP_RW if !g.held => {
                 let n = self.sock.rx.len();
                 g.inbox.extend(self.sock.app_read(n));
                 out.push(self.sock.pkt(OP_CREDIT_UPDATE, 0, &[]));
