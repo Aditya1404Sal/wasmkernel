@@ -2227,6 +2227,10 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     every listener, in order (Node reports it nested); an unlinked
     inode is freed at its last close (Node waits for the garbage
     collector);
+  - `MemFs::with_capacity(bytes)` bounds the file data, the host's writes
+    included: a size or a write past it answers ENOSPC and allocates
+    nothing, and statfs shows the capacity. `MemFs::new()` has no bound,
+    as Node's `MemoryFs`: give a guest you do not trust a capacity;
   - `FsFile::caps` exists (above);
   - a `Mount` that is dropped stays mounted, as a Node handle that is
     garbage collected does; `unmount` is the only way out;

@@ -67,13 +67,22 @@ pub struct RmOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ListenerId(u64);
 
-/// An in-memory `Fs` that the host fills and reads, and the guest reads and writes.
+/// An in-memory `Fs` that the host fills and reads, and the guest reads and writes. Give a
+/// guest you do not trust a capacity (`with_capacity`): without one its files can grow host memory.
 #[derive(Clone, Default)]
 pub struct MemFs(Arc<Shared>);
 
 impl MemFs {
+    /// With no capacity, as Node's `MemoryFs`.
     pub fn new() -> MemFs {
         MemFs::default()
+    }
+
+    /// At most `bytes` of file data in all (the host's writes count too); past it ENOSPC.
+    pub fn with_capacity(bytes: u64) -> MemFs {
+        let fs = MemFs::default();
+        fs.0.with(|s| s.tree.cap = Some(bytes));
+        fs
     }
 
     /// Creates or replaces a file, and its parents; an existing file keeps its inode.
@@ -666,6 +675,9 @@ struct Tree {
     next_seq: u64,
     /// Functions of freed or replaced computed files, dropped after the lock.
     trash: Vec<Computed>,
+    /// Bytes of file data held, and the most it may be.
+    used: u64,
+    cap: Option<u64>,
 }
 
 impl Default for Tree {
@@ -676,6 +688,8 @@ impl Default for Tree {
             next_ino: ROOT + 1,
             next_seq: 0,
             trash: Vec::new(),
+            used: 0,
+            cap: None,
         }
     }
 }
@@ -700,6 +714,10 @@ fn too_big(size: u64) -> FsError {
     FsError::unexpected(format!("memfs: cannot hold {size} bytes"))
 }
 
+fn no_space() -> FsError {
+    FsError::new(Errno::Enospc, "memfs: past its capacity")
+}
+
 /// Makes room for `size` bytes; `room` follows Node's buffer (doubling, at least 4096).
 fn grow(data: &mut Vec<u8>, room: &mut usize, size: u64) -> Result<usize, FsError> {
     let n = usize::try_from(size).map_err(|_| too_big(size))?;
@@ -714,6 +732,15 @@ fn grow(data: &mut Vec<u8>, room: &mut usize, size: u64) -> Result<usize, FsErro
 }
 
 impl Tree {
+    /// The bytes held once a file of `old` bytes has `new`: ENOSPC when it grows past the capacity.
+    fn room(&self, old: usize, new: u64) -> Result<u64, FsError> {
+        let used = self.used.saturating_sub(old as u64).saturating_add(new);
+        match self.cap {
+            Some(cap) if new > old as u64 && used > cap => Err(no_space()),
+            _ => Ok(used),
+        }
+    }
+
     fn node(&self, ino: u64) -> Result<&Node, FsError> {
         self.nodes.get(&ino).ok_or_else(lost)
     }
@@ -811,9 +838,10 @@ impl Tree {
             }
             match self.nodes.remove(&i).map(|n| n.body) {
                 Some(Body::Dir(ch)) => stack.extend(ch.iter().map(|(_, c)| c)),
-                Some(Body::File {
-                    computed: Some(f), ..
-                }) => self.trash.push(f),
+                Some(Body::File { data, computed, .. }) => {
+                    self.used = self.used.saturating_sub(data.len() as u64);
+                    self.trash.extend(computed);
+                }
                 _ => {}
             }
         }
@@ -866,6 +894,15 @@ impl Tree {
         self.make_parents(path)?;
         let (dir, name) = self.dir_of(path)?;
         let old = self.child(dir, name)?;
+        let len = match &content {
+            Content::Data(d) => d.len() as u64,
+            Content::Computed(_) => 0,
+        };
+        let kept = match old.map(|o| self.node(o)).transpose()?.map(|n| &n.body) {
+            Some(Body::File { data, .. }) => data.len(),
+            _ => 0,
+        };
+        let used = self.room(kept, len)?;
         let mut mode = 0o644;
         if let Some(o) = old {
             let n = self.node_mut(o)?;
@@ -887,6 +924,7 @@ impl Tree {
                     let replaced = mem::replace(computed, f);
                     n.changed();
                     self.trash.extend(replaced);
+                    self.used = used;
                     return Ok(());
                 }
                 Body::Link(_) => {}
@@ -902,6 +940,7 @@ impl Tree {
         }
         self.link(dir, name, ino)?;
         self.node_mut(dir)?.changed();
+        self.used = used;
         Ok(())
     }
 
@@ -1023,46 +1062,52 @@ impl Tree {
     }
 
     fn truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
-        let n = self.node_mut(ino)?;
-        match &mut n.body {
+        let old = match &self.node(ino)?.body {
             Body::Dir(_) => return Err(FsError::of(Errno::Eisdir)),
             Body::Link(_) => return Err(FsError::of(Errno::Einval)),
             Body::File {
                 computed: Some(_), ..
             } => return Err(FsError::of(Errno::Eacces)),
-            Body::File { data, room, .. } => {
-                if size > data.len() as u64 {
-                    let len = grow(data, room, size)?;
-                    data.resize(len, 0);
-                } else {
-                    data.truncate(size as usize);
-                }
+            Body::File { data, .. } => data.len(),
+        };
+        let used = self.room(old, size)?;
+        let n = self.node_mut(ino)?;
+        if let Body::File { data, room, .. } = &mut n.body {
+            if size > data.len() as u64 {
+                let len = grow(data, room, size)?;
+                data.resize(len, 0);
+            } else {
+                data.truncate(size as usize);
             }
         }
         n.changed();
+        self.used = used;
         Ok(())
     }
 
     fn write(&mut self, ino: u64, offset: u64, bytes: &[u8]) -> Result<(), FsError> {
-        let n = self.node_mut(ino)?;
-        match &mut n.body {
+        let old = match &self.node(ino)?.body {
             Body::File {
                 computed: Some(_), ..
             } => return Err(FsError::of(Errno::Eacces)),
-            Body::File { data, room, .. } => {
-                let end = offset
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| too_big(u64::MAX))?;
-                let end = grow(data, room, end)?;
-                let start = end - bytes.len();
-                if data.len() < end {
-                    data.resize(end, 0);
-                }
-                data[start..end].copy_from_slice(bytes);
-            }
+            Body::File { data, .. } => data.len(),
             _ => return Err(FsError::of(Errno::Eisdir)),
+        };
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| too_big(u64::MAX))?;
+        let used = self.room(old, end.max(old as u64))?;
+        let n = self.node_mut(ino)?;
+        if let Body::File { data, room, .. } = &mut n.body {
+            let end = grow(data, room, end)?;
+            let start = end - bytes.len();
+            if data.len() < end {
+                data.resize(end, 0);
+            }
+            data[start..end].copy_from_slice(bytes);
         }
         n.changed();
+        self.used = used;
         Ok(())
     }
 
@@ -1108,12 +1153,17 @@ impl Tree {
             }
         }
         let used = bytes.div_ceil(4096);
-        let blocks = (1u64 << 18).max(used.saturating_mul(2));
+        let mut blocks = (1u64 << 18).max(used.saturating_mul(2));
+        let mut bfree = blocks - used;
+        if let Some(cap) = self.cap {
+            blocks = cap.div_ceil(4096);
+            bfree = blocks.saturating_sub(self.used.div_ceil(4096));
+        }
         let inodes = (1u64 << 16).max(files.saturating_mul(2));
         FsStatFs {
             bsize: Some(4096),
             blocks: Some(blocks),
-            bfree: Some(blocks - used),
+            bfree: Some(bfree),
             files: Some(inodes),
             ffree: Some(inodes - files),
             ..FsStatFs::default()
@@ -1350,5 +1400,66 @@ mod tests {
         };
         Fs::setattr(&fs, "/t.txt", &set).unwrap();
         assert_eq!(Fs::getattr(&fs, "/t.txt").unwrap().mtime, Some(given));
+    }
+
+    #[test]
+    fn a_size_past_the_capacity_answers_enospc_and_allocates_nothing() {
+        const MIB: u64 = 1 << 20;
+        let fs = MemFs::with_capacity(MIB);
+        fs.write_file("/f", "").unwrap();
+        let t = std::time::Instant::now();
+        let huge = FsSetAttr {
+            size: Some(1 << 32),
+            ..Default::default()
+        };
+        let e = Fs::setattr(&fs, "/f", &huge).map_err(|e| e.errno);
+        assert_eq!(
+            (e, t.elapsed() < std::time::Duration::from_millis(100)),
+            (Err(Errno::Enospc), true)
+        );
+        let f = fs.open("/f", rw()).unwrap();
+        assert_eq!(
+            f.write(1 << 32, b"x").map_err(|e| e.errno),
+            Err(Errno::Enospc)
+        );
+        assert_eq!(f.setattr(&huge).map_err(|e| e.errno), Err(Errno::Enospc));
+        assert_eq!(fs.stat("/f").unwrap().size, Some(0), "nothing changed");
+        // Truncation and writes at an offset count up to the capacity, not past it.
+        let half = FsSetAttr {
+            size: Some(MIB / 2),
+            ..Default::default()
+        };
+        f.setattr(&half).unwrap();
+        let g = fs.create("/g", 0o644).unwrap();
+        assert_eq!(g.write(MIB / 2 - 1, b"y").unwrap(), 1);
+        assert_eq!(
+            g.write(MIB / 2, b"z").map_err(|e| e.errno),
+            Err(Errno::Enospc)
+        );
+        let e = fs.write_file("/h", "too much").map_err(|e| e.errno);
+        assert_eq!(e, Err(Errno::Enospc), "the host's writes count too");
+        // A smaller file, a removal and a freed inode give the room back.
+        f.setattr(&FsSetAttr {
+            size: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        fs.write_file("/h", vec![1u8; (MIB / 2) as usize]).unwrap();
+        fs.rm("/h", RmOptions::default()).unwrap();
+        fs.remove("/g", false).unwrap();
+        assert_eq!(
+            g.write(MIB, b"!").map_err(|e| e.errno),
+            Err(Errno::Enospc),
+            "still open"
+        );
+        drop(g);
+        fs.write_file("/h", vec![1u8; MIB as usize]).unwrap();
+        let s = Fs::statfs(&fs).unwrap();
+        assert_eq!((s.blocks, s.bfree), (Some(MIB / 4096), Some(0)));
+        // Without a capacity, as Node.
+        let open = MemFs::new();
+        open.write_file("/big", vec![0u8; 2 * MIB as usize])
+            .unwrap();
+        assert_eq!(Fs::statfs(&open).unwrap().blocks, Some(1 << 18));
     }
 }
