@@ -1417,7 +1417,8 @@ egress rules, needs.
   (`fs1`), started when a job finds no idle one; the backend's calls of
   one mount run four at a time. When a mount ends, its pool finishes the
   call each worker is in, drops the queued jobs without running them
-  and ends. The `Closer` (`fs-close`, started by the first mount)
+  and ends; with no worker alive (none could start) the queued jobs go
+  to the `Closer`. The `Closer` (`fs-close`, started by the first mount)
   drops the released files, runs `Fs::close` once when the last mount of
   the file system is gone, then drops the `Fs`, each step with its panic
   caught and logged. A call that has not returned 2 s after its mount
@@ -1480,9 +1481,6 @@ egress rules, needs.
   the thread fs-close: ERR`; and `[host] mount PATH: ...` and `[host]
   PATH was unmounted in the guest`.
 - Limits of 9p:
-  - If every worker thread of a mount failed to start, closing the mount
-    drops its queued jobs, and their file clones, on the channel thread,
-    where no other code drops a backend's `Arc`.
   - The Linux half of `HostDir`'s tests (`openat2`, `O_PATH` with
     `fchmodat`, the FIFO and a real name that is not UTF-8) runs on Linux
     only; on macOS both ways of the tests are the walk.

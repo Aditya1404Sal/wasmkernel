@@ -74,6 +74,9 @@ impl Results {
 pub(crate) struct Pool {
     name: String,
     shared: Arc<PoolShared>,
+    /// Every worker fails to start.
+    #[cfg(test)]
+    no_threads: bool,
 }
 
 struct PoolShared {
@@ -105,6 +108,8 @@ impl Pool {
                 busy: Arc::new(AtomicUsize::new(0)),
                 results,
             }),
+            #[cfg(test)]
+            no_threads: false,
         }
     }
 
@@ -120,16 +125,20 @@ impl Pool {
             spawn
         };
         self.shared.cv.notify_one();
-        if spawn {
-            let shared = self.shared.clone();
-            let started = thread::Builder::new()
-                .name(self.name.clone())
-                .spawn(move || work(&shared));
-            // The job stays queued; the next push tries again.
-            if started.is_err() {
-                lock(&self.shared.state).workers -= 1;
-            }
+        // The job stays queued; the next push tries again.
+        if spawn && self.start_worker().is_err() {
+            lock(&self.shared.state).workers -= 1;
         }
+    }
+
+    fn start_worker(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.no_threads {
+            return Err(std::io::Error::other("no threads"));
+        }
+        let shared = self.shared.clone();
+        let b = thread::Builder::new().name(self.name.clone());
+        b.spawn(move || work(&shared)).map(drop)
     }
 
     /// Workers alive.
@@ -144,8 +153,15 @@ impl Pool {
     }
 
     /// Workers drop the queued jobs without running them, then end after their current call.
-    pub(crate) fn close(self) {
-        drop(self);
+    /// With no worker alive the queue is returned, for the caller to drop off its thread.
+    pub(crate) fn close(self) -> VecDeque<Job> {
+        let mut s = lock(&self.shared.state);
+        s.closed = true;
+        if s.workers == 0 {
+            mem::take(&mut s.jobs)
+        } else {
+            VecDeque::new()
+        }
     }
 }
 
@@ -559,6 +575,21 @@ mod tests {
             let name = thread::current().name().unwrap_or("").to_string();
             self.on.lock().unwrap().push(format!("close on {name}"));
         }
+    }
+
+    #[test]
+    fn a_pool_whose_workers_never_started_lets_its_queue_go_off_the_callers_thread() {
+        let closer = Closer::new(kept_log().0);
+        let mut pool = Pool::new("fs1", Results::new(Arc::new(|| {})));
+        pool.no_threads = true;
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let guard = Dropped(dropped.clone(), "queued");
+        pool.push(Job::call(move || drop(guard)));
+        assert_eq!(pool.workers(), 0, "no worker started");
+        let left = pool.close();
+        closer.send_any(Box::new(left));
+        assert!(closer.drain(Duration::from_secs(1)));
+        assert_eq!(*dropped.lock().unwrap(), ["queued on fs-close"]);
     }
 
     #[test]

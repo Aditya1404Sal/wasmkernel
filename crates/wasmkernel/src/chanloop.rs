@@ -368,7 +368,10 @@ impl LoopParts<'_> {
         self.p9.remove(id, self.host, Instant::now());
         if let Some((name, pool)) = self.pools.remove(&id) {
             let busy = pool.busy();
-            pool.close();
+            let left = pool.close();
+            if !left.is_empty() {
+                self.let_go_any(Box::new(left));
+            }
             if let Some(c) = &*self.closer {
                 c.watch(name, busy, STUCK_AFTER);
             }
