@@ -836,13 +836,14 @@ impl ShmShared {
             if off.len() != addr.len() || off.len() != len.len() {
                 return Err(format!("shm: export {id}: the runs differ in length"));
             }
-            let r = (0..off.len())
+            let r: Vec<Run> = (0..off.len())
                 .map(|k| Run {
                     off: off[k],
                     addr: addr[k],
                     len: len[k],
                 })
                 .collect();
+            check_runs(&r, &info).map_err(|why| format!("shm: export {id}: {why}"))?;
             // A restored export gets a serial no live attach has had.
             let serial = RESTORED_SERIAL + n as u64;
             if exports.insert(id, (serial, info)).is_some() {
@@ -919,6 +920,30 @@ struct Export {
     writable: bool,
     runs: Vec<Run>,
     refused: bool,
+}
+
+/// A restored export's runs as `page_runs` makes them: aligned pages below 4 GiB (a wasm32
+/// memory), one after another from offset 0, `pages` in all, holding `size`.
+fn check_runs(runs: &[Run], info: &ExportInfo) -> Result<(), String> {
+    let page = PAGE as u64;
+    let mut off = 0u64;
+    for r in runs {
+        let inside = r.addr.checked_add(r.len).is_some_and(|end| end <= 1 << 32);
+        if r.len == 0 || !r.len.is_multiple_of(page) || !r.addr.is_multiple_of(page) || !inside {
+            return Err(format!("a bad run at {:#x}", r.addr));
+        }
+        if r.off != off {
+            return Err(format!("a run at offset {} where {off} was due", r.off));
+        }
+        off = off.saturating_add(r.len);
+    }
+    if off != u64::from(info.pages) * page || info.size > off {
+        return Err(format!(
+            "{} pages and {} bytes do not match its runs",
+            info.pages, info.size
+        ));
+    }
+    Ok(())
 }
 
 /// The runs of the page list at `at` (`n` u32 addresses) for an export of `size` bytes, or why
@@ -2647,6 +2672,35 @@ mod tests {
         let g = f.clone();
         let r = answered(&mut d, thread::spawn(move || g.close()), -5);
         errno(r, Errno::Eio, "close 5: EIO");
+    }
+
+    #[test]
+    fn a_restored_state_with_bad_runs_is_refused_and_changes_nothing() {
+        let mut d = dev(Duration::from_secs(10));
+        three_pages(&mut d);
+        let good = d.rig.sh.save_state().unwrap();
+        use serde_json::json;
+        let bad = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut s = good.clone();
+            f(&mut s["exports"][0]);
+            s
+        };
+        let cases = [
+            bad(&|e| e["runAddr"] = json!([u64::MAX - 4095, 0x20000])),
+            bad(&|e| e["runAddr"] = json!([0x10001, 0x20000])),
+            bad(&|e| e["runOff"] = json!([0, 4096])),
+            bad(&|e| e["runLen"] = json!([8192, 0])),
+            bad(&|e| e["info"]["size"] = json!(3 * 4096 + 1)),
+            bad(&|e| e["info"]["pages"] = json!(4)),
+            bad(&|e| e["info"]["size"] = json!(1u64 << 40)),
+        ];
+        let r2 = rig(Duration::from_secs(10));
+        for (i, v) in cases.iter().enumerate() {
+            assert!(r2.sh.restore_state(v).is_err(), "case {i}");
+            assert!(r2.sh.export(5).is_none(), "case {i}: nothing restored");
+        }
+        r2.sh.restore_state(&good).unwrap();
+        assert!(r2.sh.export(5).is_some());
     }
 
     #[test]
