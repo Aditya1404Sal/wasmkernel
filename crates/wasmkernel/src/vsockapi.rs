@@ -527,7 +527,7 @@ impl RawConn {
                     Err(e) if e.code == VsockCode::Econnreset => {
                         return self.guest_reset(&e, host, now);
                     }
-                    Err(_) => return self.stop_sending(),
+                    Err(e) => return self.stop_sending(&e),
                 }
                 if self.tx_at < self.tx.len() {
                     // Writable comes with the credit.
@@ -575,11 +575,12 @@ impl RawConn {
         }
     }
 
-    /// The connection takes no more: the handle's writer hears of it.
-    fn stop_sending(&mut self) {
+    /// The connection takes no more (`e` says why, as Node's EPIPE): the handle's writer hears
+    /// of it.
+    fn stop_sending(&mut self, e: &VsockError) {
         self.send_failed = true;
         if let Some(input) = &self.input {
-            input.fail(io::ErrorKind::BrokenPipe, "vsock: the connection is closed");
+            input.fail(io::ErrorKind::BrokenPipe, &format!("vsock: {}", e.message));
         }
         self.tx = Vec::new();
         self.tx_at = 0;

@@ -437,6 +437,7 @@ struct EndInner {
     /// Bytes the guest's program wrote, not sent yet.
     out: Vec<u8>,
     shut: bool,
+    shut_read: bool,
     reset: bool,
     /// Bytes the host sent, taken by the program.
     inbox: VecDeque<u8>,
@@ -477,6 +478,11 @@ impl GuestEnd {
     /// SHUTDOWN(SEND) once what was written is out.
     pub(crate) fn shutdown_write(&self) {
         self.inner().shut = true;
+    }
+
+    /// SHUTDOWN(RCV): the host's later writes fail.
+    pub(crate) fn shutdown_read(&self) {
+        self.inner().shut_read = true;
     }
 
     /// An RST to the host.
@@ -569,6 +575,7 @@ struct RawSock {
     /// A dialled socket's REQUEST is not out yet.
     dial: bool,
     shut_sent: bool,
+    shut_read_sent: bool,
 }
 
 impl RawSock {
@@ -635,6 +642,10 @@ impl RawSock {
         if g.shut && g.out.is_empty() && self.sock.established && !self.shut_sent {
             out.push(self.sock.pkt(OP_SHUTDOWN, SHUT_SEND, &[]));
             self.shut_sent = true;
+        }
+        if g.shut_read && self.sock.established && !self.shut_read_sent {
+            out.push(self.sock.pkt(OP_SHUTDOWN, SHUT_RCV, &[]));
+            self.shut_read_sent = true;
         }
         let done = matches!(
             g.state,
@@ -893,6 +904,7 @@ impl FakeKwtty {
             end: end.clone(),
             dial: true,
             shut_sent: false,
+            shut_read_sent: false,
         });
         end
     }
@@ -1026,6 +1038,7 @@ impl FakeKwtty {
                 end,
                 dial: false,
                 shut_sent: false,
+                shut_read_sent: false,
             });
             return out;
         }

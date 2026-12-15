@@ -4665,6 +4665,25 @@ mod tests {
     }
 
     #[test]
+    fn a_write_after_the_guest_shut_its_reading_side_has_nodes_text() {
+        let rig = mute_rig();
+        let l = rig.machine.vsock_listen(5010).expect("a listener");
+        let end = guest(&rig).dial(5010);
+        end.shutdown_read();
+        let s = l
+            .accept_timeout(LONG)
+            .expect("no error")
+            .expect("a connection");
+        eventually("a write fails", LONG, || (&s).write(b"x").is_err());
+        let e = (&s).write(b"x").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::BrokenPipe, "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "vsock: the guest shut down its receiving side"
+        );
+    }
+
+    #[test]
     fn stats_have_nodes_fields() {
         let rig = mute_rig();
         assert_eq!(rig.machine.guest_cid(), 3);
