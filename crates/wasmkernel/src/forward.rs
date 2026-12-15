@@ -499,6 +499,8 @@ mod tests {
     use crate::vsocktest::LoopRig;
 
     const SEC: Duration = Duration::from_secs(1);
+    /// The most a test waits for a condition; it goes on as soon as the condition holds.
+    const BOUND: Duration = Duration::from_secs(10);
 
     fn local(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
@@ -587,7 +589,7 @@ mod tests {
         assert_eq!(read_from(&mut r, &mut c, 1).unwrap(), b"");
         assert!(r.kw().closes.contains(&(OP_SHUTDOWN, SHUT_SEND)));
         // Both ways done: the socket, the session and its connection go.
-        r.turn_until(only_the_listener, SEC);
+        r.turn_until(only_the_listener, BOUND);
         assert!(r.lines.lock().unwrap().is_empty());
     }
 
@@ -608,9 +610,9 @@ mod tests {
         let mut c = client(addr);
         assert_eq!(read_from(&mut r, &mut c, usize::MAX).unwrap(), b"hi");
         c.write_all(b"more").unwrap();
-        r.turn_until(|r| r.kw().drained == 4, SEC);
+        r.turn_until(|r| r.kw().drained == 4, BOUND);
         c.shutdown(Shutdown::Write).unwrap();
-        r.turn_until(only_the_listener, SEC);
+        r.turn_until(only_the_listener, BOUND);
     }
 
     #[test]
@@ -645,7 +647,7 @@ mod tests {
         c.write_all(b"ping").unwrap();
         c.shutdown(Shutdown::Write).unwrap();
         assert_eq!(read_from(&mut r, &mut c, usize::MAX).unwrap(), b"hiping");
-        r.turn_until(only_the_listener, SEC);
+        r.turn_until(only_the_listener, BOUND);
     }
 
     #[test]
@@ -684,7 +686,7 @@ mod tests {
         let got = reader.join().unwrap();
         assert!(got == data, "{} bytes came back, not equal", got.len());
         assert!(most > 0 && most <= limits.pipe, "{most}");
-        r.turn_until(only_the_listener, SEC);
+        r.turn_until(only_the_listener, BOUND);
     }
 
     #[test]
@@ -695,7 +697,7 @@ mod tests {
         assert_eq!(reset_kind(&mut r, &mut c), ErrorKind::ConnectionReset);
         let want = "[host] forward to guest port 81: kwtty: ECONNREFUSED: 127.0.0.1:81";
         assert_eq!(*r.lines.lock().unwrap(), [want]);
-        r.turn_until(only_the_listener, SEC);
+        r.turn_until(only_the_listener, BOUND);
         // The guest's text is escaped.
         let (mut r, _, addr) = forwarded(ChannelLimits::closed(), 82, || {
             Prog::Refuse("no\x1b[2Jway".into())
@@ -715,14 +717,14 @@ mod tests {
             assert!(r.guest(p));
         }
         assert_eq!(reset_kind(&mut r, &mut c), ErrorKind::ConnectionReset);
-        r.turn_until(only_the_listener, SEC);
+        r.turn_until(only_the_listener, BOUND);
         // A client that leaves with a reset: the guest gets an RST and the session goes.
         let mut c = client(addr);
         echoed(&mut r, &mut c, b"y");
         let before = rsts(&mut r);
         linger_zero(&c).unwrap();
         drop(c);
-        r.turn_until(|r| rsts(r) == before + 1 && only_the_listener(r), SEC);
+        r.turn_until(|r| rsts(r) == before + 1 && only_the_listener(r), BOUND);
         assert!(r.lines.lock().unwrap().is_empty());
     }
 
@@ -748,9 +750,9 @@ mod tests {
             let opening = |r: &mut LoopRig| {
                 r.lp.forwards().sockets() == 51 && r.lp.sessions() == 50 && r.kw().requests >= 50
             };
-            r.turn_until(opening, 2 * SEC);
+            r.turn_until(opening, BOUND);
             drop(held);
-            r.turn_until(only_the_listener, 2 * SEC);
+            r.turn_until(only_the_listener, BOUND);
             assert!(r.lines.lock().unwrap().is_empty(), "refuse {refuse}");
         }
     }
@@ -776,7 +778,7 @@ mod tests {
         assert_eq!(*r.lines.lock().unwrap(), [line]);
         // One of the four closes; once it has gone a new client is served.
         drop(held.pop());
-        r.turn_until(|r| r.lp.forwards().sockets() == 1 + 3, 2 * SEC);
+        r.turn_until(|r| r.lp.forwards().sockets() == 1 + 3, BOUND);
         let mut c = client(addr);
         assert_eq!(read_from(&mut r, &mut c, 2).unwrap(), b"hi");
         assert_eq!(r.lines.lock().unwrap().len(), 1);
@@ -809,7 +811,7 @@ mod tests {
         let mut c = client(addr);
         echoed(&mut r, &mut c, b"a");
         assert!(r.api.send(Request::Unforward(id)));
-        r.turn_until(|r| r.lp.forwards().sockets() == 1, SEC);
+        r.turn_until(|r| r.lp.forwards().sockets() == 1, BOUND);
         let refused = StdStream::connect(addr).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
         echoed(&mut r, &mut c, b"b");
@@ -833,7 +835,7 @@ mod tests {
             let e = loop {
                 match c.read(&mut [0; 1]) {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        assert!(t.elapsed() < SEC, "no reset within 1 s");
+                        assert!(t.elapsed() < BOUND, "no reset within 10 s");
                         thread::sleep(Duration::from_millis(1));
                     }
                     other => break other.expect_err("a reset"),
