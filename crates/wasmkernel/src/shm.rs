@@ -867,6 +867,25 @@ impl ShmShared {
         Ok(())
     }
 
+    /// Every export as the device keeps it, with its serial and runs.
+    fn restored_exports(&self) -> HashMap<u32, Export> {
+        let st = self.lock();
+        let export = |(id, (serial, info)): (&u32, &(u64, ExportInfo))| {
+            let runs = st.runs.get(id).cloned().unwrap_or_default();
+            let (serial, size, writable) = (*serial, info.size, info.writable);
+            let refused = false;
+            let e = Export {
+                serial,
+                size,
+                writable,
+                runs,
+                refused,
+            };
+            (*id, e)
+        };
+        st.exports.iter().map(export).collect()
+    }
+
     /// The description and page runs of export `id` when it is the one `serial` names.
     fn export_runs(&self, id: u32, serial: u64) -> Option<(ExportInfo, Vec<Run>)> {
         let st = self.lock();
@@ -1011,11 +1030,13 @@ impl ShmDevice {
     }
 
     /// A restored kernel's exports and tag counter, from its snapshot; its driver had started.
+    /// The device keeps the restored serials, so a refresh's attach keeps a handle's.
     pub(crate) fn restore(&mut self, state: &serde_json::Value) -> Result<(), String> {
         let Some(sh) = &self.shared else {
             return Ok(());
         };
         sh.restore_state(state)?;
+        self.exports = sh.restored_exports();
         self.probed = true;
         Ok(())
     }
@@ -2570,6 +2591,33 @@ mod tests {
             thread::sleep(MS);
         }
         assert_eq!(h.join().unwrap().map_err(|e| e.message), Ok(3));
+    }
+
+    /// The kernel answers a REFRESH of a restored export by attaching it again.
+    #[test]
+    fn a_restored_export_refreshes_and_reads_on() {
+        let mut d = dev(Duration::from_secs(10));
+        three_pages(&mut d);
+        let v = d.rig.sh.save_state().unwrap();
+        let mut d2 = dev(Duration::from_secs(10));
+        d2.mem = d.mem.clone();
+        d2.dev.restore(&v).unwrap();
+        let sh = d2.rig.sh.clone();
+        let f = Arc::new(ShmFile::attach(&sh, 5, "open", None).unwrap());
+        let g = f.clone();
+        let h = thread::spawn(move || g.refresh(true));
+        until("queued", || sh.queued() == 1);
+        assert_eq!(d2.request(BUF, 280), 280);
+        d2.attach(5, FLAG_WRITABLE as i32, 2, 10_000, 0x1000, 3);
+        d2.dev.reply(u32_le(&d2.mem, BUF as usize + 4) as i32, 0);
+        assert_eq!(h.join().unwrap().map_err(|e| e.message), Ok(true));
+        assert_eq!(f.info().generation, 2);
+        let g = f.clone();
+        let r = d2.drive(thread::spawn(move || g.read(0, 4)));
+        assert_eq!(
+            r.map_err(|e| e.message),
+            Ok(d.mem[0x10000..0x10004].to_vec())
+        );
     }
 
     #[test]
