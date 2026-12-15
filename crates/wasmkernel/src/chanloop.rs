@@ -330,7 +330,7 @@ pub(crate) struct LoopParts<'a> {
 
 impl LoopParts<'_> {
     /// Serves `fs` under the next name ("fs1", "fs2", ...) with workers of its own; the first
-    /// export listens on 564. The fid and open-file caps are the limits'.
+    /// export listens on 564. The fid, open-file and fid-byte caps are the limits'.
     pub(crate) fn add_export(
         &mut self,
         fs: Arc<dyn Fs>,
@@ -340,6 +340,7 @@ impl LoopParts<'_> {
         let opts = ExportOpts {
             fids: self.limits.p9_fids,
             open_files: self.limits.p9_open_files,
+            fid_bytes: self.limits.p9_fid_bytes,
             ..opts
         };
         let (id, name) = match self.p9.add(self.host, fs.clone(), opts, stats) {

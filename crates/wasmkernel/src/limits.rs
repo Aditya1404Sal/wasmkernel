@@ -34,6 +34,9 @@ pub struct ChannelLimits {
     pub p9_fids: usize,
     /// Files open at once per mount; past them EMFILE.
     pub p9_open_files: usize,
+    /// Bytes of fid paths and cached directory listings per mount: past them the oldest listings
+    /// are dropped (read again when needed) and a walk to a new fid answers ENFILE.
+    pub p9_fid_bytes: usize,
     /// Host command runs at once; past them the guest process gets ERROR.
     pub commands_running: usize,
     /// Bytes of one run's arguments and environment together.
@@ -61,6 +64,7 @@ impl ChannelLimits {
             mounts: usize::MAX,
             p9_fids: usize::MAX,
             p9_open_files: usize::MAX,
+            p9_fid_bytes: usize::MAX,
             commands_running: 256,
             command_args: 16 * MIB,
         }
@@ -81,6 +85,7 @@ impl ChannelLimits {
             mounts: 16,
             p9_fids: 1_048_576,
             p9_open_files: 1_024,
+            p9_fid_bytes: 128 * MIB,
             commands_running: 16,
             command_args: 2 * MIB,
         }
@@ -125,6 +130,7 @@ mod tests {
                 mounts: usize::MAX,
                 p9_fids: usize::MAX,
                 p9_open_files: usize::MAX,
+                p9_fid_bytes: usize::MAX,
                 commands_running: 256,
                 command_args: 16 * MIB,
             }
@@ -144,6 +150,7 @@ mod tests {
                 mounts: 16,
                 p9_fids: 1_048_576,
                 p9_open_files: 1_024,
+                p9_fid_bytes: 128 * MIB,
                 commands_running: 16,
                 command_args: 2 * MIB,
             }
@@ -166,6 +173,7 @@ mod tests {
             mounts: 0,
             p9_fids: 0,
             p9_open_files: 0,
+            p9_fid_bytes: 0,
             commands_running: 0,
             command_args: 0,
         };

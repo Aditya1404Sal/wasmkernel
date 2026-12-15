@@ -1406,8 +1406,13 @@ egress rules, needs.
 - What the server bounds that Node does not: at most 32 jobs per
   connection on workers (flushed ones count until they return), so a hung
   backend and repeated flushes cannot grow a queue; reading stops while
-  32 replies wait for vsock credit; and the fid and open-file caps of the
-  limits table (ENFILE and EMFILE).
+  32 replies wait for vsock credit; and the fid, open-file and fid-byte
+  caps of the limits table (ENFILE and EMFILE). The fid bytes count each
+  fid's path and directory ids and each listing a readdir at offset 0
+  keeps: past the cap the oldest listings are dropped (the newest stays
+  whatever its size), a later readdir past offset 0 reads the directory
+  again as Node does for a fid without one, and a walk to a new fid
+  answers ENFILE. A listing read to its end is dropped at once.
 - The workers (`fswork.rs`): up to 4 threads per mount, named after it
   (`fs1`), started when a job finds no idle one; the backend's calls of
   one mount run four at a time. When a mount ends, its pool finishes the
@@ -1660,6 +1665,7 @@ uses `ChannelLimits::closed()`, for a server that runs many machines.
 | `mounts` | Mounts at once, those still mounting or unmounting too (past it EBUSY) | no cap | 16 |
 | `p9_fids` | Fids per mount (past it ENFILE) | no cap | 1,048,576 |
 | `p9_open_files` | Open files per mount (past it EMFILE) | no cap | 1,024 |
+| `p9_fid_bytes` | Bytes of a mount's fid paths and cached listings (past it the oldest listings go and a walk gets ENFILE) | no cap | 128 MiB |
 | `commands_running` | Host command runs at once (past it the guest gets ERROR) | 256 | 16 |
 | `command_args` | Bytes of one run's arguments and environment together | 16 MiB | 2 MiB |
 
@@ -2201,8 +2207,11 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     of a reported error is its name and message, with no stack;
   - a Tlopen with O_TRUNC whose getattr then fails drops the opened file
     (Node keeps it on the fid);
-  - the caps are the limits' (16 mounts, 1,048,576 fids and 1,024 open
-    files per mount in the library; none in the CLI). Node has none;
+  - the caps are the limits' (16 mounts, 1,048,576 fids, 1,024 open
+    files and 128 MiB of fid paths and cached listings per mount in the
+    library; none in the CLI). Node has none. A listing read to its end
+    is dropped at once (Node keeps it until the fid's next readdir at
+    offset 0, its open or its clunk);
   - a refused `--mount` exits 255 (Node: 1) and a guest path given
     twice is refused: "--mount: the guest path P is given twice". Node
     keeps the first folder at the path and refuses the second with

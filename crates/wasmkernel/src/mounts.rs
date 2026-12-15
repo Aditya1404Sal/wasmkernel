@@ -531,9 +531,10 @@ pub(crate) struct MountTable {
     /// The boot set's first failure, until the gate gives it.
     failure: Option<MountError>,
     down: bool,
-    /// The limits' fid and open-file caps, for the exports a restore serves.
+    /// The limits' fid, open-file and fid-byte caps, for the exports a restore serves.
     p9_fids: usize,
     p9_open_files: usize,
+    p9_fid_bytes: usize,
 }
 
 impl MountTable {
@@ -541,6 +542,7 @@ impl MountTable {
         MountTable {
             p9_fids: limits.p9_fids,
             p9_open_files: limits.p9_open_files,
+            p9_fid_bytes: limits.p9_fid_bytes,
             log,
             limit: limits.mounts,
             next: 1,
@@ -689,6 +691,7 @@ impl MountTable {
                 timeout: g.opts.request_timeout,
                 fids: self.p9_fids,
                 open_files: self.p9_open_files,
+                fid_bytes: self.p9_fid_bytes,
             };
             let stats = Arc::new(StatCounters::default());
             let (export, _) =
@@ -801,6 +804,7 @@ impl MountTable {
             timeout: spec.opts.request_timeout,
             fids: 0,
             open_files: 0,
+            fid_bytes: 0,
         };
         let stats = Arc::new(StatCounters::default());
         let (export, name) = lp

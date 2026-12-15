@@ -144,6 +144,7 @@ pub(crate) fn opts() -> ExportOpts {
         timeout: Duration::from_secs(30),
         fids: usize::MAX,
         open_files: usize::MAX,
+        fid_bytes: usize::MAX,
     }
 }
 

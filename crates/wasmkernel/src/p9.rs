@@ -372,6 +372,8 @@ pub(crate) struct ExportOpts {
     pub fids: usize,
     /// Files a session may hold open.
     pub open_files: usize,
+    /// Bytes of fid paths and cached listings a session may hold.
+    pub fid_bytes: usize,
 }
 
 /// An export's counters; its mount handle reads them.
@@ -945,6 +947,9 @@ pub(crate) struct Sizes {
     pub fids: usize,
     /// Fids holding an open file: counted, and the session's own count.
     pub files: (usize, usize),
+    /// Bytes of fid paths and listings, and listings: counted, and the session's own counts.
+    pub held: (usize, usize),
+    pub listed: (usize, usize),
     /// Bytes of the replies waiting for vsock that hold a window slot; how many others wait.
     pub slot_bytes: usize,
     pub others: usize,
@@ -1448,6 +1453,11 @@ fn readdir_body(path: &str, list: &[FsDirEntry], offset: u64, count: u32, msize:
     w
 }
 
+/// A readdir at `offset` is past the listing's last entry: nothing more to keep it for.
+fn at_end(list: &[FsDirEntry], offset: u64) -> bool {
+    usize::try_from(offset).map_or(true, |o| o >= list.len())
+}
+
 fn version_body(msize: u32, version: &[u8]) -> Writer {
     let mut w = Writer::new();
     let v = if version.starts_with(VERSION.as_bytes()) {
@@ -1588,8 +1598,9 @@ struct Fid {
     path: String,
     kind: FileKind,
     file: Option<Arc<dyn FsFile>>,
-    /// The listing a readdir at offset 0 took, with "." and "..".
+    /// The listing a readdir at offset 0 took, with "." and "..", and its place in `Listings`.
     dir: Option<Vec<FsDirEntry>>,
+    listed: u64,
     /// The chain its writes, truncation, fsync, setattr and clunk run on, in order.
     chain: u64,
     /// The directories on its path from the root: down to its own, or to its parent's.
@@ -1698,6 +1709,44 @@ struct Reply {
     slot: bool,
 }
 
+/// Bytes a fid's path and directory ids hold.
+fn path_bytes(f: &Fid) -> usize {
+    f.path.len() + f.ids.len() * std::mem::size_of::<DirId>()
+}
+
+fn listing_bytes(list: &[FsDirEntry]) -> usize {
+    let entry = std::mem::size_of::<FsDirEntry>();
+    list.iter().map(|e| entry + e.name.len()).sum()
+}
+
+/// A session's cached listings: their bytes, and their fids oldest first.
+#[derive(Default)]
+struct Listings {
+    bytes: usize,
+    order: BTreeMap<u64, u32>,
+    last: u64,
+}
+
+impl Listings {
+    /// `list` becomes fid `n`'s listing, the newest.
+    fn keep(&mut self, n: u32, f: &mut Fid, list: Vec<FsDirEntry>) {
+        self.clear(f);
+        self.last += 1;
+        self.bytes += listing_bytes(&list);
+        self.order.insert(self.last, n);
+        f.listed = self.last;
+        f.dir = Some(list);
+    }
+
+    /// `f`'s listing goes.
+    fn clear(&mut self, f: &mut Fid) {
+        if let Some(d) = f.dir.take() {
+            self.bytes = self.bytes.saturating_sub(listing_bytes(&d));
+            self.order.remove(&f.listed);
+        }
+    }
+}
+
 /// One guest connection to port 564 and, once it attached, its session.
 struct Conn {
     asm: Assembler,
@@ -1706,6 +1755,9 @@ struct Conn {
     fids: HashMap<u32, Fid>,
     /// Fids holding an open file.
     files: usize,
+    /// Bytes of the fids' paths (`path_bytes`) and of their cached listings.
+    paths: usize,
+    listings: Listings,
     /// Parsed requests waiting for a window slot.
     queue: VecDeque<(u16, Vec<u8>)>,
     /// Requests holding a slot.
@@ -1732,6 +1784,8 @@ impl Conn {
             export: None,
             fids: HashMap::new(),
             files: 0,
+            paths: 0,
+            listings: Listings::default(),
             queue: VecDeque::new(),
             window: 0,
             running: HashMap::new(),
@@ -1753,19 +1807,50 @@ impl Conn {
     }
 
     fn take_fid(&mut self, n: u32) -> Result<Fid, FsError> {
-        let f = self
+        let mut f = self
             .fids
             .remove(&n)
             .ok_or_else(|| FsError::new(Errno::Ebadf, format!("unknown fid {n}")))?;
-        self.files = self.files.saturating_sub(usize::from(f.file.is_some()));
+        self.forget(&mut f);
         Ok(f)
     }
 
     /// Puts a new fid (no file open) at `n`; the file of the fid it replaced.
     fn put_fid(&mut self, n: u32, f: Fid) -> Option<Arc<dyn FsFile>> {
-        let old = self.fids.insert(n, f)?.file;
-        self.files = self.files.saturating_sub(usize::from(old.is_some()));
-        old
+        self.paths += path_bytes(&f);
+        let mut old = self.fids.insert(n, f)?;
+        self.forget(&mut old);
+        old.file
+    }
+
+    /// A fid left the table: its file, path and listing no longer count.
+    fn forget(&mut self, f: &mut Fid) {
+        self.files = self.files.saturating_sub(usize::from(f.file.is_some()));
+        self.paths = self.paths.saturating_sub(path_bytes(f));
+        self.listings.clear(f);
+    }
+
+    /// Fid `n`'s listing goes.
+    fn unlist(&mut self, n: u32) {
+        if let Some(f) = self.fids.get_mut(&n) {
+            self.listings.clear(f);
+        }
+    }
+
+    /// The oldest listings go while the session holds more than `budget`; the newest stays.
+    fn trim(&mut self, budget: usize) {
+        while self.paths.saturating_add(self.listings.bytes) > budget
+            && self.listings.order.len() > 1
+        {
+            let Some((seq, n)) = self.listings.order.pop_first() else {
+                break;
+            };
+            let f = self.fids.get_mut(&n).filter(|f| f.listed == seq);
+            if let Some(d) = f.and_then(|f| f.dir.take()) {
+                let bytes = listing_bytes(&d);
+                self.listings.bytes = self.listings.bytes.saturating_sub(bytes);
+            }
+        }
     }
 
     /// A fid that must be a directory the guest has not removed since (names are made below it).
@@ -1853,9 +1938,11 @@ impl Conn {
         let depth = from.split('/').count() - 1;
         for f in self.fids.values_mut() {
             if under(&f.path, from) {
+                self.paths = self.paths.saturating_sub(path_bytes(f));
                 f.path = format!("{to}{}", &f.path[from.len()..]);
                 let below = f.ids.get(depth..).unwrap_or_default();
                 f.ids = above.iter().chain(below).copied().collect();
+                self.paths += path_bytes(f);
             } else if id.is_some() && f.ids.contains(&id) {
                 f.gone = true;
             }
@@ -1865,19 +1952,27 @@ impl Conn {
     /// Every fid's open file, the fids gone.
     fn drop_fids(&mut self) -> Vec<Arc<dyn FsFile>> {
         self.files = 0;
+        self.paths = 0;
+        self.listings = Listings::default();
         self.fids.drain().filter_map(|(_, f)| f.file).collect()
     }
 
     /// One fid of a reopen job: its directories (none: its path went) and its file (none, or its
     /// path went: stale). A file it cannot take goes to `gone`.
     fn take_reopened(&mut self, r: Reopened, gone: &mut Vec<Arc<dyn FsFile>>) {
-        let Conn { fids, files, .. } = self;
+        let Conn {
+            fids, files, paths, ..
+        } = self;
         let Some(f) = fids.get_mut(&r.fid).filter(|f| f.stamp == r.stamp) else {
             gone.extend(r.file);
             return;
         };
         match r.ids {
-            Some(ids) => f.ids = ids,
+            Some(ids) => {
+                *paths = paths.saturating_sub(path_bytes(f));
+                f.ids = ids;
+                *paths += path_bytes(f);
+            }
             None => f.gone = true,
         }
         match r.file {
@@ -2105,7 +2200,9 @@ impl P9Server {
             self.last_stamp += 1;
             let stamp = self.last_stamp;
             let mut f = Fid::new(stamp, s.path.clone(), s.kind, stamp, Vec::new());
-            f.dir = s.dir.clone();
+            if let Some(d) = &s.dir {
+                c.listings.keep(s.fid, &mut f, d.clone());
+            }
             f.gone = s.gone;
             f.stale = s.orphan || (s.gone && s.open.is_some());
             if !s.gone {
@@ -2118,6 +2215,7 @@ impl P9Server {
                     open: f.open,
                 });
             }
+            c.paths += path_bytes(&f);
             c.fids.insert(s.fid, f);
         }
         let name: Arc<str> = saved.name.as_str().into();
@@ -2370,12 +2468,17 @@ impl P9Server {
             .filter(|(_, c)| !c.ended)
             .map(|(id, c)| {
                 let files = c.fids.values().filter(|f| f.file.is_some()).count();
+                let lists = c.fids.values().filter_map(|f| f.dir.as_deref());
+                let held = c.fids.values().map(path_bytes).sum::<usize>()
+                    + lists.clone().map(listing_bytes).sum::<usize>();
                 let slot = |slot: bool| c.out.iter().filter(move |r| r.slot == slot);
                 let out = |r: &&Running| !r.dead && matches!(r.at, Park::Out);
                 let s = Sizes {
                     msize: c.msize,
                     fids: c.fids.len(),
                     files: (files, c.files),
+                    held: (held, c.paths + c.listings.bytes),
+                    listed: (lists.count(), c.listings.order.len()),
                     slot_bytes: slot(true).map(|r| r.bytes.len()).sum(),
                     others: slot(false).count(),
                     window: c.window,
@@ -2933,13 +3036,19 @@ impl P9Server {
             self.release(outcome_files(Ok(o)));
             return error_reply(tag, Errno::Ebadf.linux());
         };
-        let (max_fids, max_files) = c
+        let (max_fids, max_files, max_bytes) = c
             .export
             .and_then(|id| self.exports.get(&id))
-            .map_or((usize::MAX, usize::MAX), |e| {
-                (e.opts.fids, e.opts.open_files)
+            .map_or((usize::MAX, usize::MAX, usize::MAX), |e| {
+                (e.opts.fids, e.opts.open_files, e.opts.fid_bytes)
             });
         let enfile = |c: &Conn, n: u32| !c.fids.contains_key(&n) && c.fids.len() >= max_fids;
+        // A walk's new path past the byte cap (the fid it replaces gives its bytes back).
+        let too_long = |c: &Conn, n: u32, path: &str, ids: &[DirId]| {
+            let old = c.fids.get(&n).map_or(0, path_bytes);
+            let new = path.len() + std::mem::size_of_val(ids);
+            c.paths.saturating_sub(old).saturating_add(new) > max_bytes
+        };
         let mut gone = Vec::new();
         let mut w = Writer::new();
         let mut refused = None;
@@ -2964,7 +3073,7 @@ impl P9Server {
                 whole,
                 ids,
             } => {
-                if live && whole && enfile(c, newfid) {
+                if live && whole && (enfile(c, newfid) || too_long(c, newfid, &path, &ids)) {
                     refused = Some(Errno::Enfile);
                 } else if live && whole {
                     // A fid replaced here (newfid in use, or walked in place) lets its file go
@@ -2987,7 +3096,12 @@ impl P9Server {
                 how,
                 qid,
             } => {
-                let Conn { fids, files, .. } = &mut *c;
+                let Conn {
+                    fids,
+                    files,
+                    listings,
+                    ..
+                } = &mut *c;
                 match fids.get_mut(&fid).filter(|f| live && f.stamp == stamp) {
                     Some(f) if file.is_some() && f.file.is_none() && *files >= max_files => {
                         gone.extend(file);
@@ -3002,7 +3116,7 @@ impl P9Server {
                             f.open = how;
                         }
                         f.kind = kind;
-                        f.dir = None;
+                        listings.clear(f);
                     }
                     None => gone.extend(file),
                 }
@@ -3016,7 +3130,9 @@ impl P9Server {
                 how,
                 qid,
             } => {
-                let Conn { fids, files, .. } = &mut *c;
+                let Conn {
+                    fids, files, paths, ..
+                } = &mut *c;
                 match fids.get_mut(&fid).filter(|f| live && f.stamp == stamp) {
                     Some(f) if f.file.is_none() && *files >= max_files => {
                         gone.push(file);
@@ -3027,7 +3143,9 @@ impl P9Server {
                             Some(old) => gone.push(old),
                             None => *files += 1,
                         }
+                        *paths = paths.saturating_sub(path_bytes(f));
                         f.path = path;
+                        *paths += path_bytes(f);
                         f.kind = FileKind::File;
                         f.open = Some(how);
                     }
@@ -3076,13 +3194,20 @@ impl P9Server {
                 let mut all = vec![dots("."), dots("..")];
                 all.extend(list);
                 w = readdir_body(&path, &all, offset, count, c.msize);
-                if let Some(f) = c.fids.get_mut(&fid).filter(|f| f.stamp == stamp) {
-                    f.dir = Some(all);
+                let end = at_end(&all, offset);
+                let Conn { fids, listings, .. } = &mut *c;
+                if let Some(f) = fids.get_mut(&fid).filter(|f| f.stamp == stamp) {
+                    if end {
+                        listings.clear(f);
+                    } else {
+                        listings.keep(fid, f, all);
+                    }
                 }
             }
             // `done` takes these before a commit; one here lets its files go.
             o @ Outcome::Reopened { .. } => gone.extend(outcome_files(Ok(o))),
         }
+        c.trim(max_bytes);
         self.release(gone);
         match refused {
             Some(errno) => error_reply(tag, errno.linux()),
@@ -3158,6 +3283,7 @@ impl Fid {
             kind,
             file: None,
             dir: None,
+            listed: 0,
             chain,
             ids,
             gone: false,
@@ -3475,9 +3601,11 @@ fn plan(
             fresh(f)?;
             match &f.dir {
                 Some(list) if offset != 0 => {
-                    return Ok(Plan::Now(readdir_body(
-                        &f.path, list, offset, count, c.msize,
-                    )));
+                    let body = readdir_body(&f.path, list, offset, count, c.msize);
+                    if at_end(list, offset) {
+                        c.unlist(fid);
+                    }
+                    return Ok(Plan::Now(body));
                 }
                 _ => Work::Readdir {
                     fid,
@@ -5124,6 +5252,86 @@ mod server_tests {
         assert_eq!(c.read(r, w1, 0, 9).unwrap(), b"2");
     }
 
+    /// The bytes of the cached listings of a saved session.
+    fn listed_bytes(saved: &ExportSave) -> Vec<usize> {
+        let entry = std::mem::size_of::<FsDirEntry>();
+        let dirs = saved.fids.iter().filter_map(|f| f.dir.as_ref());
+        dirs.map(|d| d.iter().map(|e| entry + e.name.len()).sum())
+            .collect()
+    }
+
+    #[test]
+    fn cached_listings_stay_within_the_session_budget() {
+        const BUDGET: usize = 1 << 20;
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let fs = MemFs::new();
+        let names: Vec<String> = (0..1_000).map(|i| format!("{i:0>200}")).collect();
+        for n in &names {
+            fs.write_file(&format!("/d/{n}"), "").unwrap();
+        }
+        let small = ExportOpts {
+            fid_bytes: BUDGET,
+            ..opts()
+        };
+        let (id, mut c) = r.mount(Arc::new(fs.clone()), small);
+        // A reader per fid with one entry read, as `getdents` on many descriptors does.
+        let fids: Vec<u32> = (0..20)
+            .map(|_| c.open(r, "/d", O_RDONLY).unwrap())
+            .collect();
+        for &d in &fids {
+            assert_eq!(c.readdir(r, d, 0, 64).unwrap().len(), 2, ". and ..");
+        }
+        let held = listed_bytes(&r.save(id).unwrap());
+        let one = held.iter().max().copied().unwrap_or(0);
+        assert!(one > 200_000, "a listing of {one} bytes");
+        let sum: usize = held.iter().sum();
+        assert!(sum <= BUDGET, "{} listings of {sum} bytes", held.len());
+        // A reader whose listing went reads the directory again, from where it was.
+        let rest = c.readdir(r, fids[0], 2, 8192).unwrap();
+        assert_eq!(rest[0].name, names[0]);
+        let mut got: Vec<String> = Vec::new();
+        let mut at = 2;
+        loop {
+            let part = c.readdir(r, fids[1], at, 8192).unwrap();
+            let Some(last) = part.last() else { break };
+            at = last.offset;
+            got.extend(part.into_iter().map(|e| e.name));
+        }
+        assert_eq!(got, names, "every name once");
+        let saved = r.save(id).unwrap();
+        let f = saved.fids.iter().find(|f| f.fid == fids[1]).unwrap();
+        assert_eq!(f.dir, None, "a listing read to its end is dropped");
+        assert!(listed_bytes(&saved).iter().sum::<usize>() <= BUDGET);
+    }
+
+    #[test]
+    fn fid_paths_past_the_session_budget_answer_enfile() {
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let deep = format!("/{}/f", ["d"; 100].join("/"));
+        let fs = mem(&[(deep.as_str(), "x")]);
+        let path = deep.trim_start_matches('/').split('/').collect::<Vec<_>>();
+        let small = ExportOpts {
+            fid_bytes: 64 * 1024,
+            ..opts()
+        };
+        let (_, mut c) = r.mount(Arc::new(fs.clone()), small);
+        let mut fids = Vec::new();
+        let refused = loop {
+            assert!(fids.len() < 1_000, "no bound on the paths");
+            match c.walk(r, 0, &path) {
+                Ok((_, Some(f))) => fids.push(f),
+                other => break other.err(),
+            }
+        };
+        assert_eq!(refused, Some(23), "after {} fids", fids.len());
+        assert!(fids.len() > 10, "{}", fids.len());
+        c.clunk(r, fids[0]).unwrap();
+        assert!(c.walk(r, 0, &path).unwrap().1.is_some(), "after a clunk");
+        assert_eq!(c.walk(r, 0, &["d"]).map(|w| w.1.is_some()), Ok(true));
+    }
+
     /// A reply's fields add up to its size.
     fn check_reply(f: &[u8]) {
         let mut d = Dec::new(f);
@@ -5356,6 +5564,8 @@ mod server_tests {
             assert!(s.fids <= caps.fids, "{s:?}");
             assert!(s.files.0 <= caps.open_files, "{s:?}");
             assert_eq!(s.files.0, s.files.1, "the count of open files: {s:?}");
+            assert_eq!(s.held.0, s.held.1, "the fid bytes: {s:?}");
+            assert_eq!(s.listed.0, s.listed.1, "the listings: {s:?}");
             assert!(s.slot_bytes <= WINDOW * m, "{s:?}");
             assert!(s.others <= MAX_REPLIES, "{s:?}");
             assert!(s.window <= WINDOW && s.live_out <= WINDOW, "{s:?}");
@@ -5388,6 +5598,7 @@ mod server_tests {
             timeout: 50 * MS,
             fids: 12,
             open_files: 6,
+            fid_bytes: 2_048,
             ..opts()
         };
         let mut peers: Vec<Peer> = (0..4).map(|_| Peer::new(r, &fs, &caps, &mut g)).collect();
