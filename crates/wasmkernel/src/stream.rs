@@ -525,13 +525,19 @@ impl<T> Completer<T> {
 
     /// Sets the value unless the waiter has cancelled: then it comes back.
     pub(crate) fn offer(self, v: T) -> Result<(), T> {
-        {
-            let s = lock(&self.0.state);
+        // One lock section: a cancel between a check and the set would drop `v`.
+        let hook = {
+            let mut s = lock(&self.0.state);
             if s.cancelled {
                 return Err(v);
             }
+            s.value = Some(Ok(v));
+            self.0.done.notify_all();
+            s.hook.take()
+        };
+        if let Some(f) = hook {
+            f();
         }
-        self.0.set(Ok(v));
         Ok(())
     }
 
@@ -948,6 +954,57 @@ mod tests {
         assert!(c.is_cancelled());
         assert_eq!(c.offer(5), Err(5));
         assert_eq!(w.peek(), None);
+    }
+
+    #[test]
+    fn an_offer_racing_a_cancel_never_drops_the_value() {
+        const ROUNDS: usize = 100_000;
+        let met = Arc::new(AtomicUsize::new(0));
+        // Both sides spin to each round's start; the cancel's delay sweeps the offer's lock sections.
+        let meet = |met: &AtomicUsize, i: usize| {
+            met.fetch_add(1, SeqCst);
+            while met.load(SeqCst) < 2 * (i + 1) {
+                std::hint::spin_loop();
+            }
+        };
+        let (to_offer, offers) = mpsc::channel::<(usize, Completer<Box<usize>>)>();
+        let (to_cancel, cancels) = mpsc::channel::<(usize, Waiter<Box<usize>>)>();
+        let m = met.clone();
+        let offering = thread::spawn(move || {
+            let offer = |(i, c): (usize, Completer<Box<usize>>)| {
+                meet(&m, i);
+                c.offer(Box::new(i)).err().map(|b| *b)
+            };
+            offers.iter().map(offer).collect::<Vec<_>>()
+        });
+        let m = met.clone();
+        let cancelling = thread::spawn(move || {
+            let cancel = |(i, w): (usize, Waiter<Box<usize>>)| {
+                meet(&m, i);
+                for _ in 0..i % 256 {
+                    std::hint::spin_loop();
+                }
+                let v = w.cancel().or_else(|| w.take(Some(Duration::ZERO))?.ok());
+                v.map(|b| *b)
+            };
+            cancels.iter().map(cancel).collect::<Vec<_>>()
+        });
+        for i in 0..ROUNDS {
+            let (c, w) = oneshot();
+            to_offer.send((i, c)).unwrap();
+            to_cancel.send((i, w)).unwrap();
+        }
+        drop((to_offer, to_cancel));
+        let (back, taken) = (offering.join().unwrap(), cancelling.join().unwrap());
+        let lost: Vec<usize> = (0..ROUNDS)
+            .filter(|&i| back[i] != Some(i) && taken[i] != Some(i))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "{} of {ROUNDS} values dropped, the first in round {}",
+            lost.len(),
+            lost[0]
+        );
     }
 
     #[test]
