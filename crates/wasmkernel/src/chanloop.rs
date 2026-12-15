@@ -545,6 +545,7 @@ impl ChanLoop {
             self.mounts.next_deadline(),
             self.commands.next_deadline(),
             self.raw.next_deadline(),
+            self.forwards.next_deadline(),
             sessions.min(),
         ]
         .into_iter()
@@ -875,17 +876,20 @@ impl ChanLoop {
         self.forwards.listen(spec)
     }
 
-    /// The forwards' socket events; each connection they accept starts its CONNECT session.
+    /// The forwards' socket events and accept retries; each connection they accept starts its
+    /// CONNECT session.
     fn forward_events(&mut self, now: Instant) {
         let mut opens = Vec::new();
+        let api = &self.api;
+        let mut open = |spec, ends| {
+            let key = api.next_key();
+            opens.push((key, spec, ends));
+            key
+        };
         for ev in self.events.iter().filter(|ev| ev.token() != WAKE) {
-            let api = &self.api;
-            self.forwards.ready(ev, &mut |spec, ends| {
-                let key = api.next_key();
-                opens.push((key, spec, ends));
-                key
-            });
+            self.forwards.ready(ev, now, &mut open);
         }
+        self.forwards.on_timer(now, &mut open);
         for (key, spec, ends) in opens {
             self.open(key, spec, ends, now);
             self.flush(now);
@@ -1170,6 +1174,10 @@ impl ChanLoop {
 
     pub(crate) fn forwards(&self) -> &Forwards {
         &self.forwards
+    }
+
+    pub(crate) fn forwards_mut(&mut self) -> &mut Forwards {
+        &mut self.forwards
     }
 
     pub(crate) fn p9(&self) -> &P9Server {

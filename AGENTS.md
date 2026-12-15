@@ -2098,10 +2098,10 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     pipe, then the RST, since the bytes before an error stay readable in
     every pipe;
   - the listen backlog is 128, std's and `mio`'s; Node's is 511;
-  - an accept error of the listener (EMFILE) is not logged, and the
-    clients in its backlog wait for the next client (Limits, Guest
-    channel); `js/cli.ts` logs `[host] forward H: why`. This host does not
-    handle that error yet;
+  - an accept error of the listener (EMFILE) is logged once per forward
+    (`[host] forward to guest port G: accept: why`) and the listener tries
+    again every 100 ms, since no new event may come for the clients in
+    its backlog; `js/cli.ts` logs `[host] forward H: why`;
   - `Machine::forward` logs no `forwarding` line, since a forward made
     while the machine runs is the embedder's to report (the forwards of
     the options log it, as `--forward`); `Forward::close` returns once its

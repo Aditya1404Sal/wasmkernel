@@ -9,6 +9,7 @@ use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use mio::event::Event;
 use mio::net::{TcpListener, TcpStream};
@@ -24,9 +25,13 @@ use crate::vsock::ForwardSpec;
 
 /// The most one socket read takes, and the guest's chunk that waits for the socket.
 const CHUNK: usize = 65_536;
+/// After an accept error (EMFILE) the listener tries again this often: no new event may come.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// The loop's `mark`: a pipe of this session moved.
 pub(crate) type MarkFn = Arc<dyn Fn(SessionKey) + Send + Sync>;
+/// Starts an accepted connection's CONNECT session: its key.
+pub(crate) type OpenFn<'a> = dyn FnMut(OpenSpec, Ends) -> SessionKey + 'a;
 
 /// A forward's name on the loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +56,10 @@ struct Listener {
     conns: usize,
     /// The cap's line went out.
     capped: bool,
+    /// An accept error's line went out.
+    failed: bool,
+    /// When to accept again after an error.
+    retry_at: Option<Instant>,
 }
 
 /// One forwarded connection: its socket and its CONNECT session's two pipe ends.
@@ -182,6 +191,9 @@ pub(crate) struct Forwards {
     log: Log,
     mark: MarkFn,
     buf: Vec<u8>,
+    /// Accepts that fail with EMFILE before the socket is asked.
+    #[cfg(test)]
+    fail_accepts: usize,
 }
 
 impl Forwards {
@@ -205,6 +217,8 @@ impl Forwards {
             log,
             mark,
             buf: vec![0; CHUNK],
+            #[cfg(test)]
+            fail_accepts: 0,
         }
     }
 
@@ -224,6 +238,8 @@ impl Forwards {
             guest_port: spec.guest_port,
             conns: 0,
             capped: false,
+            failed: false,
+            retry_at: None,
         };
         self.listeners.insert(id.token(), l);
         Ok((id, addr))
@@ -238,19 +254,48 @@ impl Forwards {
 
     /// A socket event: a listener accepts, and `open` starts each connection's CONNECT session;
     /// a connection is pumped at the next `pump`.
-    pub(crate) fn ready(&mut self, ev: &Event, open: &mut dyn FnMut(OpenSpec, Ends) -> SessionKey) {
+    pub(crate) fn ready(&mut self, ev: &Event, now: Instant, open: &mut OpenFn<'_>) {
         let t = ev.token();
         if self.conns.contains_key(&t) {
             self.dirty.insert(t);
         } else if self.listeners.contains_key(&t) {
-            self.accept(t, open);
+            self.accept(t, now, open);
+        }
+    }
+
+    /// The earliest retry of a listener whose accept failed.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.listeners.values().filter_map(|l| l.retry_at).min()
+    }
+
+    /// The listeners whose retry has come accept again.
+    pub(crate) fn on_timer(&mut self, now: Instant, open: &mut OpenFn<'_>) {
+        let due: Vec<Token> = self
+            .listeners
+            .iter()
+            .filter(|(_, l)| l.retry_at.is_some_and(|at| at <= now))
+            .map(|(&t, _)| t)
+            .collect();
+        for t in due {
+            self.accept(t, now, open);
         }
     }
 
     /// Takes every connection that waits on the listener `t`; one past the cap is reset.
-    fn accept(&mut self, t: Token, open: &mut dyn FnMut(OpenSpec, Ends) -> SessionKey) {
+    fn accept(&mut self, t: Token, now: Instant, open: &mut OpenFn<'_>) {
         while let Some(l) = self.listeners.get_mut(&t) {
-            let mut sock = match l.sock.accept() {
+            #[cfg(test)]
+            let fault = self.fail_accepts.checked_sub(1).map(|n| {
+                self.fail_accepts = n;
+                io::Error::from_raw_os_error(libc::EMFILE)
+            });
+            #[cfg(not(test))]
+            let fault = None;
+            let accepted = match fault {
+                Some(e) => Err(e),
+                None => l.sock.accept(),
+            };
+            let mut sock = match accepted {
                 Ok((sock, _)) => sock,
                 Err(e)
                     if matches!(
@@ -260,8 +305,19 @@ impl Forwards {
                 {
                     continue;
                 }
-                // WouldBlock: none is left. Another error (EMFILE) waits for the next event.
-                Err(_) => return,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    l.retry_at = None;
+                    return;
+                }
+                // EMFILE: the clients waiting now may raise no new event.
+                Err(e) => {
+                    if !std::mem::replace(&mut l.failed, true) {
+                        let g = l.guest_port;
+                        (self.log)(&format!("[host] forward to guest port {g}: accept: {e}"));
+                    }
+                    l.retry_at = now.checked_add(ACCEPT_RETRY);
+                    return;
+                }
             };
             if l.conns >= self.cap {
                 if !std::mem::replace(&mut l.capped, true) {
@@ -366,6 +422,12 @@ impl Forwards {
         }
         self.by_key.clear();
         self.dirty.clear();
+    }
+
+    /// The next `n` accepts fail with EMFILE.
+    #[cfg(test)]
+    pub(crate) fn fail_accepts(&mut self, n: usize) {
+        self.fail_accepts = n;
     }
 
     /// Listeners and connections.
@@ -527,6 +589,17 @@ mod tests {
         // Both ways done: the socket, the session and its connection go.
         r.turn_until(only_the_listener, SEC);
         assert!(r.lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_listener_whose_accept_failed_tries_again_and_logs_once() {
+        let (mut r, _, addr) = forwarded(ChannelLimits::closed(), 80, || Prog::Tcp(b"hi".into()));
+        r.lp.forwards_mut().fail_accepts(3);
+        let mut c = client(addr);
+        // No second client comes to raise another event.
+        assert_eq!(read_from(&mut r, &mut c, 2).unwrap(), b"hi");
+        let want = "[host] forward to guest port 80: accept: Too many open files (os error 24)";
+        assert_eq!(*r.lines.lock().unwrap(), [want]);
     }
 
     #[test]
