@@ -36,7 +36,7 @@ use crate::shm::{IRQ_SHM, ShmDevice};
 use crate::smp::{self, Smp};
 use crate::snapshot::{self, DeviceStates, MemImage, Snapshot};
 use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks, TooManyTasks};
-use crate::vsock::{IRQ_VSOCK, VsockDevice, VsockStats};
+use crate::vsock::{IRQ_VSOCK, VsockDevice, VsockDeviceStats};
 use crate::wasi::{self, WasiState};
 
 const W: &str = "wasi_snapshot_preview1";
@@ -832,7 +832,7 @@ pub(crate) struct Counts {
     /// None without a network.
     pub net: Option<NetStats>,
     /// None without the vsock device.
-    pub vsock: Option<VsockStats>,
+    pub vsock: Option<VsockDeviceStats>,
 }
 
 /// The devices CPU 0 owns.

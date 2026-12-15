@@ -27,7 +27,7 @@ use crate::shm::{Shm, ShmDevice, ShmShared};
 use crate::smp::{self, CpuEnd, Smp, SmpParts};
 use crate::snapshot::{self, MemImage, Present, Snapshot};
 use crate::tasks::LiveTasks;
-use crate::vsock::{Vsock, VsockDevice, VsockShared, VsockStats};
+use crate::vsock::{Vsock, VsockDevice, VsockDeviceStats, VsockShared};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
 use crate::{commands, engine, images, kpatch, kwsparse, load, mounts, netroutes};
@@ -827,7 +827,7 @@ fn net_line(n: &NetStats) -> String {
 
 /// The vsock line of `--stats`, which `js/cli.ts` does not have: packets the guest sent and took,
 /// sends answered -EAGAIN, and the connections the host accepted or made.
-fn vsock_line(v: &VsockStats) -> String {
+fn vsock_line(v: &VsockDeviceStats) -> String {
     format!(
         "[host] vsock: {} packets out, {} packets in, {} refused, {} connections",
         v.packets_out, v.packets_in, v.refused, v.connections

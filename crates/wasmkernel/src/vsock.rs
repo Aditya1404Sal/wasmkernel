@@ -250,13 +250,13 @@ impl VsockDevice {
     }
 
     /// None without the device.
-    pub(crate) fn stats(&self) -> Option<VsockStats> {
+    pub(crate) fn stats(&self) -> Option<VsockDeviceStats> {
         self.shared.as_ref().map(|s| s.stats())
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct VsockStats {
+pub(crate) struct VsockDeviceStats {
     pub packets_out: u64,
     pub packets_in: u64,
     pub refused: u64,
@@ -570,8 +570,8 @@ impl VsockShared {
         self.connections.store(s.accepted + s.connected, Relaxed);
     }
 
-    pub(crate) fn stats(&self) -> VsockStats {
-        VsockStats {
+    pub(crate) fn stats(&self) -> VsockDeviceStats {
+        VsockDeviceStats {
             packets_out: self.packets_out.load(Relaxed),
             packets_in: self.packets_in.load(Relaxed),
             refused: self.refused.load(Relaxed),

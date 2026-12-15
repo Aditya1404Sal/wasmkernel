@@ -100,6 +100,7 @@ impl VsockListener {
     }
 
     /// Waits for the next connection; None once the listener is closed or the machine has ended.
+    /// Never `Err`: the `Result` is `accept_timeout`'s, whose `Err` is ETIMEDOUT.
     pub fn accept(&self) -> Result<Option<VsockStream>, VsockError> {
         let Some(w) = self.ask() else {
             return Ok(None);

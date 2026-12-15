@@ -50,7 +50,7 @@ pub(crate) const REQUESTS: usize = 1_024;
 /// A removed export's backend call still running this long after gets one log line.
 const STUCK_AFTER: Duration = Duration::from_secs(2);
 /// How long the machine's end waits for the backends' `close` and the files' drops.
-const CLOSE_WAIT: Duration = Duration::from_secs(1);
+const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 
 /// A session's name on the loop, given by `ChanApi::next_key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1148,7 +1148,7 @@ impl ChanLoop {
         // Inside the 2 s the stop gives this thread, so a backend's `close` has run when the
         // machine's exit is told.
         if let Some(c) = &self.closer {
-            c.drain(CLOSE_WAIT);
+            c.drain(CLOSE_DRAIN);
         }
     }
 }
