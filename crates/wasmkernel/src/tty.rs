@@ -567,7 +567,6 @@ pub(crate) enum Mode {
 pub(crate) const FUZZ_MODES: &[Mode] = &[Mode::Pty, Mode::Pipes, Mode::Connect(80), Mode::Attach];
 
 /// A live session that has a session id, with the size last set: what a snapshot lists.
-#[allow(dead_code)] // used by item 6 (a snapshot's list)
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Detachable {
     pub id: String,
