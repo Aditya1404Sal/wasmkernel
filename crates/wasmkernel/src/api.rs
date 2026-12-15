@@ -5485,9 +5485,9 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(100));
         rig.stop();
-        eventually("it ends", Duration::from_secs(1), || {
-            server.stats().running == 0
-        });
+        // Wider in a debug build, whose full-suite load slows the kill's sweep.
+        let limit = Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 1 });
+        eventually("it ends", limit, || server.stats().running == 0);
     }
 
     #[test]

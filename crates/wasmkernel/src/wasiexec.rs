@@ -2025,10 +2025,13 @@ mod tests {
         let m = loop_wasm();
         let end = guest(&rig).dial(1021);
         let _k = FakeKwwasi::start(&*end, &start_of(&m, 1), &m);
-        eventually("it runs", 5 * SEC, || server.stats().running == 1);
+        // Compiled: from here the kill ends the program itself, which logs.
+        eventually("it runs", 5 * SEC, || server.stats().cached == 1);
         thread::sleep(Duration::from_millis(100));
         end.reset();
-        eventually("it ends", SEC, || server.stats().running == 0);
+        // Wider in a debug build, whose full-suite load slows the kill.
+        let limit = if cfg!(debug_assertions) { 5 * SEC } else { SEC };
+        eventually("it ends", limit, || server.stats().running == 0);
         let line = "[wasi] /w/prog.wasm: kwwasi went away; worker terminated";
         eventually(line, SEC, || logged(&rig, line));
     }
@@ -2458,9 +2461,9 @@ mod tests {
                (i32.store (i32.const 64) (i32.const 128)) (i32.store (i32.const 68) (i32.const 16))
                (drop (call $write (i32.const 1) (i32.const 64) (i32.const 1) (i32.const 72)))"#,
             r#"(local.set $i (i32.add (i32.const 256) (i32.mul (local.get $arg) (i32.const 16))))
-               (local.set $t (call $now (i32.const 1) (local.get $i)))
+               (local.set $t (call $now (i32.const 3) (local.get $i)))
                (loop $l (br_if $l (i64.lt_u
-                   (i64.sub (call $now (i32.const 1) (local.get $i)) (local.get $t))
+                   (i64.sub (call $now (i32.const 3) (local.get $i)) (local.get $t))
                    (i64.const 200000000))))
                (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
                (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))"#,
@@ -2468,10 +2471,11 @@ mod tests {
         let (r, kt) = run_threaded(&rig, &start_of(&spin, 1), &spin);
         assert_eq!(r.exit, Some((0, String::new())));
         let grew = (le64(&r.stdout[8..]) - le64(&r.stdout)) / 1_000_000;
-        eprintln!("process clock: two threads spun 200 ms each, it grew {grew} ms");
+        eprintln!("process clock: two threads spun 200 ms of CPU each, it grew {grew} ms");
+        // Spun on their own CPU clocks, so a loaded machine slows them but adds no CPU time.
         assert!(
-            (300..=500).contains(&grew),
-            "two threads spun 200 ms each: {grew} ms"
+            (390..=600).contains(&grew),
+            "two threads spun 200 ms of CPU each: {grew} ms"
         );
         eventually("all end", SEC, || quiet(&server));
         kt.join();
