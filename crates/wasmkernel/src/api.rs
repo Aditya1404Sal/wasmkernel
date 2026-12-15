@@ -4109,6 +4109,38 @@ mod tests {
     }
 
     #[test]
+    fn boot_mount_paths_are_normalized_before_the_duplicate_check() {
+        let pick = |o: &OpenSeen| match argv(o).first().map(String::as_str) {
+            Some(KWBOX) => Prog::Kw9p { delay: MS },
+            _ => print(b"", b"", 0, 0),
+        };
+        let boot = vec![boot_spec("/m/"), boot_spec("/m")];
+        let rig = ApiRig::with_boot(ChannelLimits::closed(), boot, pick);
+        let e = rig
+            .machine
+            .exec(&Command::new("true"))
+            .expect_err("the gate's failure");
+        let busy = "/m: already mounted by this host";
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (SessionCode::Mount(MountCode::Ebusy), busy)
+        );
+        let paths: Vec<String> = rig
+            .machine
+            .mounts()
+            .iter()
+            .map(|m| m.path().to_string())
+            .collect();
+        assert_eq!(paths, ["/m"]);
+        let kw = lock(&rig.kw);
+        let mounts = kw
+            .opens
+            .iter()
+            .filter(|o| argv(o).first().map(String::as_str) == Some(KWBOX));
+        assert_eq!(mounts.count(), 1, "one kw9p");
+    }
+
+    #[test]
     fn a_stop_during_the_gate_ends_the_waiting_calls() {
         let mute = |o: &OpenSeen| match argv(o).first().map(String::as_str) {
             Some(KWBOX) => Prog::Mute,

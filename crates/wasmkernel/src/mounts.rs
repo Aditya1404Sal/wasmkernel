@@ -741,8 +741,7 @@ impl MountTable {
                 .timeout
                 .unwrap_or(if boot { BOOT_TIMEOUT } else { DEFAULT_TIMEOUT });
         match self.start(&spec, timeout, lp, now) {
-            Ok((export, run, stats)) => {
-                let path = spec.path.clone();
+            Ok((export, run, stats, path)) => {
                 let read_only = spec.opts.read_only;
                 let shared = Arc::new(MountShared {
                     mounted: AtomicBool::new(false),
@@ -776,14 +775,14 @@ impl MountTable {
         }
     }
 
-    /// Checks the request, serves the file system and queues kw9p's open.
+    /// Checks the request, serves the file system and queues kw9p's open; the normalized path.
     fn start(
         &mut self,
         spec: &MountSpec,
         timeout: Duration,
         lp: &mut LoopParts,
         now: Instant,
-    ) -> Result<(ExportId, RunId, Arc<StatCounters>), MountError> {
+    ) -> Result<(ExportId, RunId, Arc<StatCounters>, String), MountError> {
         let path = normalize_mount_path(&spec.path)?;
         if self.down {
             return Err(MountError::new(
@@ -818,7 +817,7 @@ impl MountTable {
             args.push("ro".into());
         }
         match self.runs.try_run(KWBOX, args, timeout, now) {
-            Ok(run) => Ok((export, run, stats)),
+            Ok(run) => Ok((export, run, stats, path)),
             Err(text) => {
                 lp.remove_export(export);
                 Err(MountError::new(
