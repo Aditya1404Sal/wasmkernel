@@ -3156,6 +3156,7 @@ mod session_tests {
             assert!(h.out.len() > PIPE - size, "{}", h.out.len());
             assert!(rig.wire.host.readable(conn) <= 262_144);
             assert!(s.buffered() <= FRAME_HEADER + MAX_FRAME);
+            assert!(s.held() <= MAX_FRAME, "{}", s.held());
             assert_eq!(kwtty(&rig).credit(), 0);
             let unsent = rig.unsent();
             assert!(unsent > 0);
@@ -3171,6 +3172,7 @@ mod session_tests {
             );
             assert!(h.out.len() > PIPE - size, "{}", h.out.len());
             assert!(s.buffered() <= FRAME_HEADER + MAX_FRAME);
+            assert!(s.held() <= MAX_FRAME, "{}", s.held());
             // Not a byte lost or repeated around the stalls.
             let (got, _) = drained(&h.out);
             let want: Vec<u8> = (100_000..100_000 + got.len())
@@ -4132,5 +4134,20 @@ mod session_tests {
              frames waiting",
             most.pipe, most.parser, most.held, most.controls
         );
+        // The fuzz did what it names: sessions ran, opened and ended, and reached the caps.
+        let ctx = format!("seed {seed} {mode:?}");
+        assert!(
+            sessions > 0 && opens > 0 && ends_ok > 0,
+            "{ctx}: too little ran"
+        );
+        assert_eq!(most.pipe, PIPE, "{ctx}: no pipe filled");
+        let detachable = matches!(mode, Mode::Pty | Mode::Attach);
+        assert_eq!(listed > 0, detachable, "{ctx}: {listed} steps listed");
+        if mode != Mode::Connect(80) {
+            assert_eq!(
+                most.controls, MAX_CONTROL,
+                "{ctx}: the controls cap not reached"
+            );
+        }
     }
 }
