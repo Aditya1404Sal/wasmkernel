@@ -685,6 +685,29 @@ pub(crate) fn start_channel(
     let cannot = |e: std::io::Error| format!("cannot start the guest channel: {e}");
     let (mut lp, shared, api) =
         ChanLoop::new(&v.limits, control.clone(), log.clone()).map_err(cannot)?;
+    boot_channel(&mut lp, v, opts.restore.is_some(), &api, &log)?;
+    let handle = chanloop::start(lp).map_err(cannot)?;
+    Ok(Some(Channel {
+        shared,
+        api,
+        handle,
+    }))
+}
+
+/// What the loop serves before the kernel runs: the forwards bound, the boot's mounts (a restore's
+/// come with `RestoreState`), the host commands and the WASI server.
+fn boot_channel(
+    lp: &mut ChanLoop,
+    v: &Vsock,
+    restore: bool,
+    api: &ChanApi,
+    log: &Log,
+) -> Result<(), String> {
+    // Before anything here can connect: a forward's client or the commands' sync.
+    let mut b = [0u8; 4];
+    if restore && crate::entropy::fill(&mut b).is_ok() {
+        lp.host.restored(u32::from_ne_bytes(b));
+    }
     for f in &v.forwards {
         let g = f.guest_port;
         let (_, addr) = lp
@@ -694,8 +717,7 @@ pub(crate) fn start_channel(
             "[host] forwarding {addr} to the guest's 127.0.0.1:{g}"
         ));
     }
-    // A restore mounts them with the snapshot's at step 12 (`RestoreState`).
-    if opts.restore.is_none() {
+    if !restore {
         lp.boot_mounts(v.mounts.clone());
     }
     lp.boot_commands(v.commands.clone());
@@ -709,12 +731,7 @@ pub(crate) fn start_channel(
             )
         })?;
     }
-    let handle = chanloop::start(lp).map_err(cannot)?;
-    Ok(Some(Channel {
-        shared,
-        api,
-        handle,
-    }))
+    Ok(())
 }
 
 /// A log for the network and channel threads: they write the host's log from their own thread.
@@ -1245,11 +1262,13 @@ pub(crate) mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use crate::commands::{CommandContext, CommandExit, CommandFailure, CommandSpec};
     use crate::console::{Control, Exit, SyncEnd};
     use crate::disk::{F_FLUSH, F_RO};
     use crate::images::Fs;
     use crate::images::tests::head;
     use crate::kwsparse::tests::{gz, img, tmp_files};
+    use crate::limits::ChannelLimits;
     use crate::net::NetBackendKind;
     use crate::netloop::Probe;
     use crate::netpolicy::Policy;
@@ -1260,7 +1279,8 @@ pub(crate) mod tests {
     use crate::testhttp::{self, Reply, Server};
     use crate::testwisp::{Mode, WispServer};
     use crate::vsock::{ForwardSpec, Vsock};
-    use crate::vsocktest::GuestSock;
+    use crate::vsockhost::{FIRST_HOST_PORT, OP_REQUEST};
+    use crate::vsocktest::{GuestSock, LoopRig, kept_log};
     use sha2::Digest;
     use std::net::SocketAddr;
 
@@ -3886,6 +3906,33 @@ pub(crate) mod tests {
         let want = format!("cannot forward {host} to guest port 80: ");
         assert!(r.exit.reason.starts_with(&want), "{r:?}");
         assert!(!r.log.contains("forwarding"), "{r:?}");
+    }
+
+    fn quiet(_: &mut CommandContext) -> Result<CommandExit, CommandFailure> {
+        Ok(CommandExit::Status(0))
+    }
+
+    #[test]
+    fn a_restore_moves_the_boot_syncs_port_too() {
+        let v = Vsock {
+            commands: vec![CommandSpec::new("hello", quiet)],
+            ..Vsock::closed()
+        };
+        for restore in [false, true] {
+            let mut r = LoopRig::new(ChannelLimits::closed());
+            let (log, _) = kept_log();
+            boot_channel(&mut r.lp, &v, restore, &r.api.clone(), &log).unwrap();
+            // The REQUEST waits for the budget a turn gives.
+            r.lp.turn(Some(Duration::ZERO));
+            let got = r.until(|p| !p.is_empty(), Duration::from_secs(5));
+            assert_eq!(got[0].h.op, OP_REQUEST, "{got:?}");
+            let from = got[0].h.src_port;
+            assert_eq!(
+                from == FIRST_HOST_PORT,
+                !restore,
+                "restore {restore}: from {from}"
+            );
+        }
     }
 
     #[test]

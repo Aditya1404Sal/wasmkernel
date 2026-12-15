@@ -230,15 +230,6 @@ impl Transport for std::os::unix::net::UnixStream {
     }
 }
 
-/// Fills `b` (at most 256 bytes) with random bytes: the frames' masks.
-fn random(b: &mut [u8]) -> io::Result<()> {
-    // SAFETY: `b` is valid for writes of its length, which callers keep under getentropy's 256.
-    if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// One frame from the client: masked, its payload length in the smallest form.
 fn frame(op: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
     let n = payload.len();
@@ -256,7 +247,7 @@ fn frame(op: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
         }
     }
     let mut key = [0u8; 4];
-    random(&mut key)?;
+    crate::entropy::fill(&mut key)?;
     out.extend_from_slice(&key);
     out.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i & 3]));
     Ok(out)

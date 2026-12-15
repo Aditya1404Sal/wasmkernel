@@ -18,6 +18,7 @@ mod cycle;
 mod devices;
 mod disk;
 mod engine;
+mod entropy;
 mod fetch;
 mod forward;
 mod fs;

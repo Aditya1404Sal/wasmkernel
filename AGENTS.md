@@ -100,7 +100,7 @@ ones wash-runtime turns on, `addr2line`, `anyhow`, `backtrace`,
 `gc-drc`, `gc-null` and `pooling-allocator`, so that the host's own tests
 run as the plugin's build does; the cargo feature `zstd` is the `zstd`
 crate for compressed snapshot files, Snapshots below), `libc` (terminal,
-signals, `write(2)`, `getentropy` for a session id, `SO_LINGER` for a
+signals, `write(2)`, `getentropy` in `entropy.rs`, `SO_LINGER` for a
 forward's reset, and on macOS `proc_pidinfo` for `procinfo.rs`, which needs
 `proc_taskinfo::default`: 0.2.191 or later), `sha2` (the key of the compile cache, the hashes of the
 release's files), `ureq` 3.5 (HTTP disks and the release's downloads,
@@ -175,6 +175,7 @@ Files below are in `crates/wasmkernel/src/`.
 | `api.rs` | `Machine`, a machine on a thread of its own (the library's other entry, beside `run()`), and its handles: `Command`, `Process`, `Pty`, `GuestStream`, `Forward`, `CancelToken`. |
 | `procinfo.rs` | `process_thread_count()` and `process_rss_bytes()`, for an embedder that checks a machine for leaks: `Threads:` and `VmRSS:` of `/proc/self/status` on Linux, `proc_pidinfo(PROC_PIDTASKINFO)` on macOS (its one `unsafe`, with a `// SAFETY:` line), `None` elsewhere. |
 | `cli.rs`, `main.rs` | Flags, the `--input` script, usage text; the terminal, signals, timeout, `{sync}` and exit. Only `main.rs` exits the process. |
+| `entropy.rs` | The host's random bytes (`getentropy`): session and disk ids, TCP sequence seeds, WebSocket masks, WASI `random_get`, a restored host's first port. |
 | `tmpfile.rs` | Temporary files: a name of their own per attempt, a `flock` while they are written, and the removal of the leftovers that nobody holds. |
 | `testdir.rs`, `testhttp.rs` | For tests: temporary folders, and an HTTP server on 127.0.0.1 with range requests and faults. |
 | `nettest.rs`, `testwisp.rs` | For tests: guest frames, a fake backend and harnesses for the stack, a backend alone and a whole network loop; a Wisp server on 127.0.0.1, also over TLS, with a certificate that only test builds trust. |
@@ -1279,7 +1280,8 @@ egress rules, needs.
   end of file, its SHUTDOWN(RCV) fails writes with EPIPE; once both
   directions are done the host sends SHUTDOWN(RCV|SEND) and waits 8 s for
   the guest's RST, then resets. A host connect takes a local port from
-  49,152 up and waits for RESPONSE: an RST is ECONNREFUSED, no answer
+  49,152 up (a restored machine's from a random port at or above it) and
+  waits for RESPONSE: an RST is ECONNREFUSED, no answer
   within its timeout ETIMEDOUT, the kernel's exit ECONNABORTED.
 - A kwtty session (`tty.rs`, Node's `js/core/tty.ts`) is one vsock
   connection to kwtty's port 1022. While the guest answers its connect
@@ -1745,7 +1747,7 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   its own (about 350 lines of Node's semantics: reads pulled by the reader
   so vsock credit follows it, one write per frame, Node's close codes and
   texts), with tungstenite's key and accept functions and masks from
-  `getentropy` (`// SAFETY:` as `disk.rs`). N4: each frame is written whole
+  `entropy.rs`. N4: each frame is written whole
   under the writer lock; one reader at a time under the reader lock (a ping
   read is answered under the writer lock); `close()` sends the close frame
   and hands the drain to a short-lived `ws-close` thread that reads until
@@ -2118,7 +2120,11 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     receiving side; Node waits there until the host's writer closes;
   - the host end keeps no send list of its own: a stream's bytes wait in
     its pipe, the one bounded buffer, and the host's SHUTDOWN(SEND) goes
-    once they are out.
+    once they are out;
+  - a restored machine's host connects from a random port at or above
+    49,152, set before its forwards and boot commands can connect, since
+    the snapshot's kernel may still answer the first ports late; Node
+    always starts at 49,152 (`#nextPort`).
 - The library against Node's SDK (`js/node.ts`):
   - `Options::default()` has the device with the closed limits and nothing
     listening; Node's SDK has it on, without limits. `exec` needs the

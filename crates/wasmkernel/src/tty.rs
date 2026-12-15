@@ -288,10 +288,7 @@ pub(crate) fn signal_name(s: &str) -> Option<&'static str> {
 /// 128 random bits as 32 hex digits; Err when the system gives no entropy.
 pub(crate) fn new_session_id() -> std::io::Result<String> {
     let mut b = [0u8; 16];
-    // SAFETY: `b` is valid for writes of its 16 bytes, under getentropy's 256.
-    if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    crate::entropy::fill(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 

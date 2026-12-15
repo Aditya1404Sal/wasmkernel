@@ -225,8 +225,7 @@ fn start_loop(
 /// The TCP initial sequence numbers' seed: random, else the clock.
 fn seed() -> u64 {
     let mut b = [0u8; 8];
-    // SAFETY: `b` is valid for writes of its 8 bytes, under getentropy's 256.
-    if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } == 0 {
+    if crate::entropy::fill(&mut b).is_ok() {
         return u64::from_ne_bytes(b);
     }
     SystemTime::now()

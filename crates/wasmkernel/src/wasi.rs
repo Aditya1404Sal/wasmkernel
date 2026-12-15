@@ -134,13 +134,10 @@ pub(crate) fn random_get(m: &mut GuestMem, buf: u32, len: u32) -> i32 {
     let Ok(dst) = m.get_mut(buf.into(), len.into()) else {
         return EFAULT;
     };
-    for chunk in dst.chunks_mut(256) {
-        // SAFETY: chunk is valid for writes of chunk.len() bytes, at most getentropy's 256.
-        if unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
-            return EIO;
-        }
+    match crate::entropy::fill(dst) {
+        Ok(()) => ESUCCESS,
+        Err(_) => EIO,
     }
-    ESUCCESS
 }
 
 /// The (pointer, length) of each iovec, every buffer checked, and their total.

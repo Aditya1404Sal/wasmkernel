@@ -161,13 +161,7 @@ impl Pio for File {
 /// 16 random bytes as 32 lowercase hex digits.
 fn new_uid() -> Result<String, String> {
     let mut b = [0u8; 16];
-    // SAFETY: `b` is valid for writes of its 16 bytes, under getentropy's 256.
-    if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } != 0 {
-        return Err(format!(
-            "no random bytes for its id: {}",
-            io::Error::last_os_error()
-        ));
-    }
+    crate::entropy::fill(&mut b).map_err(|e| format!("no random bytes for its id: {e}"))?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
