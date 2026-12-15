@@ -642,7 +642,7 @@ impl Machine {
             mode,
         };
         let id = sh.request(op, &what)?;
-        ShmFile::attach(sh, id as u32, "open", Some(name))
+        ShmFile::attach(sh, id as u32, "create", Some(name))
     }
 
     /// A handle to an export the kernel already holds, such as a guest's (no kernel request).
@@ -4466,6 +4466,27 @@ mod tests {
             "create \"x\": the kernel has no kwshm",
         );
         is(rig.m.shm_open_id(3), Errno::Enoent, "openId: no export 3");
+    }
+
+    /// Node's `#infoOr(id, "create")`: a create names itself when the kernel's id has no export.
+    #[test]
+    fn a_create_answered_with_an_unknown_export_names_create() {
+        use crate::{mem::GuestMem, shm::ShmDevice};
+        let rig = shm_rig_with(true, false);
+        let mut dev = ShmDevice::new(Some(rig.sh.clone()), true);
+        let mut mem = vec![0u8; 4096];
+        let m = rig.m.clone();
+        let h = thread::spawn(move || m.shm_create("c", 10, 0o600));
+        let t = Instant::now();
+        while !h.is_finished() {
+            if dev.request(&mut GuestMem::new(&mut mem), 0, 280) == 280 {
+                let tag = u32::from_le_bytes(mem[4..8].try_into().unwrap());
+                dev.reply(tag as i32, 77);
+            }
+            assert!(t.elapsed() < 10 * SEC, "no answer");
+            thread::sleep(MS);
+        }
+        is(h.join().unwrap(), Errno::Enoent, "create: no export 77");
     }
 
     #[test]

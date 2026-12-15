@@ -1449,16 +1449,15 @@ impl ShmFile {
         self.live("refresh")?;
         let before = self.info().generation;
         let op = ShmOp::Refresh { id: self.id, force };
-        self.shared.request(op, "refresh")?;
+        self.shared.request(op, &format!("refresh {}", self.id))?;
         Ok(self.info().generation != before)
     }
 
     /// True when the file changed since the last page list.
     pub fn is_stale(&self) -> Result<bool, ShmError> {
         self.live("isStale")?;
-        let r = self
-            .shared
-            .request(ShmOp::Check { id: self.id }, "isStale")?;
+        let what = format!("isStale {}", self.id);
+        let r = self.shared.request(ShmOp::Check { id: self.id }, &what)?;
         Ok(r == 1)
     }
 
@@ -1469,7 +1468,8 @@ impl ShmFile {
         }
         if self.origin == ShmOrigin::Host {
             self.state.lock().closing = true;
-            let r = self.shared.request(ShmOp::Close { id: self.id }, "close");
+            let what = format!("close {}", self.id);
+            let r = self.shared.request(ShmOp::Close { id: self.id }, &what);
             self.state.lock().closing = false;
             match r {
                 Ok(_) => {}
@@ -2618,6 +2618,35 @@ mod tests {
             r.map_err(|e| e.message),
             Ok(d.mem[0x10000..0x10004].to_vec())
         );
+    }
+
+    /// Serves until `h` ends; each request it takes gets `answer`.
+    fn answered<T>(d: &mut Dev, h: JoinHandle<T>, answer: i32) -> T {
+        let t = Instant::now();
+        while !h.is_finished() {
+            if d.request(BUF, 280) == 280 {
+                d.dev.reply(u32_le(&d.mem, BUF as usize + 4) as i32, answer);
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "no answer");
+            thread::sleep(MS);
+        }
+        h.join().unwrap()
+    }
+
+    #[test]
+    fn a_handles_request_texts_name_its_export_as_nodes() {
+        let mut d = dev(Duration::from_secs(10));
+        three_pages(&mut d);
+        let f = Arc::new(ShmFile::attach(&d.rig.sh, 5, "open", None).unwrap());
+        let g = f.clone();
+        let r = answered(&mut d, thread::spawn(move || g.refresh(false)), -5);
+        errno(r, Errno::Eio, "refresh 5: EIO");
+        let g = f.clone();
+        let r = answered(&mut d, thread::spawn(move || g.is_stale()), -5);
+        errno(r, Errno::Eio, "isStale 5: EIO");
+        let g = f.clone();
+        let r = answered(&mut d, thread::spawn(move || g.close()), -5);
+        errno(r, Errno::Eio, "close 5: EIO");
     }
 
     #[test]
