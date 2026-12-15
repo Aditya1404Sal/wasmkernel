@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The channel thread: a `mio` loop that owns, without locks, the vsock end, its connections, the
-//! forwards' sockets, the 9p server and the timers; packets come from `VsockShared`, requests from
-//! `ChanApi`, the 9p workers' results from `Results`.
+//! The channel thread: a `mio` loop that owns, without locks, the vsock end, the sessions, the
+//! forwards, the 9p server and the timers; it takes `VsockShared`'s packets and `ChanApi`'s asks.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -121,9 +120,8 @@ pub(crate) enum Request {
     /// At the snapshot point: the mounts and the detachable sessions, or why they cannot be
     /// saved now (a 9p request in flight, a mount still being made).
     SaveState(Completer<Result<ChanState, String>>),
-    /// A restore, before the kernel runs: the saved mounts served again on the connections they
-    /// had, the given mounts the snapshot lacks mounted as at a boot; the kept (guest port, host
-    /// port) pairs, or why the saved mounts cannot be served.
+    /// A restore, before the kernel runs: the saved mounts served again, the given ones the
+    /// snapshot lacks mounted as at a boot; the kept (guest port, host port) pairs, or why not.
     RestoreState {
         mounts: Option<Value>,
         given: Vec<MountSpec>,
@@ -363,9 +361,8 @@ impl LoopParts<'_> {
         Ok((id, name))
     }
 
-    /// Stops serving `id`: its connection is reset, its workers end after their calls (one still
-    /// in a call 2 s later is logged), and what it held is let go on the Closer. The caller
-    /// flushes.
+    /// Stops serving `id`: its connection resets, its workers end after their calls (one still in
+    /// a call 2 s later is logged) and the Closer lets its files go. The caller flushes.
     pub(crate) fn remove_export(&mut self, id: ExportId) {
         self.p9.remove(id, self.host, Instant::now());
         if let Some((name, pool)) = self.pools.remove(&id) {
@@ -684,7 +681,8 @@ impl ChanLoop {
         Ok(keep)
     }
 
-    /// The live detachable sessions, in the order they opened: what a snapshot lists.
+    /// The live detachable sessions in the order of their keys, which is the order the calls asked
+    /// for them: what a snapshot lists.
     pub(crate) fn detachables(&self) -> Vec<Detachable> {
         let listed = |(&key, s): (&SessionKey, &Session)| Some((key, s.detachable()?));
         let mut live: Vec<_> = self.sessions.iter().filter_map(listed).collect();
@@ -704,9 +702,8 @@ impl ChanLoop {
         false
     }
 
-    /// The protocol end's events to their users until none is left, the 9p server's jobs and
-    /// releases to their threads, then the packets to the guest's queue: none waits there, so the
-    /// room read next counts them.
+    /// The protocol end's events to their users until none is left, the 9p jobs to their threads,
+    /// then every packet to the guest's queue, so the room read next counts them.
     fn flush(&mut self, now: Instant) {
         loop {
             let events = self.host.take_events();
@@ -725,9 +722,8 @@ impl ChanLoop {
         }
     }
 
-    /// An event to the session or raw connection that has its connection; `Incoming` to the
-    /// raw listener or sink of its port; the others go to the 9p server, which takes
-    /// `Incoming(564)` and its own connections' events and ignores the rest.
+    /// An event to the session or raw connection that has its connection, `Incoming` to its port's
+    /// raw listener or sink; the rest to the 9p server, which ignores what is not its own.
     fn dispatch(&mut self, ev: &Event, now: Instant) {
         let owner = match ev {
             Event::Incoming(port) => {
@@ -1112,9 +1108,8 @@ impl ChanLoop {
         }
     }
 
-    /// The machine ended: sessions end as the kernel's exit says, before the host's own events,
-    /// then forwards reset their sockets and every export is removed; connections end
-    /// ECONNABORTED, requests `Lost` or refused. Last, up to 1 s for the backends' `close`.
+    /// The machine ended: sessions end as the kernel's exit says, forwards reset, exports go,
+    /// connections end ECONNABORTED and requests `Lost`; then up to 1 s for the backends' `close`.
     pub(crate) fn shut(&mut self, reason: &str) {
         if let Some(id) = self.cmd_listener.take() {
             self.raw.remove_listener(id, &mut self.host, Instant::now());

@@ -239,7 +239,7 @@ impl VsockStream {
     }
 
     /// Write: a half-close after what was written; Read: the guest's later bytes are dropped;
-    /// Both: a close, which still sends what was written.
+    /// Both: a close, which still sends what was written for 8 s at most, then hangs up.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.conn.shutdown(how)
     }

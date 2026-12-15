@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! A snapshot with a commit and a hold (`SnapshotOptions::{commit, hold}`): the kernel waits at
-//! its consistent point while the `snapshot-commit` thread stores the snapshot, then stops there
-//! or runs on.
+//! A snapshot with a commit and a hold (`SnapshotOptions::{commit, hold}`): the kernel waits at its
+//! consistent point while the `snapshot-commit` thread stores it, then stops there or runs on.
 
 use std::fs;
 use std::io::{Read, Write};

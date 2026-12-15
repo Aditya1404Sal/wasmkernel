@@ -345,6 +345,7 @@ impl PipeTx {
         self.0.end_writer(how);
     }
 
+    /// Called once each time a full pipe gets room (an edge): set it, then look at `room`.
     pub(crate) fn on_room(&self, f: WakeFn) {
         let old = self.0.lock().on_room.replace(f);
         drop(old);
@@ -456,6 +457,8 @@ impl PipeRx {
         self.0.end_reader(Reader::Discard, true);
     }
 
+    /// Called once each time an empty pipe gets bytes or its end (an edge): set it, then read
+    /// until `Empty`.
     pub(crate) fn on_data(&self, f: WakeFn) {
         let old = self.0.lock().on_data.replace(f);
         drop(old);

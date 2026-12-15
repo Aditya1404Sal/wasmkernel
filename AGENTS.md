@@ -1255,7 +1255,8 @@ egress rules, needs.
   a lock is held for one queue operation, never across a wake. Every queue
   between threads has a bound in bytes or in count. What crosses a thread
   is an owned copy. No code of the embedder runs on the CPU thread or the
-  channel thread, except `out` and `log` (Limits, below). Every guest
+  channel thread, except `out` and `log` (Limits, below) and the `Waker`
+  of a poll front, which must be cheap and must not block. Every guest
   byte is parsed with checks: a packet or frame that does not parse resets
   its connection, or is dropped where the protocol says so; it is never a
   panic. The vsock end counts its violations and the device its dropped
@@ -2263,6 +2264,10 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     service in this crate uses a sink. `vsock_stats` after the machine's
     end gives the last counts; the stream errors say `vsock: the kernel
     exited` where Node's have no `vsock: `;
+  - a `vsock_connect` timeout past `Instant`'s range never fires; Node's
+    `setTimeout` cuts one over 2^31 - 1 ms to 1 ms. A `VsockStream`'s close
+    sends what was written for 8 s at most, then hangs up; Node's waits
+    for the guest's credit without a limit;
   - a command's `stdin` read after the guest process is gone fails with
     `BrokenPipe`, also when bytes were left; Node's stream ends. A handler
     runs on a thread of its own, since it is blocking code; a silent live

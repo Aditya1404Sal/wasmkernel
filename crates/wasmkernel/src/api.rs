@@ -336,7 +336,8 @@ impl Machine {
         }
     }
 
-    /// Connects to the guest's vsock `port`; `timeout` None is 10 s.
+    /// Connects to the guest's vsock `port`; `timeout` None is 10 s, and one past `Instant`'s
+    /// range never fires.
     pub fn vsock_connect(
         &self,
         port: u32,

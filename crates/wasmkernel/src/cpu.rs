@@ -213,10 +213,8 @@ pub(crate) fn guest<'a>(c: &'a mut Caller<'_, HostState>) -> (GuestMem<'a>, &'a 
     (unsafe { GuestMem::from_raw(base, len) }, c.data_mut())
 }
 
-/// Raises the console interrupt when input waits or the window was resized, the block
-/// interrupt when a pending request can be reaped, the network, vsock and shm interrupts once per
-/// new batch (the shm copy jobs run here), and raises or clears the sync bit as a sync asks; only from an import.
-/// Only CPU 0 has devices; it also raises a snapshot request (`cycle::raise`).
+/// CPU 0's device interrupts, from an import: console, block, network, vsock and shm (its copy
+/// jobs run here) once per new batch, the sync bit as a sync asks, and a snapshot request.
 fn device_irqs(c: &mut Caller<'_, HostState>) {
     if c.data().cpu != 0 || c.data().discarding() {
         return;
