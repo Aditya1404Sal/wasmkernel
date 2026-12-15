@@ -1788,8 +1788,8 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     fail. The same holds for a `fetch` body thread whose `Reader` blocks.
   - A WASI program's module is compiled on the program thread's 4 MiB
     stack; only small modules are tested. A waiter on a module another
-    connection is still sending has no timeout and holds a program thread
-    until that upload ends or its own connection does. The last
+    connection is still sending has no timeout of its own: it holds a
+    program thread until that upload ends or its own connection does. The last
     `Arc` of the WASI core (the Engine and the compiled modules) may drop on
     the loop thread after the machine ends.
   - kwtty detaches a session only when its connection is reset, which a

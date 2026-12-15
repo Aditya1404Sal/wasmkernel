@@ -665,8 +665,9 @@ fn run_start(mut s: VsockStream, payload: &[u8], core: &Arc<WasiCore>, conn: &Co
     let token = new_token();
     let module_frame = |sent: u32| frame(OP_MODULE, &[&sent.to_le_bytes(), &token]);
     // The module: compiled before for this identity, or sent now (always for a file just changed).
-    let got = (!st.unsettled).then(|| core.cache.acquire(&st.identity));
+    let got = (!st.unsettled).then(|| core.cache.acquire(&st.identity, &kill));
     let module = match got {
+        Some(Acquired::Killed) => return s.reset(),
         Some(Acquired::Module(m)) => {
             if s.write_all(&module_frame(0)).is_err() {
                 return s.reset();
@@ -1300,6 +1301,18 @@ impl CacheShared {
     fn wait<'a>(&self, g: MutexGuard<'a, CacheState>) -> MutexGuard<'a, CacheState> {
         self.changed.wait(g).unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// As `wait`, for at most `d`.
+    fn wait_for<'a>(
+        &self,
+        g: MutexGuard<'a, CacheState>,
+        d: Duration,
+    ) -> MutexGuard<'a, CacheState> {
+        match self.changed.wait_timeout(g, d) {
+            Ok((g, _)) => g,
+            Err(e) => e.into_inner().0,
+        }
+    }
 }
 
 /// Compiled modules by the SHA-256 of their bytes, at most `count` and `bytes` (least recently
@@ -1311,6 +1324,8 @@ pub(crate) struct ModuleCache(Arc<CacheShared>);
 pub(crate) enum Acquired {
     Module(Arc<Module>),
     Claim(Claim),
+    /// `kill` was set while the identity was being sent by another run.
+    Killed,
 }
 
 /// The right to send the module of one identity; others of it wait until it is settled.
@@ -1375,8 +1390,8 @@ impl ModuleCache {
     }
 
     /// The module for `id`, or a claim: the caller sends the bytes and settles it. A run that
-    /// finds its identity being sent waits for that run.
-    pub(crate) fn acquire(&self, id: &Identity) -> Acquired {
+    /// finds its identity being sent waits for that run, or until `kill` is set.
+    pub(crate) fn acquire(&self, id: &Identity, kill: &AtomicBool) -> Acquired {
         let sh = &self.0;
         let mut g = sh.state();
         loop {
@@ -1405,7 +1420,10 @@ impl ModuleCache {
             let (pending, key) = (entry.pending, entry.key);
             g.ids.push(entry);
             if pending {
-                g = sh.wait(g);
+                if kill.load(Acquire) {
+                    return Acquired::Killed;
+                }
+                g = sh.wait_for(g, TICK);
                 continue;
             }
             if let Some(m) = key.and_then(|k| touch(&mut g, &k)) {
@@ -1735,6 +1753,30 @@ mod tests {
         let (asked, exit) = rx.recv_timeout(SEC).expect("B runs once A is cut short");
         assert_eq!((asked, exit.map(|e| e.0)), (Some(true), Some(3)));
         t.join().unwrap();
+    }
+
+    /// A run waiting for another run's upload of its identity ends with its own connection.
+    #[test]
+    fn a_run_waiting_for_an_upload_ends_when_its_connection_does() {
+        let rig = rig();
+        let server = serve(&rig, &WasiOptions::closed());
+        let m = padded(&hello_wasm(), 100_000, 7);
+        let st = start_of(&m, 5);
+        let a = guest(&rig).dial(1021);
+        let mut ar = &*a;
+        std::io::Write::write_all(&mut ar, &frame(OP_START, &st.payload())).unwrap();
+        let (op, p) = read_frame(&mut ar).expect("MODULE");
+        assert_eq!((op, p[0]), (OP_MODULE, 1));
+        std::io::Write::write_all(&mut ar, &frame(OP_DATA, &m[..m.len() / 2])).unwrap();
+        let b = guest(&rig).dial(1021);
+        let mut br = &*b;
+        std::io::Write::write_all(&mut br, &frame(OP_START, &st.payload())).unwrap();
+        eventually("both run", SEC, || server.stats().running == 2);
+        thread::sleep(Duration::from_millis(100));
+        b.reset();
+        eventually("the waiter ends", SEC, || server.stats().running == 1);
+        a.reset();
+        eventually("the upload ends", SEC, || server.stats().running == 0);
     }
 
     /// Node makes a non-shared env.memory from the import's limits; with no memory at all a
