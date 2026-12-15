@@ -334,6 +334,45 @@ fn a_restore_without_the_mount_is_refused() {
     assert_eq!(refused(given), (1, ro.to_string()));
 }
 
+/// Node's api.test.ts:2854 (upstream 7cd65ac): restored with the mount served from another
+/// folder, the mount's root and a shell's working directory there work.
+#[test]
+fn a_mount_restored_onto_another_folder_keeps_its_root() {
+    let Some(k) = var("UNKERNEL_TEST_KERNEL") else {
+        return;
+    };
+    let (dir, tmp) = (TempDir::new(), TempDir::new());
+    let (a, b) = (tmp.0.join("a"), tmp.0.join("b"));
+    for (d, f) in [(&a, "a.txt"), (&b, "b.txt")] {
+        fs::create_dir(d).unwrap();
+        fs::write(d.join(f), "").unwrap();
+    }
+    let mount = |at: &Path| vec![host_mount("/mnt/h", at, false)];
+    let s = start(with_mounts(&k, &dir, None, mount(&a)));
+    up(&s.m);
+    assert_eq!(sh(&s.m, "ls /mnt/h"), "a.txt\n");
+    type_until(&s.ctl, &s.out, "echo ready-$((1+2))\n", "ready-3", LIMIT);
+    // The shell's working directory is the mount's root across the snapshot.
+    let wait = "cd /mnt/h && while [ ! -e /tmp/go ]; do usleep 20000; done; ls >/tmp/cwd.out 2>&1; echo done >/tmp/done\n";
+    s.ctl.push_input(wait.as_bytes());
+    thread::sleep(Duration::from_millis(300));
+    let snap = quiet_stop(&s);
+    let s2 = start(with_mounts(&k, &dir, Some(snap), mount(&b)));
+    // Past the guest's 1 s attribute cache.
+    thread::sleep(Duration::from_millis(1_200));
+    let script = "ls /mnt/h 2>&1 && cd /mnt/h 2>&1 && echo new > n.txt 2>&1 && ls 2>&1";
+    assert_eq!(sh(&s2.m, script), "b.txt\nb.txt\nn.txt\n");
+    assert_eq!(fs::read_to_string(b.join("n.txt")).unwrap(), "new\n");
+    sh(&s2.m, "touch /tmp/go");
+    let t = Instant::now();
+    while !sh(&s2.m, "cat /tmp/done 2>/dev/null; true").contains("done") {
+        assert!(t.elapsed() < 30 * SEC, "the shell did not finish");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(sh(&s2.m, "cat /tmp/cwd.out"), "b.txt\nn.txt\n");
+    end(&s2);
+}
+
 /// Node's api.test.ts:2600 in short: a detachable session is in the snapshot's ttys, and after
 /// the restore `attach` reaches the same shell, its screen replayed first.
 #[test]

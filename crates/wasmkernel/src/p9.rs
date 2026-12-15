@@ -269,11 +269,12 @@ pub(crate) fn error_reply(tag: u16, errno: u32) -> Vec<u8> {
 }
 
 /// qid.path: the backend's (dev, ino), else two FNV-1a over the path's UTF-16 units with the top bit set.
+/// The export root always gets the hash: Linux keeps a mount's root inode for the mount's life.
 pub(crate) fn inode(path: &str, ino: Option<u64>, dev: Option<u64>) -> u64 {
     match (ino, dev) {
-        (Some(i), Some(d)) if d != 0 => (d << 40) ^ i,
-        (Some(i), _) => i,
-        (None, _) => {
+        (Some(i), Some(d)) if d != 0 && path != "/" => (d << 40) ^ i,
+        (Some(i), _) if path != "/" => i,
+        _ => {
             let (mut a, mut b) = (0x811c_9dc5_u32, 0x050c_5d1f_u32);
             for c in path.encode_utf16().map(u32::from) {
                 a = (a ^ c).wrapping_mul(0x0100_0193);
@@ -3648,6 +3649,8 @@ mod tests {
         assert_eq!(inode("/x", Some(42), None), 42);
         assert_eq!(inode("/x", Some(42), Some(0)), 42);
         assert_eq!(inode("/x", Some(42), Some(3)), 0x300_0000_002a);
+        assert_eq!(inode("/", Some(42), Some(3)), inode("/", None, None));
+        assert_eq!(inode("/", Some(42), None), inode("/", None, None));
     }
 
     #[test]
@@ -4023,6 +4026,59 @@ mod server_tests {
             b.path
         );
         assert_ne!(p.walk(r, 0, &["a"]).unwrap().0[0].path, b.path);
+    }
+
+    /// Node's 9p.test.ts:359 (upstream 7cd65ac): a guest restored onto another folder keeps its
+    /// mount's root, whose inode Linux keeps for the mount's life.
+    #[test]
+    fn the_export_roots_qid_path_comes_from_its_path_not_the_backends_inode() {
+        struct RootWith(u64);
+        impl Fs for RootWith {
+            fn getattr(&self, path: &str) -> Result<FsAttr, FsError> {
+                let (kind, ino) = match path {
+                    "/" => (FileKind::Dir, self.0),
+                    "/f" => (FileKind::File, self.0 + 1),
+                    _ => return Err(FsError::of(Errno::Enoent)),
+                };
+                let (ino, size) = (Some(ino), Some(0));
+                Ok(FsAttr {
+                    kind,
+                    ino,
+                    size,
+                    ..FsAttr::default()
+                })
+            }
+
+            fn readdir(&self, _: &str) -> Result<Vec<FsDirEntry>, FsError> {
+                let (name, kind) = ("f".to_string(), FileKind::File);
+                let (ino, dev) = (Some(self.0 + 1), None);
+                Ok(vec![FsDirEntry {
+                    name,
+                    kind,
+                    ino,
+                    dev,
+                }])
+            }
+
+            fn open(&self, _: &str, _: FsOpenFlags) -> Result<Box<dyn FsFile>, FsError> {
+                Ok(Box::new(TestFile::text("")))
+            }
+        }
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let (_, mut a) = r.mount(Arc::new(RootWith(100)), opts());
+        let (_, mut b) = r.mount(Arc::new(RootWith(200)), opts());
+        let root = a.getattr(r, 0).unwrap().qid.path;
+        assert_eq!(root, b.getattr(r, 0).unwrap().qid.path);
+        assert_eq!(root, inode("/", None, None));
+        assert_eq!(a.walk(r, 0, &["f"]).unwrap().0[0].path, 101);
+        assert_eq!(b.walk(r, 0, &["f"]).unwrap().0[0].path, 201);
+        let up = a.walk(r, 0, &[".."]).unwrap().0[0].path;
+        assert_eq!(up, root, "a walk to .. of the root");
+        let d = a.open(r, "", O_RDONLY).unwrap();
+        let listed = a.readdir(r, d, 0, 8192).unwrap();
+        let dot = listed.iter().find(|e| e.name == ".").unwrap();
+        assert_eq!(dot.qid.path, root, "the listing's . is getattr's");
     }
 
     #[test]

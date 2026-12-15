@@ -1399,7 +1399,10 @@ egress rules, needs.
   ETIMEDOUT with a log line and its late result is let go; a fid whose
   path, or a directory above it, the guest removed or replaced answers
   ESTALE; a walk stops at the names one reply can hold; a read or a
-  readdir is cut to msize less the header and never splits an entry.
+  readdir is cut to msize less the header and never splits an entry;
+  qid.path is the backend's (dev, ino), else a hash of the path, and the
+  export root's is always the hash (upstream 7cd65ac): Linux keeps a
+  mount's root inode, so a guest restored onto another folder keeps it.
 - What the server bounds that Node does not: at most 32 jobs per
   connection on workers (flushed ones count until they return), so a hung
   backend and repeated flushes cannot grow a queue; reading stops while
