@@ -2184,8 +2184,9 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   - error texts hold the guest path, never a host path;
   - empty parts of a path (`//a`, `a/`) are dropped; Node passes them to
     the host, where a trailing `/` requires a directory;
-  - the walk has no PATH_MAX limit; Node answers ENAMETOOLONG for a host
-    path over it;
+  - the walk has no PATH_MAX limit, and on Linux a path that `openat2`
+    finds too long is walked; Node answers ENAMETOOLONG for a host path
+    over it;
   - the guest's modes (create, mkdir, setattr of a path or an open file)
     lose setuid and setgid (`0o6000`) and the sticky bit stays, with no
     opt-in, the CLI too; Node passes the mode to the host, so a guest

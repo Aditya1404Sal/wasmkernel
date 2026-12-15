@@ -127,6 +127,8 @@ impl HostDir {
                     Some(libc::ENOSYS | libc::EPERM) => {
                         NO_OPENAT2.store(true, std::sync::atomic::Ordering::Relaxed)
                     }
+                    // Past PATH_MAX: this call walks, which has no such limit.
+                    Some(libc::ENAMETOOLONG) => {}
                     Some(libc::ELOOP | libc::EXDEV | libc::EAGAIN) => return Err(stale(path)),
                     _ => return Err(io_err(path, &e)),
                 },
@@ -1102,6 +1104,22 @@ mod tests {
         let h = HostDir::new(&t.0).unwrap().with_owner(0, 0);
         let a = h.getattr("/cache").unwrap();
         assert_eq!((a.uid, a.gid), (Some(0), Some(0)));
+    }
+
+    /// A path past PATH_MAX works both ways: on Linux `openat2` refuses it, so the call walks.
+    #[test]
+    fn a_path_past_path_max_is_walked() {
+        each_host_dir(|_, _, fs| {
+            let name = "d".repeat(250);
+            let mut guest = String::new();
+            for _ in 0..20 {
+                guest = format!("{guest}/{name}");
+                fs.mkdir(&guest, 0o755).unwrap();
+            }
+            let f = format!("{guest}/f");
+            assert_eq!(fs.create(&f, 0o644).unwrap().write(0, b"deep"), Ok(4));
+            assert_eq!(fs.getattr(&f).map(|a| a.size), Ok(Some(4)));
+        });
     }
 
     /// Modes from the guest lose setuid and setgid (a difference from Node), so a guest cannot
