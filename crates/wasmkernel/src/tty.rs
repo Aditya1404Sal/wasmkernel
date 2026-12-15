@@ -303,20 +303,31 @@ pub(crate) struct Frame {
 #[derive(Default)]
 pub(crate) struct FrameParser {
     buf: Vec<u8>,
+    /// Where the frames not handed out start: a frame moves no bytes (Node's head offset).
+    at: usize,
 }
 
 impl FrameParser {
     pub(crate) fn push(&mut self, bytes: &[u8]) {
+        if self.at > self.buf.len() / 2 {
+            self.buf.drain(..self.at);
+            self.at = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// One whole frame, else None.
     pub(crate) fn next(&mut self) -> Option<Frame> {
-        let head = self.buf.get(..FRAME_HEADER)?;
+        let rest = &self.buf[self.at..];
+        let head = rest.get(..FRAME_HEADER)?;
         let (kind, flags) = (head[0], head[1]);
         let n = usize::from(u16::from_le_bytes([head[2], head[3]]));
-        let payload = self.buf.get(FRAME_HEADER..FRAME_HEADER + n)?.to_vec();
-        self.buf.drain(..FRAME_HEADER + n);
+        let payload = rest.get(FRAME_HEADER..FRAME_HEADER + n)?.to_vec();
+        self.at += FRAME_HEADER + n;
+        if self.at == self.buf.len() {
+            self.buf.clear();
+            self.at = 0;
+        }
         Some(Frame {
             kind,
             flags,
@@ -326,12 +337,14 @@ impl FrameParser {
 
     /// Bytes held that next() has not handed out.
     pub(crate) fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.at
     }
 
     /// Takes the bytes held (after CONNECT's OPENED they belong to the stream).
     pub(crate) fn rest(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.buf)
+        let mut rest = std::mem::take(&mut self.buf);
+        rest.drain(..std::mem::take(&mut self.at));
+        rest
     }
 }
 
@@ -912,8 +925,8 @@ pub(crate) struct Session {
     deadline: Option<Instant>,
     retry_at: Option<Instant>,
     parser: FrameParser,
-    /// The part of a payload that its sink had no room for yet.
-    held: Option<(Stream, Vec<u8>)>,
+    /// A payload its sink had no room for yet, and how much of it went in.
+    held: Option<(Stream, Vec<u8>, usize)>,
     /// One built frame (OPEN first) and how much of it went out.
     tx: Vec<u8>,
     tx_at: usize,
@@ -1155,7 +1168,7 @@ impl Session {
 
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        self.held.as_ref().map_or(0, |(_, b)| b.len()) + self.raw.len() - self.raw_at
+        self.held.as_ref().map_or(0, |(_, b, at)| b.len() - at) + self.raw.len() - self.raw_at
     }
 
     #[cfg(test)]
@@ -1307,16 +1320,15 @@ impl Session {
 
     /// Writes what fits of the held payload; true when nothing is held any more.
     fn flush_held(&mut self) -> bool {
-        let Some((which, bytes)) = &mut self.held else {
+        let Some((which, bytes, at)) = &mut self.held else {
             return true;
         };
         let sink = match which {
             Stream::Out => &mut self.out,
             Stream::Err => &mut self.err,
         };
-        let n = sink.put(bytes);
-        bytes.drain(..n);
-        if bytes.is_empty() {
+        *at += sink.put(&bytes[*at..]);
+        if *at >= bytes.len() {
             self.held = None;
         }
         self.held.is_none()
@@ -1424,7 +1436,7 @@ impl Session {
 
     fn deliver(&mut self, which: Stream, payload: Vec<u8>, now: Instant) {
         if !payload.is_empty() {
-            self.held = Some((which, payload));
+            self.held = Some((which, payload, 0));
             self.flush_held();
         }
         let (sink, name) = match which {
@@ -1889,6 +1901,33 @@ mod tests {
         partial.push(&[2, 0, 5]);
         assert_eq!(partial.next(), None);
         assert_eq!(partial.buffered(), 3);
+    }
+
+    #[test]
+    fn the_parser_takes_a_buffer_of_empty_frames_in_linear_time() {
+        const FRAMES: usize = 1 << 20;
+        let mut p = FrameParser::default();
+        p.push(&[9, 0, 0, 0].repeat(FRAMES));
+        // Copying the rest at every frame would move about 2 TiB here.
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        while let Some(f) = p.next() {
+            assert_eq!((f.kind, f.payload.len()), (9, 0));
+            n += 1;
+            if n % 4096 == 0 {
+                let took = t.elapsed();
+                assert!(took.as_secs() < 2, "{n} of {FRAMES} frames in {took:?}");
+            }
+        }
+        assert_eq!((n, p.buffered()), (FRAMES, 0));
+        assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+        // A push after the frames were taken keeps the order.
+        p.push(&encode_frame(T_DATA, 0, b"ab"));
+        p.push(&[T_DATA, 0, 1]);
+        assert_eq!(p.next().map(|f| f.payload), Some(b"ab".to_vec()));
+        assert_eq!((p.next(), p.buffered()), (None, 3));
+        p.push(b"\0c");
+        assert_eq!(p.next().map(|f| f.payload), Some(b"c".to_vec()));
     }
 
     #[test]

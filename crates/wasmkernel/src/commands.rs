@@ -420,30 +420,30 @@ pub(crate) fn serve_command(
     let mut start: Option<Vec<u8>> = None;
     while let Some(f) = reader.next() {
         match f.kind {
-            T_ARG | T_ENV => {
-                // One more byte per entry, as its terminator, bounds the count of empty ones.
-                used = used.saturating_add(f.payload.len() + 1);
-                if used > arg_cap {
-                    let _ = wire.frame(
-                        T_ERROR,
-                        format!("the arguments and environment are over {arg_cap} bytes")
-                            .as_bytes(),
-                    );
-                    return Served::Done;
-                }
-                let text = String::from_utf8_lossy(&f.payload).into_owned();
-                if f.kind == T_ARG {
-                    argv.push(text);
-                } else if let Some(eq) = text.find('=').filter(|eq| *eq > 0) {
-                    env.insert(text[..eq].to_string(), text[eq + 1..].to_string());
-                }
-            }
             T_START => {
                 start = Some(f.payload);
                 break;
             }
+            T_ARG | T_ENV => {}
             _ if f.flags & F_CRITICAL != 0 => break,
             _ => {}
+        }
+        // One more byte per frame bounds the count of empty ones; skipped frames count too.
+        used = used.saturating_add(f.payload.len() + 1);
+        if used > arg_cap {
+            let _ = wire.frame(
+                T_ERROR,
+                format!("the arguments and environment are over {arg_cap} bytes").as_bytes(),
+            );
+            return Served::Done;
+        }
+        if f.kind == T_ARG || f.kind == T_ENV {
+            let text = String::from_utf8_lossy(&f.payload).into_owned();
+            if f.kind == T_ARG {
+                argv.push(text);
+            } else if let Some(eq) = text.find('=').filter(|eq| *eq > 0) {
+                env.insert(text[..eq].to_string(), text[eq + 1..].to_string());
+            }
         }
     }
     let Some(start) = start.filter(|s| s.len() >= START_SIZE && !argv.is_empty()) else {
@@ -1365,6 +1365,25 @@ mod tests {
             Some("the arguments and environment are over 100 bytes")
         );
         assert!(matches!(t.join().unwrap(), Served::Done));
+    }
+
+    #[test]
+    fn silent_frames_before_start_count_against_the_cap() {
+        let ((mut tx, mut rx), (input, output)) = split_conn();
+        let (log, _) = log_sink();
+        let t = serve_halves(input, output, handlers(vec![]), Gone::default(), 100, log);
+        tx.write_all(&encode_frame(T_ARG, 0, b"a")).unwrap();
+        // The host may stop reading at the cap; the guest's write then fails.
+        let _ = tx.write_all(&encode_frame(77, 0, b"").repeat(200));
+        drop(tx);
+        assert!(matches!(t.join().unwrap(), Served::Done));
+        let mut rest = Vec::new();
+        rx.read_to_end(&mut rest).unwrap();
+        let mut p = FrameParser::default();
+        p.push(&rest);
+        let f = p.next().expect("an ERROR frame");
+        let text = "the arguments and environment are over 100 bytes";
+        assert_eq!((f.kind, f.payload), (T_ERROR, text.as_bytes().to_vec()));
     }
 
     #[test]

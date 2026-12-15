@@ -1545,9 +1545,10 @@ egress rules, needs.
   does not provide this command`; the guest exits 127). Each run has a
   thread of its own (`cmd-N`, 2 MiB of stack), since a handler is the
   embedder's blocking code, and the channel thread never runs it. Past
-  `commands_running` the guest gets ERROR and no thread starts. ARG and ENV
-  count their payload plus one byte against `command_args`, so a flood of
-  empty frames is bounded. The handler gets the name, arguments,
+  `commands_running` the guest gets ERROR and no thread starts. Every frame
+  before START (ARG, ENV, and those skipped) counts its payload plus one
+  byte against `command_args`, so a flood of empty frames is bounded. The
+  handler gets the name, arguments,
   environment, working directory, pid, uid, gid, which of its stdio are
   terminals, the size, `stdin` as a blocking reader, `stdout` and `stderr`
   as blocking writers, and a flag that the guest process is gone. Each read
@@ -2231,8 +2232,9 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   (the library's calls and what `--wasi` and `--shm` show of them):
   - caps that Node's code does not have: command runs at once
     (`commands_running`), the bytes of a run's arguments and environment
-    (`command_args`; each entry counts its payload plus one byte, so empty
-    frames count), program threads at once (`program_threads`), and the
+    (`command_args`; each frame before START counts its payload plus one
+    byte, so empty and skipped frames count), program threads at once
+    (`program_threads`), and the
     shm request queue (`Shm.requests`). Each bounds a queue or thread count
     that a guest could otherwise grow; the closed preset's values are
     small, the CLI's are not reached by ordinary use;
