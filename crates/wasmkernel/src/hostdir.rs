@@ -481,7 +481,7 @@ fn open_regular(
     path: &str,
 ) -> Result<File, FsError> {
     let not_regular = |errno| FsError::new(errno, format!("{path}: not a regular file"));
-    let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
     let fd = open_at(dir, name, flags, mode).map_err(|e| {
         // A FIFO without a reader (ENXIO) or a socket refuses before the check below.
         let code = e.raw_os_error().unwrap_or(0);
