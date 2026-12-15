@@ -1448,8 +1448,10 @@ egress rules, needs.
   without following, and undoes the link (EPERM) when the new name is
   not the checked (dev, ino); it needs no swap lock. A directory lists
   in byte order and leaves out names that are not UTF-8. The
-  owner shown is uid and gid 1000. `HostDir::new` fails when the folder
-  is missing or is not a folder.
+  owner shown is uid and gid 1000. A mode from the guest (create, mkdir,
+  setattr) loses its setuid and setgid bits, so the guest cannot plant a
+  set-id program owned by the host account. `HostDir::new` fails when the
+  folder is missing or is not a folder.
 - Mounts (`mounts.rs`, `Machine::mount`, `Machine::mounts`): the table
   serves the `Fs` as a 9p mount named `fsN` and runs
   `/usr/bin/kwbox 9p fsN PATH [ro]` as root through exec on pipes
@@ -2184,6 +2186,10 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     the host, where a trailing `/` requires a directory;
   - the walk has no PATH_MAX limit; Node answers ENAMETOOLONG for a host
     path over it;
+  - the guest's modes (create, mkdir, setattr of a path or an open file)
+    lose setuid and setgid (`0o6000`) and the sticky bit stays, with no
+    opt-in, the CLI too; Node passes the mode to the host, so a guest
+    `chmod 4755` there makes a set-id program owned by the host account;
   - a mode change on a symlink is ignored, as in Node. On Linux it goes
     by path with `fchmodat` and no-follow, which an old glibc (before
     2.32) or a system without /proc answers with EOPNOTSUPP; Node has no

@@ -32,6 +32,9 @@ use crate::fs::{
 /// Node's FS_DEFAULT_OWNER: the uid and gid every file shows.
 const OWNER: u32 = 1000;
 
+/// The mode bits a guest may set: never setuid or setgid (Node keeps them).
+const GUEST_MODE: u32 = 0o1777;
+
 /// How the walk opens a directory on the way: search permission is enough, as for a host path.
 #[cfg(target_os = "linux")]
 const SEARCH: c_int = libc::O_PATH;
@@ -212,13 +215,13 @@ impl Fs for HostDir {
     fn create(&self, path: &str, mode: u32) -> Result<Box<dyn FsFile>, FsError> {
         let (dir, name) = self.entry(path)?;
         let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
-        let file = open_regular(dir.as_fd(), &name, flags, mode, path)?;
+        let file = open_regular(dir.as_fd(), &name, flags, mode & GUEST_MODE, path)?;
         Ok(self.file(file, true))
     }
 
     fn mkdir(&self, path: &str, mode: u32) -> Result<(), FsError> {
         let (dir, name) = self.entry(path)?;
-        mkdir_at(dir.as_fd(), &name, mode).map_err(|e| io_err(path, &e))
+        mkdir_at(dir.as_fd(), &name, mode & GUEST_MODE).map_err(|e| io_err(path, &e))
     }
 
     fn symlink(&self, path: &str, target: &str) -> Result<(), FsError> {
@@ -295,7 +298,7 @@ impl Fs for HostDir {
             f.set_len(size).map_err(err)?;
         }
         if let Some(mode) = attr.mode {
-            chmod_at(dir, &name, mode).map_err(err)?;
+            chmod_at(dir, &name, mode & GUEST_MODE).map_err(err)?;
         }
         if let Some(ts) = times {
             utimens_at(dir, &name, &ts).map_err(err)?;
@@ -386,7 +389,7 @@ impl FsFile for HostFile {
             self.file.set_len(size).map_err(err)?;
         }
         if let Some(mode) = attr.mode {
-            let p = Permissions::from_mode(mode & 0o7777);
+            let p = Permissions::from_mode(mode & GUEST_MODE);
             self.file.set_permissions(p).map_err(err)?;
         }
         if attr.atime.is_some() || attr.mtime.is_some() {
@@ -1099,6 +1102,29 @@ mod tests {
         let h = HostDir::new(&t.0).unwrap().with_owner(0, 0);
         let a = h.getattr("/cache").unwrap();
         assert_eq!((a.uid, a.gid), (Some(0), Some(0)));
+    }
+
+    /// Modes from the guest lose setuid and setgid (a difference from Node), so a guest cannot
+    /// plant a set-id program owned by the host account; the sticky bit stays.
+    #[test]
+    fn modes_from_the_guest_lose_setuid_and_setgid() {
+        each_way(|dir, _, fs| {
+            let mode = |p: &str| host::symlink_metadata(dir.join(p)).unwrap().mode() & 0o7777;
+            let set = |m: u32| FsSetAttr {
+                mode: Some(m),
+                ..Default::default()
+            };
+            let file = fs.create("/c", 0o6755).unwrap();
+            assert_eq!(mode("c"), 0o755, "create");
+            assert_eq!(file.setattr(&set(0o4700)), Ok(()));
+            assert_eq!(mode("c"), 0o700, "a file's setattr");
+            assert_eq!(fs.setattr("/c", &set(0o6711)), Ok(()));
+            assert_eq!(mode("c"), 0o711, "a path's setattr");
+            fs.mkdir("/d", 0o3755).unwrap();
+            assert_eq!(mode("d") & 0o6000, 0, "mkdir");
+            assert_eq!(fs.setattr("/d", &set(0o3775)), Ok(()));
+            assert_eq!(mode("d"), 0o1775, "the sticky bit stays");
+        });
     }
 
     #[test]
