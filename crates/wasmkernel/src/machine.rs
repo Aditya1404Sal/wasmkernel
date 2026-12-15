@@ -3838,11 +3838,35 @@ pub(crate) mod tests {
 
     #[test]
     fn a_refused_connect_raises_bit_6_and_ends_the_idle_wait() {
+        let control = Control::new();
+        let (giver, (done, ran)) = (control.clone(), std::sync::mpsc::channel::<()>());
+        // A lost bit 6 idles for ever: the stop makes it a failure.
+        let guard = thread::spawn(move || {
+            let gave_up = Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            if giver.wait_started() && ran.recv_timeout(Duration::from_secs(10)) == gave_up {
+                let reason = "no bit 6 within 10 s".into();
+                giver.stop(Exit { code: 124, reason });
+            }
+        });
         let t = Instant::now();
-        let r = run_wasm(&refused_connect(), |o| o.vsock = Some(Vsock::closed()));
+        let (exit, log) = run_with(&refused_connect(), control, Box::new(io::sink()), |o, _| {
+            o.vsock = Some(Vsock::closed());
+        });
         let took = t.elapsed();
-        assert_eq!(r.exit.code, 0, "{r:?}");
+        drop(done);
+        guard.join().unwrap();
+        assert_eq!(exit.code, 0, "{exit:?} {log}");
         assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn the_default_vsock_has_the_closed_limits_and_serves_nothing() {
+        let v = Options::default()
+            .vsock
+            .expect("the device is on by default");
+        assert_eq!(v.limits, ChannelLimits::closed());
+        assert!(v.forwards.is_empty() && v.mounts.is_empty() && v.commands.is_empty());
+        assert!(v.wasi.is_none());
     }
 
     #[test]

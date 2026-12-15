@@ -4758,13 +4758,14 @@ mod tests {
         }
         let ends = dialer.join().unwrap();
         while streams.len() < N {
-            let s = l.accept_timeout(SEC).expect("no error");
+            let s = l.accept_timeout(LONG).expect("no error");
             streams.push(s.expect("every connection is accepted"));
         }
         assert_eq!((streams.len(), ends.len()), (N, N));
-        for end in &ends {
-            assert_eq!(end.state(), GuestEndState::Open);
-        }
+        // A lost connection is reset; an end may still wait for its RESPONSE under load.
+        eventually("every guest end is open", LONG, || {
+            ends.iter().all(|e| e.state() == GuestEndState::Open)
+        });
     }
 
     #[test]

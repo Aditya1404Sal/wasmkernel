@@ -722,6 +722,10 @@ mod tests {
         assert!(r.v.take_irq(), "half left");
         assert!(!r.v.take_irq());
         assert_eq!(r.ctl.wait_idle(SHORT), Wake::Vsock);
+        // The refusal raised once: the next take raises nothing.
+        assert_eq!(r.v.take_from_guest(1).len(), 1);
+        assert!(!r.v.take_irq(), "one raise per refusal");
+        assert_eq!(r.ctl.wait_idle(SHORT), Wake::Timeout);
 
         // Without a refusal the same takes raise nothing.
         let mut r = Rig::new(0);
@@ -821,6 +825,10 @@ mod tests {
             assert_eq!(r.recv(0x1000, 10), 100_000);
             assert_eq!(r.wakes(), usize::from(want), "700_000 left");
             assert_eq!(r.v.take_room(), want);
+            assert!(!r.v.take_room());
+            // One wake per want_room: the next take wakes nothing.
+            assert_eq!(r.recv(0x1000, 10), 100_000);
+            assert_eq!(r.wakes(), usize::from(want), "600_000 left");
             assert!(!r.v.take_room());
         }
     }

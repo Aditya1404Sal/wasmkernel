@@ -760,6 +760,59 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_read_wakes_at_the_writers_drop() {
+        let (tx, rx) = pipe(4);
+        let got = on_thread(move || read_once(&rx).map_err(|e| e.kind()));
+        thread::sleep(MS50);
+        assert!(got.try_recv().is_err(), "the read waits for bytes");
+        drop(tx);
+        assert_eq!(got.recv_timeout(SEC), Ok(Err(ConnectionAborted)));
+    }
+
+    #[test]
+    fn room_is_the_cap_once_the_reader_is_gone_or_failed() {
+        let (tx, rx) = pipe(8);
+        assert_eq!(tx.try_write(b"0123"), Ok(4));
+        assert_eq!(tx.room(), 4);
+        rx.fail(ConnectionAborted, "x");
+        assert_eq!(tx.room(), 8);
+        let (tx, rx) = pipe(8);
+        assert_eq!(tx.try_write(b"01234567"), Ok(8));
+        assert_eq!(tx.room(), 0);
+        drop(rx);
+        assert_eq!(tx.room(), 8);
+    }
+
+    #[test]
+    fn a_pipe_of_0_holds_one_byte() {
+        let (tx, rx) = pipe(0);
+        assert_eq!((tx.room(), tx.try_write(b"ab")), (1, Ok(1)));
+        assert_eq!(rx.try_read(8), bytes("a"));
+    }
+
+    /// A hook, and a token whose count tells whether the pipe still holds the hook.
+    fn held_hook() -> (WakeFn, Arc<()>) {
+        let token = Arc::new(());
+        let t = token.clone();
+        (Arc::new(move || drop(t.clone())), token)
+    }
+
+    #[test]
+    fn an_end_drops_the_hook_of_the_side_it_ends() {
+        let (tx, rx) = pipe(4);
+        let (room, token) = held_hook();
+        tx.on_room(room);
+        assert_eq!(Arc::strong_count(&token), 2);
+        tx.end(PipeEnd::Eof);
+        assert_eq!(Arc::strong_count(&token), 1, "the room hook was let go");
+        let (data, token) = held_hook();
+        rx.on_data(data);
+        drop(rx);
+        assert_eq!(Arc::strong_count(&token), 1, "the data hook was let go");
+        drop(tx);
+    }
+
+    #[test]
     fn a_dropped_writer_fails_the_reader() {
         let (tx, rx) = pipe(8);
         drop(tx);
@@ -783,6 +836,7 @@ mod tests {
         assert_eq!(tx.try_write(b"abcd"), Ok(4));
         let got = on_thread(move || tx.write(b"e", None).map_err(|e| e.kind()));
         thread::sleep(MS50);
+        assert!(got.try_recv().is_err(), "the write waits for room");
         drop(rx);
         assert_eq!(got.recv_timeout(SEC), Ok(Err(BrokenPipe)));
 
@@ -805,6 +859,7 @@ mod tests {
         assert_eq!(tx.try_write(b"abcd"), Ok(4));
         let got = on_thread(move || tx.write(b"e", None).map_err(kind_and_text));
         thread::sleep(MS50);
+        assert!(got.try_recv().is_err(), "the write waits for room");
         rx.fail(ConnectionAborted, "the kernel exited");
         assert_eq!(got.recv_timeout(SEC), Ok(Err(exited)));
     }
@@ -1044,6 +1099,7 @@ mod tests {
         let (c, w) = oneshot::<u32>();
         let got = on_thread(move || w.wait(None));
         thread::sleep(MS50);
+        assert!(got.try_recv().is_err(), "the waiter waits");
         drop(c);
         assert_eq!(got.recv_timeout(SEC), Ok(Some(Err(Lost))));
     }

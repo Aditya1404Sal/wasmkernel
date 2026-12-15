@@ -2807,6 +2807,27 @@ mod tests {
     }
 
     #[test]
+    fn a_connect_skips_ports_in_use_and_wraps_after_the_last() {
+        let mut w = wire();
+        let from = |w: &mut Wire, guest_port: u32| {
+            let id = w.host.connect(guest_port, CONNECT_TIMEOUT, w.now).unwrap();
+            w.host.ports(id).map(|(local, _)| local)
+        };
+        // A port the host listens on, and a pair already open, are skipped.
+        w.host.listen(FIRST_HOST_PORT).unwrap();
+        assert_eq!(from(&mut w, 9), Some(FIRST_HOST_PORT + 1));
+        w.host.next_port = FIRST_HOST_PORT + 1;
+        assert_eq!(from(&mut w, 9), Some(FIRST_HOST_PORT + 2));
+        // The same host port to another guest port is a pair of its own.
+        w.host.next_port = FIRST_HOST_PORT + 1;
+        assert_eq!(from(&mut w, 10), Some(FIRST_HOST_PORT + 1));
+        // After 2^32 - 2 the next is 49,152 again, past the ports in use there.
+        w.host.next_port = LAST_PORT;
+        assert_eq!(from(&mut w, 9), Some(LAST_PORT));
+        assert_eq!(from(&mut w, 9), Some(FIRST_HOST_PORT + 3));
+    }
+
+    #[test]
     fn an_unlisten_releases_the_connections_it_resets() {
         let mut w = wire();
         w.host.listen(7).unwrap();
