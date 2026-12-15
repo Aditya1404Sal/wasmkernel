@@ -109,11 +109,11 @@ impl Default for WasiOptions {
 /// What the server has done so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WasiStats {
-    /// STARTs taken.
+    /// STARTs taken, a refused one too.
     pub started: u64,
-    /// Programs running now.
+    /// Programs running now, with connections whose first frame is not read yet.
     pub running: u64,
-    /// Programs ended by EXIT 126 or 134.
+    /// Programs ended by EXIT 126 (a refusal, also before the run) or 134 (a trap).
     pub failed: u64,
     /// wasi-threads threads running now.
     pub threads: u64,

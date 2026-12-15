@@ -2314,6 +2314,12 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     worker;
   - wasi-threads, as above: one parked thread of a killed program may outlive
     the 5 s reaper and is counted and logged;
+  - an iovec list or a `poll_oneoff` subscription list past 1,024 entries is
+    EINVAL, which bounds the host memory one call takes; Node has no cap;
+  - `WasiStats` counts on its own terms: `started` counts every START (a
+    refused one too), `failed` counts EXIT 126 refusals as well as traps,
+    and `running` counts connections whose first frame is still unread;
+    Node counts started and failed programs only in `Program.run`;
   - `fetch`: a head over 65,536 bytes fails (Node's check lets 65,537 pass),
     trailers are bounded to 64 KiB in all (Node reads trailer lines without a
     total), a `Content-Length: 0` response finishes at its head, the URL
