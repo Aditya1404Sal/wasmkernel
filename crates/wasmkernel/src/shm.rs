@@ -291,6 +291,9 @@ pub(crate) struct ShmShared {
     /// Bit 7 is owed: a request waits for the kernel.
     owed: AtomicBool,
     counters: Arc<Counters>,
+    /// Runs once inside the next `submitted`, between its two stores.
+    #[cfg(test)]
+    between_stores: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// What `Machine::shm_stats` reports.
@@ -351,11 +354,20 @@ impl ShmShared {
             attn: AtomicBool::new(false),
             owed: AtomicBool::new(false),
             counters: Arc::default(),
+            #[cfg(test)]
+            between_stores: Mutex::new(None),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    fn lock_hook(&self) -> MutexGuard<'_, Option<Box<dyn FnOnce() + Send>>> {
+        self.between_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
@@ -397,12 +409,20 @@ impl ShmShared {
         if st.closed { Err(Gone::Closed) } else { Ok(st) }
     }
 
-    /// The CPU thread has work (and for a request, a bit to raise): wakes its idle wait.
+    /// The CPU thread has work (and for a request, a bit to raise): wakes its idle wait. `owed`
+    /// goes first, so a `serve` that sees `attn` sees it too.
     fn submitted(&self, raise: bool) {
-        self.attn.store(true, Release);
         if raise {
             self.owed.store(true, Release);
         }
+        #[cfg(test)]
+        {
+            let hook = self.lock_hook().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        self.attn.store(true, Release);
         self.control.wake_shm();
     }
 
@@ -2524,6 +2544,32 @@ mod tests {
             thread::sleep(MS);
         }
         assert_eq!(h.join().unwrap().unwrap(), b"hello");
+    }
+
+    /// The CPU thread at an interrupt point between a caller's two stores still raises bit 7.
+    #[test]
+    fn a_serve_between_the_stores_of_a_request_loses_no_raise() {
+        let d = Arc::new(Mutex::new(dev(MS * 200)));
+        let sh = d.lock().unwrap().rig.sh.clone();
+        let early = Arc::new(AtomicBool::new(false));
+        let (dd, e) = (d.clone(), early.clone());
+        let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+            e.store(dd.lock().unwrap().serve(), Relaxed);
+        });
+        *sh.lock_hook() = Some(hook);
+        let h = open(&sh, "x");
+        // The kernel's work item takes requests only once bit 7 was raised.
+        let mut raised = false;
+        while !h.is_finished() {
+            let mut g = d.lock().unwrap();
+            raised |= g.serve() | early.swap(false, Relaxed);
+            if raised && g.request(BUF, 280) == 280 {
+                g.dev.reply(1, 3);
+            }
+            drop(g);
+            thread::sleep(MS);
+        }
+        assert_eq!(h.join().unwrap().map_err(|e| e.message), Ok(3));
     }
 
     #[test]
