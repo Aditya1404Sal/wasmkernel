@@ -1724,6 +1724,8 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   `bad first frame`, `bad START frame: WHY`, `NAME: ...; connection reset`,
   `cannot start a thread: ERR`, `wasi_snapshot_preview1.NAME is not
   implemented (ENOSYS)` (once per import and program),
+  `NAME: kwwasi went away; worker terminated` (`workers` for a program
+  with threads; once, when kwwasi's connection ends while it runs),
   `NAME: N threads did not end 5 s after the kill; left running` ("1
   thread" for one) and `a thread of no running program; connection reset`.
   A refused module's text goes to the guest as `kwwasi: NAME: TEXT` with

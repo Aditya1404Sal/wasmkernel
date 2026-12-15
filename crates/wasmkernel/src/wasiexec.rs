@@ -755,7 +755,12 @@ fn run_start(mut s: VsockStream, payload: &[u8], core: &Arc<WasiCore>, conn: &Co
         Ending::Returned => finish(&s, core, 0, ""),
         Ending::Trap(t) => finish(&s, core, 134, &format!("kwwasi: {name}: wasm trap: {t}")),
         Ending::Refused(t) => refuse(&s, &t),
-        Ending::Killed => s.reset(),
+        Ending::Killed => {
+            (core.log)(&format!(
+                "[wasi] {name}: kwwasi went away; worker terminated"
+            ));
+            s.reset();
+        }
     }
 }
 
@@ -846,6 +851,8 @@ struct PartEntry {
 #[derive(Default)]
 struct Parts {
     ended: bool,
+    /// A part's connection ended while it ran; logged once.
+    lost: bool,
     next: u64,
     live: Vec<PartEntry>,
     /// Of `live`, those the reaper left running.
@@ -952,11 +959,20 @@ impl ProgramShared {
 
     /// A part's connection ended while the part runs: the program is killed.
     fn part_lost(self: &Arc<Self>, id: u64) {
-        {
-            let g = lock(&self.parts);
+        let first = {
+            let mut g = lock(&self.parts);
             if g.ended || !g.live.iter().any(|p| p.id == id && !p.returned) {
                 return;
             }
+            (!std::mem::replace(&mut g.lost, true)).then_some(g.live.len())
+        };
+        if let Some(n) = first {
+            let workers = if n > 1 { "workers" } else { "worker" };
+            let line = format!(
+                "[wasi] {}: kwwasi went away; {workers} terminated",
+                self.name
+            );
+            (self.core.log)(&line);
         }
         self.kill.store(true, Release);
         self.core.engine.increment_epoch();
@@ -1966,6 +1982,8 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         end.reset();
         eventually("it ends", SEC, || server.stats().running == 0);
+        let line = "[wasi] /w/prog.wasm: kwwasi went away; worker terminated";
+        eventually(line, SEC, || logged(&rig, line));
     }
 
     #[test]
@@ -2288,6 +2306,8 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         end.reset();
         eventually("all end within 1 s", SEC, || quiet(&server));
+        let line = "[wasi] /w/prog.wasm: kwwasi went away; workers terminated";
+        eventually(line, SEC, || logged(&rig, line));
         let s = server.stats();
         assert_eq!((s.threads, s.stuck, s.failed), (0, 0, 0));
         assert_eq!(main.join().unwrap().exit, None);
