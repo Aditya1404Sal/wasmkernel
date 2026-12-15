@@ -160,7 +160,34 @@ enum Verdict {
 }
 
 /// A forward's id and address, or the error of its bind (`io::Error` is not `Clone`).
-pub(crate) type ForwardResult = Result<(ForwardId, SocketAddr), (io::ErrorKind, String)>;
+pub(crate) type ForwardResult = Result<(ForwardId, SocketAddr), ForwardError>;
+
+/// A bind's `io::Error` as parts: its errno when it has one, else its kind and text.
+#[derive(Clone, Debug)]
+pub(crate) struct ForwardError {
+    errno: Option<i32>,
+    kind: io::ErrorKind,
+    message: String,
+}
+
+impl From<&io::Error> for ForwardError {
+    fn from(e: &io::Error) -> ForwardError {
+        ForwardError {
+            errno: e.raw_os_error(),
+            kind: e.kind(),
+            message: e.to_string(),
+        }
+    }
+}
+
+impl From<ForwardError> for io::Error {
+    fn from(e: ForwardError) -> io::Error {
+        match e.errno {
+            Some(n) => io::Error::from_raw_os_error(n),
+            None => io::Error::new(e.kind, e.message),
+        }
+    }
+}
 
 struct ApiShared {
     queue: Mutex<VecDeque<Request>>,
@@ -546,7 +573,7 @@ impl ChanLoop {
             Request::Open { key, spec, ends } => self.open(key, spec, *ends, now),
             Request::Cmd(key, cmd) => self.command(key, cmd, now),
             Request::Forward(spec, done) => {
-                done.complete(self.forward(&spec).map_err(|e| (e.kind(), e.to_string())));
+                done.complete(self.forward(&spec).map_err(|e| ForwardError::from(&e)));
             }
             Request::Unforward(id) => self.forwards.unlisten(id),
             Request::Mount { spec, done } => self.mount(spec, false, Some(done), now),

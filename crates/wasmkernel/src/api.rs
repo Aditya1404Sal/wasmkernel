@@ -455,7 +455,7 @@ impl Machine {
                 api: api.clone(),
                 addr,
             }),
-            Some(Ok(Err((kind, message)))) => Err(io::Error::new(kind, message)),
+            Some(Ok(Err(e))) => Err(e.into()),
             _ => Err(ended()),
         }
     }
@@ -3596,6 +3596,18 @@ mod tests {
         assert_eq!(kind(m.forward(local(0), 80)), ErrorKind::ConnectionAborted);
         assert_eq!(kind(m.forward(local(0), 0)), ErrorKind::InvalidInput);
         assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_taken_forward_port_keeps_its_errno() {
+        let rig = rig_of(|| Prog::Echo);
+        let taken = std::net::TcpListener::bind(local(0)).unwrap();
+        let e = rig
+            .machine
+            .forward(taken.local_addr().unwrap(), 80)
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AddrInUse, "{e:?}");
+        assert_eq!(e.raw_os_error(), Some(libc::EADDRINUSE), "{e:?}");
     }
 
     #[test]
