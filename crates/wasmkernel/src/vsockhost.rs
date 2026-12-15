@@ -650,10 +650,12 @@ impl VsockHost {
         Ok(())
     }
 
-    /// Stops listening on `port`; the connections that wait for `accept` there are reset.
+    /// Stops listening on `port`; the connections that wait for `accept` there are reset and
+    /// released, since nobody took them.
     pub(crate) fn unlisten(&mut self, port: u32) {
         for id in self.listeners.remove(&port).unwrap_or_default() {
             self.reset_conn(id);
+            self.release(id);
         }
     }
 
@@ -2807,6 +2809,29 @@ mod tests {
         assert_eq!(all, [(9, FIRST_HOST_PORT), (1000, 7)]);
         assert_eq!(w.host.ports(c), Some((FIRST_HOST_PORT, 9)));
         assert_eq!(w.host.ports(id), Some((7, 1000)));
+    }
+
+    #[test]
+    fn an_unlisten_releases_the_connections_it_resets() {
+        let mut w = wire();
+        w.host.listen(7).unwrap();
+        for port in [1000, 1001] {
+            assert_eq!(
+                ops(&w.raw(&GuestSock::new(port, 7).request())),
+                [OP_RESPONSE]
+            );
+        }
+        w.events();
+        w.host.unlisten(7);
+        assert_eq!(ops(&w.sent()), [OP_RST, OP_RST]);
+        w.events();
+        assert_eq!(
+            w.host.conns.len(),
+            0,
+            "records left: {:?}",
+            w.host.conns.keys()
+        );
+        assert_eq!(w.host.conn_count(), 0);
     }
 
     #[test]
