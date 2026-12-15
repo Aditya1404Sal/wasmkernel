@@ -56,6 +56,11 @@ pub(crate) fn sizes(pkts: &[Pkt]) -> Vec<usize> {
     pkts.iter().map(|p| p.data.len()).collect()
 }
 
+/// `127.0.0.1:port`.
+pub(crate) fn local(port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([127, 0, 0, 1], port))
+}
+
 /// A log that keeps its lines, and the lines.
 pub(crate) fn kept_log() -> (Log, Arc<Mutex<Vec<String>>>) {
     let lines = Arc::new(Mutex::new(Vec::new()));

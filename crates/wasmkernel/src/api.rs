@@ -3524,10 +3524,6 @@ mod tests {
         assert_eq!(m.stop(test_stop()), test_stop());
     }
 
-    fn local(port: u16) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], port))
-    }
-
     /// A client of `addr` with a read timeout of 5 s.
     fn tcp(addr: SocketAddr) -> TcpStream {
         let c = TcpStream::connect(addr).expect("connected");
@@ -4170,7 +4166,7 @@ mod tests {
     use crate::fs::Errno;
     use crate::shm::{Shm, ShmClose, ShmCode, ShmError, ShmInfo, ShmOrigin};
     use crate::shmtest::FakeKwshm;
-    use crate::vsocktest::{Rng, kept_log};
+    use crate::vsocktest::{Rng, kept_log, local};
 
     struct ShmRig {
         m: Machine,

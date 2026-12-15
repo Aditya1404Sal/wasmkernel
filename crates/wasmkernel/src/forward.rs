@@ -132,7 +132,11 @@ impl Conn {
             }
             match self.from_guest.try_read(CHUNK) {
                 Read::Bytes(b) => (self.held, self.held_at) = (b, 0),
-                Read::Empty => return true,
+                Read::Empty => {
+                    // An idle connection keeps no chunk.
+                    (self.held, self.held_at) = (Vec::new(), 0);
+                    return true;
+                }
                 Read::End(PipeEnd::Eof) => {
                     self.write_done = true;
                     return self.sock.shutdown(Shutdown::Write).is_ok();
@@ -460,7 +464,7 @@ fn reset(sock: TcpStream) {
 }
 
 /// SO_LINGER 0: a close of the socket sends an RST.
-pub(crate) fn linger_zero(s: &impl AsRawFd) -> io::Result<()> {
+fn linger_zero(s: &impl AsRawFd) -> io::Result<()> {
     let l = libc::linger {
         l_onoff: 1,
         l_linger: 0,
@@ -496,15 +500,11 @@ mod tests {
     use crate::tty::{O_CONNECT, O_CRITICAL};
     use crate::ttytest::{FakeKwtty, Prog};
     use crate::vsockhost::{OP_RST, OP_SHUTDOWN, SHUT_SEND};
-    use crate::vsocktest::LoopRig;
+    use crate::vsocktest::{LoopRig, local};
 
     const SEC: Duration = Duration::from_secs(1);
     /// The most a test waits for a condition; it goes on as soon as the condition holds.
     const BOUND: Duration = Duration::from_secs(10);
-
-    fn local(port: u16) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], port))
-    }
 
     /// A loop whose guest runs `prog` in every session, and a forward of a free port to
     /// `guest_port`.
