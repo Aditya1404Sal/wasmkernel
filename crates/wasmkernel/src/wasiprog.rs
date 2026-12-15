@@ -302,6 +302,8 @@ pub(crate) struct ProgState {
     /// A wasi-threads program's env.memory, and its threads' CPU time (clock 2).
     shared: Option<SharedMemory>,
     cpu: Option<Arc<ProgramCpu>>,
+    /// This thread's CPU time when its run began: clocks 2 and 3 count from it (Node's `cpu0`).
+    cpu0: u64,
     kill: Arc<AtomicBool>,
 }
 
@@ -320,6 +322,7 @@ impl ProgState {
             memory: None,
             shared: None,
             cpu: None,
+            cpu0: 0,
             kill,
         }
     }
@@ -340,6 +343,11 @@ impl ProgState {
         Ok(r.data)
     }
 
+    /// This thread's CPU time since its run began.
+    fn thread_cpu(&self) -> Option<u64> {
+        thread_cpu_ns().map(|t| t.saturating_sub(self.cpu0))
+    }
+
     /// Clock `id` in ns; None for one WASI does not define.
     fn now(&self, id: u32) -> Option<u64> {
         let host = host_ns(Instant::now());
@@ -349,9 +357,9 @@ impl ProgState {
             1 => Some(clamp(host + self.clock.mono)),
             2 => match &self.cpu {
                 Some(cpu) => Some(cpu.total()),
-                None => thread_cpu_ns(),
+                None => self.thread_cpu(),
             },
-            3 => thread_cpu_ns(),
+            3 => self.thread_cpu(),
             _ => None,
         }
     }
@@ -493,7 +501,8 @@ impl ThreadClock {
 
 #[derive(Default)]
 struct CpuState {
-    live: Vec<(u64, ThreadClock)>,
+    /// Each live member: its id, its thread's clock, and that clock when it joined.
+    live: Vec<(u64, ThreadClock, u64)>,
     ended: u64,
     next: u64,
     last: u64,
@@ -509,13 +518,13 @@ impl ProgramCpu {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts the calling thread until the member is dropped (on this thread).
+    /// Counts the calling thread from now until the member is dropped (on this thread).
     pub(crate) fn join(self: &Arc<Self>) -> CpuMember {
         let mut g = self.state();
         g.next += 1;
         let id = g.next;
         if let Some(c) = ThreadClock::current() {
-            g.live.push((id, c));
+            g.live.push((id, c, c.ns().unwrap_or(0)));
         }
         CpuMember {
             cpu: self.clone(),
@@ -527,7 +536,11 @@ impl ProgramCpu {
     /// The sum, never less than one read before.
     fn total(&self) -> u64 {
         let mut g = self.state();
-        let live: u64 = g.live.iter().filter_map(|(_, c)| c.ns()).sum();
+        let live: u64 = g
+            .live
+            .iter()
+            .filter_map(|(_, c, base)| c.ns().map(|t| t.saturating_sub(*base)))
+            .sum();
         g.last = g.last.max(g.ended + live);
         g.last
     }
@@ -544,8 +557,8 @@ impl Drop for CpuMember {
     fn drop(&mut self) {
         let mut g = self.cpu.state();
         if let Some(i) = g.live.iter().position(|e| e.0 == self.id) {
-            let (_, c) = g.live.remove(i);
-            g.ended += c.ns().unwrap_or(0);
+            let (_, c, base) = g.live.remove(i);
+            g.ended += c.ns().unwrap_or(0).saturating_sub(base);
         }
     }
 }
@@ -1607,9 +1620,10 @@ pub(crate) fn run_entry(
     engine: &Engine,
     module: &Module,
     linker: &Linker<ProgState>,
-    st: ProgState,
+    mut st: ProgState,
     entry: Entry,
 ) -> Ending {
+    st.cpu0 = thread_cpu_ns().unwrap_or(0);
     let mut store = Store::new(engine, st);
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|c| {
@@ -2137,6 +2151,43 @@ mod tests {
             (131, 56),
         ] {
             assert_eq!(wasi_errno(linux), wasi, "{linux}");
+        }
+    }
+
+    /// Node's `cpu0`: clocks 2 and 3 count from the run's start, not the thread's work before it.
+    #[test]
+    fn the_cpu_clocks_count_from_the_run() {
+        for id in [2, 3] {
+            let body = format!(
+                "(drop (call $clock_time_get (i32.const {id}) (i64.const 0) (i32.const 64)))
+                 (call $proc_exit (i32.wrap_i64 (i64.div_u (i64.load (i32.const 64)) (i64.const 1000000))))"
+            );
+            let state = ProgState::new(
+                Box::new(FakeLink {
+                    rec: Arc::default(),
+                    script: Box::new(echo),
+                }),
+                start(&[], &[]),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let wat = prog(&body);
+            let end = std::thread::Builder::new()
+                .stack_size(4 << 20)
+                .spawn(move || {
+                    let t0 = thread_cpu_ns().unwrap();
+                    while thread_cpu_ns().unwrap() - t0 < 150_000_000 {}
+                    let engine = program_engine(false).unwrap();
+                    let module = Module::new(&engine, &wat).unwrap();
+                    let l = linker(&engine, &module).unwrap();
+                    run_program(&engine, &module, &l, state)
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            match end {
+                Ending::Exit(ms) => assert!(ms < 100, "clock {id}: {ms} ms"),
+                other => panic!("clock {id}: {other:?}"),
+            }
         }
     }
 

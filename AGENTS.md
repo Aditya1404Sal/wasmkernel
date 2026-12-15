@@ -1578,7 +1578,7 @@ egress rules, needs.
   | Calls | Answered by |
   | --- | --- |
   | `args_*`, `environ_*`, `fd_prestat_get`, `fd_prestat_dir_name` | the host, from kwwasi's START frame |
-  | `clock_time_get`, `clock_res_get` | the host: the guest's realtime and monotonic clocks as offsets from the host's clock read at START; the CPU clocks are the program thread's CPU time |
+  | `clock_time_get`, `clock_res_get` | the host: the guest's realtime and monotonic clocks as offsets from the host's clock read at START; the CPU clocks count from the run's start (Node's `cpu0`): the thread's own, and for the process clock of a threaded program its threads' summed |
   | `random_get` | the host's random source |
   | `sched_yield`, `fd_advise` (success), `proc_raise` (ENOSYS), `proc_exit` | the host |
   | `poll_oneoff` with clocks only | the host sleeps |
@@ -2311,8 +2311,7 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     cap beyond wasm32's 4 GiB; a program thread is a host thread, not a
     worker;
   - wasi-threads, as above: one parked thread of a killed program may outlive
-    the 5 s reaper and is counted and logged. The process CPU clock is the
-    calling thread's CPU time;
+    the 5 s reaper and is counted and logged;
   - `fetch`: a head over 65,536 bytes fails (Node's check lets 65,537 pass),
     trailers are bounded to 64 KiB in all (Node reads trailer lines without a
     total), a `Content-Length: 0` response finishes at its head, the URL
