@@ -8,7 +8,7 @@ mod common;
 use wasmkernel_sandbox::{Sandboxes, Stats};
 
 #[test]
-fn from_dir_on_set_p_makes_a_sandboxes() {
+fn from_dir_on_the_test_set_makes_a_sandboxes() {
     let Some(set) = common::test_set() else {
         return;
     };
