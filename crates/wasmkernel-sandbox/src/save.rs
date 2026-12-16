@@ -393,8 +393,8 @@ mod tests {
         let inner = testing::stand_in(&dir, |c| c.limits.max_saved_per_owner = 1);
         let owner = inner.default_owner.clone();
         let paths = inner.save_paths().unwrap();
-        let listed = LISTED.arm();
         thread::scope(|s| {
+            let listed = LISTED.arm();
             let saving = s.spawn(|| inner.reserve_saved(paths, &owner, "a").map(drop));
             assert!(listed.reached(Duration::from_secs(5)), "no listing");
             let b = inner.reserve_saved(paths, &owner, "b").unwrap();

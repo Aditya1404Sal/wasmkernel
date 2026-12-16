@@ -966,8 +966,8 @@ mod tests {
         let sbs = Sandboxes::new(cfg).unwrap();
         sbs.prepare().unwrap();
         let x = sbs.owner(spec("x")).unwrap();
-        let boot = BEFORE_BOOT.arm();
         thread::scope(|s| {
+            let boot = BEFORE_BOOT.arm();
             let opening = s.spawn(|| x.open("a").map(drop));
             assert!(boot.reached(Duration::from_secs(60)), "no start");
             x.close();
