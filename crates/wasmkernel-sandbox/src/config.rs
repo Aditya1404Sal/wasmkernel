@@ -31,6 +31,7 @@ pub struct Config {
     pub memory_mib: u64,
     /// Run once as root in the base, exactly as given.
     pub prepare: String,
+    /// Above zero, at most 365 days.
     pub prepare_time_limit: Duration,
     /// None: no save, idle stops, the base is built in each process.
     pub save_dir: Option<PathBuf>,
@@ -74,6 +75,7 @@ pub struct HostLimits {
     pub max_sandboxes_per_owner: usize,
     pub max_saved_per_owner: usize,
     pub max_running_per_sandbox: usize,
+    /// Each time limit is above zero and at most 365 days.
     pub default_time_limit: Duration,
     pub max_time_limit: Duration,
     /// Per stream.
@@ -81,7 +83,7 @@ pub struct HostLimits {
     /// Files and stdin.
     pub max_file_bytes: usize,
     pub jit_budget: u32,
-    /// The guest's live tasks; at least 128.
+    /// The guest's live tasks; at least 128 + 16 per CPU.
     pub max_tasks: u32,
     pub net_max_connections: usize,
     /// Starts, restores, saves, forks and suspends at once.
@@ -145,6 +147,9 @@ pub struct Stats {
     pub max_sandboxes: usize,
 }
 
+/// The longest duration a config takes: a deadline from now never overflows.
+const MAX_DURATION: Duration = Duration::from_secs(365 * 86_400);
+
 fn bad(field: &str, why: &str) -> Error {
     Error::Config(format!("{field}: {why}"))
 }
@@ -173,8 +178,25 @@ impl Config {
         if let Some((field, _)) = counts.iter().find(|(_, n)| *n < 1) {
             return Err(bad(field, "must be at least 1"));
         }
-        if l.max_tasks < 128 {
-            return Err(bad("max_tasks", "must be at least 128"));
+        // An idle guest has about 59 + 6.5 x (cpus - 4) tasks; `threads-max` is 32 below this.
+        let floor = 128 + 16 * self.cpus;
+        if l.max_tasks < floor {
+            let why = format!(
+                "must be at least {floor} at {} CPUs (128 + 16 per CPU)",
+                self.cpus
+            );
+            return Err(bad("max_tasks", &why));
+        }
+        let durations = [
+            ("default_time_limit", l.default_time_limit),
+            ("max_time_limit", l.max_time_limit),
+            ("prepare_time_limit", self.prepare_time_limit),
+        ];
+        if let Some((field, _)) = durations
+            .iter()
+            .find(|(_, d)| d.is_zero() || *d > MAX_DURATION)
+        {
+            return Err(bad(field, "must be above zero and at most 365 days"));
         }
         if l.default_time_limit > l.max_time_limit {
             return Err(bad("default_time_limit", "must not exceed max_time_limit"));
@@ -262,7 +284,7 @@ mod tests {
     #[test]
     fn out_of_range_values_name_their_field() {
         type Edit = fn(&mut Config);
-        let cases: [(&str, Edit); 11] = [
+        let cases: [(&str, Edit); 17] = [
             ("cpus", |c| c.cpus = 0),
             ("cpus", |c| c.cpus = 17),
             ("memory_mib", |c| c.memory_mib = 255),
@@ -271,8 +293,27 @@ mod tests {
                 c.limits.default_time_limit = Duration::from_secs(700);
                 c.limits.max_time_limit = Duration::from_secs(600);
             }),
+            ("default_time_limit", |c| {
+                c.limits.default_time_limit = Duration::ZERO
+            }),
+            ("max_time_limit", |c| {
+                c.limits.max_time_limit = Duration::ZERO
+            }),
+            ("max_time_limit", |c| {
+                c.limits.max_time_limit = Duration::MAX
+            }),
+            ("prepare_time_limit", |c| {
+                c.prepare_time_limit = Duration::ZERO
+            }),
+            ("prepare_time_limit", |c| {
+                c.prepare_time_limit = Duration::MAX
+            }),
             ("max_sandboxes", |c| c.limits.max_sandboxes = 0),
             ("max_tasks", |c| c.limits.max_tasks = 100),
+            ("max_tasks", |c| {
+                c.cpus = 16;
+                c.limits.max_tasks = 300;
+            }),
             ("guest_state_dir", |c| c.guest_state_dir = "run/x".into()),
             ("guest_state_dir", |c| c.guest_state_dir = "/run/a b".into()),
             ("guest_state_dir", |c| c.guest_state_dir = "/run/$x".into()),
@@ -287,6 +328,10 @@ mod tests {
             }
         }
         assert!(Config::default().check().is_ok());
+        let mut c = Config::default();
+        (c.cpus, c.limits.max_tasks) = (16, 384);
+        c.prepare_time_limit = Duration::from_secs(365 * 86_400);
+        assert!(c.check().is_ok());
     }
 
     #[test]
