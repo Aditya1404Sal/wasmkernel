@@ -19,18 +19,36 @@ const MAX_MEMORY: u64 = 4 << 30;
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
+/// The memory's cap plus its chunk indexes and a header: a bigger stream is not a snapshot.
+#[cfg(feature = "zstd")]
+const ZSTD_LIMIT: u64 = MAX_MEMORY + (MAX_MEMORY >> 10) + (64 << 20);
+
 #[cfg(feature = "zstd")]
 fn unzstd(path: &Path, bytes: &[u8]) -> Result<Vec<u8>, SnapshotError> {
+    unzstd_within(path, bytes, ZSTD_LIMIT)
+}
+
+/// The stream decoded, refused past `limit` bytes with a text of its own.
+#[cfg(feature = "zstd")]
+pub(super) fn unzstd_within(
+    path: &Path,
+    bytes: &[u8],
+    limit: u64,
+) -> Result<Vec<u8>, SnapshotError> {
     use std::io::Read;
-    // The memory's cap plus its chunk indexes and a header: a bigger stream is not a snapshot.
-    const LIMIT: u64 = MAX_MEMORY + (MAX_MEMORY >> 10) + (64 << 20);
     let cannot = |e: io::Error| fail(format!("cannot read {}: {e}", path.display()));
     let mut out = Vec::new();
     zstd::Decoder::new(bytes)
         .map_err(cannot)?
-        .take(LIMIT)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(cannot)?;
+    if out.len() as u64 > limit {
+        let p = path.display();
+        return Err(fail(format!(
+            "snapshot: {p} decompresses to more than {limit} bytes"
+        )));
+    }
     Ok(out)
 }
 

@@ -471,6 +471,17 @@ mod zstd_files {
     }
 
     #[test]
+    fn a_zstd_stream_past_the_cap_is_refused_as_too_big() {
+        let path = std::path::Path::new("big.kwsnap");
+        let packed = zstd::encode_all(&[7u8; 2000][..], 3).unwrap();
+        let text = "snapshot: big.kwsnap decompresses to more than 1000 bytes";
+        let over = file::unzstd_within(path, &packed, 1000).map(|b| b.len());
+        assert_eq!(over, Err(SnapshotError::Failed(text.into())));
+        let whole = file::unzstd_within(path, &packed, 2000).unwrap();
+        assert_eq!(whole.len(), 2000);
+    }
+
+    #[test]
     fn a_zstd_write_leaves_only_the_file() {
         let dir = TempDir::new();
         written(&Snapshot::decode(SMP).unwrap(), &dir);
