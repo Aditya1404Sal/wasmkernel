@@ -1869,8 +1869,10 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   with one line and exit 255.
 - `--input-delay` without `--input`, `--data ""` and `--distro ""` are
   refused (255); `js/cli.ts` ignores them.
-- More than 16 disks are refused (255); `js/cli.ts` drops the ones after
-  the 16th.
+- More than 16 disks are refused (255, our own text); `js/cli.ts` refuses
+  them too (17d2448, 50d0506): exit 1 and `[host] boot failed: BootError:
+  disks: N disks[ (the distro image included)], and the kernel takes at most
+  16`.
 - SIGHUP, SIGINT, SIGQUIT and SIGTERM end the machine with 129, 130, 131
   and 143.
 - The source checkout is the current directory, also for
