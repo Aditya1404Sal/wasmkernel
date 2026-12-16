@@ -24,10 +24,10 @@ fn twenty_guest_panics_leak_no_thread_or_memory() {
         }
     }
     let last = rss();
-    // Task 4 measured it flat; a leak of 3 MiB a round shows.
+    // Measured flat (-4 to +1 MiB); a forced leak of 3 MiB a round grew it 39 MiB and shows.
     let mib = |b: u64| b >> 20;
     assert!(
-        last <= first + (64 << 20),
+        last <= first + (32 << 20),
         "RSS {} MiB after round 20, {} MiB after round 1",
         mib(last),
         mib(first)
