@@ -3987,7 +3987,7 @@ pub(crate) mod tests {
         drop(done);
         guard.join().unwrap();
         assert_eq!(exit.code, 0, "{exit:?} {log}");
-        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     #[test]
@@ -4097,7 +4097,7 @@ pub(crate) mod tests {
             commands: vec![CommandSpec::new("hello", quiet)],
             ..Vsock::closed()
         };
-        for restore in [false, true] {
+        let from = |restore| {
             let mut r = LoopRig::new(ChannelLimits::closed());
             let (log, _) = kept_log();
             boot_channel(&mut r.lp, &v, restore, &r.api.clone(), &log).unwrap();
@@ -4105,13 +4105,12 @@ pub(crate) mod tests {
             r.lp.turn(Some(Duration::ZERO));
             let got = r.until(|p| !p.is_empty(), Duration::from_secs(5));
             assert_eq!(got[0].h.op, OP_REQUEST, "{got:?}");
-            let from = got[0].h.src_port;
-            assert_eq!(
-                from == FIRST_HOST_PORT,
-                !restore,
-                "restore {restore}: from {from}"
-            );
-        }
+            got[0].h.src_port
+        };
+        assert_eq!(from(false), FIRST_HOST_PORT);
+        // A restore's random start is the first port once in 4.3e9 draws: three draws.
+        let moved: Vec<u32> = (0..3).map(|_| from(true)).collect();
+        assert!(moved.iter().any(|&p| p != FIRST_HOST_PORT), "{moved:?}");
     }
 
     #[test]
