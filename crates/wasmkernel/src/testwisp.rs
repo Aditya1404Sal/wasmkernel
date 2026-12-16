@@ -310,7 +310,7 @@ fn connect_of(p: &[u8], seen: &Seen) -> Option<(u8, u16, String)> {
 fn accept_tls(sock: TcpStream) -> Option<WebSocket<StreamOwned<ServerConnection, TcpStream>>> {
     static CONFIG: OnceLock<Option<Arc<ServerConfig>>> = OnceLock::new();
     let make = || {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::netwisp::ring_provider();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(KEY));
         let cfg = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(rustls::ALL_VERSIONS)

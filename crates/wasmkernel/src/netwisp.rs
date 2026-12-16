@@ -1230,11 +1230,17 @@ impl Write for Transport {
     }
 }
 
+/// ring, the provider ureq uses; rustls 0.23.48 deprecates it for no post-quantum key exchange.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// The host's one TLS setup, as `ureq`'s: ring and the bundled Mozilla roots, no system store.
 fn tls_config() -> Option<Arc<ClientConfig>> {
     static CONFIG: OnceLock<Option<Arc<ClientConfig>>> = OnceLock::new();
     let make = || {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = ring_provider();
         let roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };

@@ -1240,7 +1240,7 @@ mod tests {
 
     /// The first flight of rustls's client for `name`.
     fn client_hello(name: &str) -> Vec<u8> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::netwisp::ring_provider();
         let cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(rustls::ALL_VERSIONS)
             .unwrap()
