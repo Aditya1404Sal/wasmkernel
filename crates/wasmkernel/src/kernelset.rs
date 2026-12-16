@@ -434,6 +434,18 @@ mod tests {
     }
 
     #[test]
+    fn set_q_names_its_release() {
+        assert_eq!(
+            SET_Q.url,
+            "https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1/"
+        );
+        assert_eq!(
+            SET_Q.source,
+            "https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-d972500-d7.1"
+        );
+    }
+
+    #[test]
     fn set_q_equals_kernel_sha256sums() {
         let sums = include_str!("../../../kernel/SHA256SUMS");
         for (f, size) in [(&SET_Q.kernel, 12_465_696), (&SET_Q.image, 4_046_848)] {
