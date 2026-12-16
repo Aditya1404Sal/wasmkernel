@@ -78,7 +78,8 @@ impl MemFs {
         MemFs::default()
     }
 
-    /// At most `bytes` of file data in all (the host's writes count too); past it ENOSPC.
+    /// At most `bytes` in all (file data, names, link targets and 64 per inode; the host's
+    /// writes count too); past it ENOSPC.
     pub fn with_capacity(bytes: u64) -> MemFs {
         let fs = MemFs::default();
         fs.0.with(|s| s.tree.cap = Some(bytes));
@@ -226,6 +227,7 @@ impl Fs for MemFs {
     fn mkdir(&self, path: &str, mode: u32) -> Result<(), FsError> {
         self.0.edit(|t| {
             let (dir, name) = t.new_entry(path)?;
+            t.fits(NODE + name.len() as u64)?;
             let ino = t.add(Node::new(Body::Dir(Children::default()), mode & 0o7777));
             t.link(dir, name, ino)?;
             let d = t.node_mut(dir)?;
@@ -238,6 +240,7 @@ impl Fs for MemFs {
     fn symlink(&self, path: &str, target: &str) -> Result<(), FsError> {
         self.0.edit(|t| {
             let (dir, name) = t.new_entry(path)?;
+            t.fits(NODE + (name.len() + target.len()) as u64)?;
             let ino = t.add(Node::new(Body::Link(target.to_string()), 0o777));
             t.link(dir, name, ino)?;
             t.node_mut(dir)?.changed();
@@ -646,17 +649,27 @@ impl Children {
         self.order.get(seq).map(|(_, ino)| *ino)
     }
 
-    fn insert(&mut self, seq: u64, name: &str, ino: u64) {
-        if let Some(old) = self.seq_of.insert(name.to_string(), seq) {
+    /// The bytes of a name it did not hold.
+    fn insert(&mut self, seq: u64, name: &str, ino: u64) -> u64 {
+        let old = self.seq_of.insert(name.to_string(), seq);
+        if let Some(old) = old {
             self.order.remove(&old);
         }
         self.order.insert(seq, (name.to_string(), ino));
+        if old.is_some() { 0 } else { name.len() as u64 }
     }
 
-    fn remove(&mut self, name: &str) {
-        if let Some(seq) = self.seq_of.remove(name) {
-            self.order.remove(&seq);
-        }
+    /// The bytes of the name it removed.
+    fn remove(&mut self, name: &str) -> u64 {
+        let Some(seq) = self.seq_of.remove(name) else {
+            return 0;
+        };
+        self.order.remove(&seq);
+        name.len() as u64
+    }
+
+    fn name_bytes(&self) -> u64 {
+        self.seq_of.keys().map(|n| n.len() as u64).sum()
     }
 
     fn is_empty(&self) -> bool {
@@ -675,7 +688,7 @@ struct Tree {
     next_seq: u64,
     /// Functions of freed or replaced computed files, dropped after the lock.
     trash: Vec<Computed>,
-    /// Bytes of file data held, and the most it may be.
+    /// Bytes held (file data, names, link targets, `NODE` per inode), and the most it may be.
     used: u64,
     cap: Option<u64>,
 }
@@ -718,6 +731,18 @@ fn no_space() -> FsError {
     FsError::new(Errno::Enospc, "memfs: past its capacity")
 }
 
+/// What an inode costs besides its data, names and link target.
+const NODE: u64 = 64;
+
+/// The bytes a node holds, as `used` counts them.
+fn node_bytes(body: &Body) -> u64 {
+    NODE + match body {
+        Body::File { data, .. } => data.len() as u64,
+        Body::Link(target) => target.len() as u64,
+        Body::Dir(_) => 0,
+    }
+}
+
 /// Makes room for `size` bytes; `room` follows Node's buffer (doubling, at least 4096).
 fn grow(data: &mut Vec<u8>, room: &mut usize, size: u64) -> Result<usize, FsError> {
     let n = usize::try_from(size).map_err(|_| too_big(size))?;
@@ -741,6 +766,14 @@ impl Tree {
         }
     }
 
+    /// ENOSPC when `more` bytes would pass the capacity.
+    fn fits(&self, more: u64) -> Result<(), FsError> {
+        match self.cap {
+            Some(cap) if more > 0 && self.used.saturating_add(more) > cap => Err(no_space()),
+            _ => Ok(()),
+        }
+    }
+
     fn node(&self, ino: u64) -> Result<&Node, FsError> {
         self.nodes.get(&ino).ok_or_else(lost)
     }
@@ -752,6 +785,7 @@ impl Tree {
     fn add(&mut self, node: Node) -> u64 {
         let ino = self.next_ino;
         self.next_ino += 1;
+        self.used += node_bytes(&node.body);
         self.nodes.insert(ino, node);
         ino
     }
@@ -800,10 +834,11 @@ impl Tree {
     fn link(&mut self, dir: u64, name: &str, ino: u64) -> Result<(), FsError> {
         let seq = self.next_seq;
         self.next_seq += 1;
-        match &mut self.node_mut(dir)?.body {
+        let more = match &mut self.node_mut(dir)?.body {
             Body::Dir(ch) => ch.insert(seq, name, ino),
             _ => return Err(lost()),
-        }
+        };
+        self.used += more;
         Ok(())
     }
 
@@ -811,9 +846,10 @@ impl Tree {
     fn unlink(&mut self, dir: u64, name: &str, ino: u64) -> Result<(), FsError> {
         let is_dir = self.node(ino)?.children().is_some();
         let d = self.node_mut(dir)?;
-        if let Body::Dir(ch) = &mut d.body {
-            ch.remove(name);
-        }
+        let freed = match &mut d.body {
+            Body::Dir(ch) => ch.remove(name),
+            _ => 0,
+        };
         if is_dir {
             d.nlink = d.nlink.saturating_sub(1);
         }
@@ -821,6 +857,7 @@ impl Tree {
         let n = self.node_mut(ino)?;
         n.nlink = n.nlink.saturating_sub(1);
         n.ctime = SystemTime::now();
+        self.used = self.used.saturating_sub(freed);
         self.detach(ino);
         Ok(())
     }
@@ -836,13 +873,17 @@ impl Tree {
             if n.opens > 0 {
                 continue;
             }
-            match self.nodes.remove(&i).map(|n| n.body) {
-                Some(Body::Dir(ch)) => stack.extend(ch.iter().map(|(_, c)| c)),
-                Some(Body::File { data, computed, .. }) => {
-                    self.used = self.used.saturating_sub(data.len() as u64);
-                    self.trash.extend(computed);
+            let Some(body) = self.nodes.remove(&i).map(|n| n.body) else {
+                continue;
+            };
+            self.used = self.used.saturating_sub(node_bytes(&body));
+            match body {
+                Body::Dir(ch) => {
+                    self.used = self.used.saturating_sub(ch.name_bytes());
+                    stack.extend(ch.iter().map(|(_, c)| c));
                 }
-                _ => {}
+                Body::File { computed, .. } => self.trash.extend(computed),
+                Body::Link(_) => {}
             }
         }
     }
@@ -878,6 +919,7 @@ impl Tree {
                 Some(c) if self.node(c)?.children().is_some() => ino = c,
                 Some(_) => return Err(FsError::new(Errno::Enotdir, cur)),
                 None => {
+                    self.fits(NODE + part.len() as u64)?;
                     let c = self.add(Node::new(Body::Dir(Children::default()), 0o755));
                     self.link(ino, part, c)?;
                     let d = self.node_mut(ino)?;
@@ -899,10 +941,13 @@ impl Tree {
             Content::Computed(_) => 0,
         };
         let kept = match old.map(|o| self.node(o)).transpose()?.map(|n| &n.body) {
-            Some(Body::File { data, .. }) => data.len(),
-            _ => 0,
+            Some(Body::File { data, .. }) => Some(data.len()),
+            _ => None,
         };
-        let used = self.room(kept, len)?;
+        let used = self.room(kept.unwrap_or(0), len)?;
+        if kept.is_none() {
+            self.fits(NODE + name.len() as u64 + len)?;
+        }
         let mut mode = 0o644;
         if let Some(o) = old {
             let n = self.node_mut(o)?;
@@ -940,17 +985,20 @@ impl Tree {
         }
         self.link(dir, name, ino)?;
         self.node_mut(dir)?.changed();
-        self.used = used;
         Ok(())
     }
 
     fn write_link(&mut self, path: &str, target: &str) -> Result<(), FsError> {
         self.make_parents(path)?;
         let (dir, name) = self.dir_of(path)?;
-        if let Some(o) = self.child(dir, name)? {
-            if self.node(o)?.children().is_some() {
-                return Err(FsError::new(Errno::Eisdir, path));
-            }
+        let old = self.child(dir, name)?;
+        if let Some(o) = old
+            && self.node(o)?.children().is_some()
+        {
+            return Err(FsError::new(Errno::Eisdir, path));
+        }
+        self.fits(NODE + (name.len() + target.len()) as u64)?;
+        if let Some(o) = old {
             self.unlink(dir, name, o)?;
         }
         let ino = self.add(Node::new(Body::Link(target.to_string()), 0o777));
@@ -1002,6 +1050,7 @@ impl Tree {
         if old == Some(ino) {
             return Ok(());
         }
+        self.fits((bname.len() as u64).saturating_sub(aname.len() as u64))?;
         if let Some(o) = old {
             let on = self.node(o)?;
             let old_dir = on.children().is_some();
@@ -1017,7 +1066,8 @@ impl Tree {
             self.unlink(bdir, bname, o)?;
         }
         if let Body::Dir(ch) = &mut self.node_mut(adir)?.body {
-            ch.remove(aname);
+            let freed = ch.remove(aname);
+            self.used = self.used.saturating_sub(freed);
         }
         self.link(bdir, bname, ino)?;
         if is_dir && adir != bdir {
@@ -1054,6 +1104,7 @@ impl Tree {
 
     fn create(&mut self, path: &str, mode: u32) -> Result<Opened, FsError> {
         let (dir, name) = self.new_entry(path)?;
+        self.fits(NODE + name.len() as u64)?;
         let ino = self.add(Node::file(Vec::new(), None, mode & 0o7777));
         self.link(dir, name, ino)?;
         self.node_mut(dir)?.changed();
@@ -1403,8 +1454,45 @@ mod tests {
     }
 
     #[test]
+    fn names_and_link_targets_count_against_the_capacity() {
+        let fs = MemFs::with_capacity(1 << 20);
+        let target = "t".repeat(4_000);
+        let mut made = 0;
+        let e = loop {
+            assert!(made < 10_000, "no bound on the links");
+            match Fs::symlink(&fs, &format!("/l{made}"), &target) {
+                Ok(()) => made += 1,
+                Err(e) => break e.errno,
+            }
+        };
+        assert_eq!((e, made), (Errno::Enospc, 257));
+        Fs::remove(&fs, "/l0", false).unwrap();
+        Fs::symlink(&fs, "/l0", &target).unwrap();
+        // Every path that adds or frees a node or a name gives back what it took.
+        Fs::mkdir(&fs, "/d", 0o755).unwrap();
+        drop(Fs::create(&fs, "/d/f", 0o644).unwrap());
+        fs.write_file("/d/g", "data").unwrap();
+        fs.write_link("/d/g", "/elsewhere").unwrap();
+        Fs::rename(&fs, "/d/f", "/d/a-longer-name").unwrap();
+        fs.mkdirp("/x/y/z").unwrap();
+        for i in 0..made {
+            Fs::remove(&fs, &format!("/l{i}"), false).unwrap();
+        }
+        for p in ["/d", "/x"] {
+            let all = RmOptions {
+                recursive: true,
+                force: false,
+            };
+            fs.rm(p, all).unwrap();
+        }
+        assert_eq!(fs.0.with(|s| s.tree.used), 0);
+    }
+
+    #[test]
     fn a_size_past_the_capacity_answers_enospc_and_allocates_nothing() {
         const MIB: u64 = 1 << 20;
+        // An inode and its one-letter name.
+        const META: u64 = NODE + 1;
         let fs = MemFs::with_capacity(MIB);
         fs.write_file("/f", "").unwrap();
         let t = std::time::Instant::now();
@@ -1431,9 +1519,9 @@ mod tests {
         };
         f.setattr(&half).unwrap();
         let g = fs.create("/g", 0o644).unwrap();
-        assert_eq!(g.write(MIB / 2 - 1, b"y").unwrap(), 1);
+        assert_eq!(g.write(MIB / 2 - 1 - 2 * META, b"y").unwrap(), 1);
         assert_eq!(
-            g.write(MIB / 2, b"z").map_err(|e| e.errno),
+            g.write(MIB / 2 - 2 * META, b"z").map_err(|e| e.errno),
             Err(Errno::Enospc)
         );
         let e = fs.write_file("/h", "too much").map_err(|e| e.errno);
@@ -1444,7 +1532,8 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        fs.write_file("/h", vec![1u8; (MIB / 2) as usize]).unwrap();
+        fs.write_file("/h", vec![1u8; (MIB / 2 - META) as usize])
+            .unwrap();
         fs.rm("/h", RmOptions::default()).unwrap();
         fs.remove("/g", false).unwrap();
         assert_eq!(
@@ -1453,7 +1542,8 @@ mod tests {
             "still open"
         );
         drop(g);
-        fs.write_file("/h", vec![1u8; MIB as usize]).unwrap();
+        fs.write_file("/h", vec![1u8; (MIB - 2 * META) as usize])
+            .unwrap();
         let s = Fs::statfs(&fs).unwrap();
         assert_eq!((s.blocks, s.bfree), (Some(MIB / 4096), Some(0)));
         // Without a capacity, as Node.
