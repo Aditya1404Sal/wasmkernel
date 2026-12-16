@@ -60,8 +60,9 @@ pub struct EgressRequest<'a> {
     pub scheme: &'a str,
     pub host: &'a str,
     pub port: u16,
-    /// The owner's save key.
+    /// The owner's save key; empty for the base's `prepare`.
     pub owner: &'a str,
+    /// Empty for the base's `prepare`.
     pub sandbox: &'a str,
 }
 

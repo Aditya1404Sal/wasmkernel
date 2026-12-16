@@ -70,7 +70,7 @@ The check enforces the first two rows: for `wasmkernel` and `wasmkernel-sandbox`
 - SB1. No lock is held across a machine call (start, snapshot, exec, spawn, stop) or an embedder callback.
 - SB2. Lock order: the `Sandboxes` registry, then an owner's table, then a sandbox's slot.
 - SB3. The keeper never calls a blocking machine method. It starts a job thread for that.
-- SB4. Embedder code runs in two places only. The egress callback runs on `net-policy` threads, and must not block or do a lookup (rule N1). A `run_with` or `drive` callback runs on the caller's thread, and a slow one only slows that command (its pipe fills and the guest waits).
+- SB4. Embedder code runs in four places only. The egress callback runs on `net-policy` threads, and must not block or do a lookup (rule N1). A `run_with` or `drive` callback runs on the caller's thread, and a slow one only slows that command (its pipe fills and the guest waits). The wakers of a polled `Running` or `OutputStream` run on the keeper thread, on the machine's threads and on the thread of a call that ends the command, and must not block. The `tracing` subscriber runs on every library and machine thread.
 - SB5. Every command is in its sandbox's job table from admission to its end. Its guard is held by every handle that can see it.
 - SB6. The library sets no panic hook. A panic in the egress callback is caught by the host (N5). A panic in a `run_with` callback unwinds the caller, and the guard kills the command. A panic in a waker or the `tracing` subscriber on the keeper thread is caught and logged, and the keeper goes on.
 

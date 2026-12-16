@@ -42,7 +42,8 @@ pub enum Who {
     Root,
 }
 
-/// One command: a script run by `/bin/sh` in its user's shell state.
+/// One command: a script run by `/bin/sh` in its user's shell state. One that sets its own `EXIT`
+/// trap or ends in `exec` writes no state, nor does any once `guest_state_dir` is removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cmd {
     pub(crate) script: String,
