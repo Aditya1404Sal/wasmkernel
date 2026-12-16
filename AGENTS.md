@@ -681,7 +681,8 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   program), then the devices (vsock, shm, network present or not as saved;
   display, sound, soundIn, camera and gpu are never present here; the
   network's MAC is checked). The memory is made at the snapshot's size
-  (`--mem`, the initrd and the command line do not apply), the kernel is
+  (`--mem`, the swap flags, the initrd and the command line do not apply),
+  the kernel is
   instantiated, `kw_resume` and the fingerprint (`linux_banner`, 512 bytes,
   trimmed) are checked, the image is copied in (a chunk below `_end` that is
   not in the snapshot is zeroed), CPU 0's word is written (`IRQ_CONSOLE` or
@@ -849,8 +850,8 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   reports each sync it runs: the wait ends once a sync that began after
   the request has ended and the newest flush of each persistent disk (a
   writable file, not under an overlay) started by the end of that sync
-  has succeeded. An older kernel keeps the earlier rule: a FLUSH that succeeded after that raise on
-  every persistent disk. Then it logs
+  has succeeded. An older kernel keeps the earlier rule: a FLUSH that
+  succeeded after that raise on every persistent disk. Then it logs
   `[host] sync: block flush after N ms`, or
   `[host] sync: no block flush within 10 s` and clears bit 4, which a
   kernel without IRQ_SYNC never does. Without a persistent disk the
@@ -1912,7 +1913,8 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   with one line and exit 255.
 - `--zram[=MiB]` and `--zswap[=MiB]` take a decimal number of 1 or more,
   floored (`--zram=1.9` is 1); `js/cli.ts` takes whatever `Number()` reads,
-  such as `0x10`. Both given is refused, as there, and so is a flag given
+  such as `0x10`, `Infinity` or a leading space, which are refused here, and
+  a very large value saturates here where Node passes it on. Both given is refused, as there, and so is a flag given
   twice.
 - `--input-delay` without `--input`, `--data ""` and `--distro ""` are
   refused (255); `js/cli.ts` ignores them.
@@ -2736,8 +2738,8 @@ to a host port nobody listens on is reset) and with `--no-vsock` (the
 connect fails with ENODEV).
 `UNKERNEL_TEST_KERNEL=<bundle> cargo test --release` also boots a real
 kernel to the shell, with and without the JIT, and runs `{sync}` on a
-data disk at 1, 2 and 4 CPUs and with JIT resets between and after the syncs; with
-`UNKERNEL_TEST_IMAGES` (a folder with `alpine.erofs`,
+data disk at 1, 2 and 4 CPUs and with JIT resets between and after the
+syncs; with `UNKERNEL_TEST_IMAGES` (a folder with `alpine.erofs`,
 `debian.erofs` and `ro.ext4`) it boots Alpine and Debian from files and
 over HTTP, keeps a file on the data disk across runs, drops `--snapshot`
 writes, and mounts a read-only disk. With the network the guest gets its

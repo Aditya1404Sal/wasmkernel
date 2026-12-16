@@ -16,8 +16,9 @@ use wasmkernel::{
 pub(crate) const USAGE: &str = r#"Usage: wasmkernel [kernel.wasm | --kernel kernel.wasm]
        [--distro NAME|FILE|URL|none] [--disk FILE|URL[:ro]]... [--data FILE]
        [--data-template TPL] [--snapshot] [--initrd none|NAME|FILE]
-       [--append "cmdline"] [--user NAME] [--aslr] [--mem MiB] [--timeout seconds]
-       [--zram[=MiB] | --zswap[=MiB]] [--input "text"] [--input-delay seconds] [--size COLSxROWS]
+       [--append "cmdline"] [--user NAME] [--aslr] [--mem MiB]
+       [--timeout seconds] [--zram[=MiB] | --zswap[=MiB]] [--input "text"]
+       [--input-delay seconds] [--size COLSxROWS]
        [--no-net | --net-wisp URL] [--net-mtu N]
        [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--shm] [--wasi]
@@ -256,8 +257,8 @@ it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
 when FILE cannot be written within 600 s, the machine runs on and FILE stays as
 it was; a stop while it writes FILE gives it up, with the stop's exit code),
 and --restore FILE resumes one instead of booting, with the same kernel (the
-snapshot carries the memory size; --mem, --zram, --zswap, --initrd and --append do not apply)
-and the same devices (--shm, --no-vsock and --no-net as when it was saved), on
+snapshot carries the memory size; --mem, --zram, --zswap, --initrd and
+--append do not apply) and the same devices (--shm, --no-vsock and --no-net as when it was saved), on
 as many CPUs (--cpus defaults to the snapshot's; another count is refused).
 --mount directories survive, with the guest's open files on them: pass the same
 --mount options again. Other vsock sessions (--forward connections) and the
