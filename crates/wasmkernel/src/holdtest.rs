@@ -282,7 +282,7 @@ fn a_test_kernel_held_continues_or_stops() {
     t.afters(1);
     let (sync, took, second, token) = during.lock().unwrap().take().expect("held");
     assert!(sync.is_ok() && took < SEC, "{sync:?} after {took:?}");
-    let busy = SnapshotError::Failed("snapshot: one is in progress".into());
+    let busy = SnapshotError::Busy("snapshot: one is in progress".into());
     assert_eq!(second, Some(busy));
     assert!(!token.is_cancelled());
 
@@ -612,7 +612,7 @@ fn a_second_snapshot_during_a_commit_is_refused() {
     }));
     let want = "snapshot: not committed (asked again); the kernel runs on";
     assert_eq!(not_committed(r), (want.into(), false));
-    let busy = SnapshotError::Failed("snapshot: one is in progress".into());
+    let busy = SnapshotError::Busy("snapshot: one is in progress".into());
     assert_eq!(second.lock().unwrap().take(), Some(Some(busy)));
     vm.runs_on();
     vm.end();
@@ -644,7 +644,7 @@ fn sync_during_a_hold_answers_at_once() {
 fn quietly(m: &Machine, mut opts: impl FnMut() -> SnapshotOptions) -> Answer {
     for _ in 0..40 {
         match m.snapshot(opts()) {
-            Err(SnapshotError::Failed(t)) if t.contains("in flight") => thread::sleep(50 * MS),
+            Err(SnapshotError::Busy(t)) if t.ends_with(" in flight") => thread::sleep(50 * MS),
             r => return r,
         }
     }

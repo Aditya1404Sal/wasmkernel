@@ -29,7 +29,7 @@ use crate::devices::{self, HasMemory};
 use crate::disk::Completions;
 use crate::jit::{self, HasJit, JitHost, JitStats};
 use crate::load;
-use crate::machine::Shared;
+use crate::machine::{self, Shared};
 use crate::mem::{GuestMem, Ram};
 use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::shm::{IRQ_SHM, ShmDevice};
@@ -946,15 +946,17 @@ fn resume(
 ) -> Result<tasks::Entry, String> {
     let h = store.data();
     if !h.can_resume {
-        return Err("snapshot: this kernel cannot resume one (no kw_resume)".into());
+        let why = "this kernel cannot resume one (no kw_resume)";
+        return Err(machine::refused(&h.shared, why.into()));
     }
     if let Some(s) = snap
         && s.fingerprint != h.cycle.fingerprint
     {
-        return Err(format!(
-            "snapshot: saved by another kernel build (\"{}\", this one is \"{}\")",
+        let why = format!(
+            "saved by another kernel build (\"{}\", this one is \"{}\")",
             s.fingerprint, h.cycle.fingerprint
-        ));
+        );
+        return Err(machine::refused(&h.shared, why));
     }
     let (shared, irqs) = (h.shared.clone(), h.irqs.unwrap_or(0));
     let ram = h.memory.clone().ok_or("the kernel has no memory")?;

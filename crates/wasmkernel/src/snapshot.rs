@@ -164,10 +164,18 @@ impl Default for SnapshotOptions {
     }
 }
 
+/// Why a snapshot failed, by kind; each text is Node's.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum SnapshotError {
-    /// Refused, or failed before or at the consistent point; the text is Node's.
+    /// Refused, or failed before or at the consistent point, for a reason a retry does not
+    /// change (no `kw_resume`, a disk it cannot save, a park that failed, a file).
     Failed(String),
+    /// Work in flight at the consistent point, or another snapshot in progress: a later try
+    /// may succeed.
+    Busy(String),
+    /// The kernel is not running, or it ended before its consistent point.
+    Ended(String),
     /// Given up after the copy (the commit failed, panicked or timed out, or a stop came); the
     /// text says whether the kernel runs on or has ended.
     NotCommitted { message: String, timed_out: bool },
@@ -176,9 +184,10 @@ pub enum SnapshotError {
 impl fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SnapshotError::Failed(m) | SnapshotError::NotCommitted { message: m, .. } => {
-                f.write_str(m)
-            }
+            SnapshotError::Failed(m)
+            | SnapshotError::Busy(m)
+            | SnapshotError::Ended(m)
+            | SnapshotError::NotCommitted { message: m, .. } => f.write_str(m),
         }
     }
 }

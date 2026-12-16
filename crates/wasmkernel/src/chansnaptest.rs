@@ -38,7 +38,7 @@ fn quiet_stop(s: &Started) -> Arc<Snapshot> {
     for tries in 0.. {
         match s.m.snapshot(stop_opts()) {
             Ok(snap) => return snap,
-            Err(SnapshotError::Failed(t)) if t.contains("in flight") && tries < 40 => {
+            Err(SnapshotError::Busy(t)) if t.contains("in flight") && tries < 40 => {
                 thread::sleep(Duration::from_millis(50));
             }
             Err(e) => panic!("{e:?} {}", s.log.text()),
@@ -324,7 +324,10 @@ fn a_restore_without_the_mount_is_refused() {
         let (o, g) = (Box::new(out.clone()), Box::new(out.clone()));
         match Machine::start_in(opts, l, ctl, o, g) {
             Ok(_) => panic!("the restore started"),
-            Err(exit) => (exit.code, exit.reason),
+            Err(e) => {
+                assert_eq!(e.kind, crate::api::StartErrorKind::RestoreRefused);
+                (e.exit.code, e.exit.reason)
+            }
         }
     };
     let not_given = "snapshot: the snapshot has a host file system at /mnt/h, which this machine is not given (mounts)";

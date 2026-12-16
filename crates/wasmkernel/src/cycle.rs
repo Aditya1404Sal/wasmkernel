@@ -48,8 +48,8 @@ impl Request {
         (Request { opts, done }, answer)
     }
 
-    pub(crate) fn fail(self, text: String) {
-        self.answer(Err(SnapshotError::Failed(text)));
+    pub(crate) fn fail(self, e: SnapshotError) {
+        self.answer(Err(e));
     }
 
     fn answer(mut self, answer: Answer) {
@@ -267,7 +267,10 @@ pub(crate) fn snapshot_point(
         finish(
             h,
             req,
-            failed(format!("snapshot: {} in flight", busy.join(", "))),
+            Err(SnapshotError::Busy(format!(
+                "snapshot: {} in flight",
+                busy.join(", ")
+            ))),
         );
         return -EBUSY;
     }
@@ -587,7 +590,8 @@ fn device_states(
 /// The machine ended with `exit`: a raised request fails with Node's text.
 pub(crate) fn ended(h: &mut HostState, exit: &Exit) {
     if let Some(Kind::User(req)) = h.cycle.raised.take() {
-        finish(h, req, failed(ended_before_the_point(&exit.reason)));
+        let text = ended_before_the_point(&exit.reason);
+        finish(h, req, Err(SnapshotError::Ended(text)));
     }
 }
 
@@ -610,7 +614,7 @@ mod tests {
     use sha2::Digest;
 
     use super::*;
-    use crate::api::Machine;
+    use crate::api::{Machine, StartError};
     use crate::console::Control;
     use crate::machine::tests::{Sink, kernel_options, lookup, wat};
     use crate::machine::{Boot, DiskArg, Options, run_machine};
@@ -794,10 +798,15 @@ mod tests {
         }
     }
 
+    /// The text of a refusal before or at the point, of any kind.
     fn failed(r: Answer) -> String {
         match r {
-            Err(SnapshotError::Failed(text)) => text,
-            Err(e) => panic!("not a Failed: {e:?}"),
+            Err(
+                SnapshotError::Failed(text)
+                | SnapshotError::Busy(text)
+                | SnapshotError::Ended(text),
+            ) => text,
+            Err(e) => panic!("not a refusal: {e:?}"),
             Ok(_) => panic!("the snapshot was taken"),
         }
     }
@@ -874,7 +883,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (c, o) = (ctl.clone(), Box::new(out.clone()));
         let cpu = thread::spawn(move || {
-            let on_boot = move |b: Result<Boot, &Exit>| {
+            let on_boot = move |b: Result<Boot, StartError>| {
                 let _ = tx.send(b.ok().and_then(|b| b.chan));
             };
             run_machine(opts, &l, c, o, Box::new(Sink::default()), on_boot, |_| {})
@@ -967,7 +976,7 @@ mod tests {
     }
 
     /// A snapshot's error and the console output with a read waiting, a frame waiting, or both.
-    fn busy(read: bool, frame: bool) -> (String, String) {
+    fn busy(read: bool, frame: bool) -> (Option<SnapshotError>, String) {
         let arp: String = nettest::arp_request(GATEWAY)
             .iter()
             .map(|b| format!("\\{b:02x}"))
@@ -997,7 +1006,7 @@ mod tests {
                 o.net = Some(null_net(&probe));
             }
         });
-        let text = failed(r.m.snapshot(SnapshotOptions::default()));
+        let text = r.m.snapshot(SnapshotOptions::default()).err();
         r.wait_for("point=-16\n");
         assert_eq!(r.end().code, 124, "it runs on");
         s.release();
@@ -1006,12 +1015,16 @@ mod tests {
 
     #[test]
     fn busy_devices_refuse_with_nodes_text() {
-        let (text, _) = busy(true, false);
-        assert_eq!(text, "snapshot: block requests in flight");
-        let (text, _) = busy(false, true);
-        assert_eq!(text, "snapshot: network frames in flight");
-        let (text, _) = busy(true, true);
-        assert_eq!(text, "snapshot: block requests, network frames in flight");
+        let busy_with = |t: &str| Some(SnapshotError::Busy(t.into()));
+        let (e, _) = busy(true, false);
+        assert_eq!(e, busy_with("snapshot: block requests in flight"));
+        let (e, _) = busy(false, true);
+        assert_eq!(e, busy_with("snapshot: network frames in flight"));
+        let (e, _) = busy(true, true);
+        assert_eq!(
+            e,
+            busy_with("snapshot: block requests, network frames in flight")
+        );
     }
 
     #[test]
@@ -1049,10 +1062,10 @@ mod tests {
     #[test]
     fn the_kernel_ending_before_the_point_fails_the_request() {
         let r = start(&point_kernel("(call $exit (i32.const 3))"), |_, _| {});
-        let text = failed(r.m.snapshot(SnapshotOptions::default()));
+        let e = r.m.snapshot(SnapshotOptions::default()).err();
         let exit = r.m.wait();
         assert_eq!((exit.code, exit.reason.as_str()), (3, "halt"));
-        assert_eq!(text, ended_text(&exit.reason));
+        assert_eq!(e, Some(SnapshotError::Ended(ended_text(&exit.reason))));
     }
 
     /// Records the name of the thread that drops it.

@@ -600,6 +600,10 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   saved (`snapshot: disk wda: NAME keeps its writes in memory only, and a
   snapshot does not save them`), before the raise. The kernel parks every
   task, holds the other CPUs and calls `wasm_snapshot_point` on CPU 0.
+  Every failure is a `SnapshotError` whose kind sits beside Node's text, so
+  no caller matches the text: `Busy` (work in flight, one in progress; a
+  later try may work), `Ended` (not running, or ended before the point),
+  `NotCommitted` and `Failed` (the rest).
 - **The point.** In Node's order: no request, `-EBUSY`; `result != 0` gives
   `snapshot: errno N` (and `, WHO did not park`) and answers 0; the channel
   thread is asked for its state (`Request::SaveState`, bounded at 2 s,
@@ -670,7 +674,10 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   its loop as `init` would), the saved input is queued, and CPU 0 enters
   `kw_resume`. A secondary CPU is entered at `kw_secondary_resume`
   (`Smp::new` with `resume`). A mount given but not saved starts before
-  `kw_resume`. A refused restore ends the boot with exit 1.
+  `kw_resume`. A refused restore ends the boot with exit 1, and
+  `Machine::start`'s `StartError` has the kind `RestoreRefused` (the CPU
+  count, mounts, disks, devices, another kernel build, no `kw_resume`); a
+  saved state this host cannot load again is `Other`, as every other failure.
 - **The guest channel.** A mount's 9p state (connection counters, fids,
   open files reopened by path) is saved and restored in Node's JSON
   (`p9.rs`, `mounts.rs`); a file that is gone answers ESTALE. A connection
@@ -1411,10 +1418,11 @@ egress rules, needs.
   handler, a route handler, a name policy's `decide`, a mounted `Fs`) must
   hold a `WeakMachine` (`Machine::downgrade`, `upgrade`), not a clone: a
   clone there keeps the machine, its threads and its memory, after the
-  embedder's last handle is gone, and nothing reports it. A `Control` is one machine's (its stop, input,
-  wake flags and snapshot slot): a start with one that another start took
-  is refused with exit 1 `this Control already ran a machine`, and one
-  stopped before any start gives that stop without reading the kernel.
+  embedder's last handle is gone, and nothing reports it. A `Control` is
+  one machine's (its stop, input, wake flags and snapshot slot): a start
+  with one that another start took is refused with exit 1 `this Control
+  already ran a machine` (`StartErrorKind::ControlUsed`), and one stopped
+  before any start gives that stop without reading the kernel (`Stopped`).
   Without the device every call answers ENODEV.
 
 - 9p (`--mount`, `Machine::mount`, `Vsock::mounts`) serves an `Fs` to the

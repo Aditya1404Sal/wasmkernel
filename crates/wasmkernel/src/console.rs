@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::api::{StartError, StartErrorKind};
 use crate::cycle::{Answer, Request};
 use crate::snapshot::{Snapshot, SnapshotError, SnapshotOptions};
 use crate::stream::Waiter;
@@ -193,16 +194,22 @@ impl Control {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the Control for one machine; Err is the start's exit when another start took it
-    /// first, or the stop that came before any did.
-    pub(crate) fn claim(&self) -> Result<(), Exit> {
+    /// Takes the Control for one machine; Err when another start took it first, or with the
+    /// stop that came before any did.
+    pub(crate) fn claim(&self) -> Result<(), StartError> {
         if self.claimed.swap(true, Ordering::SeqCst) {
-            return Err(Exit {
+            let exit = Exit {
                 code: 1,
                 reason: CONTROL_USED.into(),
-            });
+            };
+            let kind = StartErrorKind::ControlUsed;
+            return Err(StartError { kind, exit });
         }
-        self.stop_requested().map_or(Ok(()), Err)
+        let stopped = |exit| StartError {
+            kind: StartErrorKind::Stopped,
+            exit,
+        };
+        self.stop_requested().map_or(Ok(()), |e| Err(stopped(e)))
     }
 
     #[cfg(test)]
@@ -329,7 +336,7 @@ impl Control {
             _ => {
                 let why = self.stop_requested().map(|e| e.reason);
                 let why = why.unwrap_or_else(|| "the machine is gone".into());
-                Err(SnapshotError::Failed(ended_before_the_point(&why)))
+                Err(SnapshotError::Ended(ended_before_the_point(&why)))
             }
         }
     }
@@ -339,17 +346,18 @@ impl Control {
         &self,
         opts: SnapshotOptions,
     ) -> Result<Waiter<Answer>, SnapshotError> {
-        let refuse = |text: &str| Err(SnapshotError::Failed(text.into()));
         let answer = {
             let mut s = self.lock();
             if !s.started || s.stop.is_some() {
-                return refuse("snapshot: the kernel is not running");
+                let text = "snapshot: the kernel is not running";
+                return Err(SnapshotError::Ended(text.into()));
             }
             if s.snapshot_busy {
-                return refuse("snapshot: one is in progress");
+                return Err(SnapshotError::Busy("snapshot: one is in progress".into()));
             }
             if opts.hold.is_some() && opts.commit.is_none() {
-                return refuse("snapshot: hold must be a function, and needs commit");
+                let text = "snapshot: hold must be a function, and needs commit";
+                return Err(SnapshotError::Failed(text.into()));
             }
             let (req, answer) = Request::new(opts);
             s.snapshot = Some(req);
@@ -391,7 +399,7 @@ impl Control {
             s.snapshot.take()
         };
         if let Some(req) = req {
-            req.fail(ended_before_the_point(&exit.reason));
+            req.fail(SnapshotError::Ended(ended_before_the_point(&exit.reason)));
         }
     }
 
@@ -1009,6 +1017,8 @@ mod tests {
     #[test]
     fn a_snapshot_request_is_taken_once_and_refuses_another_until_it_ends() {
         let failed = |t: &str| Some(SnapshotError::Failed(t.into()));
+        let busy = |t: &str| Some(SnapshotError::Busy(t.into()));
+        let ended = |t: &str| Some(SnapshotError::Ended(t.into()));
         let ctl = Control::new();
         ctl.mark_started();
         let asking = |ctl: &Arc<Control>| {
@@ -1022,14 +1032,14 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(ctl.wait_idle(Some(Duration::from_secs(5))), Wake::Snapshot);
-        let busy = "snapshot: one is in progress";
-        assert_eq!(ctl.snapshot(SnapshotOptions::default()).err(), failed(busy));
+        let one = "snapshot: one is in progress";
+        assert_eq!(ctl.snapshot(SnapshotOptions::default()).err(), busy(one));
         let req = ctl.take_snapshot_request().expect("the request");
         assert!(ctl.take_snapshot_request().is_none(), "taken once");
         // Taken, it is still in progress until its answer.
-        assert_eq!(ctl.snapshot(SnapshotOptions::default()).err(), failed(busy));
+        assert_eq!(ctl.snapshot(SnapshotOptions::default()).err(), busy(one));
         ctl.snapshot_ended();
-        req.fail("snapshot: errno 16".into());
+        req.fail(SnapshotError::Failed("snapshot: errno 16".into()));
         assert_eq!(first.join().unwrap(), failed("snapshot: errno 16"));
         // A hold needs a commit.
         let hold = SnapshotOptions {
@@ -1047,9 +1057,9 @@ mod tests {
         ctl.stop(end.clone());
         ctl.end_snapshots(&end);
         let text = "snapshot: the kernel ended before its consistent point (halt)";
-        assert_eq!(second.join().unwrap(), failed(text));
+        assert_eq!(second.join().unwrap(), ended(text));
         let text = "snapshot: the kernel is not running";
-        assert_eq!(ctl.snapshot(SnapshotOptions::default()).err(), failed(text));
+        assert_eq!(ctl.snapshot(SnapshotOptions::default()).err(), ended(text));
     }
 
     #[test]

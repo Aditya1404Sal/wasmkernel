@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::api::{StartError, StartErrorKind};
 use crate::block::{BlockHost, BlockStats, MAX_DISKS};
 use crate::chanloop::{self, ChanApi, ChanHandle, ChanLoop};
 use crate::clock::MachineClock;
@@ -213,6 +214,8 @@ pub(crate) struct Shared {
     pub discard: AtomicBool,
     /// Every CPU's task stacks, and `Options::max_tasks`.
     pub live: Arc<LiveTasks>,
+    /// The start failed because the restore does not fit this machine.
+    restore_refused: AtomicBool,
     exit: Mutex<Option<Exit>>,
     log: Mutex<Box<dyn Write + Send>>,
     /// `Options::panic_on_yield`.
@@ -236,6 +239,7 @@ impl Shared {
             clock: MachineClock::new(),
             discard: AtomicBool::new(false),
             live: LiveTasks::new(None),
+            restore_refused: AtomicBool::new(false),
             exit: Mutex::new(None),
             log: Mutex::new(log),
             #[cfg(test)]
@@ -291,8 +295,8 @@ pub(crate) fn run_in(
     out: Box<dyn Write + Send>,
     log: Box<dyn Write + Send>,
 ) -> Exit {
-    if let Err(exit) = control.claim() {
-        return exit;
+    if let Err(e) = control.claim() {
+        return e.exit;
     }
     run_machine(opts.clone(), l, control, out, log, |_| {}, |_| {})
 }
@@ -319,7 +323,7 @@ pub(crate) fn run_machine(
     control: Arc<Control>,
     out: Box<dyn Write + Send>,
     log: Box<dyn Write + Send>,
-    on_boot: impl FnOnce(Result<Boot, &Exit>),
+    on_boot: impl FnOnce(Result<Boot, StartError>),
     on_exit: impl FnOnce(&Exit),
 ) -> Exit {
     let mut on_boot = Some(on_boot);
@@ -339,7 +343,7 @@ pub(crate) fn run_machine(
     // A host panic off a CPU's run (the boot, a JIT reset, the end) ends the machine as one on it does.
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         // Before the kernel is read: listeners and forwards exist before it runs (M2).
-        chan = match check_restore(&opts)
+        chan = match check_restore(&opts, &shared)
             .and_then(|()| start_channel(&opts, &control, thread_log(&shared)))
         {
             Err(reason) => return (Exit { code: 1, reason }, None),
@@ -398,7 +402,12 @@ pub(crate) fn run_machine(
     }
     // A failed start is told once the machine is over, its channel thread ended.
     if let Some(f) = on_boot.take() {
-        f(Err(&exit));
+        let kind = match shared.restore_refused.load(Ordering::Relaxed) {
+            true => StartErrorKind::RestoreRefused,
+            false => StartErrorKind::Other,
+        };
+        let exit = exit.clone();
+        f(Err(StartError { kind, exit }));
     }
     exit
 }
@@ -719,13 +728,15 @@ fn asked_cpus(opts: &Options) -> u32 {
     }
 }
 
-fn refused(why: String) -> String {
+/// A restore that does not fit: Node's text, and the start's kind.
+pub(crate) fn refused(shared: &Shared, why: String) -> String {
+    shared.restore_refused.store(true, Ordering::Relaxed);
     format!("snapshot: {why}")
 }
 
 /// A restore's checks before anything starts (Node's `createKernelOn`): the CPU count asked,
 /// then the mounts.
-fn check_restore(opts: &Options) -> Result<(), String> {
+fn check_restore(opts: &Options, shared: &Shared) -> Result<(), String> {
     let Some(s) = &opts.restore else {
         return Ok(());
     };
@@ -733,7 +744,7 @@ fn check_restore(opts: &Options) -> Result<(), String> {
     let saved = s.devices.0.get("vsock").and_then(|v| v.get("mounts"));
     snapshot::cpu_mismatch(s.cpus, asked_cpus(opts))
         .or_else(|| mounts::mount_mismatch(saved, given))
-        .map_or(Ok(()), |why| Err(refused(why)))
+        .map_or(Ok(()), |why| Err(refused(shared, why)))
 }
 
 /// The guest channel of a machine: the CPU's queues, the API's end and the running thread.
@@ -1003,7 +1014,7 @@ fn boot(
             let kind = load::kernel_kind(&wasm).map_err(|e| cannot(&e))?;
             let cpus = smp::cpu_count(asked, kind, &log);
             if let Some(why) = snapshot::cpu_mismatch(s.cpus, cpus) {
-                return Err(refused(why));
+                return Err(refused(shared, why));
             }
             Some(cpus)
         }
@@ -1021,7 +1032,7 @@ fn boot(
         let why = snapshot::disk_mismatch(&s.disks, &block.states())
             .or_else(|| snapshot::device_mismatch(&s.devices, &present, mac));
         if let Some(why) = why {
-            return Err(refused(why));
+            return Err(refused(shared, why));
         }
     }
     let kind = load::kernel_kind(&wasm).map_err(|e| cannot(&e))?;
@@ -3736,7 +3747,7 @@ pub(crate) mod tests {
                 cwd: opts.cwd.clone(),
                 ..Lookup::from_env()
             };
-            let on_boot = move |b: Result<Boot, &Exit>| {
+            let on_boot = move |b: Result<Boot, StartError>| {
                 let _ = tx.send(b.ok().and_then(|b| b.shm));
             };
             run_machine(
@@ -3842,7 +3853,7 @@ pub(crate) mod tests {
             cwd: opts.cwd.clone(),
             ..Lookup::from_env()
         };
-        let on_boot = move |b: Result<Boot, &Exit>| {
+        let on_boot = move |b: Result<Boot, StartError>| {
             let _ = tx.send(b.ok().and_then(|b| b.shm));
         };
         run_machine(

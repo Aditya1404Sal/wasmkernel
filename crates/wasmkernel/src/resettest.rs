@@ -355,7 +355,7 @@ fn a_host_panic_in_the_reset_ends_the_machine() {
     thread::spawn(move || tx.send(m.snapshot(SnapshotOptions::default())));
     let snap = rx.recv_timeout(Duration::from_secs(10));
     assert!(
-        matches!(snap, Ok(Err(SnapshotError::Failed(_)))),
+        matches!(snap, Ok(Err(SnapshotError::Ended(_)))),
         "{snap:?}: {log}"
     );
     let want = (255, "host panic: test panic in the reset".to_string());
@@ -425,7 +425,7 @@ fn a_snapshot_queued_at_a_reset_that_panics_fails() {
     });
     let waiter = queued.lock().unwrap().take().expect("queued at the point");
     let why = match waiter.expect("queued").take(Some(Duration::from_secs(10))) {
-        Some(Ok(Err(SnapshotError::Failed(why)))) => why,
+        Some(Ok(Err(SnapshotError::Ended(why)))) => why,
         other => panic!("the queued request: {other:?}: {log}"),
     };
     assert!(why.contains("ended before"), "{why}");
@@ -707,7 +707,7 @@ fn run_to_the_end(opts: Options) -> (Exit, String, String) {
     let (o, g) = (Box::new(out.clone()), Box::new(log.clone()));
     let exit = match Machine::start_in(opts.clone(), lookup(&opts), ctl, o, g) {
         Ok(m) => ended(&m, Duration::from_secs(900)),
-        Err(e) => e,
+        Err(e) => e.exit,
     };
     (exit, out.text(), log.text())
 }

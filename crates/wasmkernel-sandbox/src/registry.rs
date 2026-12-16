@@ -453,7 +453,7 @@ impl Inner {
         let net = egress::net(&self.config, &owner.key, slot.name());
         let (out, log) = slot.writers();
         let opts = options(&self.config, &self.set, net, Some(snap));
-        Machine::start(opts, Control::new(), out, log)
+        Machine::start(opts, Control::new(), out, log).map_err(|e| e.exit)
     }
 
     pub(crate) fn find(&self, owner: &OwnerState, name: &str) -> Result<Arc<Slot>, Error> {

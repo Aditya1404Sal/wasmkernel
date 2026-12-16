@@ -94,7 +94,7 @@ mod ws;
 
 pub use api::{
     AttachOptions, CancelToken, Command, ConnectOptions, Forward, GuestStream, Machine, Process,
-    Pty, PtyOptions, StreamReader, StreamWriter, WeakMachine,
+    Pty, PtyOptions, StartError, StartErrorKind, StreamReader, StreamWriter, WeakMachine,
 };
 pub use block::MAX_DISKS;
 pub use commands::{

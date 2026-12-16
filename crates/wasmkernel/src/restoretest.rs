@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::api::Machine;
+use crate::api::{Machine, StartError, StartErrorKind};
 use crate::console::{Control, Exit};
 use crate::machine::tests::{Sink, kernel_options, lookup, run, wat};
 use crate::machine::{DiskArg, Options};
@@ -135,11 +135,32 @@ fn restore(wasm: &[u8], snap: Snapshot, tune: impl FnOnce(&mut Options)) -> Ran 
     run_opts(&opts, Control::new())
 }
 
-/// The exit-1 reason of a refused restore.
+/// The exit-1 reason of a refused restore; the start's error is of the refusal's kind.
 fn refused(wasm: &[u8], snap: Snapshot, tune: impl FnOnce(&mut Options)) -> String {
-    let r = restore(wasm, snap, tune);
-    assert_eq!(r.exit.code, 1, "{:?} {:?}", r.exit, r.log);
-    r.exit.reason
+    let e = start_error(wasm, snap, tune);
+    assert_eq!(e.kind, StartErrorKind::RestoreRefused, "{e:?}");
+    e.exit.reason
+}
+
+/// The error of a restore whose start fails, with exit code 1.
+fn start_error(wasm: &[u8], snap: Snapshot, tune: impl FnOnce(&mut Options)) -> StartError {
+    let dir = TempDir::new();
+    let mut opts = restoring(&dir, wasm, snap);
+    tune(&mut opts);
+    let (o, g) = (Box::new(Sink::default()), Box::new(Sink::default()));
+    let e = match Machine::start_in(opts.clone(), lookup(&opts), Control::new(), o, g) {
+        Ok(m) => {
+            let why = "the test stops it".to_string();
+            let exit = m.stop(Exit {
+                code: 124,
+                reason: why,
+            });
+            panic!("the restore started: {exit:?}")
+        }
+        Err(e) => e,
+    };
+    assert_eq!(e.exit.code, 1, "{e:?}");
+    e
 }
 
 pub(crate) fn null_net(mac: [u8; 6]) -> Net {
@@ -305,20 +326,25 @@ fn a_restore_serves_the_saved_mounts_and_keeps_their_connections() {
     // Without saved mounts the kernel keeps nothing, and the given mount is mounted at a boot.
     let r = restore(&k, up(), given);
     assert_eq!(r.exit.code, 100, "{:?} {:?}", r.exit, r.log);
-    // A saved mount this host cannot serve again ends the start with Node's text.
+    // A saved mount this host cannot serve again ends the start with Node's text; a broken
+    // saved state is no refusal of this machine's options.
+    let broken = |snap: Snapshot, tune: &dyn Fn(&mut Options)| {
+        let e = start_error(&k, snap, tune);
+        assert_eq!(e.kind, StartErrorKind::Other, "{e:?}");
+        e.exit.reason
+    };
     let mut bad = saved_mount("/mnt/a", false);
     bad["export"]["conn"]["localPort"] = json!(-1);
-    let text = refused(&k, with_mounts(json!([bad])), given);
     assert_eq!(
-        text,
+        broken(with_mounts(json!([bad])), &given),
         "snapshot: host file systems: mounts[0].export.conn.localPort: not a number from 0 to 2^32 - 1"
     );
     let two = json!([saved_mount("/mnt/a", false), saved_mount("/mnt/b", false)]);
-    let text = refused(&k, with_mounts(two), |o| {
+    let both = |o: &mut Options| {
         o.vsock.as_mut().unwrap().mounts = vec![mount("/mnt/a", false), mount("/mnt/b", false)];
-    });
+    };
     assert_eq!(
-        text,
+        broken(with_mounts(two), &both),
         "snapshot: host file systems: vsock connection 564:4000 exists"
     );
 }

@@ -200,7 +200,7 @@ fn restore(wasm: &[u8], snap: Arc<Snapshot>, cpus: u32) -> Ran {
     let (o, g) = (Box::new(out.clone()), Box::new(log.clone()));
     let (exit, cpus) = match Machine::start_in(opts.clone(), lookup(&opts), Control::new(), o, g) {
         Ok(m) => (ended(&m, LIMIT), m.cpus()),
-        Err(exit) => (exit, 0),
+        Err(e) => (e.exit, 0),
     };
     Ran {
         exit,

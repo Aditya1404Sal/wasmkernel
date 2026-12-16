@@ -24,7 +24,7 @@ use crate::slot::Slot;
 
 /// How long a lost session waits for its machine's end to show: a guest that shuts down kills
 /// kwtty before the kernel halts.
-const MACHINE_END_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const MACHINE_END_WAIT: Duration = Duration::from_secs(3);
 /// The group kill's bound for reaching kwtty and for running.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 /// One read of a command's output.

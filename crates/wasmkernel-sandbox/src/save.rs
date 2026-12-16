@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use wasmkernel::{Exit as MachineExit, Machine, Snapshot, SnapshotError, SnapshotOptions};
 
-use crate::command::end_reason;
+use crate::command::{MACHINE_END_WAIT, end_reason};
 use crate::config::IdleAction;
 use crate::error::{Error, Limit};
 use crate::registry::{Inner, OwnerState, end_if_ended};
@@ -59,7 +59,7 @@ impl Drop for OpGuard<'_> {
     }
 }
 
-/// How often a snapshot that packets in flight refuse is tried, and the wait between tries.
+/// How often a snapshot refused as `Busy` (work in flight) is tried, and the wait between tries.
 const SNAPSHOT_TRIES: u32 = 3;
 const SNAPSHOT_RETRY: Duration = Duration::from_millis(50);
 
@@ -83,14 +83,17 @@ pub(crate) fn snapshot_now(
         };
         match machine.snapshot(opts) {
             Ok(snap) => return Ok(snap),
-            Err(SnapshotError::Failed(text))
-                if text.ends_with(" in flight") && tries < SNAPSHOT_TRIES =>
-            {
+            Err(SnapshotError::Busy(_)) if tries < SNAPSHOT_TRIES => {
                 tries += 1;
                 thread::sleep(SNAPSHOT_RETRY);
             }
             Err(e) => {
-                if let Some(exit) = machine.wait_timeout(Duration::ZERO) {
+                // An ended kernel's exit is told once its CPUs have ended.
+                let wait = match e {
+                    SnapshotError::Ended(_) => MACHINE_END_WAIT,
+                    _ => Duration::ZERO,
+                };
+                if let Some(exit) = machine.wait_timeout(wait) {
                     return Err(Error::SandboxEnded(end_reason(&exit)));
                 }
                 return Err(Error::Other(format!("the {what} failed: {e}")));

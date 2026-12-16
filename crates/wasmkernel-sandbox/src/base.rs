@@ -161,7 +161,7 @@ pub(crate) fn build(cfg: &Config, set: &KernelSet) -> Result<Arc<Snapshot>, Erro
     .map_err(|e| {
         Error::Other(format!(
             "base: the boot failed: exit {}: {}",
-            e.code, e.reason
+            e.exit.code, e.exit.reason
         ))
     })?;
     let made = make(cfg, &machine);
@@ -218,7 +218,7 @@ fn make(cfg: &Config, machine: &Machine) -> Result<Arc<Snapshot>, String> {
     if !cfg.prepare.is_empty() {
         run_prepare(cfg, machine)?;
     }
-    // Retried while packets are in flight, as a save's and a fork's snapshot are.
+    // Retried while work is in flight, as a save's and a fork's snapshot are.
     snapshot_now(machine, true, true, "snapshot").map_err(|e| match e {
         Error::Other(text) => format!("base: {text}"),
         e => format!("base: the snapshot failed: {e}"),

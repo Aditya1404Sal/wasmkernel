@@ -55,6 +55,36 @@ const CPU_STACK: usize = 8 << 20;
 #[derive(Clone)]
 pub struct Machine(Arc<Inner>);
 
+/// Why `Machine::start` gave no machine: the exit `run` would have given, and its kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartError {
+    pub kind: StartErrorKind,
+    pub exit: Exit,
+}
+
+/// What kind of failure a `StartError` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StartErrorKind {
+    /// A restore that does not fit this machine (its CPU count, disks, devices, mounts or
+    /// kernel build): the same options are refused again.
+    RestoreRefused,
+    /// The `Control` was taken by another start (`this Control already ran a machine`).
+    ControlUsed,
+    /// The `Control` was stopped before the start: the exit is that stop.
+    Stopped,
+    /// Anything else: a file, a download, a compile, memory, a thread.
+    Other,
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (code {})", self.exit.reason, self.exit.code)
+    }
+}
+
+impl std::error::Error for StartError {}
+
 /// A handle that does not keep the machine running (`Machine::downgrade`): what a callback the
 /// machine keeps holds to call it.
 #[derive(Clone)]
@@ -134,15 +164,16 @@ impl Drop for Inner {
 
 impl Machine {
     /// Returns once the kernel is loaded, compiled and instantiated (with `Options::restore`, its
-    /// snapshot restored); Err is the exit `run` would have returned. `control` is this machine's
-    /// alone: one another start took gives exit 1 `this Control already ran a machine`, and one
-    /// stopped before the start gives that stop. `out` and `log` are called on the machine's threads and must not block.
+    /// snapshot restored); Err holds the exit `run` would have returned and its kind. `control`
+    /// is this machine's alone: one another start took gives exit 1 `this Control already ran a
+    /// machine` (`ControlUsed`), and one stopped before the start gives that stop (`Stopped`).
+    /// `out` and `log` are called on the machine's threads and must not block.
     pub fn start(
         opts: Options,
         control: Arc<Control>,
         out: Box<dyn Write + Send>,
         log: Box<dyn Write + Send>,
-    ) -> Result<Machine, Exit> {
+    ) -> Result<Machine, StartError> {
         let lookup = Lookup {
             cwd: opts.cwd.clone(),
             ..Lookup::from_env()
@@ -158,7 +189,7 @@ impl Machine {
         control: Arc<Control>,
         out: Box<dyn Write + Send>,
         log: Box<dyn Write + Send>,
-    ) -> Result<Machine, Exit> {
+    ) -> Result<Machine, StartError> {
         control.claim()?;
         let (done, exit) = oneshot();
         let (over, joined) = oneshot();
@@ -168,7 +199,7 @@ impl Machine {
             .name("cpu".into())
             .stack_size(CPU_STACK)
             .spawn(move || {
-                let on_boot = |b: Result<_, &Exit>| booted.complete(b.map_err(Exit::clone));
+                let on_boot = |b| booted.complete(b);
                 let on_exit = |e: &Exit| done.complete(e.clone());
                 over.complete(run_machine(opts, &l, c, out, log, on_boot, on_exit));
             });
@@ -178,7 +209,8 @@ impl Machine {
                 reason: format!("cannot start the machine's thread: {e}"),
             };
             control.stop(exit.clone());
-            return Err(exit);
+            let kind = StartErrorKind::Other;
+            return Err(StartError { kind, exit });
         }
         match boot.wait(None) {
             Some(Ok(Ok(boot))) => Ok(Machine(Arc::new(Inner {
@@ -199,7 +231,10 @@ impl Machine {
             }))),
             Some(Ok(Err(e))) => Err(e),
             // The thread ended before its boot was told.
-            _ => Err(exit_of(&exit)),
+            _ => Err(StartError {
+                kind: StartErrorKind::Other,
+                exit: exit_of(&exit),
+            }),
         }
     }
 
@@ -1854,7 +1889,7 @@ mod tests {
     use crate::vsockhost::{OP_RST, OP_SHUTDOWN, SHUT_RCV, SHUT_SEND, VsockCode, VsockError};
 
     /// `Machine::start_in` on `opts` with the tests' lookup; `out` and `log` both go to the sink.
-    fn start(opts: &Options) -> (Result<Machine, Exit>, Arc<Control>, Sink) {
+    fn start(opts: &Options) -> (Result<Machine, StartError>, Arc<Control>, Sink) {
         let (control, sink) = (Control::new(), Sink::default());
         let (out, log) = (Box::new(sink.clone()), Box::new(sink.clone()));
         let m = Machine::start_in(opts.clone(), lookup(opts), control.clone(), out, log);
@@ -1895,7 +1930,11 @@ mod tests {
             Box::new(io::sink()),
         );
         assert_eq!(ran.code, 1, "{ran:?}");
-        assert_eq!(m.err().as_ref(), Some(&ran));
+        let other = StartError {
+            kind: StartErrorKind::Other,
+            exit: ran.clone(),
+        };
+        assert_eq!(m.err(), Some(other));
         // As after run: the machine is over before start returns.
         assert_eq!(control.stop_requested(), Some(ran));
     }
@@ -2027,15 +2066,16 @@ mod tests {
         let a = a.expect("the machine starts");
         let again = || {
             let (o, g) = (Box::new(io::sink()), Box::new(io::sink()));
-            Machine::start_in(opts.clone(), lookup(&opts), control.clone(), o, g).err()
+            let e = Machine::start_in(opts.clone(), lookup(&opts), control.clone(), o, g).err();
+            e.map(|e| (e.kind, e.exit))
         };
         // A second machine on it is refused, and leaves the first and its Control alone.
-        assert_eq!(again(), Some(control_used()));
+        assert_eq!(again(), Some((StartErrorKind::ControlUsed, control_used())));
         assert_eq!(a.wait_timeout(100 * MS), None);
         assert_eq!(control.stop_requested(), None);
         // After the end too, also for run.
         assert_eq!(a.stop(test_stop()), test_stop());
-        assert_eq!(again(), Some(control_used()));
+        assert_eq!(again(), Some((StartErrorKind::ControlUsed, control_used())));
         let (o, g) = (Box::new(io::sink()), Box::new(io::sink()));
         assert_eq!(run(&opts, control.clone(), o, g), control_used());
         assert_eq!(control.stop_requested(), Some(test_stop()));
@@ -2050,7 +2090,11 @@ mod tests {
         control.stop(test_stop());
         let (o, g) = (Box::new(io::sink()), Box::new(io::sink()));
         let m = Machine::start_in(opts.clone(), lookup(&opts), control, o, g);
-        assert_eq!(m.err(), Some(test_stop()));
+        let stopped = StartError {
+            kind: StartErrorKind::Stopped,
+            exit: test_stop(),
+        };
+        assert_eq!(m.err(), Some(stopped));
         let control = Control::new();
         control.stop(test_stop());
         let (o, g) = (Box::new(io::sink()), Box::new(io::sink()));
