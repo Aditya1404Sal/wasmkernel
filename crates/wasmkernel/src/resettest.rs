@@ -26,7 +26,7 @@ use crate::netstack::DEFAULT_MAC;
 use crate::restoretest::{LIMIT, null_net, type_until, var};
 use crate::shm::Shm;
 use crate::smpsnaptest::snap_kernel;
-use crate::snapshot::SnapshotOptions;
+use crate::snapshot::{SnapshotError, SnapshotOptions};
 use crate::testdir::{SMP_BOOT, TempDir};
 use crate::testhttp::{self, Server};
 use crate::vsock::Vsock;
@@ -322,6 +322,61 @@ fn a_user_request_goes_before_a_reset() {
         "{log}"
     );
     assert_eq!(resets(&log), 1, "{log}");
+}
+
+/// A 1-CPU machine whose first reset panics on the machine's thread, run to its end; `at_point`
+/// runs at that reset's point. The machine, its Control and its log.
+fn panic_in_the_reset(
+    at_point: impl FnOnce(&Arc<Control>) + Send + 'static,
+) -> (Machine, Arc<Control>, Exit, String) {
+    let dir = TempDir::new();
+    let mut opts = kernel_options(&dir, &reset_kernel("", WANT, POINT, EXIT_0));
+    opts.jit_budget = Some(0);
+    let (ctl, out, log) = (Control::new(), Sink::default(), Sink::default());
+    ctl.reset_probe().panic = true;
+    let c = ctl.clone();
+    ctl.reset_probe().at_point = Some(Box::new(move || at_point(&c)));
+    let (o, g) = (Box::new(out.clone()), Box::new(log.clone()));
+    let m = Machine::start_in(opts.clone(), lookup(&opts), ctl.clone(), o, g)
+        .unwrap_or_else(|e| panic!("the machine starts: {e:?} {}", log.text()));
+    let exit = ended(&m, Duration::from_secs(20));
+    (m, ctl, exit, log.text())
+}
+
+#[test]
+fn a_host_panic_in_the_reset_ends_the_machine() {
+    let (m, ctl, exit, log) = panic_in_the_reset(|_| {});
+    // A snapshot after the end returns: the machine is not running.
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || tx.send(m.snapshot(SnapshotOptions::default())));
+    let snap = rx.recv_timeout(Duration::from_secs(10));
+    assert!(
+        matches!(snap, Ok(Err(SnapshotError::Failed(_)))),
+        "{snap:?}: {log}"
+    );
+    let want = (255, "host panic: test panic in the reset".to_string());
+    assert_eq!(code(&exit), want, "{log}");
+    assert_eq!(ctl.stop_requested().as_ref().map(code), Some(want), "{log}");
+    assert!(
+        log.contains("[host] fatal: host panic: test panic in the reset\n"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_snapshot_queued_at_a_reset_that_panics_fails() {
+    // Queued at the reset's point: CPU 0 never takes it.
+    let queued = Arc::new(Mutex::new(None));
+    let q = queued.clone();
+    let (_m, _, _, log) = panic_in_the_reset(move |ctl| {
+        *q.lock().unwrap() = Some(ctl.request_snapshot(SnapshotOptions::default()));
+    });
+    let waiter = queued.lock().unwrap().take().expect("queued at the point");
+    let why = match waiter.expect("queued").take(Some(Duration::from_secs(10))) {
+        Some(Ok(Err(SnapshotError::Failed(why)))) => why,
+        other => panic!("the queued request: {other:?}: {log}"),
+    };
+    assert!(why.contains("ended before"), "{why}");
 }
 
 /// The word `kw_resume` found after a reset of a kernel that runs `setup` before it asks for

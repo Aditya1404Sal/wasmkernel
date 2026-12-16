@@ -361,8 +361,10 @@ kernel's NR_CPUS).
   (`CPU 0: host panic: TEXT`), so the normal end runs after it and stops
   and joins the other CPUs. The same `fatal` serves a JIT reset that cannot
   go on. Rust's panic hook still prints its line on stderr. A panic on the
-  machine's thread outside CPU 0's run (the boot, a reset) is not caught:
-  `Machine` answers code 1, `the machine's thread ended without an exit`.
+  machine's thread outside CPU 0's run (the boot, a reset, the end) is
+  caught around the whole run: `[host] fatal: host panic: TEXT`, exit 255,
+  then the end as for any exit (the channel and shm close, the Control
+  stops, a queued snapshot fails).
 - **Thread rules** (the guest channel's six, for many CPUs):
   - T1. Each CPU's Store, instance, `Tasks` and linker are made, used and
     dropped on that CPU's thread.

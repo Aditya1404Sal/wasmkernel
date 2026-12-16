@@ -139,6 +139,8 @@ pub(crate) struct ResetProbe {
     pub(crate) at_point: Option<Box<dyn FnOnce() + Send>>,
     /// For each reset's copy: block requests were in flight.
     pub(crate) block_busy: Vec<bool>,
+    /// The next reset panics on the machine's thread after the other CPUs ended.
+    pub(crate) panic: bool,
 }
 
 impl Control {

@@ -325,49 +325,55 @@ pub(crate) fn run_machine(
         ..shared
     };
     let shared = Arc::new(shared);
-    // Before the kernel is read: listeners and forwards exist before it runs (M2).
-    let chan =
-        check_restore(&opts).and_then(|()| start_channel(&opts, &control, thread_log(&shared)));
-    let (exit, stats) = match chan {
-        Err(reason) => (Exit { code: 1, reason }, None),
-        Ok(mut chan) => {
-            let hook = opts.vsock.as_ref().is_some_and(|v| v.clock_hook);
-            let api = chan.as_ref().map(|c| c.api.clone());
-            // A restore's given mounts go to the channel with the saved ones (D3.6 step 12).
-            let given = match (&opts.restore, &opts.vsock) {
-                (Some(_), Some(v)) => v.mounts.clone(),
-                _ => Vec::new(),
-            };
-            let vsock = VsockDevice::new(chan.as_ref().map(|c| c.shared.clone()), hook)
-                .with_channel(api.clone(), given);
-            let mut shm = None;
-            let watch_user =
-                (opts.distro != Distro::None && api.is_some()).then(|| thread_log(&shared));
-            let live = shared.live.clone();
-            let booted = |s: Option<Arc<ShmShared>>, cpus: u32| {
-                shm = s.clone();
-                if let Some(f) = on_boot.take() {
-                    f(Ok(Boot {
-                        chan: api,
-                        shm: s,
-                        cpus,
-                        watch_user,
-                        live,
-                    }));
-                }
-            };
-            let ran = boot_and_run(&mut opts, l, &shared, vsock, booted);
-            // After the CPUs have ended and their counts are read, and when the boot failed.
-            if let Some(c) = &mut chan {
-                c.handle.stop();
+    let mut shm = None;
+    // A host panic off a CPU's run (the boot, a JIT reset, the end) ends the machine as one on it does.
+    let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+        // Before the kernel is read: listeners and forwards exist before it runs (M2).
+        let chan =
+            check_restore(&opts).and_then(|()| start_channel(&opts, &control, thread_log(&shared)));
+        let mut chan = match chan {
+            Err(reason) => return (Exit { code: 1, reason }, None),
+            Ok(chan) => chan,
+        };
+        let hook = opts.vsock.as_ref().is_some_and(|v| v.clock_hook);
+        let api = chan.as_ref().map(|c| c.api.clone());
+        // A restore's given mounts go to the channel with the saved ones (D3.6 step 12).
+        let given = match (&opts.restore, &opts.vsock) {
+            (Some(_), Some(v)) => v.mounts.clone(),
+            _ => Vec::new(),
+        };
+        let vsock = VsockDevice::new(chan.as_ref().map(|c| c.shared.clone()), hook)
+            .with_channel(api.clone(), given);
+        let watch_user =
+            (opts.distro != Distro::None && api.is_some()).then(|| thread_log(&shared));
+        let live = shared.live.clone();
+        let booted = |s: Option<Arc<ShmShared>>, cpus: u32| {
+            shm = s.clone();
+            if let Some(f) = on_boot.take() {
+                f(Ok(Boot {
+                    chan: api,
+                    shm: s,
+                    cpus,
+                    watch_user,
+                    live,
+                }));
             }
-            // After the channel thread has stopped (Node's end order: vsock, then shm).
-            if let Some(s) = &shm {
-                s.close();
-            }
-            ran
+        };
+        let ran = boot_and_run(&mut opts, l, &shared, vsock, booted);
+        // After the CPUs have ended and their counts are read, and when the boot failed.
+        if let Some(c) = &mut chan {
+            c.handle.stop();
         }
-    };
+        ran
+    }));
+    let (exit, stats) = ran.unwrap_or_else(|p| {
+        let why = format!("host panic: {}", cpu::panic_text(&*p));
+        (fatal(&shared, why), None)
+    });
+    // After the channel thread has stopped, also by the unwind (Node's end order: vsock, then shm).
+    if let Some(s) = &shm {
+        s.close();
+    }
     for line in stats.into_iter().flatten() {
         shared.log_line(&line);
     }
@@ -580,6 +586,10 @@ fn reset(
         None => Vec::new(),
     };
     drop(smp);
+    #[cfg(test)]
+    if std::mem::take(&mut shared.control.reset_probe().panic) {
+        panic!("test panic in the reset");
+    }
     carry.add(cpu.counts(), &ends);
     let mut parts = cpu.into_parts();
     // kwvsock resets every connection not kept: the channel's go on (S4: at most 2 s).
