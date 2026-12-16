@@ -51,7 +51,7 @@ Each command runs in its user's shell state: the working folder, the variables a
 
 ## Async embedders
 
-`Running::poll_wait`, `poll_output` and `OutputStream::poll_read` take a `Context`. Its waker may be called on the keeper thread, on the machine's threads (its channel thread, or the thread that tells its exit) or on the thread of a call that ends the command (`kill`, `interrupt`), so it must not block. The `tracing` subscriber is called on the library's and the machine's threads too.
+`Running::poll_wait`, `poll_output` and `OutputStream::poll_read` take a `Context`. Its waker may be called on the keeper thread, on the machine's threads (its channel thread, or the thread that tells its exit), on the thread of a call that ends the command (`kill`, `interrupt`), or on the thread that calls `shutdown` or drops the last handle, so it must not block. The `tracing` subscriber is called on the library's and the machine's threads too.
 
 ## Owners
 

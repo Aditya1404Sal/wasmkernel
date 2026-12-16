@@ -286,7 +286,7 @@ impl Owner {
     }
 
     /// Closes this owner's sandboxes without saving; later calls answer `OwnerClosed`. Idempotent.
-    /// A sandbox still starting is not waited for: it stops once its start ends.
+    /// A starting sandbox is not waited for: it stops, and frees its slot, when its start ends.
     pub fn close(&self) {
         self.inner.close_owner(&self.state);
     }
@@ -340,6 +340,7 @@ impl Sandbox {
     }
 
     /// Starts the command and returns at once; its time limit holds whether or not it is driven.
+    /// Until its end, also once every handle is dropped, it holds a running place.
     pub fn spawn(&self, cmd: impl Into<Cmd>, limits: Limits) -> Result<Running, Error> {
         let cmd = cmd.into();
         self.call(|at| command::spawn(&at, cmd, limits))
@@ -363,14 +364,14 @@ impl Sandbox {
         self.call(|at| command::read_file(&at, path, who))
     }
 
-    /// Saves now (zstd, caches dropped); the machine runs on; the size on disk. A suspended
-    /// sandbox is saved already: its file's size, and it stays suspended.
+    /// Saves now (zstd, caches dropped; the machine runs on): the size on disk. `Busy` while a
+    /// command runs, a dropped one too. A suspended one stays so: its saved file's size.
     pub fn save(&self) -> Result<u64, Error> {
         self.owner.inner.save(&self.owner.state, &self.name)
     }
 
     /// A new sandbox `new_name` of the same owner, branched from this one's state now. Both run
-    /// on; a suspended one stays suspended.
+    /// on; a suspended one stays suspended. `Busy` while a command runs, a dropped one too.
     pub fn fork(&self, new_name: &str) -> Result<Sandbox, Error> {
         let owner = &self.owner;
         let opened = owner.inner.fork(&owner.state, &self.name, new_name)?;
@@ -391,7 +392,8 @@ impl Sandbox {
         self.owner.inner.state(&self.owner.state, &self.name)
     }
 
-    /// Stops the machine (a suspended sandbox has none); its saved state stays.
+    /// Stops the machine (a suspended sandbox has none); its saved state stays. A sandbox still
+    /// starting is waited for, which can take a whole base build.
     pub fn close(&self) -> Result<(), Error> {
         self.owner.inner.close(&self.owner.state, &self.name)
     }

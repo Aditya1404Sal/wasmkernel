@@ -319,7 +319,8 @@ impl Drop for EndGuard {
     }
 }
 
-/// One command; dropping every handle that can see it kills its process group.
+/// One command; dropping every handle that can see it kills its process group. Until its end,
+/// also after that drop, it holds a running place and keeps `save` and `fork` `Busy`.
 pub struct Running {
     owner: Owner,
     job: Arc<Job>,
