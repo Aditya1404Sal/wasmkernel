@@ -13,9 +13,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::cpu::panic_text;
 use crate::disk::Log;
 use crate::netloop::lock;
-use crate::p9::{Done, Job, Release, panic_text};
+use crate::p9::{Done, Job, Release};
 use crate::stream::WakeFn;
 
 /// Workers of one mount (Node's host folder work runs four at a time too).

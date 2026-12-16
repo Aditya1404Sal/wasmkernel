@@ -4,6 +4,7 @@
 //! Host commands: one guest process that runs a command of the host, over kwcmd's frames (port 1020).
 
 use crate::chanloop::{ChanApi, LoopParts, Request};
+use crate::cpu::panic_text;
 use crate::disk::Log;
 use crate::guestrun::{ExecOutcome, GuestRuns, Op, RunId};
 use crate::limits::ChannelLimits;
@@ -390,13 +391,6 @@ fn u16_at(b: &[u8], i: usize) -> u16 {
 fn u32_at(b: &[u8], i: usize) -> u32 {
     b.get(i..i + 4)
         .map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
-    p.downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| p.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "the handler panicked".to_string())
 }
 
 /// Serves one guest process: reads its frames up to START, runs the handler on this thread, relays, sends EXIT.
@@ -1221,7 +1215,7 @@ mod tests {
         assert_eq!(r.res.exit, Some(vec![0, 1]));
         let h = handler(|_| std::panic::panic_any(5u8));
         let r = run_with(handlers(vec![("p", h)]), &["p"], &[], &st(), &[]);
-        assert_eq!(r.res.stderr, b"p: the handler panicked\n");
+        assert_eq!(r.res.stderr, b"p: a panic without text\n");
     }
 
     #[test]

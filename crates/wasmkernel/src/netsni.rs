@@ -14,10 +14,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::cpu::panic_text;
 use crate::disk::Log;
 use crate::netdirect::{UDP_QUEUE, UDP_QUEUE_BYTES};
 use crate::netloop::{EventSink, LoopBackend, lock};
-use crate::netroutes::panic_text;
 use crate::netstack::{Backend, ConnId, Event, FlowId, NetError, QueryId};
 
 /// Threads that run verdicts.

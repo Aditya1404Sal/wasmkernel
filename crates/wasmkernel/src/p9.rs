@@ -5,7 +5,6 @@
 //! `P9Server`, whose session state stays on the channel thread while backend calls run as jobs on
 //! a mount's workers (design 5.7, M12, M13).
 
-use std::any::Any;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -14,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
 
+use crate::cpu::panic_text;
 use crate::disk::Log;
 use crate::fs::{Errno, FileKind, Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags, FsSetAttr};
 use crate::vsockhost::{ConnId, ConnSave, ConnState, Event, Got, VsockCode, VsockError, VsockHost};
@@ -1544,17 +1544,6 @@ fn msg_name(kind: u8) -> String {
         _ => return kind.to_string(),
     };
     name.to_string()
-}
-
-/// A panic's message.
-pub(crate) fn panic_text(p: &(dyn Any + Send)) -> String {
-    if let Some(s) = p.downcast_ref::<&str>() {
-        s.to_string()
-    } else if let Some(s) = p.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "a panic".to_string()
-    }
 }
 
 /// Two handles of one backend, whatever their vtables.

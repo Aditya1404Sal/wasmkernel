@@ -5,7 +5,6 @@
 //! answered on port 80 by host code or a base URL, GET and HEAD in order, each connection on a
 //! `net-route` thread of its own; other ports go to the inner backend by name.
 
-use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
@@ -18,6 +17,7 @@ use std::time::Instant;
 
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 
+use crate::cpu::panic_text;
 use crate::disk::Log;
 use crate::http::{self, HttpConfig};
 use crate::netloop::{EventSink, LoopBackend};
@@ -742,14 +742,6 @@ fn inflate(r: impl Read + Send + 'static) -> Box<dyn Read + Send> {
         Box::new(DeflateDecoder::new(r))
     } else {
         Box::new(ZlibDecoder::new(r))
-    }
-}
-
-pub(crate) fn panic_text(p: &(dyn Any + Send)) -> String {
-    match (p.downcast_ref::<&str>(), p.downcast_ref::<String>()) {
-        (Some(s), _) => (*s).to_string(),
-        (_, Some(s)) => s.clone(),
-        _ => "panic".into(),
     }
 }
 

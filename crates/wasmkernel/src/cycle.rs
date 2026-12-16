@@ -18,10 +18,9 @@ use wasmtime::Caller;
 use crate::api::CancelToken;
 use crate::chanloop::{ChanState, Request as ChanRequest};
 use crate::console::{Control, Exit, ended_before_the_point};
-use crate::cpu::{self, HostState};
+use crate::cpu::{self, HostState, panic_text};
 use crate::machine::Shared;
 use crate::mem::GuestMem;
-use crate::p9::panic_text;
 use crate::snapshot::{
     self, CommitFn, DeviceStates, HOLD_CLOCK_LAG, HoldDecision, MemImage, Snapshot, SnapshotError,
     SnapshotOptions, WASM_IRQ_DROP_CACHES, WASM_IRQ_SNAPSHOT,
