@@ -237,6 +237,11 @@ impl Owner {
         &self.state.key
     }
 
+    /// Unique to this owner in the process, the same for each of its handles.
+    pub fn id(&self) -> u64 {
+        self.state.id
+    }
+
     /// A live sandbox as it is (a suspended one restored), else its saved state, else a fresh
     /// one from the base.
     pub fn open(&self, name: &str) -> Result<Sandbox, Error> {

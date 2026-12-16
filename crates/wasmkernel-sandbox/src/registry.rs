@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -33,6 +33,9 @@ use crate::{Info, Opened, OwnerSpec, State, StateView};
 
 /// The default owner's save key.
 const DEFAULT_OWNER: &str = "default";
+
+/// The next owner's id, unique in the process across every `Sandboxes`.
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 /// What the handles of one `Sandboxes` share.
 pub(crate) struct Inner {
@@ -73,12 +76,11 @@ pub(crate) struct Registry {
     /// Slots taken across the owners.
     slots: usize,
     pub(crate) owners: HashMap<u64, Arc<OwnerState>>,
-    next_owner: u64,
 }
 
 /// One owner's live space.
 pub(crate) struct OwnerState {
-    id: u64,
+    pub(crate) id: u64,
     pub(crate) key: String,
     /// The folder name of this owner's saved states.
     pub(crate) okey: String,
@@ -205,12 +207,12 @@ impl Inner {
             save_key: DEFAULT_OWNER.into(),
             labels: Vec::new(),
         };
-        let default_owner = Arc::new(OwnerState::new(0, default));
+        let id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+        let default_owner = Arc::new(OwnerState::new(id, default));
         let registry = Registry {
             shut: false,
             slots: 0,
-            owners: HashMap::from([(0, default_owner.clone())]),
-            next_owner: 1,
+            owners: HashMap::from([(id, default_owner.clone())]),
         };
         Inner {
             permits: Permits {
@@ -287,8 +289,7 @@ impl Inner {
         if reg.shut {
             return Err(Error::OwnerClosed);
         }
-        let id = reg.next_owner;
-        reg.next_owner = id.wrapping_add(1);
+        let id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
         let owner = Arc::new(OwnerState::new(id, spec));
         reg.owners.insert(id, owner.clone());
         Ok(owner)
