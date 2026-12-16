@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -77,9 +78,18 @@ impl Set {
             eprintln!("skipped: no initramfs/base.cpio beside UNKERNEL_TEST_SMP_KERNEL");
             return None;
         }
-        let cache = std::env::temp_dir().join(format!("unk-panic-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir(&cache).unwrap();
+        // A new folder for each Set: the tests of one binary run at once.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let cache = loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = format!("unk-panic-{}-{n}", std::process::id());
+            let dir = std::env::temp_dir().join(dir);
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("{}: {e}", dir.display()),
+            }
+        };
         Some(Set {
             kernel,
             base,

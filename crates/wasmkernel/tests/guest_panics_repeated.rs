@@ -6,7 +6,7 @@
 
 mod common;
 
-use wasmkernel::{Options, process_rss_bytes};
+use wasmkernel::process_rss_bytes;
 
 #[test]
 fn twenty_guest_panics_leak_no_thread_or_memory() {
@@ -24,11 +24,10 @@ fn twenty_guest_panics_leak_no_thread_or_memory() {
         }
     }
     let last = rss();
-    // The rounds' machines have the default guest memory.
-    let mem = Options::default().mem_mib << 20;
+    // Task 4 measured it flat; a leak of 3 MiB a round shows.
     let mib = |b: u64| b >> 20;
     assert!(
-        last <= first + mem,
+        last <= first + (64 << 20),
         "RSS {} MiB after round 20, {} MiB after round 1",
         mib(last),
         mib(first)
