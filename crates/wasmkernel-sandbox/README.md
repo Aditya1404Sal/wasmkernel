@@ -28,6 +28,7 @@ The numbers and their sources are in the [top README](../../README.md#what-it-co
 - `cpus`: 1 to 16. The default is 2.
 - `memory_mib`: 256 to 4096. The default is 512.
 - `prepare`: run once as root in the base, exactly as given. The library adds nothing before it, so a `prepare` that uses `apk` starts with `/etc/kw-apk-enable &&`. The default is empty.
+  Before it the base sets the guest's `kernel.threads-max` (32 below `limits.max_tasks`) and RCU's `jiffies_till_first_fqs` to 0, so a fork or save right after a command does not wait for RCU grace periods at 2 or more CPUs.
 - `egress`: `Egress::None` (the default: no connection and no DNS), `Egress::allow_hosts([...])` (exact names, or `*.` for subdomains) or `Egress::Policy(..)`, a closure that runs on the machine's `net-policy` threads and must not block. `prepare` needs `egress` to reach the package mirror.
 - `save_dir`: where `save` writes. Without it, nothing is saved, an idle sandbox is stopped, and each process builds its base again.
 - `cache_dir`: the compiled kernel and downloaded sets. The default is the wasmkernel cache folder.

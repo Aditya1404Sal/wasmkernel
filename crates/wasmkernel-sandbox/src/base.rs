@@ -33,8 +33,10 @@ const PREPARE_STDERR_BYTES: usize = 4 << 10;
 const PREPARE_KILL_WAIT: Duration = Duration::from_secs(10);
 /// How long the hung-up `prepare`'s streams get to end.
 const HANGUP_WAIT: Duration = Duration::from_secs(2);
-/// Sets `kernel.threads-max` to `$1`.
-const THREADS_MAX: &str = r#"echo "$1" > /proc/sys/kernel/threads-max"#;
+/// Sets `kernel.threads-max` to `$1`, and RCU's first quiescent-state scan to wait no jiffy: at 2
+/// or more CPUs a fork's park otherwise waits on a chain of grace periods after a command.
+const THREADS_MAX: &str = r#"echo "$1" > /proc/sys/kernel/threads-max &&
+f=/sys/module/rcutree/parameters/jiffies_till_first_fqs && { [ ! -e $f ] || echo 0 > $f; }"#;
 
 /// The guest's `kernel.threads-max` for a host cap of `max_tasks`.
 pub(crate) fn guest_threads_max(max_tasks: u32) -> u32 {
@@ -44,7 +46,7 @@ pub(crate) fn guest_threads_max(max_tasks: u32) -> u32 {
 /// The base's name: SHA-256 hex of §6.9's text.
 pub(crate) fn base_key(cfg: &Config, set: &KernelSet) -> String {
     let text = format!(
-        "wasmkernel-sandbox base v1\nkernel {}\nimage {}\ncpus {}\nmemory-mib {}\nstate-dir {}\n\
+        "wasmkernel-sandbox base v2\nkernel {}\nimage {}\ncpus {}\nmemory-mib {}\nstate-dir {}\n\
          threads-max {}\nprepare {}",
         set.kernel_sha256(),
         set.image_sha256(),
@@ -180,7 +182,7 @@ pub(crate) fn build(cfg: &Config, set: &KernelSet) -> Result<Arc<Snapshot>, Erro
     }
 }
 
-/// `install -d`, the silent `threads-max` write, `prepare`, then the snapshot (C1).
+/// `install -d`, the silent `threads-max` and RCU writes, `prepare`, then the snapshot (C1).
 fn make(cfg: &Config, machine: &Machine) -> Result<Arc<Snapshot>, String> {
     let dir = cfg.guest_state_dir.as_str();
     let install = Command::new("install")
@@ -379,7 +381,7 @@ mod tests {
             ..Config::default()
         };
         let text = format!(
-            "wasmkernel-sandbox base v1\nkernel {ka}\nimage {ia}\ncpus 2\nmemory-mib 512\n\
+            "wasmkernel-sandbox base v2\nkernel {ka}\nimage {ia}\ncpus 2\nmemory-mib 512\n\
              state-dir /run/wasmkernel-sandbox\nthreads-max 480\nprepare apk add x"
         );
         let hex: String = Sha256::digest(text.as_bytes())

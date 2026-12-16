@@ -242,3 +242,12 @@ fn the_guests_threads_max_is_the_configured_value() {
     assert_eq!(max, "480\n");
     sbs.shutdown();
 }
+
+#[test]
+fn the_base_lets_rcus_first_scan_wait_no_jiffy() {
+    let Some(sbs) = sandboxes(|_| {}) else { return };
+    let a = sbs.open("a").unwrap();
+    let file = "/sys/module/rcutree/parameters/jiffies_till_first_fqs";
+    assert_eq!(stdout(&a, Cmd::new(format!("cat {file}")).root()), "0\n");
+    sbs.shutdown();
+}
