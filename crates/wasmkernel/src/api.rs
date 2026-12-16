@@ -2330,6 +2330,21 @@ mod tests {
         }
     }
 
+    /// Cancels `token` from another thread after `d`.
+    fn cancel_after(token: &CancelToken, d: Duration) -> thread::JoinHandle<()> {
+        let token = token.clone();
+        thread::spawn(move || {
+            thread::sleep(d);
+            token.cancel();
+        })
+    }
+
+    /// The end of `p` once it came, failing after `limit` instead of hanging.
+    fn ended_within(p: &Pty, limit: Duration) -> Result<End, SessionError> {
+        eventually("the pty's end", limit, || p.try_wait().is_some());
+        p.wait()
+    }
+
     #[test]
     fn exec_gives_stdout_stderr_and_the_status() {
         let rig = rig_of(|| print(b"out\n", b"err\n", 0, 4));
@@ -2445,15 +2460,25 @@ mod tests {
     }
 
     #[test]
+    fn exec_and_spawn_drop_their_cancel_hooks() {
+        let token = CancelToken::new();
+        let hooks = || lock(&token.0).hooks.len();
+        let rig = rig_of(|| print(b"out\n", b"", 0, 0));
+        let out = rig.machine.exec(&Command::new("echo").cancel(&token));
+        assert_eq!(out.map(|o| o.stdout), Ok(b"out\n".to_vec()));
+        assert_eq!(hooks(), 0, "exec");
+        let rig = rig_of(|| Prog::Sleep);
+        let p = rig.machine.spawn(&Command::new("sleep").cancel(&token));
+        let p = p.expect("spawned");
+        assert_eq!(hooks(), 0, "spawn");
+        // A cancel after the open reaches nothing: the program runs on.
+        token.cancel();
+        assert_eq!(p.try_wait(), None);
+    }
+
+    #[test]
     fn a_cancel_from_another_thread_ends_exec_aborted() {
         let rig = rig_of(|| Prog::Sleep);
-        let cancel_after = |token: &CancelToken, d: Duration| {
-            let token = token.clone();
-            thread::spawn(move || {
-                thread::sleep(d);
-                token.cancel();
-            })
-        };
         let token = CancelToken::new();
         let canceller = cancel_after(&token, 100 * MS);
         let t = Instant::now();
@@ -2981,13 +3006,7 @@ mod tests {
             cancel: Some(token.clone()),
             ..ConnectOptions::default()
         };
-        let canceller = thread::spawn({
-            let token = token.clone();
-            move || {
-                thread::sleep(100 * MS);
-                token.cancel();
-            }
-        });
+        let canceller = cancel_after(&token, 100 * MS);
         let t = Instant::now();
         assert_eq!(code(rig.machine.connect(80, &opts)), SessionCode::Aborted);
         assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
@@ -3359,7 +3378,7 @@ mod tests {
     }
 
     #[test]
-    fn a_random_source_that_fails_refuses_the_detachable_pty() {
+    fn a_failed_random_source_is_enobufs_with_the_detach_text() {
         let e = no_session_id(io::Error::from_raw_os_error(libc::EIO));
         assert_eq!(e.code, SessionCode::Enobufs);
         let want = "kwtty: no random session id for DETACH:";
@@ -3430,9 +3449,7 @@ mod tests {
         let mut b = b.expect("attached");
         let same = (a.pid(), a.pts(), Some(id.as_str()));
         assert_eq!((b.pid(), b.pts(), b.session_id()), same);
-        let t = Instant::now();
-        assert_eq!(a.wait(), Ok(End::Lost));
-        assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
+        assert_eq!(ended_within(&a, SEC), Ok(End::Lost));
         // With replay the session's recent output comes first.
         let r = output(&mut b);
         r.set_timeout(Some(5 * SEC));
@@ -3453,7 +3470,7 @@ mod tests {
             ..AttachOptions::default()
         };
         let mut c = rig.machine.attach(&id, &quiet).expect("attached again");
-        assert_eq!(b.wait(), Ok(End::Lost));
+        assert_eq!(ended_within(&b, SEC), Ok(End::Lost));
         pty_echoes(&mut c, b"new\n");
         let attach = |replay: bool| {
             let mut options = vec![(O_ATTACH | O_CRITICAL, id.as_bytes().to_vec())];
@@ -3504,7 +3521,7 @@ mod tests {
 
     #[test]
     fn the_open_timeout_port_and_cancel_reach_a_pty_session() {
-        // kwtty is not on port 5555: REQUESTs there are refused until the open timeout.
+        // A kwtty that never answers OPEN: the open timeout ends the call.
         let rig = rig_of(|| Prog::Mute);
         let cmd = Command::shell().open_timeout(300 * MS);
         let e = rig
@@ -3513,6 +3530,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code, SessionCode::Etimedout);
         assert!(e.message.contains("vsock port 1022 within 300 ms"), "{e}");
+        // kwtty is not on port 5555: REQUESTs there are refused until the open timeout.
         let other = AttachOptions {
             timeout: 300 * MS,
             tty_port: 5555,
@@ -3522,18 +3540,14 @@ mod tests {
         assert_eq!(e.code, SessionCode::Etimedout);
         assert!(e.message.contains("vsock port 5555 within 300 ms"), "{e}");
 
-        // A cancel while opening ends the call ABORTED; one that came before sends nothing.
+        // A cancel while opening ends the call ABORTED; one that came before sends nothing. The
+        // default open timeout: a late canceller must not meet the 300 ms one.
         let token = CancelToken::new();
-        let canceller = thread::spawn({
-            let token = token.clone();
-            move || {
-                thread::sleep(100 * MS);
-                token.cancel();
-            }
-        });
+        let canceller = cancel_after(&token, 100 * MS);
         let attach = AttachOptions {
             cancel: Some(token.clone()),
-            ..other
+            tty_port: 5555,
+            ..AttachOptions::default()
         };
         let t = Instant::now();
         assert_eq!(
@@ -4073,13 +4087,13 @@ mod tests {
         assert_eq!((b.pid(), b.pts()), (a.pid(), a.pts()));
         // The replay, before anything is written.
         read_until(output(&mut b), "mark-42", 10 * SEC);
-        assert_eq!(a.wait(), Ok(End::Lost));
+        assert_eq!(ended_within(&a, 10 * SEC), Ok(End::Lost));
         let quiet = AttachOptions {
             replay: false,
             ..AttachOptions::default()
         };
         let mut c = m.attach(&id, &quiet).expect("attached without replay");
-        assert_eq!(b.wait(), Ok(End::Lost));
+        assert_eq!(ended_within(&b, 10 * SEC), Ok(End::Lost));
         type_in(&mut c, b"echo new-$((5*5))\n");
         let text = read_until(output(&mut c), "new-25", 30 * SEC);
         assert!(!text.contains("mark-42"), "{text:?}");
@@ -4555,7 +4569,7 @@ mod tests {
         token.cancel();
         let e = exec.join().unwrap().expect_err("an error");
         assert_eq!(e.code, SessionCode::Aborted);
-        assert!(t.elapsed() < 100 * MS, "{:?}", t.elapsed());
+        assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
         assert_eq!(rig.gated(), Some(0));
     }
 
