@@ -1063,11 +1063,14 @@ fn a_reset_under_vsock_net_and_disk_traffic_loses_nothing() {
                 );
                 sh.ask(&line, LIMIT)
             });
+            // Up to 4 resets, 300 ms apart, while any of the three runs: several land in the traffic.
+            let mut forced = 0;
             while !(seq.is_finished() && sum.is_finished() && fetch.is_finished()) {
-                if sh.resets() == before {
+                if forced < 4 {
                     sh.force_reset();
+                    forced += 1;
                 }
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(300));
             }
             (
                 seq.join().unwrap(),
@@ -1086,7 +1089,9 @@ fn a_reset_under_vsock_net_and_disk_traffic_loses_nothing() {
             "{} CPUs: {fetch:?} {log}",
             k.cpus
         );
-        assert!(resets(&log) > before, "{} CPUs: {log}", k.cpus);
+        let during = resets(&log) - before;
+        assert!(during >= 2, "{} CPUs: {during} resets: {log}", k.cpus);
+        eprintln!("{} CPUs: {during} resets during the traffic", k.cpus);
     }
 }
 
