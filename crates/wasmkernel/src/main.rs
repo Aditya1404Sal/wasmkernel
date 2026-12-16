@@ -9,6 +9,7 @@ mod cli;
 use std::io::{self, IsTerminal, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -40,6 +41,8 @@ static SAVED: Mutex<Option<libc::termios>> = Mutex::new(None);
 static CONTROL: OnceLock<Arc<Control>> = OnceLock::new();
 /// The snapshots queued and not yet written; the exit waits for them to reach 0.
 static PENDING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// Set once `run` has returned: `main` owns the exit from then on.
+static RUN_ENDED: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     let args: Result<Vec<String>, _> = std::env::args_os()
@@ -148,6 +151,7 @@ fn main() {
         code: 255,
         reason: "host error: a panic".into(),
     });
+    RUN_ENDED.store(true, Ordering::SeqCst);
     wait_for_snapshots();
     finish(&exit)
 }
@@ -203,12 +207,17 @@ fn stop(exit: Exit) {
         let control = control.clone();
         spawn("grace", move || {
             thread::sleep(GRACE);
-            // The first stop wins, as in the machine.
-            if let Some(e) = control.stop_requested() {
+            if let Some(e) = grace_exit(&control, RUN_ENDED.load(Ordering::SeqCst)) {
                 finish(&e);
             }
         });
     });
+}
+
+/// What the grace thread ends the process with: the first stop (it wins, as in the machine).
+fn grace_exit(control: &Control, run_ended: bool) -> Option<Exit> {
+    // Once `run` has returned, the kernel did reach its end and `main` owns the exit.
+    control.stop_requested().filter(|_| !run_ended)
 }
 
 /// A helper thread; its panic stops the machine with a host error.
@@ -529,5 +538,21 @@ impl Write for Stdout {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_grace_exit_leaves_the_exit_to_main_once_run_has_returned() {
+        let control = Control::new();
+        control.stop(Exit {
+            code: 124,
+            reason: "timeout".into(),
+        });
+        assert_eq!(grace_exit(&control, true), None);
+        assert_eq!(grace_exit(&control, false).map(|e| e.code), Some(124));
     }
 }

@@ -2495,7 +2495,7 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     (js/cli.ts, f6a33f4): the kernel stops only once FILE is in place, within
     600 s, and runs on when FILE cannot be written (`[host] snapshot failed:
     MSG`). The grace exit (a kernel that reaches no stop point in 2 s) does
-    not wait. The size
+    not wait, but it never fires once `run` has returned. The size
     uses `{:.1}`, which differs from `toFixed(1)` only at an exact `.x5`
     tie. Error texts for a failed stat of a disk file
     (`cannot stat its file: E`) and a failed sidecar write (`cannot write
