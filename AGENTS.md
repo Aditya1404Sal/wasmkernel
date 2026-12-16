@@ -1671,7 +1671,9 @@ egress rules, needs.
   in the guest. The status line plus headers, interim responses included,
   may hold at most `HTTP_MAX_HEADER_BYTES` (65,536) bytes; chunked,
   `Content-Length` and until-close bodies are read as the caller reads, and
-  `FetchResponse::bytes` is capped at `exec_output`. A `Reader` request body
+  `FetchResponse::bytes` is capped at `exec_output`. A response header value
+  is trimmed of tab, LF, CR and space, and one that still holds a NUL, CR or
+  LF fails the fetch, as Node's `Headers` does. A `Reader` request body
   is pumped by a thread `fetch-body`; a byte body is sent by the caller's
   thread inside its reads. The open timeout and the cancel token are
   those of the request's `ConnectOptions`; there is no total time. After the machine's end or a

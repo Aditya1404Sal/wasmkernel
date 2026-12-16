@@ -1136,11 +1136,13 @@ pub fn fetch_over(
         if hop || unframed {
             continue;
         }
-        if value.contains('\0') {
+        // Node's Headers trims HTTP whitespace, then refuses a NUL, CR or LF left inside.
+        let value = value.trim_matches(['\t', '\n', '\r', ' ']);
+        if value.contains(['\0', '\r', '\n']) {
             conn.reset();
             return Err(malformed("a header value Headers does not accept"));
         }
-        headers.push((name, value));
+        headers.push((name, value.to_string()));
     }
     let mut body = ResponseBody {
         conn,
@@ -1741,6 +1743,24 @@ mod tests {
         let f = Fake::serving(respond(&[]));
         let e = get(&f, "http://localhost:8000/").err().unwrap();
         assert!(e.message.contains("closed before a response"), "{e}");
+    }
+
+    #[test]
+    fn a_header_value_is_trimmed_and_checked_as_nodes_headers() {
+        for wire in ["X: a\rb", "X: a\rb\r", "X: \ra\r\rb"] {
+            let wire = format!("HTTP/1.1 200 OK\r\n{wire}\r\nContent-Length: 0\r\n\r\n");
+            let f = Fake::serving(respond(&[&wire]));
+            let e = get(&f, "http://localhost:8000/").err().expect(&wire);
+            assert_eq!(e.code, FetchCode::Type, "{wire:?}");
+            let text = "fetchOver: malformed response: a header value Headers does not accept";
+            assert_eq!(e.message, text, "{wire:?}");
+        }
+        // A CR before the line's CRLF is trimmed, as a space is.
+        let wire = "HTTP/1.1 200 OK\r\nX: a\r\r\nY: \r b \t\r\nContent-Length: 0\r\n\r\n";
+        let f = Fake::serving(respond(&[wire]));
+        let res = get(&f, "http://localhost:8000/").unwrap();
+        assert_eq!(res.header("x").as_deref(), Some("a"));
+        assert_eq!(res.header("y").as_deref(), Some("b"));
     }
 
     #[test]
