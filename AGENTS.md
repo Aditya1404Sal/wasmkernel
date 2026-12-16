@@ -455,7 +455,7 @@ kernel's NR_CPUS).
 - **Swap.** `Options.swap` (`Swap::Zram(Option<u64>)` or `Swap::Zswap(..)`,
   default `None`; the CLI's `--zram[=MiB]` and `--zswap[=MiB]`) appends
   ` kw.zram=50%` or ` kw.zram=N`, or ` zswap.enabled=1 kw.swapfile=100%`
-  or ` kw.swapfile=N`, after ` kw.user=NAME` and before ` kw.aslr=1`. One
+  or ` zswap.enabled=1 kw.swapfile=N`, after ` kw.user=NAME` and before ` kw.aslr=1`. One
   field, so the library cannot ask for both (Node's SDK throws then).
   Zswap's file lives on the data disk, so it needs `--data`. A restore
   ignores it.
