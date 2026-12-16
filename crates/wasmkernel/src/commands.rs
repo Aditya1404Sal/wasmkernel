@@ -246,11 +246,21 @@ impl FrameReader {
 /// The guest's stdin as a blocking reader: each read that needs bytes asks the guest for one.
 pub struct CommandInput {
     reader: FrameReader,
+    /// The DATA payload being read, and where its unread bytes start (a read moves none).
     left: Vec<u8>,
+    left_at: usize,
     ended: bool,
     wire: Arc<Wire>,
     name: Arc<str>,
     gone: Gone,
+}
+
+impl CommandInput {
+    /// The DATA payload being read and how much of it was read.
+    #[cfg(test)]
+    fn left_parts(&self) -> (usize, usize) {
+        (self.left.len(), self.left_at)
+    }
 }
 
 impl Read for CommandInput {
@@ -261,7 +271,7 @@ impl Read for CommandInput {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.left.is_empty() {
+        if self.left_at == self.left.len() {
             if self.ended {
                 return Ok(0);
             }
@@ -280,16 +290,17 @@ impl Read for CommandInput {
                         return Ok(0);
                     }
                     Some(f) if f.kind == T_DATA && !f.payload.is_empty() => {
-                        self.left = f.payload;
+                        (self.left, self.left_at) = (f.payload, 0);
                         break;
                     }
                     Some(_) => {}
                 }
             }
         }
-        let n = buf.len().min(self.left.len());
-        buf[..n].copy_from_slice(&self.left[..n]);
-        self.left.drain(..n);
+        let rest = &self.left[self.left_at..];
+        let n = buf.len().min(rest.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.left_at += n;
         Ok(n)
     }
 }
@@ -475,6 +486,7 @@ pub(crate) fn serve_command(
         stdin: CommandInput {
             reader,
             left: Vec::new(),
+            left_at: 0,
             ended: false,
             wire: wire.clone(),
             name: shared_name,
@@ -1359,6 +1371,36 @@ mod tests {
             Some("the arguments and environment are over 100 bytes")
         );
         assert!(matches!(t.join().unwrap(), Served::Done));
+    }
+
+    #[test]
+    fn stdin_read_a_byte_at_a_time_moves_no_bytes() {
+        const FRAMES: usize = 4;
+        let payload: Vec<u8> = (0..65_535u32).map(|i| (i % 251) as u8).collect();
+        let frames = encode_frame(T_DATA, 0, &payload).repeat(FRAMES);
+        let mut stdin = CommandInput {
+            reader: FrameReader {
+                input: Box::new(io::Cursor::new(frames)),
+                parser: FrameParser::default(),
+                eof: false,
+            },
+            left: Vec::new(),
+            left_at: 0,
+            ended: false,
+            wire: Arc::new(Wire(Mutex::new(Box::new(io::sink())))),
+            name: Arc::from("t"),
+            gone: Gone::default(),
+        };
+        let mut b = [0u8; 1];
+        for i in 0..FRAMES * payload.len() {
+            assert_eq!(stdin.read(&mut b).unwrap(), 1);
+            assert_eq!(b[0], payload[i % payload.len()]);
+            if i == 100 {
+                // Moving the rest at every read copies about 2 GiB per frame of 64 KiB.
+                assert_eq!(stdin.left_parts(), (payload.len(), 101));
+            }
+        }
+        assert_eq!(stdin.read(&mut b).unwrap(), 0);
     }
 
     #[test]
