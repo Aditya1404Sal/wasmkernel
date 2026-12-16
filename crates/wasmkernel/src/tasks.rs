@@ -23,7 +23,8 @@
 //! 4. It stops when a task's future ends, or on a broken rule ([`Stop`]). A stop is final.
 //!
 //! `wasm_stack_drop` only records the id: dropping a parked future runs code on the Store, which
-//! must not happen inside another task's poll (R2). At most [`MAX_DROPS`] wait for one switch.
+//! must not happen inside another task's poll (R2). At most [`MAX_DROPS`] wait for one switch; a
+//! later one is let go, and its stack stays until its task starts afresh here, as in the kernel.
 //!
 //! Every task future is counted in the machine's [`LiveTasks`], shared by the CPUs, from when it
 //! is made until it is dropped. A new task past its cap stops the run ([`TooManyTasks`]).
@@ -207,21 +208,19 @@ pub(crate) fn add_switch_import<T: HasSwitch + 'static>(
 }
 
 /// Defines `unkernel.wasm_stack_drop` (i64)->(): records the id; the driver drops that task's
-/// parked stack at the next switch. More than `MAX_DROPS` before a switch is a `HostError`.
+/// parked stack at the next switch. Past `MAX_DROPS` before a switch the id is let go.
 pub(crate) fn add_stack_drop_import<T: HasSwitch + 'static>(
     linker: &mut Linker<T>,
 ) -> wasmtime::Result<()> {
     linker.func_wrap(
         "unkernel",
         "wasm_stack_drop",
-        |mut caller: Caller<'_, T>, task: i64| -> wasmtime::Result<()> {
+        |mut caller: Caller<'_, T>, task: i64| {
             // Only a record: a parked future is never dropped inside another task's poll (R2).
             let drops = &mut caller.data_mut().switch().drops;
-            if drops.len() >= MAX_DROPS {
-                return Err(HostError("too many wasm_stack_drop calls before a switch").into());
+            if drops.len() < MAX_DROPS {
+                drops.push(task);
             }
-            drops.push(task);
-            Ok(())
         },
     )?;
     Ok(())

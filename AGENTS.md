@@ -393,7 +393,9 @@ kernel's NR_CPUS).
   switch state; the driver drops the parked future between polls, before
   it parks `prev`, never inside another task's poll (R2). The kernel calls
   it from idle too, so an idle CPU frees its moved stacks at its next task
-  switch. At most 4,096 ids wait for one switch.
+  switch. At most 4,096 ids wait for one switch; a later one is let go, and
+  its stack stays until its task starts afresh on that CPU or the CPU's
+  Store ends, as the kernel does when its own list of 32 is full.
 - **Patches.** `kpatch.rs` applies KWP1 and the code remap as `kpatch.ts`
   and `kremap.ts` do, walking the patch as Node does (the difference runs
   read across the controls, the extra bytes checked first) with Node's four
@@ -2562,8 +2564,9 @@ file and not restored, so snapshots from Node still restore here).
   may write at the same time. The kernel protocol gives an import the bytes
   it works on, so a race is a kernel bug, but nothing here checks it.
 - An idle CPU that has more than 4,096 parked tasks moved away and dropped
-  before its next task switch ends the machine with a host error: the list
-  of ids to drop is bounded.
+  before its next task switch keeps the stacks past the 4,096th until their
+  tasks start afresh on it or its Store ends: the list of ids to drop is
+  bounded.
 - Routes answer GET and HEAD only (Node's contract). A host call with a
   payload needs a POST with a body: an extension of that contract, to be
   designed with its first user and offered upstream.

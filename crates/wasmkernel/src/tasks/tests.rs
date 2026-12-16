@@ -949,20 +949,15 @@ fn a_secondary_entry_gets_its_idle_argument() {
 }
 
 #[test]
-fn more_than_4096_drops_before_a_switch_is_a_host_error() {
-    // 4,096 drops of a task without a stack are allowed
-    let ok = run_model_with(Seed(14), Inject::DropFloodAt(10, MAX_DROPS));
-    assert!(matches!(&ok.stop, Stop::Error(e) if e.is::<Done>()));
-    assert_eq!(ok.note_mismatches, 0);
+fn drops_past_4096_before_a_switch_are_let_go_and_the_run_goes_on() {
+    // An idle CPU drains the kernel's list at each wake: more than 4,096 can come before a switch.
     let r = run_model_with(Seed(14), Inject::DropFloodAt(10, MAX_DROPS + 1));
-    let host = match &r.stop {
-        Stop::Error(e) => e.downcast_ref::<HostError>().map(ToString::to_string),
-        _ => None,
-    };
-    assert!(host.is_some_and(|h| h.contains("wasm_stack_drop")));
-    // the 4,097th call ended the task before its switch
-    assert_eq!(r.switches, 10);
-    assert!(r.parked_at_end > 0);
+    assert!(
+        matches!(&r.stop, Stop::Error(e) if e.is::<Done>()),
+        "{}",
+        stop_text(&r.stop)
+    );
+    assert_eq!(r.note_mismatches, 0);
     assert_eq!(r.stacks_after_drop, 0);
 }
 
