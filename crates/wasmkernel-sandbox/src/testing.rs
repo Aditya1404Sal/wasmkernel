@@ -4,13 +4,14 @@
 //! Test-only helpers: pause points that hold a thread at a window a test must hit, and the real
 //! kernel set named by `WASMKERNEL_TEST_SET`.
 
-use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use wasmkernel::KernelSet;
 
 use crate::config::{Config, Kernels};
+use crate::registry::Inner;
 use crate::slot::lock;
 
 /// A command after its lookup, before its admission (`command::start`).
@@ -19,6 +20,30 @@ pub(crate) static BEFORE_ADMIT: Point = Point::new();
 pub(crate) static FORK_HELD: Point = Point::new();
 /// A save that has listed its owner's saved states.
 pub(crate) static LISTED: Point = Point::new();
+/// A start that has its snapshot and a permit, before its boot (`start_machine`).
+pub(crate) static BEFORE_BOOT: Point = Point::new();
+
+/// One test at a time that arms a point or starts a machine: any start may pass a point.
+pub(crate) fn serial() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    lock(&SERIAL)
+}
+
+/// The shared state of a `Sandboxes` with a save folder in `dir` and stand-in kernel files; it
+/// starts no machine.
+pub(crate) fn stand_in(dir: &Path, edit: impl FnOnce(&mut Config)) -> Inner {
+    let (k, i) = (dir.join("k.wasm"), dir.join("i.erofs"));
+    std::fs::write(&k, b"k").unwrap();
+    std::fs::write(&i, b"i").unwrap();
+    let set = KernelSet::new(&k, &"a".repeat(64), &i, &"b".repeat(64)).unwrap();
+    let mut cfg = Config {
+        kernels: Kernels::Set(set.clone()),
+        save_dir: Some(dir.join("saves")),
+        ..Config::default()
+    };
+    edit(&mut cfg);
+    Inner::new(cfg, set)
+}
 
 /// A place in the code where the next thread waits while a test holds it.
 pub(crate) struct Point(Mutex<Option<Arc<Gate>>>);

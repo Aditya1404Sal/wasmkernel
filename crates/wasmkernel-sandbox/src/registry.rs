@@ -49,6 +49,10 @@ pub(crate) struct Inner {
     building: Mutex<Option<Arc<Control>>>,
     /// The keeper's threads that close dropped owners: `shutdown` waits for them.
     pub(crate) closing: Mutex<Vec<JoinHandle<()>>>,
+    /// Starts from a slot's `Starting` to the end of `finish_start`: `shutdown` waits for them,
+    /// also the ones a closed owner left.
+    starts: Mutex<usize>,
+    start_ended: Condvar,
     pub(crate) live: AtomicUsize,
     bases_built: AtomicUsize,
     pub(crate) default_owner: Arc<OwnerState>,
@@ -226,6 +230,8 @@ impl Inner {
             base: BaseCell::new(),
             building: Mutex::new(None),
             closing: Mutex::new(Vec::new()),
+            starts: Mutex::new(0),
+            start_ended: Condvar::new(),
             live: AtomicUsize::new(0),
             bases_built: AtomicUsize::new(0),
             default_owner,
@@ -361,6 +367,7 @@ impl Inner {
         let slot = Slot::new(&owner.key, name, &self.config.log_prefix);
         table.live.insert(name.to_string(), slot.clone());
         table.ended.remove(name);
+        *lock(&self.starts) += 1;
         Ok(slot)
     }
 
@@ -379,6 +386,7 @@ impl Inner {
             }
             take_slot(&mut reg, &mut table, &self.config)?;
             state.phase = Phase::Starting;
+            *lock(&self.starts) += 1;
         }
         self.start(owner, slot, true).map(Some)
     }
@@ -391,8 +399,22 @@ impl Inner {
     }
 
     /// Makes `slot` `Running` with its started machine, unless the owner closed meanwhile; a
-    /// failed start frees the name and gives its slots back.
+    /// failed start frees the name and gives its slots back. The start has ended then.
     pub(crate) fn finish_start(
+        &self,
+        owner: &OwnerState,
+        slot: &Arc<Slot>,
+        started: Result<(Machine, Opened), Error>,
+    ) -> Result<Opened, Error> {
+        let finished = self.keep_start(owner, slot, started);
+        let mut starts = lock(&self.starts);
+        *starts = starts.saturating_sub(1);
+        drop(starts);
+        self.start_ended.notify_all();
+        finished
+    }
+
+    fn keep_start(
         &self,
         owner: &OwnerState,
         slot: &Arc<Slot>,
@@ -467,6 +489,8 @@ impl Inner {
             Source::Saved(file) => (Arc::new(store::read_saved(&file)?), Opened::Restored),
             Source::Base(base) => (base, Opened::Fresh),
         };
+        #[cfg(test)]
+        crate::testing::BEFORE_BOOT.pass();
         let machine = self.boot(owner, slot, snap).map_err(|e| {
             if opened == Opened::Restored {
                 return Error::RestoreFailed(format!("exit {}: {}", e.code, e.reason));
@@ -860,7 +884,7 @@ impl Inner {
     }
 
     /// Closes every owner's sandboxes without saving, stops a base build and the keeper; returns
-    /// once the machines have ended, a dropped owner's too.
+    /// once the machines have ended, a dropped owner's too, and every start has ended.
     pub(crate) fn shutdown(&self) {
         let (owners, building) = {
             let mut reg = lock(&self.registry);
@@ -887,6 +911,14 @@ impl Inner {
                 let _ = handle.join();
             }
         }
+        let mut starts = lock(&self.starts);
+        while *starts > 0 {
+            starts = self
+                .start_ended
+                .wait(starts)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(starts);
         self.base.wait_built();
     }
 
@@ -905,5 +937,45 @@ impl Inner {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::testing::{self, BEFORE_BOOT};
+    use crate::{Error, OwnerSpec, Sandboxes};
+
+    fn spec(key: &str) -> OwnerSpec {
+        OwnerSpec {
+            save_key: key.into(),
+            labels: Vec::new(),
+        }
+    }
+
+    /// `Owner::close` leaves a start to end by itself; `shutdown` still waits for it.
+    #[test]
+    fn shutdown_waits_for_a_start_its_closed_owner_left() {
+        let Some(cfg) = testing::config() else { return };
+        let _serial = testing::serial();
+        let sbs = Sandboxes::new(cfg).unwrap();
+        sbs.prepare().unwrap();
+        let x = sbs.owner(spec("x")).unwrap();
+        let boot = BEFORE_BOOT.arm();
+        thread::scope(|s| {
+            let opening = s.spawn(|| x.open("a").map(drop));
+            assert!(boot.reached(Duration::from_secs(60)), "no start");
+            x.close();
+            let shutting = s.spawn(|| sbs.shutdown());
+            thread::sleep(Duration::from_millis(200));
+            let early = shutting.is_finished();
+            boot.release();
+            shutting.join().unwrap();
+            assert_eq!(opening.join().unwrap(), Err(Error::OwnerClosed));
+            assert!(!early, "shutdown returned while a start ran");
+        });
+        assert_eq!(sbs.stats().live, 0);
     }
 }

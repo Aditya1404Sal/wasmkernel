@@ -162,6 +162,7 @@ mod tests {
     #[test]
     fn a_fork_never_copies_a_command_admitted_at_once() {
         let Some(cfg) = testing::config() else { return };
+        let _serial = testing::serial();
         let sbs = Sandboxes::new(cfg).unwrap();
         let a = sbs.open("a").unwrap();
         let admit = BEFORE_ADMIT.arm();

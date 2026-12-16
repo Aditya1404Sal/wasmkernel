@@ -359,29 +359,14 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, Kernels};
-    use crate::testing::LISTED;
-    use wasmkernel::KernelSet;
-
-    /// The shared state of a `Sandboxes` with a save folder and a set of stand-in files.
-    fn inner(dir: &std::path::Path) -> Inner {
-        let (k, i) = (dir.join("k.wasm"), dir.join("i.erofs"));
-        std::fs::write(&k, b"k").unwrap();
-        std::fs::write(&i, b"i").unwrap();
-        let set = KernelSet::new(&k, &"a".repeat(64), &i, &"b".repeat(64)).unwrap();
-        let cfg = Config {
-            kernels: Kernels::Set(set.clone()),
-            save_dir: Some(dir.join("saves")),
-            ..Config::default()
-        };
-        Inner::new(cfg, set)
-    }
+    use crate::testing::{self, LISTED};
 
     #[test]
     fn a_save_lists_its_folder_outside_the_owners_table_lock() {
+        let _serial = testing::serial();
         let dir = std::env::temp_dir().join(format!("wks-listed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let inner = inner(&dir);
+        let inner = testing::stand_in(&dir, |_| {});
         let owner = inner.default_owner.clone();
         let paths = inner.save_paths().unwrap();
         let listed = LISTED.arm();

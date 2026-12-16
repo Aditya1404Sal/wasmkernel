@@ -821,6 +821,7 @@ mod tests {
         let Some(cfg) = crate::testing::config() else {
             return;
         };
+        let _serial = crate::testing::serial();
         let sbs = crate::Sandboxes::new(cfg).unwrap();
         sbs.open("a").unwrap();
         let inner = &sbs.inner;
