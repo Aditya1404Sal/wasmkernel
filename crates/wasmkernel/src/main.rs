@@ -66,6 +66,38 @@ fn main() {
         .as_deref()
         .map(|p| load_snapshot(p, &cli.opts.cwd));
 
+    // As js/cli.ts, before raw mode: a start that fails here leaves the terminal as it was.
+    let mut opts = cli.opts;
+    if let Some(s) = restore {
+        if cli.distro_from_snapshot {
+            opts.distro = cli::restore_distro(&s, |p| Path::new(p).exists());
+        }
+        // Not given at a restore: the snapshot's count.
+        let cpus = if opts.cpus == 0 { s.cpus() } else { opts.cpus };
+        if let Some(w) = cli::cpus_warning(
+            cpus,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        ) {
+            say(&w);
+        }
+        let file = cli.restore.as_deref().unwrap_or(Path::new(""));
+        say(&cli::restoring_line(&cli::rel_typed(file, &opts.cwd), &s));
+        opts.restore = Some(s);
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if let Some(w) = cli::cpus_warning(opts.cpus, threads) {
+        say(&w);
+    }
+    // Before the kernel is read, as js/cli.ts does it.
+    match cli::open_mounts(&cli.mounts, &opts.cwd) {
+        Ok(specs) => {
+            if let Some(v) = opts.vsock.as_mut() {
+                v.mounts = specs;
+            }
+        }
+        Err(m) => fail(&m),
+    }
+
     // Before any thread exists, so that every thread inherits the mask.
     let signals = block_signals();
     let control = Control::new();
@@ -112,36 +144,6 @@ fn main() {
         });
     }
 
-    let mut opts = cli.opts;
-    if let Some(s) = restore {
-        if cli.distro_from_snapshot {
-            opts.distro = cli::restore_distro(&s, |p| Path::new(p).exists());
-        }
-        // Not given at a restore: the snapshot's count.
-        let cpus = if opts.cpus == 0 { s.cpus() } else { opts.cpus };
-        if let Some(w) = cli::cpus_warning(
-            cpus,
-            std::thread::available_parallelism().map_or(1, |n| n.get()),
-        ) {
-            say(&w);
-        }
-        let file = cli.restore.as_deref().unwrap_or(Path::new(""));
-        say(&cli::restoring_line(&cli::rel_typed(file, &opts.cwd), &s));
-        opts.restore = Some(s);
-    }
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if let Some(w) = cli::cpus_warning(opts.cpus, threads) {
-        say(&w);
-    }
-    // Before the kernel is read, as js/cli.ts does it.
-    match cli::open_mounts(&cli.mounts, &opts.cwd) {
-        Ok(specs) => {
-            if let Some(v) = opts.vsock.as_mut() {
-                v.mounts = specs;
-            }
-        }
-        Err(m) => fail(&m),
-    }
     let exit = panic::catch_unwind(AssertUnwindSafe(|| {
         // Each log line in one write.
         let log = io::LineWriter::new(Fd(2));

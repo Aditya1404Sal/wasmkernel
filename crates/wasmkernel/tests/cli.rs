@@ -644,6 +644,22 @@ fn on_a_terminal(dir: &TempDir, pty: &Pty, wasm: &[u8], extra: &[&str]) -> Child
     child
 }
 
+#[test]
+fn a_mount_folder_that_is_not_there_leaves_the_terminal_cooked() {
+    let (dir, pty) = (TempDir::new(), pty());
+    let child = host(
+        &dir,
+        &["--kernel", "/no/such.wasm", "--mount", "no/such:/t"],
+    )
+    .stdin(Stdio::from(pty.slave.try_clone().unwrap()))
+    .stdout(Stdio::from(pty.slave.try_clone().unwrap()))
+    .spawn()
+    .unwrap();
+    let d = wait(child, Duration::from_secs(20));
+    assert_eq!(d.status.code(), Some(1), "{d:?}");
+    assert!(cooked(&pty.master), "the terminal was left in raw mode");
+}
+
 fn set_size(fd: &OwnedFd, cols: u16, rows: u16) {
     let w = libc::winsize {
         ws_row: rows,
