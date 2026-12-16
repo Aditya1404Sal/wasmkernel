@@ -1092,6 +1092,8 @@ fn a_reset_under_vsock_net_and_disk_traffic_loses_nothing() {
             &[],
         );
         let port = web.origin().rsplit(':').next().unwrap().to_string();
+        // The answer waits 2 s, so one reset can land while the request is in flight.
+        web.set_delay(Duration::from_secs(2));
         let mount = MountSpec {
             path: "/mnt/host".into(),
             fs: Arc::new(HostDir::new(&host).unwrap()),
@@ -1110,7 +1112,7 @@ fn a_reset_under_vsock_net_and_disk_traffic_loses_nothing() {
         sh.m.exec(&Command::new("true"))
             .unwrap_or_else(|e| panic!("{} CPUs: {e:?}: {}", k.cpus, sh.log.text()));
         let before = sh.resets();
-        let (seq, sum, fetch) = thread::scope(|scope| {
+        let (seq, sum, fetch, in_fetch) = thread::scope(|scope| {
             let seq = scope.spawn(|| {
                 let cmd = Command::new("seq").args(["1", "200000"]);
                 sh.m.exec(&cmd)
@@ -1122,19 +1124,23 @@ fn a_reset_under_vsock_net_and_disk_traffic_loses_nothing() {
                 );
                 sh.ask(&line, LIMIT)
             });
-            // Up to 4 resets, 300 ms apart, while any of the three runs: several land in the traffic.
-            let mut forced = 0;
+            // Up to 4 resets, 300 ms apart, while any of the three runs, and one in the fetch.
+            let (mut forced, mut in_fetch, mut next) = (0, false, Instant::now());
             while !(seq.is_finished() && sum.is_finished() && fetch.is_finished()) {
-                if forced < 4 {
+                if !in_fetch && web.in_flight() > 0 {
                     sh.force_reset();
-                    forced += 1;
+                    in_fetch = true;
+                } else if forced < 4 && Instant::now() >= next {
+                    sh.force_reset();
+                    (forced, next) = (forced + 1, Instant::now() + Duration::from_millis(300));
                 }
-                thread::sleep(Duration::from_millis(300));
+                thread::sleep(Duration::from_millis(20));
             }
             (
                 seq.join().unwrap(),
                 sum.join().unwrap(),
                 fetch.join().unwrap(),
+                in_fetch,
             )
         });
         let log = sh.log.text();
@@ -1148,6 +1154,7 @@ fn a_reset_under_vsock_net_and_disk_traffic_loses_nothing() {
             "{} CPUs: {fetch:?} {log}",
             k.cpus
         );
+        assert!(in_fetch, "{} CPUs: no reset while the fetch waited", k.cpus);
         let during = resets(&log) - before;
         assert!(during >= 2, "{} CPUs: {during} resets: {log}", k.cpus);
         eprintln!("{} CPUs: {during} resets during the traffic", k.cpus);
