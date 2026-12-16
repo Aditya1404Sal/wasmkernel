@@ -93,7 +93,8 @@ pub struct DataArg {
 const KW_ASLR: &str = " kw.aslr=1";
 
 /// Swap for the guest: zram, or a swap file on the data disk behind zswap. `None`: Node's default
-/// size (half of the memory for zram, the whole memory for zswap), else MiB.
+/// size (half of the memory for zram, the whole memory for zswap), else MiB. A size below 1 MiB
+/// means no swap, as in Node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Swap {
     Zram(Option<u64>),
@@ -103,7 +104,7 @@ pub enum Swap {
 /// The command-line words that ask the base initramfs for `swap`.
 fn swap_args(swap: Option<Swap>) -> String {
     match swap {
-        None => String::new(),
+        None | Some(Swap::Zram(Some(0)) | Swap::Zswap(Some(0))) => String::new(),
         Some(Swap::Zram(None)) => " kw.zram=50%".into(),
         Some(Swap::Zram(Some(m))) => format!(" kw.zram={m}"),
         Some(Swap::Zswap(None)) => " zswap.enabled=1 kw.swapfile=100%".into(),
@@ -2725,6 +2726,8 @@ pub(crate) mod tests {
             " zswap.enabled=1 kw.swapfile=100%"
         );
         assert_eq!(swap_args(None), "");
+        assert_eq!(swap_args(Some(Swap::Zram(Some(0)))), "");
+        assert_eq!(swap_args(Some(Swap::Zswap(Some(0)))), "");
     }
 
     #[test]
