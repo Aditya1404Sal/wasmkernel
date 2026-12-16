@@ -168,9 +168,8 @@ pub(crate) fn fs_uuid(head: &[u8], fs: &str) -> Option<[u8; 16]> {
     head.get(at..at + 16)?.try_into().ok()
 }
 
-/// `inner` as a distro disk: read-only, with Node's content identity. A `sha256` (the caller's
-/// word for the image's hash) replaces the underlying disk's stamp; `name` is for messages.
-/// `source` is the state's name when the inner disk's own is not Node's `info.name` (a URL).
+/// `inner` as a read-only distro disk with Node's content identity: `sha256` replaces its stamp,
+/// `source` the state's name if the disk's own is no Node `info.name` (a URL); `name` is shown.
 pub(crate) fn distro_disk(
     mut inner: Box<dyn Disk>,
     name: &str,
