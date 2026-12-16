@@ -188,7 +188,8 @@ impl Machine {
     /// is this machine's alone: one another start took gives exit 1 `this Control already ran a
     /// machine` (`ControlUsed`), and one stopped before the start gives that stop (`Stopped`).
     /// `out` and `log` are called on the machine's threads and must not block; `log` also on an
-    /// `exec` or `spawn` caller's thread, for the distro's missing-account warning.
+    /// `exec` or `spawn` caller's thread, for the distro's missing-account warning. It has no
+    /// timeout: a boot may download the kernel or a distro image before it compiles.
     pub fn start(
         opts: Options,
         control: Arc<Control>,
@@ -305,7 +306,8 @@ impl Machine {
     }
 
     /// Stops the machine with `exit` unless it has ended or another stop came first; its exit,
-    /// once `join` returns.
+    /// once `join` returns. A CPU 0 that spins with interrupts off never ends: to bound the
+    /// wait, stop through the `Control` given to `start` and call `wait_timeout`.
     pub fn stop(&self, exit: Exit) -> Exit {
         self.0.control.stop(exit);
         self.join()
@@ -316,7 +318,8 @@ impl Machine {
     /// while the commit stores the snapshot on a thread of its own (`snapshot-commit`): stored,
     /// the machine stops there (or `opts.hold` decides); else it runs on and this returns
     /// `SnapshotError::NotCommitted`. Blocks until the snapshot ends: never call it from `out`
-    /// or `log`, which run on the machine's threads.
+    /// or `log`, which run on the machine's threads. A kernel that does not reach its point
+    /// holds it until the machine ends, so a caller that needs a bound stops the machine.
     pub fn snapshot(&self, opts: SnapshotOptions) -> Result<Arc<Snapshot>, SnapshotError> {
         self.0.control.snapshot(opts)
     }
