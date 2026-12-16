@@ -2019,7 +2019,7 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_connection_ends_a_computing_program_within_1_s() {
+    fn a_closed_connection_ends_a_computing_program_within_1_s_in_release() {
         let rig = rig();
         let server = serve(&rig, &WasiOptions::closed());
         let m = loop_wasm();
