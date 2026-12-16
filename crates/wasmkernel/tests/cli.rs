@@ -1547,3 +1547,29 @@ fn the_exit_waits_for_the_file() {
         "the file is smaller than its tmpfs file"
     );
 }
+
+/// `--zram` and `--zswap` give the guest swap (kw.zram=, zswap.enabled=1 kw.swapfile=).
+#[test]
+fn swap_flags_give_the_guest_swap() {
+    let Some(k) = real_kernel() else { return };
+    let dir = TempDir::new();
+    let d = real_run(
+        &dir,
+        &k,
+        &["--zram"],
+        r"{8}cat /proc/swaps\n{2}poweroff -f\n",
+    );
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(d.out.contains("/dev/zram0"), "{d:?}");
+    let img = dir.0.join("d.img");
+    let input = r"{8}cat /proc/swaps; cat /sys/module/zswap/parameters/enabled\n{2}poweroff -f\n";
+    let d = real_run(
+        &dir,
+        &k,
+        &["--zswap=16", "--data", img.to_str().unwrap()],
+        input,
+    );
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+    assert!(d.out.contains("/data/swapfile"), "{d:?}");
+    assert!(d.out.lines().any(|l| l.trim() == "Y"), "{d:?}");
+}

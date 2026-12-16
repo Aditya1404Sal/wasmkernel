@@ -92,6 +92,25 @@ pub struct DataArg {
 
 const KW_ASLR: &str = " kw.aslr=1";
 
+/// Swap for the guest: zram, or a swap file on the data disk behind zswap. `None`: Node's default
+/// size (half of the memory for zram, the whole memory for zswap), else MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swap {
+    Zram(Option<u64>),
+    Zswap(Option<u64>),
+}
+
+/// The command-line words that ask the base initramfs for `swap`.
+fn swap_args(swap: Option<Swap>) -> String {
+    match swap {
+        None => String::new(),
+        Some(Swap::Zram(None)) => " kw.zram=50%".into(),
+        Some(Swap::Zram(Some(m))) => format!(" kw.zram={m}"),
+        Some(Swap::Zswap(None)) => " zswap.enabled=1 kw.swapfile=100%".into(),
+        Some(Swap::Zswap(Some(m))) => format!(" zswap.enabled=1 kw.swapfile={m}"),
+    }
+}
+
 /// How to boot; what the flags of `cli.rs` set.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -106,6 +125,9 @@ pub struct Options {
     pub user: Option<String>,
     /// Appends ` kw.aslr=1` after `kw.user`: new bundles boot with guest ASLR off.
     pub aslr: bool,
+    /// Appends the swap words after `kw.user` and before `kw.aslr`; the data disk holds a
+    /// zswap file. A restore ignores it with the rest of the command line.
+    pub swap: Option<Swap>,
     pub mem_mib: u64,
     /// Offers the JIT to the kernel. Without it kwemu runs everything on its interpreter.
     pub jit: bool,
@@ -179,6 +201,7 @@ impl Default for Options {
             append: None,
             user: None,
             aslr: false,
+            swap: None,
             mem_mib: 512,
             jit: true,
             jit_budget: None,
@@ -1106,6 +1129,7 @@ fn boot(
         cmdline.push_str(" kw.user=");
         cmdline.push_str(user);
     }
+    cmdline.push_str(&swap_args(opts.swap));
     if opts.aslr {
         cmdline.push_str(KW_ASLR);
     }
@@ -1472,6 +1496,7 @@ pub(crate) mod tests {
             append: None,
             user: None,
             aslr: false,
+            swap: None,
             mem_mib: 64,
             jit: true,
             jit_budget: None,
@@ -2666,6 +2691,40 @@ pub(crate) mod tests {
             "a=1 kw.aslr=1"
         );
         assert_eq!(line(&b, &|o| o.aslr = false), "console=hvc0 rdinit=/init");
+    }
+
+    #[test]
+    fn swap_goes_between_kw_user_and_kw_aslr() {
+        let k = args_kernel();
+        let line = |wasm: &[u8], tune: &dyn Fn(&mut Options)| {
+            let r = run_wasm(wasm, tune);
+            assert_eq!(r.exit.code, 0, "{r:?}");
+            r.out.split('\0').nth(1).unwrap_or_default().to_string()
+        };
+        assert_eq!(
+            line(&k, &|o| o.swap = Some(Swap::Zram(None))),
+            "console=hvc0 rdinit=/init kw.zram=50%"
+        );
+        let b = with_section(
+            &with_section(&k, "unkernel.initrd", b"CPIO"),
+            "unkernel.cmdline",
+            b"a=1",
+        );
+        assert_eq!(
+            line(&b, &|o| {
+                o.initrd = Initrd::Bundled;
+                o.user = Some("root".into());
+                o.swap = Some(Swap::Zswap(Some(64)));
+                o.aslr = true;
+            }),
+            "a=1 kw.user=root zswap.enabled=1 kw.swapfile=64 kw.aslr=1"
+        );
+        assert_eq!(swap_args(Some(Swap::Zram(Some(8)))), " kw.zram=8");
+        assert_eq!(
+            swap_args(Some(Swap::Zswap(None))),
+            " zswap.enabled=1 kw.swapfile=100%"
+        );
+        assert_eq!(swap_args(None), "");
     }
 
     #[test]

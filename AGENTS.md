@@ -452,6 +452,13 @@ kernel's NR_CPUS).
   guest process has predictable addresses. A restore ignores it with the
   rest of the command line, and a bundle older than 8a09fc1 ignores
   `kw.aslr=1`.
+- **Swap.** `Options.swap` (`Swap::Zram(Option<u64>)` or `Swap::Zswap(..)`,
+  default `None`; the CLI's `--zram[=MiB]` and `--zswap[=MiB]`) appends
+  ` kw.zram=50%` or ` kw.zram=N`, or ` zswap.enabled=1 kw.swapfile=100%`
+  or ` kw.swapfile=N`, after ` kw.user=NAME` and before ` kw.aslr=1`. One
+  field, so the library cannot ask for both (Node's SDK throws then).
+  Zswap's file lives on the data disk, so it needs `--data`. A restore
+  ignores it.
 - The memory is created with initial = maximum = `--mem` MiB (default
   512) and never grows. A 32-bit `env.memory` is accepted, plain for the UP
   kernel and shared for the SMP kernel (Many CPUs, above); `vmlinux` (a
@@ -1903,6 +1910,10 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
 - `--mem` defaults to 512 (2048 in `js/cli.ts`).
 - A flag the host lacks, a bad value or a flag given twice is refused
   with one line and exit 255.
+- `--zram[=MiB]` and `--zswap[=MiB]` take a decimal number of 1 or more,
+  floored (`--zram=1.9` is 1); `js/cli.ts` takes whatever `Number()` reads,
+  such as `0x10`. Both given is refused, as there, and so is a flag given
+  twice.
 - `--input-delay` without `--input`, `--data ""` and `--distro ""` are
   refused (255); `js/cli.ts` ignores them.
 - More than 16 disks are refused (255, our own text); `js/cli.ts` refuses

@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use wasmkernel::{
     DataArg, Distro, ForwardSpec, HostDir, Initrd, MountOptions, MountSpec, Net, NetBackendKind,
-    Options, Shm, Snapshot, Vsock, WasiOptions, disk_of, is_name, normalize_mount_path,
+    Options, Shm, Snapshot, Swap, Vsock, WasiOptions, disk_of, is_name, normalize_mount_path,
 };
 
 pub(crate) const USAGE: &str = r#"Usage: wasmkernel [kernel.wasm | --kernel kernel.wasm]
        [--distro NAME|FILE|URL|none] [--disk FILE|URL[:ro]]... [--data FILE]
        [--data-template TPL] [--snapshot] [--initrd none|NAME|FILE]
        [--append "cmdline"] [--user NAME] [--aslr] [--mem MiB] [--timeout seconds]
-       [--input "text"] [--input-delay seconds] [--size COLSxROWS]
+       [--zram[=MiB] | --zswap[=MiB]] [--input "text"] [--input-delay seconds] [--size COLSxROWS]
        [--no-net | --net-wisp URL] [--net-mtu N]
        [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--shm] [--wasi]
@@ -41,6 +41,13 @@ rdinit=/init" unless --append is given). --append replaces the command line,
 New bundles boot with the guest's address-space layout randomisation off (their
 initramfs writes 0 to kernel.randomize_va_space); --aslr turns it on (Linux's
 default, 2) by appending kw.aslr=1 to the command line. Older bundles ignore it.
+
+--zram gives the guest swap on zram (/dev/zram0, compressed with lz4; the base
+initramfs sets it up with kw.zram=): half of --mem, or --zram=MiB. It takes
+memory only for what is swapped out, at about half its size. --zswap instead
+gives it a swap file on the data disk (--data; /data/swapfile) of --mem, or
+--zswap=MiB, behind zswap, which keeps swapped pages compressed in memory and
+writes those it evicts to the file (zswap.enabled=1 kw.swapfile=).
 
 --distro picks the distro image, attached read-only as /dev/wda before any
 --disk and --data: alpine (the default) or debian, none (the base shell:
@@ -249,7 +256,7 @@ it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
 when FILE cannot be written within 600 s, the machine runs on and FILE stays as
 it was; a stop while it writes FILE gives it up, with the stop's exit code),
 and --restore FILE resumes one instead of booting, with the same kernel (the
-snapshot carries the memory size; --mem, --initrd and --append do not apply)
+snapshot carries the memory size; --mem, --zram, --zswap, --initrd and --append do not apply)
 and the same devices (--shm, --no-vsock and --no-net as when it was saved), on
 as many CPUs (--cpus defaults to the snapshot's; another count is refused).
 --mount directories survive, with the guest's open files on them: pass the same
@@ -522,6 +529,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut forwards, mut mounts) = (Vec::new(), Vec::<MountArg>::new());
     let (mut shm, mut wasi, mut aslr) = (false, false, false);
     let (mut cpus, mut restore) = (None, None);
+    let (mut zram, mut zswap) = (None, None);
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
@@ -563,6 +571,23 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                 let m = count::<u64>(v).filter(|&m| m > 0);
                 let m = m.ok_or_else(|| format!("--mem MiB: a whole number above 0, not {v:?}"))?;
                 once(&mut mem, m, a)?;
+            }
+            "--zram" | "--zswap" => {
+                once(if a == "--zram" { &mut zram } else { &mut zswap }, None, a)?
+            }
+            _ if a.starts_with("--zram=") || a.starts_with("--zswap=") => {
+                let (name, v) = a.split_once('=').unwrap_or_default();
+                // As Node's Number(v) >= 1; a fraction is floored.
+                let mib = v.parse::<f64>().ok().filter(|m| m.is_finite() && *m >= 1.0);
+                let Some(mib) = mib else {
+                    return Err(format!("{a}: {name} or {name}=MiB"));
+                };
+                let slot = if name == "--zram" {
+                    &mut zram
+                } else {
+                    &mut zswap
+                };
+                once(slot, Some(mib as u64), name)?;
             }
             "--timeout" | "--input-delay" => {
                 let v = value("seconds")?;
@@ -652,6 +677,12 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             _ => return Err(format!("unknown flag {a} (see --help)")),
         }
     }
+    let swap = match (zram, zswap) {
+        (Some(_), Some(_)) => return Err("--zram and --zswap: choose one".into()),
+        (Some(m), None) => Some(Swap::Zram(m)),
+        (None, Some(m)) => Some(Swap::Zswap(m)),
+        (None, None) => None,
+    };
     // An empty --input is no --input, as in js/cli.ts.
     let input = input.filter(|i| !i.is_empty());
     if delay.is_some() && input.is_none() {
@@ -693,6 +724,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         append,
         user,
         aslr,
+        swap,
         mem_mib: mem.unwrap_or(defaults.mem_mib),
         jit,
         jit_budget: budget,
@@ -856,6 +888,37 @@ mod tests {
             Parsed::Refused(m) => m,
             _ => panic!("{a:?} was not refused"),
         }
+    }
+
+    #[test]
+    fn swap_flags_parse_as_js_cli() {
+        let swap = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts.swap,
+            _ => panic!("{a:?}"),
+        };
+        assert_eq!(swap(&["k"]), None);
+        assert_eq!(swap(&["k", "--zram"]), Some(Swap::Zram(None)));
+        assert_eq!(swap(&["k", "--zram=64"]), Some(Swap::Zram(Some(64))));
+        assert_eq!(swap(&["k", "--zram=1.9"]), Some(Swap::Zram(Some(1))));
+        assert_eq!(swap(&["k", "--zswap=16"]), Some(Swap::Zswap(Some(16))));
+        assert_eq!(swap(&["k", "--zswap"]), Some(Swap::Zswap(None)));
+        for v in ["0", "", "x", "-3", "inf", "0.5"] {
+            let a = format!("--zram={v}");
+            assert_eq!(refused(&["k", &a]), format!("{a}: --zram or --zram=MiB"));
+        }
+        assert_eq!(
+            refused(&["k", "--zswap=0"]),
+            "--zswap=0: --zswap or --zswap=MiB"
+        );
+        assert_eq!(
+            refused(&["k", "--zram", "--zswap"]),
+            "--zram and --zswap: choose one"
+        );
+        assert_eq!(
+            refused(&["k", "--zram", "--zram=8"]),
+            "--zram is given twice"
+        );
+        assert!(swap(&["k", "--restore", "a", "--zram"]).is_some());
     }
 
     #[test]
@@ -1448,6 +1511,8 @@ mod tests {
         "user",
         "aslr",
         "mem",
+        "zram",
+        "zswap",
         "timeout",
         "input",
         "input-delay",
@@ -1506,7 +1571,7 @@ mod tests {
             (!n.is_empty() && !n.ends_with('-')).then_some(n)
         };
         for (i, _) in text.char_indices() {
-            for pre in ["opt(\"", "flag(\"", "\"--"] {
+            for pre in ["opt(\"", "flag(\"", "sizeFlag(\"", "\"--"] {
                 if b[i..].starts_with(pre.as_bytes()) {
                     out.extend(name_at(i + pre.len()));
                 }
