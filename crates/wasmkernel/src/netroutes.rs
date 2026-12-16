@@ -245,7 +245,8 @@ pub(crate) fn parse_head(head: &[u8]) -> Req {
 }
 
 /// Node's parse(): the complete heads at the front of `text`, each with the bytes it took. A
-/// request that closes, or 431, sets `closing`; then `text` is dropped.
+/// request that closes, or 431, sets `closing`; then `text` is dropped. A whole head over
+/// `MAX_HEAD` is 431 too (Node parses it).
 fn take_requests(text: &mut Vec<u8>, closing: &mut bool) -> Vec<(Req, usize)> {
     let mut out = Vec::new();
     let mut taken = 0;
@@ -253,11 +254,13 @@ fn take_requests(text: &mut Vec<u8>, closing: &mut bool) -> Vec<(Req, usize)> {
         let (pairs, _) = text[taken..].as_chunks::<2>();
         taken += pairs.iter().take_while(|c| *c == b"\r\n").count() * 2;
         let rest = &text[taken..];
-        let Some(i) = find(rest, b"\r\n\r\n") else {
-            if rest.len() > MAX_HEAD {
-                out.push((Req::bad("GET".into(), 431), 0));
-                *closing = true;
-            }
+        let end = find(rest, b"\r\n\r\n");
+        if end.unwrap_or(rest.len()) > MAX_HEAD {
+            out.push((Req::bad("GET".into(), 431), 0));
+            *closing = true;
+            break;
+        }
+        let Some(i) = end else {
             break;
         };
         let req = parse_head(&rest[..i]);
@@ -1601,6 +1604,35 @@ mod tests {
         assert_eq!(text(&g.bytes), rt6);
         assert!(rt6.contains("Content-Length: 36\r\n"));
         assert!(g.ended, "{g:?}");
+    }
+
+    #[test]
+    fn a_whole_head_over_16_kib_is_431_too() {
+        let served = Arc::new(AtomicUsize::new(0));
+        let n = served.clone();
+        let counted = handler(move |_| {
+            n.fetch_add(1, AcqRel);
+            Ok(RouteResponse::new(200, "hi"))
+        });
+        let mut r = rig(vec![("api.local", counted)], None);
+        // 40 KiB of headers with the blank line, in one write.
+        r.open(1, API);
+        let mut big = b"GET / HTTP/1.1\r\nHost: api.local\r\n".to_vec();
+        while big.len() < 40 * 1024 {
+            big.extend_from_slice(b"a:\r\n");
+        }
+        big.extend_from_slice(b"\r\n");
+        let g = r.ask(1, &big, |g| g.closed.is_some());
+        let rt = simple("431 Request Header Fields Too Large", "close");
+        assert_eq!(text(&g.bytes), rt);
+        assert_eq!(served.load(Acquire), 0, "the handler never ran");
+        // A head of 16 KiB to its blank line is served.
+        r.open(2, API);
+        let mut edge = b"GET / HTTP/1.1\r\nHost: api.local\r\nX-Long: ".to_vec();
+        edge.resize(MAX_HEAD, b'a');
+        edge.extend_from_slice(b"\r\n\r\n");
+        let g = r.ask(2, &edge, |g| text(&g.bytes).ends_with("hi"));
+        assert!(text(&g.bytes).starts_with("HTTP/1.1 200 OK\r\n"), "{g:?}");
     }
 
     /// Reads `parts`, one per read.

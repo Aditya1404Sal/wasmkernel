@@ -2531,7 +2531,9 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     text (Node: `fetch failed`); a `Bytes` body always sends Content-Length;
     the status text is Node's reason table (ureq keeps none); routes answer
     GET and HEAD only, as Node; a handler's caught panic also prints Rust's
-    panic line. Node has no cap on routed connections.
+    panic line. Node has no cap on routed connections. A request head over
+    16 KiB is 431 also when its end came in the same write (Node parses
+    it).
   - **Routed addresses are name addresses**: the address `Policy` (this
     host's own) does not apply to them, and routed names resolve with
     `Policy.dns` off.
