@@ -2826,8 +2826,9 @@ export UNKERNEL_TEST_GUEST_BIN=<a folder with ws-echo>
 cargo +stable test --release --all-features -- --test-threads=2
 ```
 
-Two tests are load-sensitive (kwtest's park latency at 2 CPUs with the JIT
-reset, `machine::tests::kwtest_passes_on_2_and_4_cpus`, and
+Two tests are load-sensitive (kwtest's timing checks under load, a JIT rewrite
+seen across CPUs or a move of a busy thread:
+`machine::tests::kwtest_passes_on_2_and_4_cpus` and
 `resettest::kwtest_passes_across_resets`): on a busy machine they can fail
 once and pass alone. A test that counts threads settles first (a warm-up
 machine makes the threads wasmtime keeps for the process, and the count
