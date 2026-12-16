@@ -7,7 +7,7 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread;
@@ -130,6 +130,7 @@ struct Inner {
     wakers: Arc<ExitWakers>,
     default_user: Option<Arc<DefaultUser>>,
     live: Arc<LiveTasks>,
+    left_running: Arc<AtomicU32>,
 }
 
 /// The wakers of `Machine::poll_wait`, one per task: all are woken at the exit. None after it.
@@ -250,6 +251,7 @@ impl Machine {
                     })
                 }),
                 live: boot.live,
+                left_running: boot.left_running,
             }))),
             Some(Ok(Err(e))) => Err(e),
             // The thread ended before its boot was told.
@@ -303,6 +305,12 @@ impl Machine {
     /// Live guest task stacks across the CPUs now.
     pub fn live_tasks(&self) -> u32 {
         self.0.live.count()
+    }
+
+    /// After the end, the CPUs that did not stop within 2 s (a kernel without the D7 fix) and
+    /// were left running: each keeps its thread and the guest memory. 0 while the machine runs.
+    pub fn cpus_left_running(&self) -> u32 {
+        self.0.left_running.load(SeqCst)
     }
 
     /// Stops the machine with `exit` unless it has ended or another stop came first; its exit,
@@ -806,6 +814,7 @@ impl Machine {
             exit,
             default_user: None,
             live: LiveTasks::new(None),
+            left_running: Arc::default(),
         }))
     }
 
@@ -830,6 +839,7 @@ impl Machine {
             exit,
             default_user: None,
             live: LiveTasks::new(None),
+            left_running: Arc::default(),
         }))
     }
 
@@ -854,6 +864,7 @@ impl Machine {
                 settled: AtomicBool::new(false),
             })),
             live: LiveTasks::new(None),
+            left_running: Arc::default(),
         }))
     }
 }

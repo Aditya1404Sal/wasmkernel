@@ -8,7 +8,7 @@ use std::fmt::Display;
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -214,6 +214,8 @@ pub(crate) struct Shared {
     pub discard: AtomicBool,
     /// Every CPU's task stacks, and `Options::max_tasks`.
     pub live: Arc<LiveTasks>,
+    /// The CPUs that did not stop at the end and were left running.
+    pub left_running: Arc<AtomicU32>,
     /// The start failed because the restore does not fit this machine.
     restore_refused: AtomicBool,
     exit: Mutex<Option<Exit>>,
@@ -239,6 +241,7 @@ impl Shared {
             clock: MachineClock::new(),
             discard: AtomicBool::new(false),
             live: LiveTasks::new(None),
+            left_running: Arc::default(),
             restore_refused: AtomicBool::new(false),
             exit: Mutex::new(None),
             log: Mutex::new(log),
@@ -312,6 +315,8 @@ pub(crate) struct Boot {
     pub watch_user: Option<Log>,
     /// The task count of `Machine::live_tasks`.
     pub live: Arc<LiveTasks>,
+    /// `Machine::cpus_left_running`.
+    pub left_running: Arc<AtomicU32>,
 }
 
 /// Starts the channel, boots, runs and ends one machine on the calling thread. `on_boot` is called once: with the `Boot`
@@ -360,7 +365,7 @@ pub(crate) fn run_machine(
             .with_channel(api.clone(), given);
         let watch_user =
             (opts.distro != Distro::None && api.is_some()).then(|| thread_log(&shared));
-        let live = shared.live.clone();
+        let (live, left_running) = (shared.live.clone(), shared.left_running.clone());
         let booted = |s: Option<Arc<ShmShared>>, cpus: u32| {
             shm = s.clone();
             if let Some(f) = on_boot.take() {
@@ -370,6 +375,7 @@ pub(crate) fn run_machine(
                     cpus,
                     watch_user,
                     live,
+                    left_running,
                 }));
             }
         };
@@ -2491,6 +2497,36 @@ pub(crate) mod tests {
         assert_eq!(r.exit.code, 253, "{r:?}");
         let line = "[host] CPU 1 did not stop within 2 s; left running\n";
         assert_eq!(r.log, format!("[host] kernel panic: \n{line}"), "{r:?}");
+    }
+
+    #[test]
+    fn a_machine_counts_the_cpus_it_left_running() {
+        let cpu0 =
+            format!("{START_1} (call $wait0 (i32.const {DONE})) (call $exit (i32.const 253))");
+        let parked = r#"(loop $park
+                 (drop (memory.atomic.wait32 (i32.const 1344) (i32.const 0) (i64.const -1)))
+                 (br $park))"#;
+        let ends = |cpu1: &str| {
+            let dir = TempDir::new();
+            let opts = Options {
+                cpus: 2,
+                ..kernel_options(&dir, &wat(&smp_kernel(&cpu0, cpu1)))
+            };
+            let (o, g) = (Box::new(io::sink()), Box::new(io::sink()));
+            let m =
+                crate::api::Machine::start_in(opts.clone(), lookup(&opts), Control::new(), o, g);
+            let m = m.expect("the machine starts");
+            assert_eq!(
+                m.wait_timeout(Duration::from_secs(30)).map(|e| e.code),
+                Some(253)
+            );
+            m.cpus_left_running()
+        };
+        assert_eq!(
+            ends(&format!("(call $raise0 (i32.const {DONE})) {parked}")),
+            1
+        );
+        assert_eq!(ends(&format!("(call $raise0 (i32.const {DONE}))")), 0);
     }
 
     #[test]

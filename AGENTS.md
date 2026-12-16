@@ -331,7 +331,8 @@ kernel's NR_CPUS).
   most 2 s, notifies each started CPU's word and sets bit 27 (kick) in it,
   because a bare notify does not end the idle wait of a CPU with no timer
   armed; a CPU still running after that is logged `[host] CPU N did not stop
-  within 2 s; left running` and its thread is left. Then `irq0` is closed
+  within 2 s; left running`, its thread is left, and
+  `Machine::cpus_left_running` counts it. Then `irq0` is closed
   (close and notify CPU 0's word, 100 ms more; `[host] the interrupt
   watcher did not stop; left running` if it does not end). When another CPU
   ends first (its `proc_exit`, a trap, a fatal), it records the exit (the

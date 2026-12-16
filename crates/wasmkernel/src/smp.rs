@@ -330,6 +330,8 @@ impl Smp {
         }
         let mut left: Vec<u32> = running.iter().map(|(cpu, _)| *cpu).collect();
         left.sort_unstable();
+        let n = left.len() as u32;
+        p.shared.left_running.fetch_add(n, Ordering::Relaxed);
         self.watching.store(false, Ordering::Relaxed);
         let irq0 = lock(&self.watcher).take();
         let until = deadline + WATCH_WAIT;
