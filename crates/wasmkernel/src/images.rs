@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::io;
 use std::sync::Arc;
 
-use crate::disk::{Completions, Disk, ReadDone, Ticket};
+use crate::disk::{Completions, Disk, F_RO, ReadDone, Ticket};
 use crate::machine::Distro;
 use crate::release::{Lookup, Release, release, release_distro, release_kernel};
 use crate::snapshot::DiskState;
@@ -170,9 +170,11 @@ pub(crate) fn fs_uuid(head: &[u8], fs: &str) -> Option<[u8; 16]> {
 
 /// `inner` as a distro disk: read-only, with Node's content identity. A `sha256` (the caller's
 /// word for the image's hash) replaces the underlying disk's stamp; `name` is for messages.
+/// `source` is the state's name when the inner disk's own is not Node's `info.name` (a URL).
 pub(crate) fn distro_disk(
     mut inner: Box<dyn Disk>,
     name: &str,
+    source: Option<&str>,
     sha256: Option<&str>,
     done: &Arc<Completions>,
 ) -> Result<Box<dyn Disk>, String> {
@@ -203,6 +205,7 @@ pub(crate) fn distro_disk(
     Ok(Box::new(DistroDisk {
         inner,
         identity,
+        source: source.map(str::to_string),
         sha256: sha256.map(str::to_string),
     }))
 }
@@ -211,6 +214,7 @@ pub(crate) fn distro_disk(
 struct DistroDisk {
     inner: Box<dyn Disk>,
     identity: String,
+    source: Option<String>,
     sha256: Option<String>,
 }
 
@@ -219,7 +223,8 @@ impl Disk for DistroDisk {
         self.inner.size()
     }
     fn flags(&self) -> u32 {
-        self.inner.flags()
+        // Node's DistroDisk is F_RO alone, with no write cache.
+        F_RO
     }
     fn read(
         &mut self,
@@ -236,9 +241,11 @@ impl Disk for DistroDisk {
     fn snapshot_state(&self) -> Result<DiskState, String> {
         let inner = self.inner.snapshot_state().ok();
         Ok(DiskState {
-            name: inner
-                .as_ref()
-                .map_or("the distro image".into(), |s| s.name.clone()),
+            name: self.source.clone().unwrap_or_else(|| {
+                inner
+                    .as_ref()
+                    .map_or("the distro image".into(), |s| s.name.clone())
+            }),
             identity: self.identity.clone(),
             generation: 0,
             stamp: match &self.sha256 {
@@ -612,6 +619,7 @@ pub(crate) mod tests {
         distro_disk(
             Box::new(file),
             "d.erofs",
+            None,
             sha256,
             &crate::disk::Completions::new(crate::console::Control::new()),
         )
@@ -628,6 +636,11 @@ pub(crate) mod tests {
         let plain = distro_of_head(None).unwrap().snapshot_state().unwrap();
         assert!(plain.stamp.unwrap().starts_with("size=65536 mtime="));
         assert_eq!(plain.identity, d.snapshot_state().unwrap().identity);
+    }
+
+    #[test]
+    fn a_distro_disk_is_read_only_and_nothing_else() {
+        assert_eq!(distro_of_head(None).unwrap().flags(), crate::disk::F_RO);
     }
 
     #[test]
@@ -712,7 +725,7 @@ pub(crate) mod tests {
                 eprintln!("skipped {name}: its mtime is not the recorded one ({now}, {stamp})");
                 continue;
             }
-            let mut d = distro_disk(Box::new(file), name, None, &done).unwrap();
+            let mut d = distro_disk(Box::new(file), name, None, None, &done).unwrap();
             let got = d.snapshot_state().unwrap();
             assert_eq!(got.identity, want["identity"].as_str().unwrap(), "{name}");
             assert_eq!(got.stamp.as_deref(), Some(stamp), "{name}");

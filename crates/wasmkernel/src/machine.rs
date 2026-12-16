@@ -1229,7 +1229,7 @@ fn open_distro(
     disk.read(0, &mut head, Ticket(0), done)
         .map_err(|e| format!("cannot read the distro {shown}: {e}"))?;
     images::check_distro(&head, shown, log)?;
-    images::distro_disk(Box::new(disk), shown, sha256, done)
+    images::distro_disk(Box::new(disk), shown, None, sha256, done)
 }
 
 /// A distro URL: strict and without an overlay, checked by the probe's chunk 0.
@@ -1238,7 +1238,8 @@ fn open_distro_url(url: &str, done: &Arc<Completions>, log: &Log) -> Result<Box<
     let disk = HttpDisk::open(url, true, &HttpConfig::default(), log.clone())
         .map_err(|e| format!("cannot open the distro {e}"))?;
     images::check_distro(disk.head(), url, &**log)?;
-    images::distro_disk(Box::new(disk), url, None, done)
+    // Node's `info.name` for a URL is the URL alone.
+    images::distro_disk(Box::new(disk), url, Some(url), None, done)
 }
 
 /// With `snapshot`, a writable file is opened read-only under an in-memory overlay. A URL is
@@ -3208,6 +3209,17 @@ pub(crate) mod tests {
             path: s.url(),
             read_only,
         }
+    }
+
+    #[test]
+    fn a_url_distro_snapshots_under_its_url_alone() {
+        let mut image = head(Fs::Erofs, "kwroot");
+        image.resize(65536, 0);
+        let s = Server::new(image, &[]);
+        let done = Completions::new(Control::new());
+        let (log, _) = kept_log();
+        let disk = open_distro_url(&s.url(), &done, &log).unwrap();
+        assert_eq!(disk.snapshot_state().unwrap().name, s.url());
     }
 
     const POLL: &str = r#"(import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))"#;
