@@ -3,7 +3,7 @@
 
 [package]
 name = "wasmkernel-guest"
-description = "wasmkernel guest crate"
+description = "The wasmkernel:sandbox WIT as an async Rust API for agents built as wasm32-wasip2 components"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,7 @@ publish.workspace = true
 
 [features]
 # Serves the same WIT under the wasmcloud package name, so the agent runs under the wasmCloud plugin.
+# Not additive: one crate that turns it on switches every user of this crate in the build.
 wasmcloud-names = []
 
 [dependencies]
