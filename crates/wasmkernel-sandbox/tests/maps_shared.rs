@@ -114,13 +114,15 @@ fn two_sandboxes_share_one_counter() {
     }
     assert_eq!(maps::reserved(), 0);
 
-    // 28,000 less Auto's tenth is 25,200: three budgets.
-    maps::override_max_map_count(Some(28_000));
-    let lowered = "wasmkernel-sandbox: max_sandboxes 16 lowered to 3 by vm.max_map_count 28000";
+    // Less Auto's tenth, n holds three budgets and not four, at any CPU count.
+    let n = 3 * budget * 10 / 9 + 64;
+    maps::override_max_map_count(Some(n));
+    let lowered =
+        format!("wasmkernel-sandbox: max_sandboxes 16 lowered to 3 by vm.max_map_count {n}");
     let new = || {
         lock(&WARNS).clear();
         let sbs = Sandboxes::new(cfg()).unwrap();
-        assert_eq!(*lock(&WARNS), [lowered]);
+        assert_eq!(*lock(&WARNS), [lowered.as_str()]);
         assert_eq!(sbs.stats().max_sandboxes, 3);
         sbs
     };

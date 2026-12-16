@@ -42,7 +42,7 @@ fn settled_threads() -> u32 {
 }
 
 /// Runs the bomb `cmd` (ash exits at the first refused fork), then kills the sleeps it leaves in
-/// its process group, so the guest is below `threads-max` again. Its stderr and exit.
+/// its process group and waits until the guest is below `threads-max` again. Its stderr and exit.
 fn bomb(sb: &Sandbox, cmd: Cmd) -> (String, Result<Exit, Error>) {
     let mut running = sb
         .spawn(cmd, Limits::time(slack(Duration::from_secs(60))))
@@ -62,6 +62,12 @@ fn bomb(sb: &Sandbox, cmd: Cmd) -> (String, Result<Exit, Error>) {
     };
     let killed = eventually(slack(Duration::from_secs(10)), || kill().is_ok());
     assert!(killed, "the bomb's group stays: {:?}", kill());
+    // The killed sleeps hold threads-max until init reaps them: a fork works again after.
+    let echo = || sb.run(Cmd::new("echo ok").root(), Limits::default());
+    let forks = eventually(slack(Duration::from_secs(10)), || {
+        echo().is_ok_and(|out| out.exit == Exit::Status(0))
+    });
+    assert!(forks, "no fork after the bomb's kill: {:?}", echo());
     (String::from_utf8_lossy(&err).into_owned(), exit)
 }
 
