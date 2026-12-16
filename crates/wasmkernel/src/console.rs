@@ -535,7 +535,8 @@ impl Control {
     }
 
     /// Raises IRQ_SYNC at the next `sched_yield` or `poll_oneoff` and waits; the time it took.
-    /// With reports: a sync begun after the call has ended and each disk's newest flush succeeded.
+    /// With reports: a sync begun after the call has ended and each persistent disk's
+    /// newest flush started by the end of that sync has succeeded.
     /// Without reports: every persistent disk has a FLUSH that succeeded after the raise.
     /// Without persistent disks it is `Ok` at once.
     pub fn sync(&self, timeout: Duration) -> Result<Duration, SyncEnd> {

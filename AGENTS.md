@@ -848,8 +848,8 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   imports `wasm_sync_begin` and `wasm_sync_end` (unkernel 6a1d57d on)
   reports each sync it runs: the wait ends once a sync that began after
   the request has ended and the newest flush of each persistent disk (a
-  writable file, not under an overlay) has succeeded. An older kernel
-  keeps the earlier rule: a FLUSH that succeeded after that raise on
+  writable file, not under an overlay) started by the end of that sync
+  has succeeded. An older kernel keeps the earlier rule: a FLUSH that succeeded after that raise on
   every persistent disk. Then it logs
   `[host] sync: block flush after N ms`, or
   `[host] sync: no block flush within 10 s` and clears bit 4, which a
