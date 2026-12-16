@@ -44,7 +44,7 @@ impl fmt::Display for Error {
         match self {
             Error::InvalidName(t) => write!(f, "invalid-name: {t}"),
             Error::NoSuchSandbox => f.write_str("no-such-sandbox"),
-            Error::LimitReached(l) => write!(f, "limit-reached: {l:?}"),
+            Error::LimitReached(l) => write!(f, "limit-reached: {l}"),
             Error::Busy(t) => write!(f, "busy: {t}"),
             Error::SandboxEnded(t) => write!(f, "sandbox-ended: {t}"),
             Error::NoSavedState => f.write_str("no-saved-state"),
@@ -104,7 +104,7 @@ mod tests {
         assert_eq!(Error::NoSuchSandbox.to_string(), "no-such-sandbox");
         assert_eq!(
             Error::LimitReached(Limit::TimeLimit).to_string(),
-            "limit-reached: TimeLimit"
+            "limit-reached: time-limit"
         );
         assert_eq!(Limit::MapCount.to_string(), "map-count");
         assert_eq!(Error::Config("cpus".into()).to_string(), "config: cpus");
