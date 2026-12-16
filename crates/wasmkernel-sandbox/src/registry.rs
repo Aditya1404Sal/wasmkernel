@@ -95,6 +95,8 @@ pub(crate) struct OwnerTable {
     slots: usize,
     /// Names being saved now, which count against `max_saved_per_owner` before their file is there.
     pub(crate) saving: HashSet<String>,
+    /// Saves that have ended: a listing of the folder taken across one may miss its file.
+    pub(crate) saves_ended: u64,
 }
 
 impl OwnerTable {

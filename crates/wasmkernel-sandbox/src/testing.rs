@@ -17,6 +17,8 @@ use crate::slot::lock;
 pub(crate) static BEFORE_ADMIT: Point = Point::new();
 /// A fork that holds its op, before its snapshot.
 pub(crate) static FORK_HELD: Point = Point::new();
+/// A save that has listed its owner's saved states.
+pub(crate) static LISTED: Point = Point::new();
 
 /// A place in the code where the next thread waits while a test holds it.
 pub(crate) struct Point(Mutex<Option<Arc<Gate>>>);

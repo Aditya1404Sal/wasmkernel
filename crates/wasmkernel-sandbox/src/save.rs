@@ -45,7 +45,9 @@ struct Saving<'a> {
 
 impl Drop for Saving<'_> {
     fn drop(&mut self) {
-        lock(&self.owner.table).saving.remove(&self.name);
+        let mut table = lock(&self.owner.table);
+        table.saving.remove(&self.name);
+        table.saves_ended = table.saves_ended.wrapping_add(1);
     }
 }
 
@@ -198,24 +200,34 @@ impl Inner {
 
     /// Counts `name` against `max_saved_per_owner` (the files there and the saves under way)
     /// until the returned guard drops; a name that is saved already is replaced, not counted twice.
+    /// The folder is listed outside the owner's table lock, which the keeper takes too.
     fn reserve_saved<'a>(
         &self,
         paths: &Paths,
         owner: &'a OwnerState,
         name: &str,
     ) -> Result<Saving<'a>, Error> {
-        let mut table = lock(&owner.table);
-        let mut names: HashSet<String> =
-            store::saved_names(paths, &owner.okey).into_iter().collect();
-        names.extend(table.saving.iter().cloned());
-        if names.len() >= self.config.limits.max_saved_per_owner && !names.contains(name) {
-            return Err(Error::LimitReached(Limit::SavedPerOwner));
+        loop {
+            let ended = lock(&owner.table).saves_ended;
+            let listed = store::saved_names(paths, &owner.okey);
+            #[cfg(test)]
+            crate::testing::LISTED.pass();
+            let mut table = lock(&owner.table);
+            // A save that ended meanwhile may have written a file the list missed.
+            if table.saves_ended != ended {
+                continue;
+            }
+            let mut names: HashSet<String> = listed.into_iter().collect();
+            names.extend(table.saving.iter().cloned());
+            if names.len() >= self.config.limits.max_saved_per_owner && !names.contains(name) {
+                return Err(Error::LimitReached(Limit::SavedPerOwner));
+            }
+            table.saving.insert(name.to_string());
+            return Ok(Saving {
+                owner,
+                name: name.to_string(),
+            });
         }
-        table.saving.insert(name.to_string());
-        Ok(Saving {
-            owner,
-            name: name.to_string(),
-        })
     }
 
     /// Claims each running sandbox unused for `idle` with no command, with op `Suspend`; it
@@ -347,6 +359,45 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Config, Kernels};
+    use crate::testing::LISTED;
+    use wasmkernel::KernelSet;
+
+    /// The shared state of a `Sandboxes` with a save folder and a set of stand-in files.
+    fn inner(dir: &std::path::Path) -> Inner {
+        let (k, i) = (dir.join("k.wasm"), dir.join("i.erofs"));
+        std::fs::write(&k, b"k").unwrap();
+        std::fs::write(&i, b"i").unwrap();
+        let set = KernelSet::new(&k, &"a".repeat(64), &i, &"b".repeat(64)).unwrap();
+        let cfg = Config {
+            kernels: Kernels::Set(set.clone()),
+            save_dir: Some(dir.join("saves")),
+            ..Config::default()
+        };
+        Inner::new(cfg, set)
+    }
+
+    #[test]
+    fn a_save_lists_its_folder_outside_the_owners_table_lock() {
+        let dir = std::env::temp_dir().join(format!("wks-listed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = inner(&dir);
+        let owner = inner.default_owner.clone();
+        let paths = inner.save_paths().unwrap();
+        let listed = LISTED.arm();
+        thread::scope(|s| {
+            let saving = s.spawn(|| inner.reserve_saved(paths, &owner, "a").map(drop));
+            assert!(listed.reached(Duration::from_secs(5)), "no listing");
+            let free = owner.table.try_lock().is_ok();
+            listed.release();
+            assert!(
+                free,
+                "the owner's table is locked while its folder is listed"
+            );
+            saving.join().unwrap().unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_snapshot_busy_for_half_a_second_is_taken_and_one_busy_for_good_is_not() {
