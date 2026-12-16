@@ -300,19 +300,6 @@ fn owner_close_does_not_wait_for_a_base_build() {
 }
 
 #[test]
-fn shutdown_waits_for_a_dropped_owners_close() {
-    let Some(sbs) = sandboxes(|_| {}) else { return };
-    let y = sbs.owner(spec("y")).unwrap();
-    y.open("a").unwrap();
-    assert_eq!(sbs.stats().live, 1);
-    // The keeper closes `y` on a job thread of its own; shutdown waits for that close too.
-    drop(y);
-    thread::sleep(Duration::from_millis(20));
-    sbs.shutdown();
-    assert_eq!(sbs.stats().live, 0);
-}
-
-#[test]
 fn the_shell_state_lives_in_guest_state_dir() {
     for dir in ["/run/wks-test", "/run/wasmkernel-sandbox"] {
         let Some(sbs) = sandboxes(|c| c.guest_state_dir = dir.into()) else {

@@ -878,6 +878,8 @@ impl Inner {
     /// still starting (a base build) is not waited for: its start stops it.
     pub(crate) fn close_owner(&self, owner: &Arc<OwnerState>) {
         let slots = Self::drain(owner);
+        #[cfg(test)]
+        crate::testing::DRAINED.pass();
         lock(&self.registry).owners.remove(&owner.id);
         let all = slots.into_iter().map(|s| (owner.clone(), s)).collect();
         self.close_all(all, "the owner is closed", Closing::NotStarting);
@@ -942,10 +944,11 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
 
-    use crate::testing::{self, BEFORE_BOOT};
+    use crate::testing::{self, BEFORE_BOOT, DRAINED};
     use crate::{Error, OwnerSpec, Sandboxes};
 
     fn spec(key: &str) -> OwnerSpec {
@@ -977,5 +980,32 @@ mod tests {
             assert!(!early, "shutdown returned while a start ran");
         });
         assert_eq!(sbs.stats().live, 0);
+    }
+
+    /// The keeper closes a dropped owner on a thread of its own; `shutdown` waits for that close.
+    #[test]
+    fn shutdown_waits_for_a_dropped_owners_close() {
+        let _serial = testing::serial();
+        let dir = std::env::temp_dir().join(format!("wks-drained-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = Arc::new(testing::stand_in(&dir, |_| {}));
+        let keeper = inner.keeper.start(Arc::downgrade(&inner), None, "t".into());
+        keeper.unwrap();
+        let sbs = Sandboxes { inner };
+        let drained = DRAINED.arm();
+        drop(sbs.owner(spec("y")).unwrap());
+        assert!(drained.reached(Duration::from_secs(5)), "no close");
+        thread::scope(|s| {
+            let shutting = s.spawn(|| sbs.shutdown());
+            thread::sleep(Duration::from_millis(200));
+            let early = shutting.is_finished();
+            drained.release();
+            shutting.join().unwrap();
+            assert!(
+                !early,
+                "shutdown returned while a dropped owner's close ran"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

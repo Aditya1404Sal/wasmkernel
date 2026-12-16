@@ -23,6 +23,8 @@ pub(crate) static FORK_HELD: Point = Point::new();
 pub(crate) static LISTED: Point = Point::new();
 /// A start that has its snapshot and a permit, before its boot (`start_machine`).
 pub(crate) static BEFORE_BOOT: Point = Point::new();
+/// An owner's close that has taken its sandboxes out, before it closes them (`close_owner`).
+pub(crate) static DRAINED: Point = Point::new();
 
 /// Set: a group kill finds no thread for itself (`running::end_later`).
 pub(crate) static NO_KILL_THREAD: AtomicBool = AtomicBool::new(false);
