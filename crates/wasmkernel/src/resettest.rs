@@ -571,6 +571,47 @@ fn a_sync_end_after_the_reset_copy_answers_no_sync() {
 }
 
 #[test]
+fn a_sync_begin_in_the_reset_copy_does_not_answer_an_earlier_call() {
+    // The sync began before the call; a begin and end in the thrown-away run must not count.
+    let setup = format!("(call $begin) {GATE} {WANT}");
+    let at_bit8 = format!("{POINT} (call $end) (call $begin)");
+    let resumed = "(call $end) (loop $idle (drop (call $yield)) (br $idle))";
+    let wasm = reset_kernel(SYNC_IMPORTS, &setup, &at_bit8, resumed);
+    let r = start(&wasm, |o, dir| {
+        let img = dir.0.join("d.img");
+        fs::write(&img, vec![0; 64 << 10]).unwrap();
+        o.disks = vec![DiskArg {
+            path: img.to_string_lossy().into_owned(),
+            read_only: false,
+        }];
+    });
+    r.wait_for("wanted\n");
+    let ctl = r.ctl.clone();
+    let sync = thread::spawn(move || ctl.sync(Duration::from_secs(1)));
+    let t = Instant::now();
+    while !r.ctl.sync_waits() {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the sync never waited"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    r.ctl.push_input(b"g");
+    assert_eq!(sync.join().unwrap(), Err(SyncEnd::Timeout));
+    let exit = r.m.stop(Exit {
+        code: 0,
+        reason: "the test ends".into(),
+    });
+    let (out, log) = (r.out.text(), r.log.text());
+    assert_eq!(exit.code, 0, "{out:?} {log}");
+    assert!(
+        out.starts_with("wanted\nbit8\nresumed word="),
+        "{out:?} {log}"
+    );
+    assert_eq!(resets(&log), 1, "{log}");
+}
+
+#[test]
 fn a_park_failure_backs_off_then_resets() {
     // The first cycle's park fails; the kernel times the second raise on its own clock.
     let at_bit8 = r#"
