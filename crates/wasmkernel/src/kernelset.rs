@@ -233,8 +233,8 @@ impl fmt::Debug for Download {
 }
 
 impl Download {
-    /// `SET_Q` at its URL, a release that answers 404 until it is published: until then give
-    /// `url` a copy, or use `KernelSet::from_dir`.
+    /// `SET_Q` at its URL. A private repository answers 404 to a download without a token and
+    /// `Download` sends none: fetch the files by hand and use `KernelSet::from_dir`.
     pub fn pinned() -> Download {
         Download::of(&SET_Q)
     }

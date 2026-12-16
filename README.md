@@ -78,7 +78,7 @@ Offline, at 2 CPUs, a save is about 3.7 MB. Online, the base has `python3` (inst
 
 ## The kernel set
 
-A sandbox needs a kernel and an Alpine image. `KernelSet::from_dir` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both. `Download::pinned()` fetches the pinned set into a cache and checks it; its URL is a release of this repository, which answers 404 until that release is published, so until then give the files with `KernelSet::from_dir` or point `Download::url` at a copy. See [kernel/README.md](kernel/README.md).
+A sandbox needs a kernel and an Alpine image. `KernelSet::from_dir` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both. `Download::pinned()` fetches the pinned set into a cache and checks it; its URL is a release of this repository. While the repository is private that URL answers 404 to a download without a token, and `Download` sends none: fetch the two files by hand (for example `gh release download kernels-d972500-d7.1 --repo Aditya1404Sal/wasmkernel`) and load them with `KernelSet::from_dir`, or point `Download::url` at a copy. See [kernel/README.md](kernel/README.md).
 
 The tests and the CLI need the full set: a bundle, an SMP kernel, initramfs files and an Alpine image. The tests that read an unkernel checkout (`js/cli.ts`) take its folder from `UNKERNEL_DIR` and fail without it.
 

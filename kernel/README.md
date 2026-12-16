@@ -50,7 +50,7 @@ let config = Config {
 };
 ```
 
-- **Where it comes from.** `Download::pinned()` fetches from `https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1/`, which answers 404 until that release is published: until then use `KernelSet::from_dir`, or `.url(folder)` with a copy. `.url(folder)` names another folder.
+- **Where it comes from.** `Download::pinned()` fetches from `https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1/`, a release of a private repository, which answers 404 to a download without a token (`Download` sends none), also after the release exists: fetch the two files by hand (for example `gh release download kernels-d972500-d7.1 --repo Aditya1404Sal/wasmkernel`) and load them with `KernelSet::from_dir`, or use `.url(folder)` with a copy. `.url(folder)` names another folder.
 - **The cache folder.** The files are kept in `<cache>/sets/d972500+d7.1`. `.cache_dir(dir)` names the cache. Without it the default is `$XDG_CACHE_HOME/wasmkernel`, else `~/Library/Caches/wasmkernel` on macOS or `~/.cache/wasmkernel`.
 - **Checked.** A file is used only if it is the pinned one. A download is moved into place only after its size and SHA-256 match.
 - **Offline.** `.offline(true)` never opens a connection: a file that is not in the cache is an error.
