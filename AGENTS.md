@@ -1914,8 +1914,8 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
 - `--zram[=MiB]` and `--zswap[=MiB]` take a decimal number of 1 or more,
   floored (`--zram=1.9` is 1); `js/cli.ts` takes whatever `Number()` reads,
   such as `0x10`, `Infinity` or a leading space, which are refused here, and
-  a very large value saturates here where Node passes it on. Both given is refused, as there, and so is a flag given
-  twice.
+  a very large value saturates here where Node passes it on. Both given is
+  refused, as there, and so is a flag given twice.
 - `--input-delay` without `--input`, `--data ""` and `--distro ""` are
   refused (255); `js/cli.ts` ignores them.
 - More than 16 disks are refused (255, our own text); `js/cli.ts` refuses
