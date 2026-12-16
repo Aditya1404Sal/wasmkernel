@@ -13,14 +13,19 @@ use wasmkernel_wit::{Binding, add_to_linker};
 add_to_linker(&mut linker, Binding::new(|ctx: &mut Ctx| ctx.owner.clone()))?;
 ```
 
-`Binding` also has:
+`Binding` is built with `Binding::new` and these methods:
 
-- `namespace`: the package namespace. The default is `wasmkernel`. The wasmCloud plugin uses `wasmcloud`.
-- `limit_name`: the text of `limit-reached` for each host limit.
-- `gone`: the text of `other` once the owner is closed or gone.
-- `fork`: true by default. False leaves `fork` out of the linker.
+- `with_namespace`: the package namespace. The default is `wasmkernel`. The wasmCloud plugin uses `wasmcloud`.
+- `with_limit_name`: the text of `limit-reached` for each host limit.
+- `with_gone`: the text of `other` once the owner is closed or gone.
+- `with_fork`: true by default. False leaves `fork` out of the linker.
+- `with_call_threads(total, per_owner)`: see below; the defaults are 64 and 8.
 
-The engine needs `Config::wasm_component_model_async(true)`, and a tokio runtime must be running. Calls that block run on tokio's blocking pool, and a running command holds no thread. [`examples/wasm-host`](../../examples/wasm-host) is a complete host.
+The engine needs `Config::wasm_component_model_async(true)`, and a tokio runtime must be running. [`examples/wasm-host`](../../examples/wasm-host) is a complete host.
+
+## Threads
+
+A library call can wait: for a start permit, for another call on the same sandbox, or for the base build (up to `prepare_time_limit`). The binding runs each call on a thread of its own, never on tokio's blocking pool, so a component's waits never take the threads that file and stdio calls need. At most `total` calls hold a thread at once, and `per_owner` of them for one owner; a call past either bound waits as a task and holds no thread. A call the guest cancels runs on to its end and keeps its place until then. Clones of a `Binding` share the bounds, so an embedder that adds the interface to many linkers passes clones of one `Binding`. A running command holds no thread.
 
 ## Dependencies
 

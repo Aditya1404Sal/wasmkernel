@@ -3,7 +3,7 @@
 
 //! The test host: the fixture component on wasmtime, with WASI p2 (its std) and p3, and the
 //! binding over a `Sandboxes` of its own.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 #[path = "../../../wasmkernel-sandbox/tests/common/mod.rs"]
 mod shared;
