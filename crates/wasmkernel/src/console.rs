@@ -5,6 +5,7 @@
 //! output sink.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -27,6 +28,15 @@ pub struct Exit {
     pub code: i32,
     pub reason: String,
 }
+
+/// As the CLI's `[host] kernel exited:` line: `REASON (code N)`.
+impl fmt::Display for Exit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (code {})", self.reason, self.code)
+    }
+}
+
+impl std::error::Error for Exit {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wake {
@@ -714,6 +724,14 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_exit_is_an_error_with_its_reason_and_code() {
+        let e = exit(1, "cannot load the kernel");
+        assert_eq!(e.to_string(), "cannot load the kernel (code 1)");
+        let boxed: Box<dyn std::error::Error> = Box::new(e);
+        assert_eq!(boxed.to_string(), "cannot load the kernel (code 1)");
+    }
 
     fn exit(code: i32, reason: &str) -> Exit {
         Exit {

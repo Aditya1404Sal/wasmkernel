@@ -187,10 +187,7 @@ fn finish(e: &Exit) -> ! {
     // A second caller waits here until the first has ended the process.
     let _end = END.lock().unwrap_or_else(PoisonError::into_inner);
     restore_terminal();
-    say(&format!(
-        "[host] kernel exited: {} (code {})",
-        e.reason, e.code
-    ));
+    say(&format!("[host] kernel exited: {e}"));
     process::exit(e.code)
 }
 

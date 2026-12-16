@@ -136,7 +136,7 @@ __wcs_run
         assert!(shown.contains(args), "{shown}");
         assert!(shown.contains(r#"user: Some(Name("root"))"#), "{shown}");
         assert!(
-            shown.contains("cwd: None") && shown.contains("env: []"),
+            shown.contains("cwd: None") && shown.contains("env_keys: []"),
             "{shown}"
         );
         assert!(shown.contains("__wcs_s=/run/s/state."), "{shown}");

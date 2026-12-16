@@ -97,6 +97,26 @@ impl WeakMachine {
     }
 }
 
+impl fmt::Debug for WeakMachine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let alive = self.0.strong_count() > 0;
+        f.debug_struct("WeakMachine")
+            .field("alive", &alive)
+            .finish()
+    }
+}
+
+/// The CPU count and, once told, the exit.
+impl fmt::Debug for Machine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let exit = self.0.exit.peek().and_then(Result::ok);
+        f.debug_struct("Machine")
+            .field("cpus", &self.0.cpus)
+            .field("exit", &exit)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What the clones share. No part of the machine holds it, so the last clone's drop comes.
 struct Inner {
     control: Arc<Control>,
@@ -934,7 +954,7 @@ impl Drop for CancelHook {
 }
 
 /// A program to run in the guest, and how: Node's spawn and exec options.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Command {
     program: Option<String>,
     args: Vec<String>,
@@ -948,6 +968,27 @@ pub struct Command {
     cancel: Option<CancelToken>,
     discard_stdout: bool,
     discard_stderr: bool,
+}
+
+/// Without the values: an env value or stdin may hold a secret.
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("Command")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env_keys", &env)
+            .field("user", &self.user)
+            .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
+            .field("open_timeout", &self.open_timeout)
+            .field("run_timeout", &self.run_timeout)
+            .field("output_cap", &self.output_cap)
+            .field("cancel", &self.cancel)
+            .field("discard_stdout", &self.discard_stdout)
+            .field("discard_stderr", &self.discard_stderr)
+            .finish()
+    }
 }
 
 impl Command {
@@ -1242,6 +1283,13 @@ pub struct StreamReader {
     timeout: Option<Duration>,
 }
 
+impl fmt::Debug for StreamReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("StreamReader");
+        d.field("timeout", &self.timeout).finish_non_exhaustive()
+    }
+}
+
 impl StreamReader {
     fn new(rx: PipeRx) -> StreamReader {
         StreamReader { rx, timeout: None }
@@ -1273,6 +1321,15 @@ impl io::Read for StreamReader {
 pub struct StreamWriter {
     tx: Option<PipeTx>,
     timeout: Option<Duration>,
+}
+
+impl fmt::Debug for StreamWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamWriter")
+            .field("closed", &self.tx.is_none())
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StreamWriter {
@@ -2734,6 +2791,43 @@ mod tests {
             Poll::Ready(Err(e)) => e.kind(),
             other => panic!("not an error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_machine_and_its_handles_print_what_they_hold() {
+        let dir = TempDir::new();
+        let (m, _, _) = start(&kernel_options(&dir, &idle_kernel()));
+        let m = m.expect("the machine starts");
+        let weak = m.downgrade();
+        assert_eq!(format!("{m:?}"), "Machine { cpus: 1, exit: None, .. }");
+        assert_eq!(format!("{weak:?}"), "WeakMachine { alive: true }");
+        m.stop(test_stop());
+        let over = r#"Machine { cpus: 1, exit: Some(Exit { code: 124, reason: "test" }), .. }"#;
+        assert_eq!(format!("{m:?}"), over);
+        drop(m);
+        assert_eq!(format!("{weak:?}"), "WeakMachine { alive: false }");
+        let (tx, rx) = pipe(8);
+        let r = StreamReader::new(rx);
+        assert_eq!(format!("{r:?}"), "StreamReader { timeout: None, .. }");
+        let mut w = StreamWriter::new(tx);
+        w.set_timeout(Some(SEC));
+        let open = "StreamWriter { closed: false, timeout: Some(1s), .. }";
+        assert_eq!(format!("{w:?}"), open);
+    }
+
+    #[test]
+    fn a_commands_debug_leaves_out_env_values_and_stdin() {
+        let cmd = Command::new("env")
+            .env("TOKEN", "s3cret")
+            .stdin("hidden input");
+        let text = format!("{cmd:?}");
+        assert!(text.contains(r#"env_keys: ["TOKEN"]"#), "{text}");
+        assert!(text.contains("stdin_bytes: Some(12)"), "{text}");
+        assert!(
+            !text.contains("s3cret") && !text.contains("hidden"),
+            "{text}"
+        );
+        assert!(text.contains(r#"program: Some("env")"#), "{text}");
     }
 
     #[test]

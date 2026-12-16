@@ -220,6 +220,18 @@ pub struct Download {
     log: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
+/// Without the log closure.
+impl fmt::Debug for Download {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Download")
+            .field("version", &self.pin.version)
+            .field("url", &self.url)
+            .field("cache_dir", &self.cache_dir)
+            .field("offline", &self.offline)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Download {
     /// `SET_P` at its URL, a release that answers 404 until it is published: until then give
     /// `url` a copy, or use `KernelSet::from_dir`.
@@ -345,6 +357,16 @@ mod tests {
 
     fn sha(b: &[u8]) -> String {
         hex(&Sha256::digest(b))
+    }
+
+    #[test]
+    fn a_download_prints_its_set_and_folder_without_the_log() {
+        let d = Download::pinned()
+            .url("http://x/k")
+            .cache_dir("/c")
+            .offline(true);
+        let want = r#"Download { version: "17d2448+d7.1", url: "http://x/k/", cache_dir: Some("/c"), offline: true, .. }"#;
+        assert_eq!(format!("{d:?}"), want);
     }
 
     fn kernel() -> Vec<u8> {
