@@ -38,8 +38,9 @@ pub(crate) enum Stop {
 enum Reached {
     /// It had ended, or every handle had gone.
     Gone,
-    /// It runs; the pid whose group to kill, unless it is still spawning or its kill has started.
-    Live(Option<u32>),
+    /// It runs; the pid whose group to kill, unless it is still spawning or its kill has started,
+    /// and the driver's waker to wake once the kill has started.
+    Live(Option<u32>, Option<Waker>),
 }
 
 /// A command in its sandbox's job table, from admission to its end (SB5).
@@ -167,20 +168,15 @@ impl Job {
         Poll::Pending
     }
 
-    /// Marks the first stop and wakes the driver.
+    /// Marks the first stop; the caller wakes the driver.
     fn stop(&self, why: Stop) -> Reached {
-        let (waker, kill) = {
-            let mut p = self.progress();
-            if p.end.is_some() || p.abandoned {
-                return Reached::Gone;
-            }
-            p.stop.get_or_insert(why);
-            (p.waker.take(), p.claim())
-        };
-        if let Some(waker) = waker {
-            waker.wake();
+        let mut p = self.progress();
+        if p.end.is_some() || p.abandoned {
+            return Reached::Gone;
         }
-        Reached::Live(kill)
+        p.stop.get_or_insert(why);
+        let kill = p.claim();
+        Reached::Live(kill, p.waker.take())
     }
 
     pub(crate) fn stopped(&self) -> Option<Stop> {
@@ -279,17 +275,19 @@ fn spawn_kill(kill: impl FnOnce() + Send + 'static) -> io::Result<()> {
         .map(drop)
 }
 
-/// Stops `job` as `why` and starts its group kill (§6.7); false once it had ended.
+/// Stops `job` as `why` and starts its group kill (§6.7), then wakes the driver, whose waker
+/// may panic; false once it had ended.
 pub(crate) fn stop(job: &Arc<Job>, why: Stop) -> bool {
-    match job.stop(why) {
-        Reached::Gone => false,
-        Reached::Live(kill) => {
-            if let Some(pid) = kill {
-                end_later(job.clone(), pid);
-            }
-            true
-        }
+    let Reached::Live(kill, waker) = job.stop(why) else {
+        return false;
+    };
+    if let Some(pid) = kill {
+        end_later(job.clone(), pid);
     }
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+    true
 }
 
 /// Held by every handle that can see a command (SB5). The last one's drop kills its group unless
@@ -507,12 +505,14 @@ impl fmt::Debug for Guard {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use crate::testing::{self, NO_KILL_THREAD};
-    use crate::{Error, Limits, Sandboxes};
+    use crate::{Cmd, Error, Limits, Sandboxes};
 
     /// Upper bounds: `d` in release, 3 x `d` in debug.
     fn slack(d: Duration) -> Duration {
@@ -546,5 +546,49 @@ mod tests {
         sbs.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(saved.is_ok(), "{saved:?}");
+    }
+
+    /// Panics on its first wake on the keeper's thread.
+    struct PanicsOnce(AtomicBool);
+
+    impl Wake for PanicsOnce {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let keeper = thread::current().name() == Some("wks-keeper");
+            if keeper && !self.0.swap(true, Ordering::SeqCst) {
+                panic!("a waker that panics");
+            }
+        }
+    }
+
+    /// A deadline stop whose driver's waker panics still kills the command's group.
+    #[test]
+    fn a_deadline_stop_kills_the_group_when_the_waker_panics() {
+        let Some(cfg) = testing::config() else { return };
+        let _serial = testing::serial();
+        let sbs = Sandboxes::new(cfg).unwrap();
+        let a = sbs.open("a").unwrap();
+        let limit = Limits::time(Duration::from_millis(200));
+        let mut running = a.spawn("sleep 30", limit).unwrap();
+        let once = Arc::new(PanicsOnce(AtomicBool::new(false)));
+        let waker = Waker::from(once.clone());
+        assert!(
+            running
+                .poll_wait(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        thread::sleep(Duration::from_secs(3));
+        let ps = a.run(Cmd::new("ps -o args").root(), Limits::default());
+        let ps = String::from_utf8_lossy(&ps.unwrap().stdout).into_owned();
+        drop(running);
+        sbs.shutdown();
+        assert!(once.0.load(Ordering::SeqCst), "the waker never panicked");
+        assert!(
+            !ps.contains("sleep 30"),
+            "the command runs past its limit:\n{ps}"
+        );
     }
 }
