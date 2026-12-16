@@ -189,6 +189,21 @@ fn a_powered_off_sandbox_answers_sandbox_ended_then_reopens() {
 }
 
 #[test]
+fn the_open_that_finds_the_end_starts_the_sandbox_again() {
+    let Some(sbs) = sandboxes(|_| {}) else { return };
+    let a = sbs.open("a").unwrap();
+    let off = a
+        .spawn(Cmd::new("poweroff -f").root(), Limits::default())
+        .unwrap();
+    println!("poweroff -f answered {:?}", off.wait());
+    // Within the keeper's 1 s sweep: this open is the call that finds the end.
+    let again = sbs.open("a").unwrap();
+    assert_eq!(again.opened(), Some(Opened::Fresh));
+    assert_eq!(stdout(&again, "echo back"), "back\n");
+    sbs.shutdown();
+}
+
+#[test]
 fn owner_close_ends_its_sandboxes_and_later_calls_are_owner_closed() {
     let Some(sbs) = sandboxes(|_| {}) else { return };
     let x = sbs.owner(spec("x")).unwrap();

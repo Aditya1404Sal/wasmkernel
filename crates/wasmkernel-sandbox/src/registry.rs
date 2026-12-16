@@ -291,8 +291,9 @@ impl Inner {
             let mut state = slot.ready();
             if let Some((reason, machine)) = end_if_ended(&mut state) {
                 drop(state);
+                // The name is free now: the next pass starts it again (§6.6).
                 self.record_end(owner, &slot, &reason, machine);
-                return Err(Error::SandboxEnded(reason));
+                continue;
             }
             if matches!(state.phase, Phase::Suspended) {
                 drop(state);
@@ -306,9 +307,9 @@ impl Inner {
                     slot.touch();
                     return Ok(Opened::Running);
                 }
-                Phase::Ended(reason) => return Err(Error::SandboxEnded(reason.clone())),
-                // Closed while this call waited: the name is free again.
-                Phase::Closed | Phase::Starting | Phase::Suspended => continue,
+                // Ended (its end is being recorded) or closed while this call waited: the name
+                // is free again.
+                Phase::Ended(_) | Phase::Closed | Phase::Starting | Phase::Suspended => continue,
             }
         }
     }
