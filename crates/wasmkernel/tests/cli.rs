@@ -1572,6 +1572,9 @@ fn swap_flags_give_the_guest_swap() {
         input,
     );
     assert_eq!(d.status.code(), Some(0), "{d:?}");
-    assert!(d.out.contains("/data/swapfile"), "{d:?}");
+    let row = d.out.lines().find(|l| l.starts_with("/data/swapfile"));
+    let size = row.and_then(|l| l.split_whitespace().nth(2));
+    // 16 MiB less the swap header's page.
+    assert_eq!(size, Some("16380"), "{d:?}");
     assert!(d.out.lines().any(|l| l.trim() == "Y"), "{d:?}");
 }
