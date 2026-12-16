@@ -241,7 +241,8 @@ Where this host differs from js/cli.ts:
   The MiB of the "[host] snapshot:" line round half to even (js/cli.ts: up).
 - Past the JIT budget the host resets the kernel's code on its own (see
   --jit-budget); each reset prints the guest's line "random: crng reseeded
-  due to virtual machine fork" and one "[host] jit reset:" line.
+  due to virtual machine fork" and one "[host] jit reset:" line, and a park
+  that fails prints a "[host] jit reset:" line too.
 
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
 it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;

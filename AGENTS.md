@@ -2491,8 +2491,8 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     load the snapshot REL: MSG` with Rust's io text (`No such file or
     directory (os error 2)`), not Node's `ENOENT: ...`.
   - **Commit and hold are Rust closures** on the `snapshot-commit` thread. A
-    panic is a rejection (a commit; its message is the reason, `a panic` if
-    it has none) or a stop (a hold). A stop during a commit cancels the
+    panic is a rejection (a commit; its message is the reason, `a panic
+    without text` if it has none) or a stop (a hold). A stop during a commit cancels the
     token at once and answers `snapshot: not committed (the commit did not
     finish before the stop); the kernel has ended (REASON)`; Node waits for
     the commit until its timeout. The timeout's text is in whole ms. Another
