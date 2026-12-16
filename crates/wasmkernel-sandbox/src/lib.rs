@@ -159,7 +159,7 @@ impl Sandboxes {
 
     /// Builds the base (boot, `prepare`, save) unless it is there; `open` calls it when needed.
     pub fn prepare(&self) -> Result<(), Error> {
-        self.inner.base().map(drop)
+        self.inner.base(false).map(drop)
     }
 
     /// Opens `name` of the default owner, `"default"`, for single-tenant use.

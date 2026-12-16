@@ -142,16 +142,19 @@ fn end_text(end: &End) -> String {
 }
 
 /// Boots the base, runs its three steps, and takes a stop snapshot with the caches dropped.
-/// Blocks for the boot and `prepare`.
-pub(crate) fn build(cfg: &Config, set: &KernelSet) -> Result<Arc<Snapshot>, Error> {
+/// Blocks for the boot and `prepare`. `covered`: the caller holds a map budget for its machine.
+pub(crate) fn build(cfg: &Config, set: &KernelSet, covered: bool) -> Result<Arc<Snapshot>, Error> {
     let prefix = cfg.log_prefix.as_str();
     let began = Instant::now();
     tracing::info!("{prefix}: building the base (first open): boot, prepare, save");
     let ring = Arc::new(Ring::default());
     // The base belongs to no owner and is no sandbox: its egress requests name neither.
     let net = egress::net(cfg, "", "");
-    // Its machine maps as much as a sandbox's, until it is dropped below.
-    let _maps = Reservation::take(maps::budget_of(cfg))?;
+    // Its machine maps as much as a sandbox's until its stop below returns.
+    let _maps = match covered {
+        true => None,
+        false => Some(Reservation::take(maps::budget_of(cfg))?),
+    };
     let machine = Machine::start(
         options(cfg, set, net, None),
         Control::new(),

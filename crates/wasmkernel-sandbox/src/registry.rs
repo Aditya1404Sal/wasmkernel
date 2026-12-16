@@ -220,8 +220,9 @@ impl Inner {
         }
     }
 
-    /// The base: built on this thread by the first caller, the others wait.
-    pub(crate) fn base(&self) -> Result<Arc<Snapshot>, Error> {
+    /// The base: built on this thread by the first caller, the others wait. `covered`: the
+    /// caller's slot reservation covers the base machine, which stops before the slot's starts.
+    pub(crate) fn base(&self, covered: bool) -> Result<Arc<Snapshot>, Error> {
         self.base.get(|| {
             let key = base::base_key(&self.config, &self.set);
             if let Some(paths) = &self.paths {
@@ -237,7 +238,7 @@ impl Inner {
                 }
             }
             self.bases_built.fetch_add(1, Ordering::SeqCst);
-            let made = base::build(&self.config, &self.set)?;
+            let made = base::build(&self.config, &self.set, covered)?;
             if let Some(paths) = &self.paths
                 && let Err(e) = store::write_base(paths, &key, &self.config, &self.set, &made)
             {
@@ -423,7 +424,7 @@ impl Inner {
             None if restore => {
                 return Err(Error::RestoreFailed("the saved state is missing".into()));
             }
-            None => Source::Base(self.base()?),
+            None => Source::Base(self.base(true)?),
         };
         let _permit = self.permits.acquire();
         let (snap, opened) = match source {
