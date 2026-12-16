@@ -14,7 +14,7 @@ It is not upstream yet.
 kernel/build.sh WORKDIR
 ```
 
-The script checks out unkernel at d972500 in `WORKDIR`, applies the patch with `git apply` (a second run finds it applied and goes on), and builds the UP kernel, the SMP kernel, the base initramfs (with `KW_SMP=1 KW_RELEASE=1`) and the Alpine image, then derives `smp.wasm` from the bundle. It prints the files and their SHA-256 sums, and fails unless the kernels and the two initramfs files match [SHA256SUMS](SHA256SUMS); `alpine.erofs` is not checked, because the Alpine image is not reproducible from run to run (its image id changes). The set in SHA256SUMS was built by this script on 2026-12-16 (aarch64 Linux in OrbStack, with a copy of the `vendor/` that built set P, and the network only for busybox-static r32). The build was run three times (build-1, a retry and build-2); build-2's files are the set, and SHA256SUMS lists its `alpine.erofs`.
+The script checks out unkernel at d972500 in `WORKDIR`, applies the patch with `git apply` (a second run finds it applied and goes on), and builds the UP kernel, the SMP kernel, the base initramfs (with `KW_SMP=1 KW_RELEASE=1`) and the Alpine image, then derives `smp.wasm` from the bundle. It prints the files and their SHA-256 sums, and fails unless the kernels and the two initramfs files match [SHA256SUMS](SHA256SUMS); `alpine.erofs` is not checked, because the Alpine image is not reproducible from run to run (its image id changes). The set in SHA256SUMS was built by this script on 2026-12-16 (aarch64 Linux in OrbStack, with a copy of the `vendor/` that built the earlier set (17d2448+d7.1), and the network only for busybox-static r32). The build was run three times (build-1, a retry and build-2); build-2's files are the set, and SHA256SUMS lists its `alpine.erofs`.
 
 The script builds no toolchain: set `VENDOR_FROM` to a built checkout's `vendor/`, and the script copies it (a reflink where the file system has them), never links it. In a fresh copy it renames the kernel tree's `kw-arm64-user` branch to `kw-arm64-user-copied`, because that branch holds the series of the checkout the copy came from and unkernel's `kernel/build.sh` never applies the series to an existing branch. After the UP kernel it runs `kernel/tools/export-patches.sh --check` on HEAD of the kernel tree: the build fails unless the tree's commits export to this checkout's series, the patched architecture patch and its diffstat lines included. The check runs on HEAD of `${KSRC:-vendor/src/linux-wasm-kernel}`, the tree unkernel compiles, and fails first if that tree has any change, untracked files included.
 
@@ -32,14 +32,14 @@ The tests find the set through `UNKERNEL_TEST_KERNEL` (the bundle) and the relat
 
 ## Downloading the set
 
-A program does not have to build the set. `wasmkernel::SET_P` pins the two files a sandbox needs, by size and SHA-256 (version `17d2448+d7.1`):
+A program does not have to build the set. `wasmkernel::SET_Q` pins the two files a sandbox needs, by size and SHA-256 (version `d972500+d7.1`):
 
 | File | Size | SHA-256 |
 |---|---|---|
-| `smp.wasm` | 12,231,447 bytes | `dc80cbf124e081ebce5d874739050a407d0c92cedf3837fa79a8a10539b40942` |
-| `alpine.erofs` | 4,046,848 bytes | `e0a744178498fb00c1db690867447adc3a0bcdb0e47f83249ed30d9a1472a024` |
+| `smp.wasm` | 12,465,696 bytes | `60f39e69e5b2fbb5c63b7f81c67da75d85c9b181c0b02d641dad9100155da9b6` |
+| `alpine.erofs` | 4,046,848 bytes | `a888c1f750960ab1ddeb08fee267fa848eefe505a98682b7c4647180d7895f95` |
 
-They are set P's (`17d2448+d7.1`); a test keeps them. In Rust:
+They are set Q's (`d972500+d7.1`); a test keeps them. A sandbox saved on an earlier kernel build does not reopen on Q: `RestoreFailed` names the first check that fails and the saved file is kept. For a save made on an earlier set it is the distro disk (`snapshot: disk wda (<Q>/alpine.erofs) is not the disk of the snapshot (<earlier>/alpine.erofs)`), because each set carries its own `alpine.erofs`; "saved by another kernel build" shows only when the disk is the same and the kernel differs. In Rust:
 
 ```rust
 use wasmkernel_sandbox::{Config, Download, Kernels};
@@ -50,12 +50,12 @@ let config = Config {
 };
 ```
 
-- **Where it comes from.** `Download::pinned()` fetches from `https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-17d2448-d7.1/`, which answers 404 until that release is published: until then use `KernelSet::from_dir`, or `.url(folder)` with a copy. `.url(folder)` names another folder.
-- **The cache folder.** The files are kept in `<cache>/sets/17d2448+d7.1`. `.cache_dir(dir)` names the cache. Without it the default is `$XDG_CACHE_HOME/wasmkernel`, else `~/Library/Caches/wasmkernel` on macOS or `~/.cache/wasmkernel`.
+- **Where it comes from.** `Download::pinned()` fetches from `https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1/`, which answers 404 until that release is published: until then use `KernelSet::from_dir`, or `.url(folder)` with a copy. `.url(folder)` names another folder.
+- **The cache folder.** The files are kept in `<cache>/sets/d972500+d7.1`. `.cache_dir(dir)` names the cache. Without it the default is `$XDG_CACHE_HOME/wasmkernel`, else `~/Library/Caches/wasmkernel` on macOS or `~/.cache/wasmkernel`.
 - **Checked.** A file is used only if it is the pinned one. A download is moved into place only after its size and SHA-256 match.
 - **Offline.** `.offline(true)` never opens a connection: a file that is not in the cache is an error.
 - **Without the download.** `KernelSet::from_dir(dir)` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both.
 
 ## The source
 
-The kernel is GPL-2.0-only. Its source, and the source of the packages in the Alpine image, is at https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-17d2448-d7.1. A download logs this pointer the first time it fetches a file. The build script and the patch in this folder produce the kernel from unkernel at 17d2448.
+The kernel is GPL-2.0-only. Its source, and the source of the packages in the Alpine image, is at https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-d972500-d7.1. A download logs this pointer the first time it fetches a file. The build script and the patch in this folder produce the kernel from unkernel at d972500.

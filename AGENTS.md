@@ -11,7 +11,7 @@ through a Wisp server) and the guest channel (vsock, over which the guest's
 kwtty runs programs, terminals and TCP connects; port forwards; 9p mounts;
 host commands; WASI programs; a raw vsock API; `fetch`), kwshm, and passes
 kwtest and abitest, saves and restores snapshots; it has none of the desktop devices yet (Not there yet, below). It
-catches up with upstream's main 8a09fc1 and has the server parts the
+catches up with upstream's main d972500 and has the server parts the
 library embeds: guest HTTP to chosen names answered by host code, a policy
 that asks by server name before a guest connection leaves, and a WebSocket
 client to a server in the guest (Network wrappers and Guest channel,
@@ -341,7 +341,7 @@ kernel's NR_CPUS).
   and which CPU 0 takes even while it spins with interrupts off.
 - **After a guest panic** (exit 253) the other CPUs end like any other
   machine's: the kernel's stop IPI handler (`kw_ipi_stop`, with the D7 fix
-  of set P, kernel `17d2448+d7.1`) yields to the host, so a CPU reaches a
+  in set Q, kernel `d972500+d7.1`) yields to the host, so a CPU reaches a
   stop point and the end of 2 s above finds it. The guest-panic tests
   (`crates/wasmkernel/tests/guest_panic.rs`, `crates/wasmkernel/tests/guest_panics_repeated.rs`) check the
   thread count back at its baseline after each of 20 panics at 4 CPUs and
@@ -2711,7 +2711,7 @@ cargo +stable test --workspace --exclude wasmkernel-guest --all-features -- --sh
 
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
 
-The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set P's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
+The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set Q's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
 
 `--all-features` turns on `zstd` and `wash-runtime-features`, so the tests
 and clippy see the build that wash-runtime makes; the first clippy line checks the
@@ -2809,19 +2809,20 @@ and `UNKERNEL_TEST_GUEST_BIN` (a folder with `ws-echo`, the guest server the
 WebSocket tests talk to). A run per set is the check of a change that touches
 the kernel's contract.
 
-Set P (item 8) is upstream's main 17d2448 with the D7 fix (`kw_ipi_stop`
-yields; version `17d2448+d7.1`): `bundle/unkernel.wasm`,
+Set Q is upstream's main d972500 with the D7 fix (`kw_ipi_stop`
+yields; version `d972500+d7.1`), the one pinned set (`SET_Q`):
+`bundle/unkernel.wasm`,
 `initramfs/base.cpio`, `initramfs/base-test.cpio`, `smp.wasm`,
 `alpine.erofs`, `SHA256SUMS` and `SET.md`. The guest-panic tests pass only
 on it (a kernel without the fix leaves a CPU parked, Many CPUs). Its
 environment:
 
 ```sh
-P=<the set's folder>
-export UNKERNEL_TEST_KERNEL=$P/bundle/unkernel.wasm
-export UNKERNEL_TEST_SMP_KERNEL=$P/smp.wasm
-export UNKERNEL_TEST_SMP_BUNDLE=$P/bundle/unkernel.wasm
-export UNKERNEL_TEST_NODE_SNAPSHOTS=<a folder of Node's snapshots made on P>
+Q=<the set's folder>
+export UNKERNEL_TEST_KERNEL=$Q/bundle/unkernel.wasm
+export UNKERNEL_TEST_SMP_KERNEL=$Q/smp.wasm
+export UNKERNEL_TEST_SMP_BUNDLE=$Q/bundle/unkernel.wasm
+export UNKERNEL_TEST_NODE_SNAPSHOTS=<a folder of Node's snapshots made on Q>
 export UNKERNEL_TEST_NODE_PROFILE=$UNKERNEL_TEST_NODE_SNAPSHOTS
 export UNKERNEL_TEST_IMAGES=<a folder with alpine.erofs, debian.erofs, ro.ext4>
 export UNKERNEL_TEST_GUEST_BIN=<a folder with ws-echo>

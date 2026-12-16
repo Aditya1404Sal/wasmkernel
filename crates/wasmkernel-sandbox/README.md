@@ -7,7 +7,7 @@ use std::time::Duration;
 use wasmkernel_sandbox::{Config, Egress, KernelSet, Kernels, Limits, Sandboxes};
 
 let sandboxes = Sandboxes::new(Config {
-    kernels: Kernels::Set(KernelSet::from_dir("kernels/17d2448-d7.1")?),
+    kernels: Kernels::Set(KernelSet::from_dir("kernels/d972500-d7.1")?),
     cpus: 4,
     prepare: "/etc/kw-apk-enable && apk add python3 git".into(),
     egress: Egress::allow_hosts(["dl-cdn.alpinelinux.org"]),

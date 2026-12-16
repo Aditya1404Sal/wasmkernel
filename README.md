@@ -7,7 +7,7 @@ use std::time::Duration;
 use wasmkernel_sandbox::{Config, Egress, KernelSet, Kernels, Limits, Sandboxes};
 
 let sandboxes = Sandboxes::new(Config {
-    kernels: Kernels::Set(KernelSet::from_dir("kernels/17d2448-d7.1")?),
+    kernels: Kernels::Set(KernelSet::from_dir("kernels/d972500-d7.1")?),
     cpus: 4,
     prepare: "/etc/kw-apk-enable && apk add python3 git".into(),
     egress: Egress::allow_hosts(["dl-cdn.alpinelinux.org"]),
@@ -71,7 +71,7 @@ The native agent and the wasm host take `--set DIR` (a kernel set folder), `--sa
 
 ```sh
 cd examples/native-agent
-cargo +stable run --release -- --set ../../kernels/17d2448-d7.1 --offline --save-dir saves --cache-dir cache
+cargo +stable run --release -- --set ../../kernels/d972500-d7.1 --offline --save-dir saves --cache-dir cache
 ```
 
 Offline, at 2 CPUs, a save is about 3.7 MB. Online, the base has `python3` (installed by the `prepare` text `/etc/kw-apk-enable && apk add python3`), and a save is about 24 MB.
