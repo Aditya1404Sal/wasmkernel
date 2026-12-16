@@ -2,17 +2,13 @@
 # Build the kernel set that wasmkernel's tests and the SHA256SUMS beside this file describe:
 # unkernel at 17d2448 plus 0001-stop-secondary-cpus-on-their-own-word.patch.
 #
-# The set in SHA256SUMS was built by these steps on 2026-12-08. Run from this repo on 2026-12-16
-# (aarch64 Linux, OrbStack, a copy of a built checkout's vendor/, no network), it gave the same
-# kernels and initramfs files; alpine.erofs differed, because the image needs Alpine's package
-# index from the network. This script does not build the toolchain (no `kernel/build.sh
-# toolchain`). A kernel tree in vendor/ whose kw-arm64-user branch holds another series is built
-# as it is: rename that branch so that the series is applied again.
+# It fails unless the kernels and initramfs files match SHA256SUMS; alpine.erofs needs Alpine's
+# package index from the network and is not checked. It builds no toolchain (see README.md).
 #
 # Usage: kernel/build.sh WORKDIR
 # Needs: git, node 24 (runs js/core/kpatch.ts), the toolchain unkernel's kernel/build.sh
 # expects (tools in $TOOLS_BIN, zig at $ZIG_DIR), and a vendor/ the toolchain was built in
-# (set VENDOR_FROM to an existing checkout's vendor/ folder to link it).
+# (VENDOR_FROM: an existing checkout's vendor/ folder, which is copied, never linked).
 # UNKERNEL_REPO: where to clone unkernel from (default: upstream).
 set -euo pipefail
 
@@ -34,7 +30,10 @@ if git -C "$src" apply --check -R "$patch" 2>/dev/null; then
 else
   git -C "$src" apply "$patch"
 fi
-if [ -n "${VENDOR_FROM:-}" ] && [ ! -e "$src/vendor" ]; then ln -s "$VENDOR_FROM" "$src/vendor"; fi
+# A copy: a branch renamed in vendor/ must not move another checkout's.
+if [ -n "${VENDOR_FROM:-}" ] && [ ! -e "$src/vendor" ]; then
+  cp -a --reflink=auto "$VENDOR_FROM" "$src/vendor"
+fi
 
 cd "$src"
 export PATH=$TOOLS_BIN:$ZIG_DIR:$PATH ZIG=$ZIG_DIR/zig
@@ -61,4 +60,7 @@ writeFileSync(process.argv[3], smp);
 cd "$out"
 sha256sum bundle/unkernel.wasm initramfs/base.cpio initramfs/base-test.cpio smp.wasm alpine.erofs | tee SHA256SUMS.built
 echo "set: $out"
-echo "compare: diff $out/SHA256SUMS.built $here/SHA256SUMS"
+if ! grep -v ' alpine.erofs$' "$here/SHA256SUMS" | sha256sum -c -; then
+  echo "the kernels differ from $here/SHA256SUMS: is vendor/'s kw-arm64-user branch another series?" >&2
+  exit 1
+fi
