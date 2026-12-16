@@ -1536,13 +1536,17 @@ mod tests {
         let want: std::collections::BTreeSet<String> =
             NODE_FLAGS.iter().map(|s| s.to_string()).collect();
         assert_eq!(found, want, "js/cli.ts and NODE_FLAGS differ");
-        // The `{token=...}` names of the --input split regex.
-        let re = text
+        // The bare tokens (`{N}`, `{sync}`) and the `{token=...}` names of the --input split regex.
+        let (bare, re) = text
             .split("split(/\\{(")
             .nth(1)
             .and_then(|r| r.split(")=[^}]+)\\}/)").next())
-            .and_then(|r| r.split("(?:").nth(1))
+            .and_then(|r| r.split_once("(?:"))
             .expect("the --input split regex in js/cli.ts");
+        assert_eq!(
+            bare, r"[\d.]+|sync|",
+            "js/cli.ts has new bare --input tokens"
+        );
         for t in re.split('|') {
             assert!(
                 NOT_YET_TOKENS.contains(&t) || SNAPSHOT_TOKENS.contains(&t),
