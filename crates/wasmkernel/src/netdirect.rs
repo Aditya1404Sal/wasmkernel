@@ -48,7 +48,7 @@ pub(crate) struct DirectConfig {
     pub resolve: Resolve,
     /// Lookups that run at once; more wait for a free thread.
     pub dns_threads: usize,
-    /// What a connect by name may reach: the stack checks the addresses it connects itself.
+    /// What a connect by name (a literal too) or a verdict's UDP address may reach; the stack's.
     pub policy: Policy,
 }
 
@@ -564,15 +564,18 @@ fn pick(policy: &Policy, name: &str, port: u16, answer: Answer) -> Result<Ipv4Ad
             text: format!("getaddrinfo ENOTFOUND {name}"),
         });
     };
-    // The host's loopback only as the stack gives it: with `host_loopback`.
-    let reachable = |a: &Ipv4Addr| {
-        let local = matches!(a.octets()[0], 0 | 127);
-        (policy.host_loopback || !local) && policy.allows(*a, port, Kind::Tcp)
-    };
-    addrs.into_iter().find(reachable).ok_or_else(|| NetError {
+    let reachable = |a: &Ipv4Addr| policy.reaches(*a, port, Kind::Tcp);
+    addrs
+        .into_iter()
+        .find(reachable)
+        .ok_or_else(|| denied(name, first))
+}
+
+fn denied(name: &str, a: Ipv4Addr) -> NetError {
+    NetError {
         refused: true,
-        text: format!("{name}: {first} denied by the network policy"),
-    })
+        text: format!("{name}: {a} denied by the network policy"),
+    }
 }
 
 fn connect_timeout() -> NetError {
@@ -646,10 +649,14 @@ impl Backend for DirectBackend {
         self.open(id, to, deadline);
     }
 
-    /// A name resolves on the lookup threads (Node's `net.connect({host})`), then connects.
+    /// A name resolves on the lookup threads (Node's `net.connect({host})`), then connects. A
+    /// literal is a one-address answer: the policy applies to it too.
     fn connect_host(&mut self, id: ConnId, host: &str, port: u16) {
         if let Ok(a) = host.parse::<Ipv4Addr>() {
-            return self.connect(id, SocketAddrV4::new(a, port));
+            return match pick(&self.cfg.policy, host, port, Ok(vec![a])) {
+                Ok(a) => self.connect(id, SocketAddrV4::new(a, port)),
+                Err(e) => self.sink.push(Event::Closed(id, Some(e))),
+            };
         }
         if let Err(e) = self.send_job(Job::Connect(id, host.to_string())) {
             let (refused, text) = (false, e.to_string());
@@ -735,7 +742,13 @@ impl Backend for DirectBackend {
         true
     }
 
+    /// The stack checked the guest's address; a policy verdict's address is checked here.
     fn udp_open(&mut self, id: FlowId, to: SocketAddrV4) {
+        let a = *to.ip();
+        if !self.cfg.policy.reaches(a, to.port(), Kind::Udp) {
+            let err = denied(&a.to_string(), a);
+            return self.sink.push(Event::FlowClosed(id, Some(err)));
+        }
         match self.open_flow(id, to) {
             Ok(fl) => {
                 self.flows.insert(id, fl);
@@ -1217,6 +1230,60 @@ mod tests {
             text,
         });
         assert_eq!(got, [Event::Closed(ConnId(1), denied)]);
+        assert_eq!(h.be.sockets(), 0);
+    }
+
+    #[test]
+    fn a_literal_by_name_meets_the_policy_too() {
+        let port = echo_server();
+        let no_loopback = Policy {
+            host_loopback: false,
+            ..Policy::open()
+        };
+        let denied_range = Policy {
+            host_loopback: true,
+            ..Policy::closed()
+        };
+        for (id, policy) in [(1, Policy::closed()), (2, no_loopback), (3, denied_range)] {
+            let cfg = DirectConfig {
+                policy,
+                ..DirectConfig::default()
+            };
+            let mut h = BackendHarness::new(|r, s| DirectBackend::new(r, s, cfg));
+            h.be.connect_host(ConnId(id), "127.0.0.1", port);
+            let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+            let text = "127.0.0.1: 127.0.0.1 denied by the network policy".to_string();
+            let denied = Some(NetError {
+                refused: true,
+                text,
+            });
+            assert_eq!(got, [Event::Closed(ConnId(id), denied)], "policy {id}");
+            assert_eq!(h.be.sockets(), 0);
+        }
+        // The open policy, with the host's loopback, reaches it.
+        let mut h = BackendHarness::new(|r, s| DirectBackend::new(r, s, DirectConfig::default()));
+        h.be.connect_host(ConnId(4), "127.0.0.1", port);
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        assert_eq!(got, [Event::Connected(ConnId(4))]);
+    }
+
+    #[test]
+    fn a_flow_to_an_address_the_policy_denies_is_refused() {
+        let echo = UdpEcho::new();
+        let cfg = DirectConfig {
+            policy: Policy::closed(),
+            ..DirectConfig::default()
+        };
+        let mut h = BackendHarness::new(|r, s| DirectBackend::new(r, s, cfg));
+        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, echo.port);
+        h.be.udp_open(FlowId(1), to);
+        h.be.udp_send(FlowId(1), b"x");
+        let got = h.until(|e| !e.is_empty(), Duration::from_secs(3));
+        let denied = Some(NetError {
+            refused: true,
+            text: "127.0.0.1: 127.0.0.1 denied by the network policy".into(),
+        });
+        assert_eq!(got, [Event::FlowClosed(FlowId(1), denied)]);
         assert_eq!(h.be.sockets(), 0);
     }
 

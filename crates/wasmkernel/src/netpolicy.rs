@@ -132,6 +132,13 @@ impl Policy {
             && !self.deny.iter().any(|r| r.contains(dst))
     }
 
+    /// What a backend may reach for an address the stack did not check (a name's, or one a sniffed
+    /// name or a verdict gives): the host's loopback (0/8, 127/8) only with `host_loopback`.
+    pub(crate) fn reaches(&self, dst: Ipv4Addr, port: u16, kind: Kind) -> bool {
+        let local = matches!(dst.octets()[0], 0 | 127);
+        (self.host_loopback || !local) && self.allows(dst, port, kind)
+    }
+
     /// A /32 deny for each address, when `deny_host_addresses` is set.
     pub(crate) fn with_host_addresses(mut self, addrs: &[Ipv4Addr]) -> Policy {
         if self.deny_host_addresses {

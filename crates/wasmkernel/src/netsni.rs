@@ -2076,6 +2076,52 @@ mod tests {
         assert_eq!(h.lines(), [line]);
     }
 
+    /// The sandbox's shape: the closed policy, connect by name, a name policy that allows all;
+    /// the guest connects to a public address on `port` and sends `Host: HOST`.
+    fn sniffed_host_to(port: u16, host: &str) -> LoopHarness {
+        let net = Net {
+            policy: Policy::closed(),
+            name_policy: Some(NamePolicy {
+                connect_by_name: true,
+                sniff: vec![(port, Http)],
+                ..NamePolicy::new(|_| Allow)
+            }),
+            ..Net::cli(NetBackendKind::Direct, None)
+        };
+        let mut h = LoopHarness::with_backend(net.policy.clone(), move |registry, sink, log| {
+            make_backend(&net, registry, sink, log)
+        });
+        let public = Ipv4Addr::new(93, 184, 215, 14);
+        h.send(tcp(40300, public, port, 1000, 0, SYN, &[], &MSS));
+        let sa = h.until(|f| !f.is_empty(), LIMIT);
+        assert_eq!(sa[0].flags, Some(SYN | ACK), "accepted at once");
+        let rcv = sa[0].seq.unwrap().wrapping_add(1);
+        let head = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let data = tcp(40300, public, port, 1001, rcv, ACK, head.as_bytes(), &[]);
+        h.send(data);
+        let rst = |f: &[crate::nettest::Parsed]| f.iter().any(|r| r.flags.unwrap_or(0) & RST != 0);
+        h.until(rst, LIMIT);
+        h
+    }
+
+    #[test]
+    fn a_sniffed_loopback_address_meets_the_address_policy() {
+        let (port, got, accepted) = raw_server(1);
+        let h = sniffed_host_to(port, "127.0.0.1");
+        assert_eq!(accepted.load(SeqCst), 0, "{:?}", lock(&got));
+        let line = format!(
+            "[net] tcp 93.184.215.14:{port}: 127.0.0.1: 127.0.0.1 denied by the network policy"
+        );
+        assert_eq!(h.lines(), [line]);
+    }
+
+    #[test]
+    fn a_sniffed_metadata_address_is_refused_before_any_connect() {
+        let h = sniffed_host_to(80, "169.254.169.254");
+        let why = "169.254.169.254: 169.254.169.254 denied by the network policy";
+        assert_eq!(h.lines(), [format!("[net] tcp 93.184.215.14:80: {why}")]);
+    }
+
     /// The backend's answer for `name`.
     fn lookup(h: &mut BackendHarness<PolicyBackend>, q: QueryId, name: &str) -> Ipv4Addr {
         h.be.lookup(q, name);

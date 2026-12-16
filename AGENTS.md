@@ -1047,7 +1047,8 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   opens no flow: each datagram gets port unreachable. The CLI uses the
   open one: the guest reaches whatever the host process reaches, as in
   Node. With Wisp the address rules see addresses only, not where a name
-  goes.
+  goes, nor an address that a sniffed name or a verdict gives (it goes to
+  the server as given, as a name would).
 - Memory is bounded part by part, in bytes held: the receive queue by the
   policy's cap; the send queue at 512 frames (up to 32 MiB, outside the
   policy's caps); each TCP connection at 640 KiB toward the guest (the
@@ -1124,7 +1125,8 @@ egress rules, needs.
   and the loop's waker); the wrapper's `woken()` drains it, rewrites or
   drops events and pushes to the loop's sink, so the stack sees one ordered
   stream. `Backend::connect_host(id, host, port)` connects by name (Direct
-  resolves on its 4 DNS threads and takes the first IPv4 address; a failed
+  resolves on its 4 DNS threads and takes the first IPv4 address the policy
+  allows, and checks an IPv4 literal as a one-address answer; a failed
   lookup closes with `getaddrinfo ENOTFOUND NAME`; Wisp sends the name in
   its CONNECT; the default refuses with `cannot connect to NAME by name`);
   `Backend::answers_name(name)` lets the stack look up a routed name even
@@ -2522,8 +2524,10 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     (Node's Direct backend resolves it); no case needs it yet. Direct
     checks the address `Policy` on a connect by name (the first allowed
     address; 127/8 and 0/8 only with `host_loopback`; else `NAME: A denied
-    by the network policy`), and by-name lookups share Direct's 4 DNS
-    threads.
+    by the network policy`), also when the name is an IPv4 literal (a
+    sniffed SNI or Host, or a verdict's host: Node connects to it
+    unchecked), and on a UDP verdict's address (refused as port
+    unreachable); by-name lookups share Direct's 4 DNS threads.
   - **The guest WebSocket** is a blocking Rust API (`recv`, `send`,
     `close`, `closed`); `send` returns whether the frame went out (Node's
     promise resolves either way). URLs with credentials are refused (Node
