@@ -110,8 +110,7 @@ pub(crate) fn decide(egress: &Egress, info: &PolicyInfo, owner: &str, sandbox: &
 /// The sandbox's network: direct backend, closed, capped; connects by the sniffed name, so a rule by
 /// name binds the first request of a connection (not later ones). `owner` is the owner's save key.
 pub(crate) fn net(cfg: &Config, owner: &str, sandbox: &str) -> Net {
-    let mut net = Net::cli(NetBackendKind::Direct, None);
-    net.policy = Policy {
+    let policy = Policy {
         max_tcp: Some(cfg.limits.net_max_connections),
         max_udp_flows: 16,
         rx_queue_bytes: 4 << 20,
@@ -121,8 +120,10 @@ pub(crate) fn net(cfg: &Config, owner: &str, sandbox: &str) -> Net {
     let (egress, owner, sandbox) = (cfg.egress.clone(), owner.to_string(), sandbox.to_string());
     let mut name_policy = NamePolicy::new(move |info| decide(&egress, info, &owner, &sandbox));
     name_policy.connect_by_name = true;
-    net.name_policy = Some(name_policy);
-    net
+    Net {
+        name_policy: Some(name_policy),
+        ..Net::new(NetBackendKind::Direct, policy)
+    }
 }
 
 #[cfg(test)]

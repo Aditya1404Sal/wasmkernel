@@ -1045,8 +1045,9 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   own addresses, keeps 10.0.2.2 from the host, and caps TCP at 256
   connections, UDP at 64 flows and the queue at 4 MiB. A UDP cap of 0
   opens no flow: each datagram gets port unreachable. The CLI uses the
-  open one: the guest reaches whatever the host process reaches, as in
-  Node. With Wisp the address rules see addresses only, not where a name
+  open one (`Net::cli`): the guest reaches whatever the host process
+  reaches, as in Node. A library host starts from `Net::new(backend,
+  policy)`, which takes the policy and adds only the default MAC. With Wisp the address rules see addresses only, not where a name
   goes, nor an address that a sniffed name or a verdict gives (it goes to
   the server as given, as a name would).
 - Memory is bounded part by part, in bytes held: the receive queue by the

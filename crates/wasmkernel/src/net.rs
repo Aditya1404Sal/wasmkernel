@@ -74,18 +74,27 @@ pub struct Net {
 }
 
 impl Net {
+    /// `backend` under `policy` (a tenant's: `Policy::closed()` and its caps), with the default
+    /// MAC and no MTU, routes or name policy.
+    pub fn new(backend: NetBackendKind, policy: Policy) -> Net {
+        Net {
+            backend,
+            policy,
+            mtu: None,
+            mac: DEFAULT_MAC,
+            routes: Vec::new(),
+            name_policy: None,
+        }
+    }
+
     /// The CLI's network: Node's open policy (10.0.2.2 is not the host's loopback through Wisp)
     /// and the default MAC.
     pub fn cli(backend: NetBackendKind, mtu: Option<u16>) -> Net {
         let mut policy = Policy::open();
         policy.host_loopback = !matches!(backend, NetBackendKind::Wisp(_));
         Net {
-            backend,
-            policy,
             mtu,
-            mac: DEFAULT_MAC,
-            routes: Vec::new(),
-            name_policy: None,
+            ..Net::new(backend, policy)
         }
     }
 }
@@ -482,6 +491,23 @@ mod tests {
             }),
         );
         (n, ctl, wakes)
+    }
+
+    #[test]
+    fn new_takes_the_policy_and_cli_stays_nodes_open_preset() {
+        let n = Net::new(NetBackendKind::Direct, Policy::closed());
+        assert_eq!(
+            (n.policy, n.mtu, n.mac),
+            (Policy::closed(), None, DEFAULT_MAC)
+        );
+        assert!(n.routes.is_empty() && n.name_policy.is_none());
+        let cli = Net::cli(NetBackendKind::Direct, Some(1400));
+        assert_eq!(
+            (cli.policy, cli.mtu, cli.mac),
+            (Policy::open(), Some(1400), DEFAULT_MAC)
+        );
+        let wisp = Net::cli(NetBackendKind::Wisp("ws://h:1".into()), None);
+        assert!(!wisp.policy.host_loopback);
     }
 
     #[test]

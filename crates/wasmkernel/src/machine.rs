@@ -169,6 +169,8 @@ impl Options {
 }
 
 impl Default for Options {
+    /// Reads `KW_JIT_*` and `UNKERNEL_VSOCK_CLOCK_HOOK` from the process's environment; set
+    /// `jit_tuning: JitTuning::default()` and `vsock: Some(Vsock::closed())` to read none.
     fn default() -> Self {
         Self {
             kernel: None,
