@@ -1170,6 +1170,12 @@ impl Session {
         self.held.as_ref().map_or(0, |(_, b, at)| b.len() - at) + self.raw.len() - self.raw_at
     }
 
+    /// The held payload's length and how much of it went in.
+    #[cfg(test)]
+    pub(crate) fn held_parts(&self) -> Option<(usize, usize)> {
+        self.held.as_ref().map(|(_, b, at)| (b.len(), *at))
+    }
+
     #[cfg(test)]
     pub(crate) fn waiting_controls(&self) -> usize {
         self.controls.len()
@@ -3184,6 +3190,20 @@ mod session_tests {
             rig.command(&mut s, Cmd::Close);
             assert_eq!(result(&h.ended), Some(Ok(End::Closed)));
             assert_eq!(kwtty(&rig).peer_shut, SHUT_RCV | SHUT_SEND);
+        }
+    }
+
+    #[test]
+    fn a_short_write_of_a_held_payload_moves_no_bytes() {
+        let (mut rig, mut s, h) = open(Mode::Pty);
+        rig.guest_sends(&mut s, &output(T_DATA, PIPE - 500));
+        rig.guest_sends(&mut s, &data(&[7; 1_000]));
+        assert_eq!(s.held_parts(), Some((1_000, 500)));
+        for went in 501..504 {
+            assert!(matches!(h.out.try_read(1), Read::Bytes(b) if b.len() == 1));
+            rig.step(&mut s);
+            // Only the offset moves: the payload's bytes stay where they are.
+            assert_eq!(s.held_parts(), Some((1_000, went)));
         }
     }
 
