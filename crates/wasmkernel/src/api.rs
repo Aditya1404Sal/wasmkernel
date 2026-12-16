@@ -117,7 +117,8 @@ impl fmt::Debug for Machine {
     }
 }
 
-/// What the clones share. No part of the machine holds it, so the last clone's drop comes.
+/// What the clones share. No part of the machine holds it: the embedder's last clone drops it,
+/// which stops the machine.
 struct Inner {
     control: Arc<Control>,
     chan: Option<ChanApi>,
@@ -365,7 +366,7 @@ impl Machine {
     fn open_program<T>(
         &self,
         cmd: &Command,
-        pty: Option<PtyOpen>,
+        pty: Option<&PtyOpen>,
         exec: Option<Exec>,
         open: impl Fn(OpenSpec) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
@@ -555,14 +556,14 @@ impl Machine {
     pub fn spawn_pty(&self, cmd: &Command, opts: &PtyOptions) -> Result<Pty, SessionError> {
         let api = self.channel("spawn_pty")?;
         cmd.pty_only()?;
-        let detach = if opts.detachable {
-            let ms = detach_ms(opts.detach_timeout)?;
-            Some((new_session_id().map_err(no_session_id)?, ms))
-        } else {
-            None
+        let detach = match opts.detachable {
+            true => {
+                let ms = detach_ms(opts.detach_timeout)?;
+                Some((new_session_id().map_err(no_session_id)?, ms))
+            }
+            false => None,
         };
-        let detach = detach.as_ref().map(|(id, ms)| (id.as_str(), *ms));
-        let pty = Some((opts, detach));
+        let pty = Some(&PtyOpen { opts, detach });
         self.open_program(cmd, pty, None, |spec| {
             Pty::open(api, spec, cmd.cancel.as_ref())
         })
@@ -1108,14 +1109,14 @@ impl Command {
     /// `as_default`: ask for the default account by name.
     fn spec(
         &self,
-        pty: Option<PtyOpen>,
+        pty: Option<&PtyOpen>,
         exec: Option<Exec>,
         as_default: bool,
     ) -> Result<OpenSpec, SessionError> {
         let default = User::Name(DEFAULT_USER.into());
         let o = OpenOpts {
-            size: pty.map_or(PIPES_SIZE, |(p, _)| p.size),
-            term: pty.and_then(|(p, _)| p.term.as_deref()),
+            size: pty.map_or(PIPES_SIZE, |p| p.opts.size),
+            term: pty.and_then(|p| p.opts.term.as_deref()),
             env: &self.env,
             file: self.program.as_deref(),
             args: &self.args,
@@ -1127,7 +1128,7 @@ impl Command {
             } else {
                 self.user.as_ref()
             },
-            detach: pty.and_then(|(_, d)| d),
+            detach: pty.and_then(|p| p.detach.as_ref().map(|(id, ms)| (id.as_str(), *ms))),
             as_default,
         };
         OpenSpec::open(&o, TTY_PORT, self.open_timeout, exec).map_err(range)
@@ -1529,7 +1530,10 @@ fn detach_ms(d: Option<Duration>) -> Result<u32, SessionError> {
 }
 
 /// A pty's options, and DETACH's id and timeout in ms.
-type PtyOpen<'a> = (&'a PtyOptions, Option<(&'a str, u32)>);
+struct PtyOpen<'a> {
+    opts: &'a PtyOptions,
+    detach: Option<(String, u32)>,
+}
 
 /// How `Machine::spawn_pty` sets the pty up (Node's PtyOptions).
 #[derive(Clone, Debug, Default)]
