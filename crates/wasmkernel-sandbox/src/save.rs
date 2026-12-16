@@ -59,9 +59,11 @@ impl Drop for OpGuard<'_> {
     }
 }
 
-/// How often a snapshot refused as `Busy` (work in flight) is tried, and the wait between tries.
-const SNAPSHOT_TRIES: u32 = 3;
-const SNAPSHOT_RETRY: Duration = Duration::from_millis(50);
+/// How long a snapshot refused as `Busy` (work in flight) is tried again, and the first and the
+/// longest wait between tries: a loaded channel thread can hold packets for more than 150 ms.
+const SNAPSHOT_BUSY_FOR: Duration = Duration::from_secs(2);
+const SNAPSHOT_RETRY_FIRST: Duration = Duration::from_millis(10);
+const SNAPSHOT_RETRY_MAX: Duration = Duration::from_millis(200);
 
 /// The reason an idle stop gives, and the next call's `SandboxEnded`.
 const IDLE: &str = "idle";
@@ -74,30 +76,37 @@ pub(crate) fn snapshot_now(
     drop_caches: bool,
     what: &str,
 ) -> Result<Arc<Snapshot>, Error> {
-    let mut tries = 0;
+    let opts = || SnapshotOptions {
+        stop,
+        drop_caches: Some(drop_caches),
+        ..SnapshotOptions::default()
+    };
+    let e = match while_busy(|| machine.snapshot(opts())) {
+        Ok(snap) => return Ok(snap),
+        Err(e) => e,
+    };
+    // An ended kernel's exit is told once its CPUs have ended.
+    let wait = match e {
+        SnapshotError::Ended(_) => MACHINE_END_WAIT,
+        _ => Duration::ZERO,
+    };
+    if let Some(exit) = machine.wait_timeout(wait) {
+        return Err(Error::SandboxEnded(end_reason(&exit)));
+    }
+    Err(Error::Other(format!("the {what} failed: {e}")))
+}
+
+/// `take` again while it answers `Busy` (work in flight), for up to `SNAPSHOT_BUSY_FOR`.
+fn while_busy<T>(mut take: impl FnMut() -> Result<T, SnapshotError>) -> Result<T, SnapshotError> {
+    let until = Instant::now() + SNAPSHOT_BUSY_FOR;
+    let mut wait = SNAPSHOT_RETRY_FIRST;
     loop {
-        let opts = SnapshotOptions {
-            stop,
-            drop_caches: Some(drop_caches),
-            ..SnapshotOptions::default()
-        };
-        match machine.snapshot(opts) {
-            Ok(snap) => return Ok(snap),
-            Err(SnapshotError::Busy(_)) if tries < SNAPSHOT_TRIES => {
-                tries += 1;
-                thread::sleep(SNAPSHOT_RETRY);
+        match take() {
+            Err(SnapshotError::Busy(_)) if Instant::now() + wait <= until => {
+                thread::sleep(wait);
+                wait = (wait * 2).min(SNAPSHOT_RETRY_MAX);
             }
-            Err(e) => {
-                // An ended kernel's exit is told once its CPUs have ended.
-                let wait = match e {
-                    SnapshotError::Ended(_) => MACHINE_END_WAIT,
-                    _ => Duration::ZERO,
-                };
-                if let Some(exit) = machine.wait_timeout(wait) {
-                    return Err(Error::SandboxEnded(end_reason(&exit)));
-                }
-                return Err(Error::Other(format!("the {what} failed: {e}")));
-            }
+            done => return done,
         }
     }
 }
@@ -332,5 +341,31 @@ impl Inner {
                 end_reason(&exit)
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_busy_for_half_a_second_is_taken_and_one_busy_for_good_is_not() {
+        let began = Instant::now();
+        let taken = while_busy(|| match began.elapsed() < Duration::from_millis(500) {
+            true => Err(SnapshotError::Busy("block requests in flight".into())),
+            false => Ok(()),
+        });
+        assert!(taken.is_ok(), "{taken:?} after {:?}", began.elapsed());
+        let began = Instant::now();
+        let refused = while_busy(|| Err::<(), _>(SnapshotError::Busy("in flight".into())));
+        assert!(
+            matches!(refused, Err(SnapshotError::Busy(_))),
+            "{refused:?}"
+        );
+        let took = began.elapsed();
+        assert!(
+            took < SNAPSHOT_BUSY_FOR + Duration::from_secs(1),
+            "{took:?}"
+        );
     }
 }
