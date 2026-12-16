@@ -217,6 +217,11 @@ impl Job {
         true
     }
 
+    /// The spawn gave it a process, whose session's end takes it out of the table.
+    fn spawned(&self) -> bool {
+        self.process.get().is_some()
+    }
+
     /// Hangs the session up: it ends `End::Closed`.
     pub(crate) fn hang_up(&self) {
         if let Some(process) = self.process.get() {
@@ -274,7 +279,7 @@ pub(crate) fn stop(job: &Arc<Job>, why: Stop) -> bool {
 }
 
 /// Held by every handle that can see a command (SB5). The last one's drop kills its group unless
-/// it has ended, and takes it out of the table; it also keeps the owner and the keeper alive.
+/// it has ended; it also keeps the owner and the keeper alive.
 pub(crate) struct EndGuard {
     owner: Owner,
     job: Arc<Job>,
@@ -295,7 +300,10 @@ impl Drop for EndGuard {
         if let Some(pid) = self.job.abandon() {
             end_later(self.job.clone(), pid);
         }
-        self.job.dismiss();
+        // A command leaves the table at its end (the kill's or the hang-up's); a failed spawn now.
+        if !self.job.spawned() {
+            self.job.dismiss();
+        }
     }
 }
 

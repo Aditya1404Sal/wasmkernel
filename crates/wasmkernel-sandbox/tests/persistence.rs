@@ -9,7 +9,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use common::{TempDir, TestSet, config, stdout, test_set};
+use common::{TempDir, TestSet, config, slack, stdout, test_set};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wasmkernel_sandbox::{
@@ -100,6 +100,25 @@ fn save_while_a_command_runs_is_busy() {
         std::time::Duration::from_secs(5),
         || a.save().is_ok()
     ));
+    sbs.shutdown();
+}
+
+#[test]
+fn a_dropped_command_keeps_save_busy_until_its_end() {
+    let Some(set) = test_set() else { return };
+    let dir = TempDir::new();
+    let sbs = sandboxes(&set, Some(&dir.0), |_| {});
+    let a = sbs.open("a").unwrap();
+    let running = a
+        .spawn("sleep 30", wasmkernel_sandbox::Limits::default())
+        .unwrap();
+    let secs = std::time::Duration::from_secs;
+    let seen = common::eventually(slack(secs(2)), || common::ps(&a).contains("sleep 30"));
+    assert!(seen, "sleep 30 never showed");
+    // The drop starts the group kill; the command is still in the table until its end.
+    drop(running);
+    assert_eq!(a.save(), Err(Error::Busy("a command is running".into())));
+    assert!(common::eventually(slack(secs(10)), || a.save().is_ok()));
     sbs.shutdown();
 }
 
