@@ -100,7 +100,7 @@ impl KernelSet {
         })
     }
 
-    /// A set folder in set P's layout: `smp.wasm` and `alpine.erofs`, each listed in its
+    /// A set folder in set Q's layout: `smp.wasm` and `alpine.erofs`, each listed in its
     /// `SHA256SUMS`. The files are not hashed here (see `verify`).
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<KernelSet, KernelSetError> {
         let dir = dir.as_ref();
@@ -116,15 +116,15 @@ impl KernelSet {
                     KernelSetError::Invalid(format!("{} does not list {name}", sums_file.display()))
                 })
         };
-        let (k, i) = (listed(SET_P.kernel.name)?, listed(SET_P.image.name)?);
+        let (k, i) = (listed(SET_Q.kernel.name)?, listed(SET_Q.image.name)?);
         let mut set = KernelSet::new(
-            dir.join(SET_P.kernel.name),
+            dir.join(SET_Q.kernel.name),
             &k,
-            dir.join(SET_P.image.name),
+            dir.join(SET_Q.image.name),
             &i,
         )?;
-        if k == SET_P.kernel.sha256 && i == SET_P.image.sha256 {
-            set.version = Some(SET_P.version);
+        if k == SET_Q.kernel.sha256 && i == SET_Q.image.sha256 {
+            set.version = Some(SET_Q.version);
         }
         Ok(set)
     }
@@ -191,21 +191,21 @@ pub struct PinnedSet {
     pub source: &'static str,
 }
 
-/// The pinned set P (`17d2448+d7.1`); a test keeps its values.
-pub const SET_P: PinnedSet = PinnedSet {
-    version: "17d2448+d7.1",
+/// The pinned set Q (`d972500+d7.1`); a test keeps its values.
+pub const SET_Q: PinnedSet = PinnedSet {
+    version: "d972500+d7.1",
     kernel: PinnedFile {
         name: "smp.wasm",
-        size: 12_231_447,
-        sha256: "dc80cbf124e081ebce5d874739050a407d0c92cedf3837fa79a8a10539b40942",
+        size: 12_465_696,
+        sha256: "60f39e69e5b2fbb5c63b7f81c67da75d85c9b181c0b02d641dad9100155da9b6",
     },
     image: PinnedFile {
         name: "alpine.erofs",
         size: 4_046_848,
-        sha256: "e0a744178498fb00c1db690867447adc3a0bcdb0e47f83249ed30d9a1472a024",
+        sha256: "a888c1f750960ab1ddeb08fee267fa848eefe505a98682b7c4647180d7895f95",
     },
-    url: "https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-17d2448-d7.1/",
-    source: "https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-17d2448-d7.1",
+    url: "https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1/",
+    source: "https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-d972500-d7.1",
 };
 
 const HELP: &str = "or give the files with KernelSet::from_dir";
@@ -233,10 +233,10 @@ impl fmt::Debug for Download {
 }
 
 impl Download {
-    /// `SET_P` at its URL, a release that answers 404 until it is published: until then give
+    /// `SET_Q` at its URL, a release that answers 404 until it is published: until then give
     /// `url` a copy, or use `KernelSet::from_dir`.
     pub fn pinned() -> Download {
-        Download::of(&SET_P)
+        Download::of(&SET_Q)
     }
 
     pub fn of(pin: &'static PinnedSet) -> Download {
@@ -360,12 +360,18 @@ mod tests {
     }
 
     #[test]
+    fn pinned_names_set_q() {
+        let d = format!("{:?}", Download::pinned());
+        assert!(d.contains(r#"version: "d972500+d7.1""#), "{d}");
+    }
+
+    #[test]
     fn a_download_prints_its_set_and_folder_without_the_log() {
         let d = Download::pinned()
             .url("http://x/k")
             .cache_dir("/c")
             .offline(true);
-        let want = r#"Download { version: "17d2448+d7.1", url: "http://x/k/", cache_dir: Some("/c"), offline: true, .. }"#;
+        let want = r#"Download { version: "d972500+d7.1", url: "http://x/k/", cache_dir: Some("/c"), offline: true, .. }"#;
         assert_eq!(format!("{d:?}"), want);
     }
 
@@ -381,7 +387,7 @@ mod tests {
         Box::leak(s.into_boxed_str())
     }
 
-    /// A pin of the two byte strings, named as set P's files.
+    /// A pin of the two byte strings, named as set Q's files.
     fn pin_of(kernel: &[u8], image: &[u8]) -> &'static PinnedSet {
         Box::leak(Box::new(PinnedSet {
             version: "test+1",
@@ -428,23 +434,48 @@ mod tests {
     }
 
     #[test]
-    fn set_p_keeps_its_values() {
+    fn set_q_equals_kernel_sha256sums() {
+        let sums = include_str!("../../../kernel/SHA256SUMS");
+        for (f, size) in [(&SET_Q.kernel, 12_465_696), (&SET_Q.image, 4_046_848)] {
+            assert!(
+                sums.lines()
+                    .any(|l| l == format!("{}  {}", f.sha256, f.name)),
+                "{} is not in kernel/SHA256SUMS",
+                f.name
+            );
+            assert_eq!(f.size, size);
+        }
         assert_eq!(
-            SET_P.kernel.sha256,
-            "dc80cbf124e081ebce5d874739050a407d0c92cedf3837fa79a8a10539b40942"
+            SET_Q.kernel.sha256,
+            "60f39e69e5b2fbb5c63b7f81c67da75d85c9b181c0b02d641dad9100155da9b6"
         );
         assert_eq!(
-            SET_P.image.sha256,
-            "e0a744178498fb00c1db690867447adc3a0bcdb0e47f83249ed30d9a1472a024"
+            SET_Q.image.sha256,
+            "a888c1f750960ab1ddeb08fee267fa848eefe505a98682b7c4647180d7895f95"
         );
-        assert_eq!(SET_P.kernel.size, 12_231_447);
-        assert_eq!(SET_P.image.size, 4_046_848);
+        assert_eq!(SET_Q.version, "d972500+d7.1");
     }
 
     fn write_set(dir: &Path, sums: &str) {
         fs::write(dir.join("smp.wasm"), kernel()).unwrap();
         fs::write(dir.join("alpine.erofs"), image()).unwrap();
         fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+    }
+
+    #[test]
+    fn from_dir_names_the_pinned_set() {
+        let dir = TempDir::new();
+        let q = format!(
+            "{}  smp.wasm\n{}  alpine.erofs\n",
+            SET_Q.kernel.sha256, SET_Q.image.sha256
+        );
+        write_set(&dir.0, &q);
+        let set = KernelSet::from_dir(&dir.0).unwrap();
+        assert_eq!(set.version(), Some("d972500+d7.1"));
+        let p = "dc80cbf124e081ebce5d874739050a407d0c92cedf3837fa79a8a10539b40942  smp.wasm\n\
+                 e0a744178498fb00c1db690867447adc3a0bcdb0e47f83249ed30d9a1472a024  alpine.erofs\n";
+        write_set(&dir.0, p);
+        assert_eq!(KernelSet::from_dir(&dir.0).unwrap().version(), None);
     }
 
     #[test]

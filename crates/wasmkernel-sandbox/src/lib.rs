@@ -16,7 +16,7 @@
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let sandboxes = Sandboxes::new(Config {
-//!     kernels: Kernels::Set(KernelSet::from_dir("kernels/17d2448-d7.1")?),
+//!     kernels: Kernels::Set(KernelSet::from_dir("kernels/d972500-d7.1")?),
 //!     cpus: 4,
 //!     prepare: "/etc/kw-apk-enable && apk add python3 git".into(),
 //!     egress: Egress::allow_hosts(["dl-cdn.alpinelinux.org"]),
@@ -65,7 +65,7 @@
 //! # Kernel set
 //!
 //! `Kernels::Set` takes a folder you already have. `Kernels::Download` fetches the pinned set
-//! ([`SET_P`]) once, checks its SHA-256 and keeps it in the cache folder. With
+//! ([`SET_Q`]) once, checks its SHA-256 and keeps it in the cache folder. With
 //! `Download::offline(true)` it never opens a connection.
 //!
 //! # Prepare, egress and state folders
@@ -118,7 +118,7 @@ pub use config::{Config, HostLimits, Idle, IdleAction, Kernels, MapShare, Stats}
 pub use egress::{Egress, EgressRequest};
 pub use error::{Error, Limit};
 pub use running::{Guard, OutputStream, Running};
-pub use wasmkernel::{Download, KernelSet, PinnedSet, SET_P, Snapshot};
+pub use wasmkernel::{Download, KernelSet, PinnedSet, SET_Q, Snapshot};
 
 use command::Place;
 use keeper::OwnerAlive;
