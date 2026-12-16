@@ -1850,7 +1850,11 @@ mod tests {
         else {
             return;
         };
-        let resets = || sink.text().matches("[host] jit reset: ").count();
+        let resets = || {
+            sink.text()
+                .matches("[host] jit reset: the budget of ")
+                .count()
+        };
         let ws = dial(&m, "ws://localhost:8765/echo", &default()).expect("the handshake");
         let (before, mut forced) = (resets(), false);
         for i in 0..200 {

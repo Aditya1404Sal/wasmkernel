@@ -110,6 +110,8 @@ pub(crate) const RESET_BACKOFF_MAX: Duration = Duration::from_secs(64);
 pub(crate) struct Backoff {
     until: Option<Instant>,
     next: Duration,
+    /// The wait reached the maximum once.
+    at_max: bool,
 }
 
 impl Backoff {
@@ -118,11 +120,15 @@ impl Backoff {
         self.until.is_none_or(|until| now >= until)
     }
 
-    /// A reset's park failed at `now`.
-    pub(crate) fn failed(&mut self, now: Instant) {
+    /// A reset's park failed at `now`: the wait when it is worth a log line, the first one and
+    /// the first at the maximum.
+    pub(crate) fn failed(&mut self, now: Instant) -> Option<Duration> {
+        let first = self.next.is_zero();
         let wait = self.next.max(RESET_BACKOFF_FIRST);
         self.until = now.checked_add(wait);
         self.next = wait.saturating_mul(2).min(RESET_BACKOFF_MAX);
+        let max = wait == RESET_BACKOFF_MAX && !std::mem::replace(&mut self.at_max, true);
+        (first || max).then_some(wait)
     }
 }
 
@@ -228,15 +234,11 @@ pub(crate) fn snapshot_point(
     }
     let mut req = match h.cycle.raised.take() {
         Some(Kind::User(req)) => req,
-        Some(Kind::Reset) => return reset_point(&m, h, result, free_map, free_bits),
+        Some(Kind::Reset) => return reset_point(&m, h, result, blocker, free_map, free_bits),
         None => return -EBUSY,
     };
     if result != 0 {
-        let who = c_string(&m, blocker as u64, BLOCKER_MAX);
-        let mut text = format!("snapshot: errno {}", -i64::from(result));
-        if !who.is_empty() && who != "-" {
-            text += &format!(", {who} did not park");
-        }
+        let text = format!("snapshot: {}", park_failure(&m, result, blocker));
         finish(h, req, failed(text));
         return 0;
     }
@@ -302,12 +304,35 @@ pub(crate) fn snapshot_point(
     0
 }
 
+/// A park the kernel could not finish: `errno N`, and who did not park when it says.
+fn park_failure(m: &GuestMem, result: i32, blocker: i64) -> String {
+    let who = c_string(m, blocker as u64, BLOCKER_MAX);
+    let mut text = format!("errno {}", -i64::from(result));
+    if !who.is_empty() && who != "-" {
+        text += &format!(", {who} did not park");
+    }
+    text
+}
+
 /// A JIT reset's point (D3.11): copies the used memory for the next core, then discards until
 /// this core ends. No busy check, no seals (the host state stays); a failed park backs off.
-fn reset_point(m: &GuestMem, h: &mut HostState, result: i32, free_map: i64, free_bits: i64) -> i32 {
+fn reset_point(
+    m: &GuestMem,
+    h: &mut HostState,
+    result: i32,
+    blocker: i64,
+    free_map: i64,
+    free_bits: i64,
+) -> i32 {
     let now = Instant::now();
     if result != 0 {
-        h.cycle.backoff.failed(now);
+        if let Some(wait) = h.cycle.backoff.failed(now) {
+            let why = park_failure(m, result, blocker);
+            let next = wait.as_secs();
+            h.shared.log_line(&format!(
+                "[host] jit reset: the park failed ({why}); next try in {next} s"
+            ));
+        }
         return 0;
     }
     #[cfg(test)]
@@ -1284,9 +1309,12 @@ mod tests {
         let mut b = Backoff::default();
         let mut now = Instant::now();
         assert!(b.allows(now), "no failure yet");
-        for secs in [1, 2, 4, 8, 16, 32, 64, 64] {
-            b.failed(now);
+        // A log line at the first failure and when the wait first reaches 64 s.
+        let lines = [true, false, false, false, false, false, true, false];
+        for (secs, line) in [1, 2, 4, 8, 16, 32, 64, 64].into_iter().zip(lines) {
+            let told = b.failed(now);
             let wait = Duration::from_secs(secs);
+            assert_eq!(told, line.then_some(wait), "+{secs} s");
             let just_before = now + wait - Duration::from_millis(1);
             assert!(!b.allows(just_before), "+{secs} s: allowed early");
             assert!(b.allows(now + wait), "+{secs} s: not allowed");

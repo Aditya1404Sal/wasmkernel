@@ -1123,7 +1123,12 @@ mod routes {
             ..options(&k, &dir, net)
         };
         let s = shell(opts);
-        let resets = || s.log.text().matches("[host] jit reset: ").count();
+        let resets = || {
+            s.log
+                .text()
+                .matches("[host] jit reset: the budget of ")
+                .count()
+        };
         let cmd = "/usr/lib/kw/net wait; wget -qO- http://api.local/big | sha256sum";
         let got = thread::scope(|scope| {
             let t = scope.spawn(|| ask(&s, 1, cmd));

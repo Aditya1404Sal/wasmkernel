@@ -31,7 +31,8 @@ use crate::testdir::{SMP_BOOT, TempDir};
 use crate::testhttp::{self, Server};
 use crate::vsock::Vsock;
 
-const RESET_LINE: &str = "[host] jit reset: ";
+/// The line of a reset that was made; the other `[host] jit reset: ` lines say why not.
+const RESET_LINE: &str = "[host] jit reset: the budget of ";
 
 /// The imports of `reset_kernel`.
 const IMPORTS: &str = r#"
@@ -257,7 +258,7 @@ fn a_reset_whose_channel_does_not_answer_keeps_no_connection_and_runs_on() {
     let line =
         "[host] jit reset: the guest channel did not answer; the guest resets its connections";
     assert_eq!(log.matches(line).count(), 1, "{log}");
-    assert_eq!(resets(&log), 2, "the line and the reset's: {log}");
+    assert_eq!(resets(&log), 1, "{log}");
 }
 
 #[test]
@@ -457,13 +458,14 @@ fn a_park_failure_backs_off_then_resets() {
         (if (i32.eq (i32.load (i32.const 0x1848)) (i32.const 1))
           (then
             (i64.store (i32.const 0x1840) (call $now))
-            (call $answer (call $point (i32.const -16) (i64.const 0) (i64.const 0) (i64.const 0))))
+            (call $answer (call $point (i32.const -16) (i64.const 0x19c0) (i64.const 0) (i64.const 0))))
           (else
             (if (i64.ge_u (i64.sub (call $now) (i64.load (i32.const 0x1840))) (i64.const 900000000))
               (then (call $say (i32.const 0x1950) (i32.const 7)))
               (else (call $say (i32.const 0x1958) (i32.const 10))))
             (call $answer (call $point0))))"#;
-    let r = start(&reset_kernel("", WANT, at_bit8, EXIT_0), |_, _| {});
+    let blocker = r#"(data (i32.const 0x19c0) "rcu_sched\00")"#;
+    let r = start(&reset_kernel(blocker, WANT, at_bit8, EXIT_0), |_, _| {});
     let exit = r.ended();
     let (out, log) = (r.out.text(), r.log.text());
     assert_eq!(code(&exit), halt(), "{out:?} {log}");
@@ -472,6 +474,9 @@ fn a_park_failure_backs_off_then_resets() {
         "{log}"
     );
     assert_eq!(resets(&log), 1, "{log}");
+    let failed =
+        "[host] jit reset: the park failed (errno 16, rcu_sched did not park); next try in 1 s\n";
+    assert_eq!(log.matches(failed).count(), 1, "{log}");
 }
 
 #[test]

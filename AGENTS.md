@@ -705,7 +705,9 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   empty keep set and logs `[host] jit reset: the guest channel did not
   answer; the guest resets its connections`. A park that fails backs off for
   1 s, doubling up to 64 s (`RESET_BACKOFF_FIRST`, `RESET_BACKOFF_MAX`);
-  compiles stay refused meanwhile. The clock is untouched, so the guest sees
+  compiles stay refused meanwhile. The first failure and the first wait of
+  64 s log `[host] jit reset: the park failed (errno N, WHO did not park);
+  next try in S s` (without `WHO did not park` when the kernel names none). The clock is untouched, so the guest sees
   a pause. One line is logged per reset: `[host] jit reset: the budget of N
   modules was used up; the kernel's code restarted from a copy of X.X MiB
   in T ms`; with resets on the `JIT budget used up` line is not logged, and
