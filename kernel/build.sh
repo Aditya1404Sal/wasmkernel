@@ -48,7 +48,8 @@ kernel/build.sh kernel
 # The tree unkernel compiled, clean, must export to this checkout's series, the patched one included.
 ktree=${KSRC:-vendor/src/linux-wasm-kernel}
 git -C "$ktree" rev-parse --git-dir >/dev/null 2>&1 || { echo "the kernel tree $ktree is not a git checkout" >&2; exit 1; }
-[ -z "$(git -C "$ktree" status --porcelain)" ] || { echo "the kernel tree $ktree has uncommitted or untracked files" >&2; exit 1; }
+out=$(git -C "$ktree" status --porcelain) || { echo "git status failed in the kernel tree $ktree" >&2; exit 1; }
+[ -z "$out" ] || { echo "the kernel tree $ktree has uncommitted or untracked files" >&2; exit 1; }
 kernel/tools/export-patches.sh --check "$ktree" \
   "$(sed -n 's/^LINUX_BASE=//p' kernel/build.sh)..HEAD" kernel/patches/linux
 kernel/build.sh smp
