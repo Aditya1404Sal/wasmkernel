@@ -1022,6 +1022,7 @@ mod tests {
         let x = sbs.owner(spec("x")).unwrap();
         testing::PANIC_BEFORE_BOOT.store(true, Ordering::SeqCst);
         let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| x.open("a")));
+        testing::PANIC_BEFORE_BOOT.store(false, Ordering::SeqCst);
         assert!(opened.is_err(), "the start did not panic");
         // The panicked start's slot stays `Starting`, which close skips: only the count can hold shutdown.
         x.close();
