@@ -1465,7 +1465,9 @@ egress rules, needs.
   keeps: past the cap the oldest listings are dropped (the newest stays
   whatever its size), a later readdir past offset 0 reads the directory
   again as Node does for a fid without one, and a walk to a new fid
-  answers ENFILE. A listing read to its end is dropped at once.
+  answers ENFILE, as does a rename or Tlcreate that would grow the fids'
+  paths past it (before the backend runs). A listing read to its end is
+  dropped at once.
 - The workers (`fswork.rs`): up to 4 threads per mount, named after it
   (`fs1`), started when a job finds no idle one; the backend's calls of
   one mount run four at a time. When a mount ends, its pool finishes the

@@ -3463,10 +3463,12 @@ fn plan(
             let mode = r.u32()?;
             check_name(&name)?;
             room_for_file(c, e, d)?;
+            let path = join(&d.path, &name);
+            room_for_bytes(c, e, path.len() - d.path.len())?;
             Work::Lcreate {
                 fid,
                 stamp: d.stamp,
-                path: join(&d.path, &name),
+                path,
                 flags,
                 mode,
             }
@@ -3549,6 +3551,7 @@ fn plan(
             if from == to {
                 return empty();
             }
+            room_for_rename(c, e, &from, &to, &above)?;
             Work::Rename { from, to, above }
         }
         T_READLINK => {
@@ -3700,6 +3703,33 @@ fn room_for_fid(c: &Conn, e: &Export, n: u32) -> Result<(), FsError> {
         return Ok(());
     }
     Err(FsError::new(Errno::Enfile, "too many fids"))
+}
+
+/// ENFILE when fid paths growing by `more` bytes would pass the export's byte cap (as a walk).
+fn room_for_bytes(c: &Conn, e: &Export, more: usize) -> Result<(), FsError> {
+    if more == 0 || c.paths.saturating_add(more) <= e.opts.fid_bytes {
+        return Ok(());
+    }
+    Err(FsError::new(Errno::Enfile, "too many fid bytes"))
+}
+
+/// `room_for_bytes` for the growth `Conn::renamed` will give the fids below `from`.
+fn room_for_rename(
+    c: &Conn,
+    e: &Export,
+    from: &str,
+    to: &str,
+    above: &[DirId],
+) -> Result<(), FsError> {
+    let depth = from.split('/').count() - 1;
+    let more: usize = (c.fids.values().filter(|f| under(&f.path, from)))
+        .map(|f| {
+            let ids = above.len() + f.ids.len().saturating_sub(depth);
+            let new = to.len() + f.path.len() - from.len() + ids * std::mem::size_of::<DirId>();
+            new.saturating_sub(path_bytes(f))
+        })
+        .sum();
+    room_for_bytes(c, e, more)
 }
 
 /// EMFILE when a file opened on `f` would pass the export's cap.
@@ -5338,6 +5368,72 @@ mod server_tests {
         c.clunk(r, fids[0]).unwrap();
         assert!(c.walk(r, 0, &path).unwrap().1.is_some(), "after a clunk");
         assert_eq!(c.walk(r, 0, &["d"]).map(|w| w.1.is_some()), Ok(true));
+    }
+
+    /// The fid bytes of the one connection: counted, and summed over its fids.
+    fn fid_bytes(r: &P9Rig) -> (usize, usize) {
+        let all = r.srv.sizes();
+        assert_eq!(all.len(), 1);
+        all[0].1.held
+    }
+
+    #[test]
+    fn a_rename_that_grows_fid_paths_past_the_budget_answers_enfile() {
+        const BUDGET: usize = 64 * 1024;
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let deep: Vec<String> = (0..20).map(|i| format!("{i:0>100}")).collect();
+        let fs = mem(&[(format!("/{}/x", deep.join("/")).as_str(), "")]);
+        for i in 0..200 {
+            fs.write_file(&format!("/a/f{i}"), "").unwrap();
+        }
+        let small = ExportOpts {
+            fid_bytes: BUDGET,
+            ..opts()
+        };
+        let (_, mut c) = r.mount(Arc::new(fs.clone()), small);
+        for i in 0..200 {
+            let f = c.walk(r, 0, &["a", &format!("f{i}")]).unwrap().1;
+            assert!(f.is_some(), "fid {i}");
+        }
+        let nd = c.walk(r, 0, &deep).unwrap().1.expect("the deep directory");
+        assert!(fid_bytes(r).0 < BUDGET / 2, "{:?}", fid_bytes(r));
+        // Each of the 200 fids would grow by about 2.5 KB: 500 KB against 64 KiB.
+        assert_eq!(c.renameat(r, 0, "a", nd, "a"), Err(23));
+        let (counted, held) = fid_bytes(r);
+        assert!(counted == held && held <= BUDGET, "{counted} {held}");
+        assert!(fs.getattr("/a/f0").is_ok(), "the backend renamed nothing");
+        // A rename that fits still goes through.
+        assert_eq!(c.renameat(r, 0, "a", 0, "b"), Ok(()));
+        assert!(fs.getattr("/b/f0").is_ok());
+    }
+
+    #[test]
+    fn an_lcreate_that_grows_its_fid_past_the_budget_answers_enfile() {
+        const BUDGET: usize = 4_096;
+        let mut rig = P9Rig::new(RunMode::Inline);
+        let r = &mut rig;
+        let fs = mem(&[("/d/x", "")]);
+        let small = ExportOpts {
+            fid_bytes: BUDGET,
+            ..opts()
+        };
+        let (_, mut c) = r.mount(Arc::new(fs.clone()), small);
+        let mut fids = Vec::new();
+        while let Ok((_, Some(f))) = c.walk(r, 0, &["d"]) {
+            fids.push(f);
+            assert!(fids.len() < 1_000, "no bound on the paths");
+        }
+        // One walk's room back: less than the 201 bytes the name adds.
+        c.clunk(r, fids.pop().unwrap()).unwrap();
+        let long = "n".repeat(200);
+        assert_eq!(c.lcreate(r, fids[0], &long, O_RDWR), Err(23));
+        let (counted, held) = fid_bytes(r);
+        assert!(counted == held && held <= BUDGET, "{counted} {held}");
+        assert!(
+            fs.getattr(&format!("/d/{long}")).is_err(),
+            "nothing created"
+        );
     }
 
     /// A reply's fields add up to its size.
