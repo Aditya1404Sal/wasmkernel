@@ -1365,6 +1365,30 @@ fn a_failed_suspend_runs_on() {
     assert!(!dir.0.join("nowhere").exists(), "{d:?}");
 }
 
+#[cfg(feature = "zstd")]
+#[test]
+fn a_zstd_snapshot_restores() {
+    let Some(k) = real_kernel() else { return };
+    let dir = TempDir::new();
+    let one = real_run(
+        &dir,
+        &k,
+        &["--mem", "512"],
+        r"{4}echo up\n{2}{suspend=a.kwsnap}",
+    );
+    assert_eq!(one.status.code(), Some(0), "{one:?}");
+    let snap = wasmkernel::Snapshot::read_file(&dir.0.join("a.kwsnap")).unwrap();
+    snap.write_file_zstd(&dir.0.join("z.kwsnap"), 1).unwrap();
+    let two = real_run(
+        &dir,
+        &k,
+        &["--restore", "z.kwsnap"],
+        r"{2}echo got-zstd\n{2}poweroff -f\n",
+    );
+    assert_eq!(two.status.code(), Some(0), "{two:?}");
+    assert!(two.out.contains("got-zstd"), "{two:?}");
+}
+
 #[test]
 fn mem_initrd_and_append_are_ignored_on_a_restore() {
     let Some(k) = real_kernel() else { return };

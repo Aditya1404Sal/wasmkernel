@@ -160,8 +160,9 @@ fn main() {
 
 /// js/cli.ts's `--restore FILE` read: `[host] cannot load the snapshot REL: MSG`, exit 1.
 fn load_snapshot(path: &Path, cwd: &Path) -> Arc<Snapshot> {
-    let read = std::fs::read(path).map_err(|e| e.to_string());
-    let snap = read.and_then(|b| Snapshot::decode(&b).map_err(|e| e.to_string()));
+    // Opened first, so that a missing file keeps the io error's own text.
+    let opened = std::fs::File::open(path).map_err(|e| e.to_string());
+    let snap = opened.and_then(|_| Snapshot::read_file(path).map_err(|e| e.to_string()));
     match snap {
         Ok(s) => Arc::new(s),
         Err(m) => fail(&format!(
