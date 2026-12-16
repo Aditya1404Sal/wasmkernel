@@ -4,7 +4,9 @@
 //! Library calls on threads of the binding's own, at most `total` at once and `per_owner` for
 //! one owner. A call over either bound waits as a task and holds no thread.
 
+use std::any::Any;
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 
@@ -62,13 +64,24 @@ impl Gate {
         thread::Builder::new()
             .name("wkw-call".into())
             .spawn(move || {
-                let answer = call();
+                let answer = catch_unwind(AssertUnwindSafe(call)).map_err(panic_text);
                 drop((mine, all));
                 let _ = tx.send(answer);
             })
             .map_err(|e| Error::Other(format!("no thread for the call: {e}")))?;
+        let failed = |why: String| Error::Other(format!("the call's thread failed: {why}"));
         rx.await
-            .map_err(|_| Error::Other("the call's thread failed".into()))
+            .map_err(|_| failed("it ended without an answer".into()))?
+            .map_err(failed)
+    }
+}
+
+/// A panic's message, as tokio's `JoinError` gave it.
+fn panic_text(p: Box<dyn Any + Send>) -> String {
+    match (p.downcast_ref::<&str>(), p.downcast_ref::<String>()) {
+        (Some(s), _) => format!("panicked with message {s:?}"),
+        (_, Some(s)) => format!("panicked with message {s:?}"),
+        _ => "panicked".into(),
     }
 }
 
@@ -186,5 +199,15 @@ mod tests {
             owners.values().all(|w| w.strong_count() == 0),
             "an owner is held"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panicking_call_answers_its_text_and_frees_its_place() {
+        let gate = Gate::new(1, 1);
+        let Err(Error::Other(text)) = gate.run(1, || -> () { panic!("boom") }).await else {
+            panic!("the panic was not an error");
+        };
+        assert!(text.contains("boom"), "{text}");
+        assert_eq!(gate.run(1, || 7).await, Ok(7));
     }
 }
