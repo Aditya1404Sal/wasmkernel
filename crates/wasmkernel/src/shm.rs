@@ -874,7 +874,8 @@ impl ShmShared {
         let export = |(id, (serial, info)): (&u32, &(u64, ExportInfo))| {
             let runs = st.runs.get(id).cloned().unwrap_or_default();
             let (serial, size, writable) = (*serial, info.size, info.writable);
-            let refused = false;
+            // An export with pages or bytes and no runs had a list the host refused.
+            let refused = runs.is_empty() && (info.pages > 0 || size > 0);
             let e = Export {
                 serial,
                 size,
@@ -923,8 +924,11 @@ struct Export {
 }
 
 /// A restored export's runs as `page_runs` makes them: aligned pages below 4 GiB (a wasm32
-/// memory), one after another from offset 0, `pages` in all, holding `size`.
+/// memory), one after another from offset 0, `pages` in all, holding `size`; or none (refused).
 fn check_runs(runs: &[Run], info: &ExportInfo) -> Result<(), String> {
+    if runs.is_empty() {
+        return Ok(());
+    }
     let page = PAGE as u64;
     let mut off = 0u64;
     for r in runs {
@@ -2643,6 +2647,23 @@ mod tests {
             r.map_err(|e| e.message),
             Ok(d.mem[0x10000..0x10004].to_vec())
         );
+    }
+
+    #[test]
+    fn a_snapshot_with_a_refused_export_restores_and_the_export_reads_eio() {
+        let mut d = dev(Duration::from_secs(10));
+        d.put_pages(0x1000, &[0x10001]);
+        d.attach(2, FLAG_WRITABLE as i32, 1, 4096, 0x1000, 1);
+        let v = d.rig.sh.save_state().unwrap();
+        let mut d2 = dev(Duration::from_secs(10));
+        d2.dev
+            .restore(&v)
+            .expect("a snapshot this host made restores");
+        let sh = d2.rig.sh.clone();
+        let (serial, _) = sh.export(2).expect("the export is restored");
+        let want = "export 2 has a page list this host refused";
+        let h = read(&sh, 2, serial, 0, 1);
+        errno(d2.drive(h), Errno::Eio, &format!("read: {want}"));
     }
 
     /// Serves until `h` ends; each request it takes gets `answer`.
