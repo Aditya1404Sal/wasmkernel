@@ -151,14 +151,16 @@ fn stop_snapshot() -> SnapshotOptions {
     }
 }
 
-/// The machine's exit within `limit`, else it is stopped with 124.
+/// The machine's exit within `limit`, else it is stopped with 124; returned once the end's
+/// lines (`--stats`, the channel's) are in the log.
 fn ended(m: &Machine, limit: Duration) -> Exit {
-    m.wait_timeout(limit).unwrap_or_else(|| {
-        m.stop(Exit {
+    match m.wait_timeout(limit) {
+        Some(_) => m.join(),
+        None => m.stop(Exit {
             code: 124,
             reason: "the test gave up".into(),
-        })
-    })
+        }),
+    }
 }
 
 fn assert_stopped_after_the_snapshot(exit: &Exit, log: &str) {

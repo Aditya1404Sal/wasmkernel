@@ -7,11 +7,13 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wasmkernel::{Command, Control, Exit, Initrd, Machine, Options, User, process_thread_count};
+use wasmkernel::{
+    Command, Control, End, Exit, Initrd, Machine, Options, SessionCode, User, process_thread_count,
+};
 
 /// The log of one machine.
 #[derive(Clone, Default)]
@@ -117,8 +119,9 @@ impl Set {
     }
 
     /// A machine on `cpus` CPUs whose guest panics (`echo c > /proc/sysrq-trigger` as root):
-    /// exit 253, no `did not stop` line, and within 3 s this process back at `baseline` threads.
-    /// The time from the exec to the exit. `what` names the round in the messages.
+    /// exit 253, told before the command's session ends with the machine, no `did not stop` line,
+    /// and within 3 s this process back at `baseline` threads. The time from the spawn to the
+    /// exit. `what` names the round in the messages.
     pub fn panic_round(&self, what: &str, cpus: u32, baseline: u32) -> Duration {
         let (m, log) = self.start(cpus, |_| {});
         let root = User::Name("root".into());
@@ -126,35 +129,47 @@ impl Set {
             .args(["-c", "echo c > /proc/sysrq-trigger"])
             .user(root);
         let began = Instant::now();
-        // The exec ends only with the machine, which it ends: on a thread of its own.
-        let exec = thread::spawn({
-            let m = m.clone();
-            move || {
-                let _ = m.exec(&sysrq);
-            }
-        });
+        // The session ends only with the machine, which it ends: waited for on a thread that
+        // holds no `Machine`, so the drop below stops a machine that never ended.
+        let (tx, rx) = mpsc::channel();
+        let waiter = match m.spawn(&sysrq) {
+            Ok(mut p) => thread::spawn(move || drop(tx.send(p.wait()))),
+            Err(e) => thread::spawn(move || drop(tx.send(Err(e)))),
+        };
+        let end = rx.recv_timeout(Duration::from_secs(10));
+        let told = m.wait_timeout(Duration::ZERO);
         let exit = m.wait_timeout(Duration::from_secs(10));
         let took = began.elapsed();
         drop(m);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !exec.is_finished() && Instant::now() < deadline {
+        while !waiter.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
+        let text = log.text();
         assert!(
-            exec.is_finished(),
-            "{what}: the exec did not end: {}",
-            log.text()
+            waiter.is_finished(),
+            "{what}: the session did not end: {text}"
         );
-        exec.join().unwrap();
+        waiter.join().unwrap();
+        // Lost once open, or ECONNABORTED when the panic came before kwtty's answer.
+        let ended = match &end {
+            Ok(Ok(End::Lost)) => true,
+            Ok(Err(e)) => e.code == SessionCode::Econnaborted,
+            _ => false,
+        };
+        assert!(ended, "{what}: the session's end: {end:?}: {text}");
+        assert!(
+            told.is_some(),
+            "{what}: the session ended before the exit was told: {text}"
+        );
+        assert_eq!(exit.map(|e| e.code), Some(253), "{what}: {text}");
         while threads() != baseline && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
         let (now, text) = (threads(), log.text());
-        let left = i64::from(now) - i64::from(baseline);
-        assert_eq!(exit.map(|e| e.code), Some(253), "{what}: {text}");
         assert!(
             !text.contains("did not stop"),
-            "{what}: {left} threads more than before the start; the log:\n{text}"
+            "{what}: a thread was left running; the log:\n{text}"
         );
         assert_eq!(
             now, baseline,

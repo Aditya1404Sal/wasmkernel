@@ -290,7 +290,7 @@ pub(crate) fn run_in(
     out: Box<dyn Write + Send>,
     log: Box<dyn Write + Send>,
 ) -> Exit {
-    run_machine(opts.clone(), l, control, out, log, |_| {})
+    run_machine(opts.clone(), l, control, out, log, |_| {}, |_| {})
 }
 
 /// What a started machine hands its embedder: the channel's API and the shm device's shared part
@@ -308,6 +308,7 @@ pub(crate) struct Boot {
 
 /// Starts the channel, boots, runs and ends one machine on the calling thread. `on_boot` is called once: with the `Boot`
 /// when the kernel is loaded, compiled and instantiated, or with the exit when the start failed.
+/// `on_exit` is called once with the exit when the CPUs have ended, before the channel stops.
 pub(crate) fn run_machine(
     mut opts: Options,
     l: &Lookup,
@@ -315,6 +316,7 @@ pub(crate) fn run_machine(
     out: Box<dyn Write + Send>,
     log: Box<dyn Write + Send>,
     on_boot: impl FnOnce(Result<Boot, &Exit>),
+    on_exit: impl FnOnce(&Exit),
 ) -> Exit {
     let mut on_boot = Some(on_boot);
     let shared = Shared {
@@ -328,12 +330,14 @@ pub(crate) fn run_machine(
     };
     let shared = Arc::new(shared);
     let mut shm = None;
+    // Outside the catch: the channel stops after the exit is told, on every path.
+    let mut chan: Option<Channel> = None;
     // A host panic off a CPU's run (the boot, a JIT reset, the end) ends the machine as one on it does.
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         // Before the kernel is read: listeners and forwards exist before it runs (M2).
-        let chan =
-            check_restore(&opts).and_then(|()| start_channel(&opts, &control, thread_log(&shared)));
-        let mut chan = match chan {
+        chan = match check_restore(&opts)
+            .and_then(|()| start_channel(&opts, &control, thread_log(&shared)))
+        {
             Err(reason) => return (Exit { code: 1, reason }, None),
             Ok(chan) => chan,
         };
@@ -361,32 +365,82 @@ pub(crate) fn run_machine(
                 }));
             }
         };
-        let ran = boot_and_run(&mut opts, l, &shared, vsock, booted);
-        // After the CPUs have ended and their counts are read, and when the boot failed.
-        if let Some(c) = &mut chan {
-            c.handle.stop();
-        }
-        ran
+        boot_and_run(&mut opts, l, &shared, vsock, booted)
     }));
+    // Armed until the exit is told: a panic in the steps before (a log writer) still tells it.
+    let mut end = EndGuard {
+        control: &control,
+        shared: &shared,
+        on_exit: Some(on_exit),
+        exit: None,
+        why: None,
+        done: false,
+    };
     let (exit, stats) = ran.unwrap_or_else(|p| {
         let why = format!("host panic: {}", cpu::panic_text(&*p));
+        end.why = Some(why.clone());
         (fatal(&shared, why), None)
     });
-    // After the channel thread has stopped, also by the unwind (Node's end order: vsock, then shm).
+    end.told(&exit);
+    // After the exit is told, as Node's `exited` settles before vsock and shm close.
+    if let Some(c) = &mut chan {
+        c.handle.stop();
+    }
     if let Some(s) = &shm {
         s.close();
     }
     for line in stats.into_iter().flatten() {
         shared.log_line(&line);
     }
-    // The machine is over: a thread blocked in push_input returns, later input is dropped.
-    control.stop(exit.clone());
-    control.end_snapshots(&exit);
     // A failed start is told once the machine is over, its channel thread ended.
     if let Some(f) = on_boot.take() {
         f(Err(&exit));
     }
     exit
+}
+
+/// The end of a machine: the Control stopped (a thread blocked in push_input returns, later
+/// input is dropped), the exit told and the snapshots not taken failed. Dropped before `told`
+/// ended (a panic), it does that with the exit known, else 255 and the first panic's text.
+struct EndGuard<'a, F: FnOnce(&Exit)> {
+    control: &'a Control,
+    shared: &'a Shared,
+    on_exit: Option<F>,
+    exit: Option<Exit>,
+    why: Option<String>,
+    done: bool,
+}
+
+impl<F: FnOnce(&Exit)> EndGuard<'_, F> {
+    fn told(&mut self, exit: &Exit) {
+        self.exit = Some(exit.clone());
+        self.control.stop(exit.clone());
+        if let Some(f) = self.on_exit.take() {
+            f(exit);
+        }
+        // After the exit is told: a snapshot's caller that sees this end sees the exit too.
+        self.control.end_snapshots(exit);
+        self.done = true;
+    }
+}
+
+impl<F: FnOnce(&Exit)> Drop for EndGuard<'_, F> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let why = self.why.take();
+        let exit = self.exit.take().or_else(|| self.shared.exited());
+        let exit = exit.unwrap_or_else(|| Exit {
+            code: 255,
+            reason: why.unwrap_or_else(|| "host panic: in the machine's end".into()),
+        });
+        self.control.stop(exit.clone());
+        self.control.end_snapshots(&exit);
+        if let Some(f) = self.on_exit.take() {
+            f(&exit);
+        }
+    }
 }
 
 /// Boots CPU 0 with `vsock` and runs it to its exit, then ends the other CPUs: the exit, and the
@@ -3688,6 +3742,7 @@ pub(crate) mod tests {
                 Box::new(io::sink()),
                 Box::new(io::sink()),
                 on_boot,
+                |_| {},
             )
         });
         let shm = rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -3793,6 +3848,7 @@ pub(crate) mod tests {
             Box::new(io::sink()),
             Box::new(io::sink()),
             on_boot,
+            |_| {},
         );
         let shm = rx.recv().unwrap().expect("the device");
         assert!(!shm.driver());

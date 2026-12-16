@@ -183,13 +183,16 @@ impl Running {
     }
 }
 
+/// The machine's exit within `limit`, else it is stopped with 124; returned once the end's
+/// lines (`--stats`, the channel's) are in the log.
 fn ended(m: &Machine, limit: Duration) -> Exit {
-    m.wait_timeout(limit).unwrap_or_else(|| {
-        m.stop(Exit {
+    match m.wait_timeout(limit) {
+        Some(_) => m.join(),
+        None => m.stop(Exit {
             code: 124,
             reason: "the test gave up".into(),
-        })
-    })
+        }),
+    }
 }
 
 fn halt() -> (i32, String) {
@@ -361,6 +364,54 @@ fn a_host_panic_in_the_reset_ends_the_machine() {
     assert!(
         log.contains("[host] fatal: host panic: test panic in the reset\n"),
         "{log}"
+    );
+}
+
+/// A log that panics on a line holding its text, as a writer whose consumer is gone may.
+struct PanicOn(Sink, &'static str);
+
+impl Write for PanicOn {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(b)?;
+        assert!(
+            !String::from_utf8_lossy(b).contains(self.1),
+            "the log is gone"
+        );
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_panic_in_the_end_still_stops_the_control_and_tells_the_exit() {
+    let dir = TempDir::new();
+    let mut opts = kernel_options(&dir, &reset_kernel("", WANT, POINT, EXIT_0));
+    opts.jit_budget = Some(0);
+    let (ctl, log) = (Control::new(), Sink::default());
+    ctl.reset_probe().panic = true;
+    // The reset's panic is caught; the end's fatal line then panics in the log.
+    let g = Box::new(PanicOn(log.clone(), "[host] fatal:"));
+    let m = Machine::start_in(
+        opts.clone(),
+        lookup(&opts),
+        ctl.clone(),
+        Box::new(Sink::default()),
+        g,
+    )
+    .unwrap_or_else(|e| panic!("the machine starts: {e:?} {}", log.text()));
+    let exit = m.wait_timeout(Duration::from_secs(20)).as_ref().map(code);
+    let stopped = ctl.stop_requested().as_ref().map(code);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || tx.send(m.snapshot(SnapshotOptions::default()).is_err()));
+    let refused = rx.recv_timeout(Duration::from_secs(10)).ok();
+    let want = Some((255, "host panic: test panic in the reset".to_string()));
+    assert_eq!(
+        (exit, stopped, refused),
+        (want.clone(), want, Some(true)),
+        "{}",
+        log.text()
     );
 }
 

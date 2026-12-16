@@ -1149,8 +1149,8 @@ impl ChanLoop {
         self.p9_results(now);
         self.api.close();
         self.shared.close();
-        // Inside the 2 s the stop gives this thread, so a backend's `close` has run when the
-        // machine's exit is told.
+        // Inside the 2 s the stop gives this thread, so a backend's `close` has run when
+        // `Machine::join` returns.
         if let Some(c) = &self.closer {
             c.drain(CLOSE_DRAIN);
         }

@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,9 +59,38 @@ struct Inner {
     chan: Option<ChanApi>,
     shm: Option<Arc<ShmShared>>,
     cpus: u32,
+    /// Told when the CPUs have ended.
     exit: Waiter<Exit>,
+    /// Told when the machine's thread has returned: the channel and shm are closed.
+    joined: Waiter<Exit>,
+    wakers: Arc<ExitWakers>,
     default_user: Option<Arc<DefaultUser>>,
     live: Arc<LiveTasks>,
+}
+
+/// The wakers of `Machine::poll_wait`, one per task: all are woken at the exit. None after it.
+struct ExitWakers(Mutex<Option<Vec<Waker>>>);
+
+impl ExitWakers {
+    /// Hooked to `exit`, the waiter's one hook.
+    fn on(exit: &Waiter<Exit>) -> Arc<ExitWakers> {
+        let w = Arc::new(ExitWakers(Mutex::new(Some(Vec::new()))));
+        let hook = w.clone();
+        exit.on_done(Arc::new(move || {
+            let woken = lock(&hook.0).take();
+            woken.into_iter().flatten().for_each(Waker::wake);
+        }));
+        w
+    }
+
+    /// Keeps `waker` unless the same task's is there, or the exit came.
+    fn add(&self, waker: &Waker) {
+        if let Some(list) = lock(&self.0).as_mut()
+            && !list.iter().any(|w| w.will_wake(waker))
+        {
+            list.push(waker.clone());
+        }
+    }
 }
 
 /// The guest's default account (kwtty.c DEFAULT_USER); kwtty runs as root where /etc/passwd lacks it.
@@ -115,6 +144,7 @@ impl Machine {
         log: Box<dyn Write + Send>,
     ) -> Result<Machine, Exit> {
         let (done, exit) = oneshot();
+        let (over, joined) = oneshot();
         let (booted, boot) = oneshot();
         let c = control.clone();
         let spawned = thread::Builder::new()
@@ -122,7 +152,8 @@ impl Machine {
             .stack_size(CPU_STACK)
             .spawn(move || {
                 let on_boot = |b: Result<_, &Exit>| booted.complete(b.map_err(Exit::clone));
-                done.complete(run_machine(opts, &l, c, out, log, on_boot));
+                let on_exit = |e: &Exit| done.complete(e.clone());
+                over.complete(run_machine(opts, &l, c, out, log, on_boot, on_exit));
             });
         if let Err(e) = spawned {
             let exit = Exit {
@@ -138,7 +169,9 @@ impl Machine {
                 chan: boot.chan,
                 shm: boot.shm,
                 cpus: boot.cpus,
+                wakers: ExitWakers::on(&exit),
                 exit,
+                joined,
                 default_user: boot.watch_user.map(|log| {
                     Arc::new(DefaultUser {
                         log,
@@ -153,7 +186,8 @@ impl Machine {
         }
     }
 
-    /// The machine's exit, once it has ended; any number of times, from any clone.
+    /// The machine's exit, once its CPUs have ended; any number of times, from any clone. A call
+    /// that the end aborts (ECONNABORTED, `End::Lost`) returns after it.
     pub fn wait(&self) -> Exit {
         exit_of(&self.0.exit)
     }
@@ -161,6 +195,24 @@ impl Machine {
     /// `wait` for at most `d`: None while the machine runs.
     pub fn wait_timeout(&self, d: Duration) -> Option<Exit> {
         self.0.exit.wait(Some(d)).map(ended)
+    }
+
+    /// `wait` without a thread: Pending until the exit, and `cx` is woken when it comes. Any
+    /// number of tasks may poll, each from its own clone or the same one.
+    pub fn poll_wait(&self, cx: &mut Context<'_>) -> Poll<Exit> {
+        let look = || self.0.exit.peek().map(ended);
+        if let Some(e) = look() {
+            return Poll::Ready(e);
+        }
+        self.0.wakers.add(cx.waker());
+        look().map_or(Poll::Pending, Poll::Ready)
+    }
+
+    /// `wait`, then until the machine's own threads have ended too: the guest channel's (each
+    /// mount's `Fs::close` called, its listeners closed), and shm is closed.
+    pub fn join(&self) -> Exit {
+        let _ = self.0.joined.wait(None);
+        self.wait()
     }
 
     /// The CPUs the kernel runs on: `Options::cpus` (when 0, the snapshot's count at a restore)
@@ -174,10 +226,11 @@ impl Machine {
         self.0.live.count()
     }
 
-    /// Stops the machine with `exit` unless it has ended or another stop came first; its exit.
+    /// Stops the machine with `exit` unless it has ended or another stop came first; its exit,
+    /// once `join` returns.
     pub fn stop(&self, exit: Exit) -> Exit {
         self.0.control.stop(exit);
-        self.wait()
+        self.join()
     }
 
     /// Saves the machine at the kernel's consistent point (Node's `snapshot()`); with
@@ -584,8 +637,8 @@ impl Machine {
         }
     }
 
-    /// The commands, in the order they were added; a replaced one keeps its place. Empty after
-    /// the machine has ended.
+    /// The commands, in the order they were added; a replaced one keeps its place. Empty once
+    /// the machine's channel has closed (`join`).
     pub fn commands(&self) -> Vec<String> {
         let Some(api) = &self.0.chan else {
             return Vec::new();
@@ -665,6 +718,8 @@ impl Machine {
             chan: None,
             shm,
             cpus: 1,
+            wakers: ExitWakers::on(&exit),
+            joined: exit.clone(),
             exit,
             default_user: None,
             live: LiveTasks::new(None),
@@ -687,6 +742,8 @@ impl Machine {
             chan,
             shm: None,
             cpus: 1,
+            wakers: ExitWakers::on(&exit),
+            joined: exit.clone(),
             exit,
             default_user: None,
             live: LiveTasks::new(None),
@@ -706,6 +763,8 @@ impl Machine {
             chan,
             shm: None,
             cpus: 1,
+            wakers: ExitWakers::on(&exit),
+            joined: exit.clone(),
             exit,
             default_user: Some(Arc::new(DefaultUser {
                 log,
@@ -1864,8 +1923,69 @@ mod tests {
         opts.vsock = Some(Vsock::closed());
         let (m, _, _) = start(&opts);
         let m = m.expect("the machine starts");
-        assert_eq!(m.wait().code, 0);
+        assert_eq!(m.join().code, 0);
         assert!(m.chan().expect("the device's channel").is_down());
+    }
+
+    #[test]
+    fn poll_wait_wakes_every_task_at_the_exit() {
+        let dir = TempDir::new();
+        let (m, control, _) = start(&kernel_options(&dir, &idle_kernel()));
+        let m = m.expect("the machine starts");
+        let other = m.clone();
+        let (a, b) = (wake_counter(), wake_counter());
+        let (mut ca, mut cb) = (Context::from_waker(&a.1), Context::from_waker(&b.1));
+        assert!(m.poll_wait(&mut ca).is_pending());
+        assert!(other.poll_wait(&mut cb).is_pending());
+        // The same task polls again: one wake still.
+        assert!(m.poll_wait(&mut ca).is_pending());
+        control.stop(test_stop());
+        eventually("both wakes", 5 * SEC, || {
+            woken(&a.0) == 1 && woken(&b.0) == 1
+        });
+        assert_eq!(m.poll_wait(&mut ca), Poll::Ready(test_stop()));
+        assert_eq!(other.poll_wait(&mut cb), Poll::Ready(test_stop()));
+        assert_eq!(woken(&a.0), 1);
+        assert_eq!(m.join(), test_stop());
+    }
+
+    /// A log that sleeps on each line holding `slow`, as an embedder's slow writer does.
+    struct SlowOn(Sink, &'static str);
+
+    impl Write for SlowOn {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if String::from_utf8_lossy(b).contains(self.1) {
+                thread::sleep(Duration::from_millis(500));
+            }
+            self.0.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_call_the_end_aborts_finds_the_exit_told() {
+        let dir = TempDir::new();
+        let mut opts = kernel_options(&dir, &idle_kernel());
+        opts.vsock = Some(Vsock::closed());
+        // The stats lines come after the CPUs' end: a slow log holds them.
+        opts.stats = true;
+        let (control, sink) = (Control::new(), Sink::default());
+        let (out, log) = (
+            Box::new(sink.clone()),
+            Box::new(SlowOn(sink.clone(), "(32-bit memory)")),
+        );
+        let m = Machine::start_in(opts.clone(), lookup(&opts), control.clone(), out, log)
+            .expect("the machine starts");
+        let listener = m.vsock_listen(5000).expect("a listener");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(listener.accept().map(|s| s.is_some())));
+        control.stop(test_stop());
+        let accepted = rx.recv_timeout(Duration::from_secs(10));
+        assert_eq!(accepted, Ok(Ok(false)), "{}", sink.text());
+        // The accept ended because the machine did: its exit is told.
+        assert_eq!(m.wait_timeout(Duration::ZERO), Some(test_stop()));
     }
 
     #[test]

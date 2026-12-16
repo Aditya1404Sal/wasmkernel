@@ -613,7 +613,7 @@ mod tests {
     use crate::api::Machine;
     use crate::console::Control;
     use crate::machine::tests::{Sink, kernel_options, lookup, wat};
-    use crate::machine::{DiskArg, Options, run_machine};
+    use crate::machine::{Boot, DiskArg, Options, run_machine};
     use crate::net::{Net, NetBackendKind};
     use crate::netloop::Probe;
     use crate::netpolicy::Policy;
@@ -874,9 +874,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (c, o) = (ctl.clone(), Box::new(out.clone()));
         let cpu = thread::spawn(move || {
-            run_machine(opts, &l, c, o, Box::new(Sink::default()), move |b| {
+            let on_boot = move |b: Result<Boot, &Exit>| {
                 let _ = tx.send(b.ok().and_then(|b| b.chan));
-            })
+            };
+            run_machine(opts, &l, c, o, Box::new(Sink::default()), on_boot, |_| {})
         });
         let api = rx.recv().unwrap().expect("the machine has its channel");
         // The loop's thread is held 3 s: SaveState waits in its queue.

@@ -1387,7 +1387,9 @@ egress rules, needs.
   other than the caller's. Three handles also have a poll front for a caller
   that must not hold a thread at all (an async runtime's task):
   `StreamReader::poll_read(cx, buf)` (`Ready(Ok(0))` at the end),
-  `StreamWriter::poll_write(cx, buf)` and `Process::poll_wait(cx)`. Each
+  `StreamWriter::poll_write(cx, buf)` and `Process::poll_wait(cx)`; and
+  `Machine::poll_wait(cx)`, which any number of tasks may poll (each
+  task's waker is kept once and all are woken at the exit). Each
   looks with the `try_` call and, when that has nothing yet, arms the
   handle's one wake slot with the context's waker and looks once more before
   it answers `Pending` (a wake hook fires only on an edge, so the second
@@ -1725,8 +1727,13 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
 | `WasiOptions.program_threads` | Program threads at once, wasi-threads included | 256 | 16 |
 | `WasiOptions.threads` | wasi-threads | on | off |
 
-- At the machine's end, once the kernel has stopped, the channel thread
-  shuts in this order. Every session ends as the kernel's exit says: one
+- At the machine's end the exit is told first (`Machine::wait` returns,
+  the `Control` is stopped), as Node's `exited` settles before vsock and
+  shm close: a call that the end aborts finds the exit already there.
+  Then the channel thread shuts, shm closes and the `--stats` lines are
+  logged; `Machine::join` (and `stop`) returns after that. A panic in
+  those steps still tells the exit, with 255 `host panic: TEXT` when none
+  was recorded. The channel thread shuts in this order. Every session ends as the kernel's exit says: one
   still opening fails with ECONNABORTED, an open one ends `End::Lost`,
   and an exec whose OPEN went out returns ECONNRESET, since kwtty sends
   OPENED only after the program started, which may end the kernel first
