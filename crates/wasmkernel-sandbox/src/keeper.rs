@@ -5,8 +5,10 @@
 //! settles machines that ended by themselves, hands idle sandboxes to a suspend, and closes owners
 //! dropped without `close`. It only wakes wakers and starts job threads (SB3).
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::task::Waker;
 use std::thread::{self, JoinHandle};
@@ -70,12 +72,17 @@ impl Keeper {
     }
 
     /// Starts the thread `wks-keeper` for the `Sandboxes` behind `inner`; with `idle`, it also
-    /// looks for idle sandboxes.
-    pub(crate) fn start(&self, inner: Weak<Inner>, idle: Option<Duration>) -> io::Result<()> {
+    /// looks for idle sandboxes. `prefix` starts its log lines.
+    pub(crate) fn start(
+        &self,
+        inner: Weak<Inner>,
+        idle: Option<Duration>,
+        prefix: String,
+    ) -> io::Result<()> {
         let shared = self.shared.clone();
         let handle = thread::Builder::new()
             .name("wks-keeper".into())
-            .spawn(move || run(&inner, &shared, idle))?;
+            .spawn(move || run(&inner, &shared, idle, &prefix))?;
         *lock(&self.thread) = Some(handle);
         Ok(())
     }
@@ -201,8 +208,27 @@ fn next(shared: &Shared, sweep_at: Instant) -> Option<Work> {
     }
 }
 
+/// A panic's text.
+fn panic_text(p: &(dyn Any + Send)) -> &str {
+    match (p.downcast_ref::<&str>(), p.downcast_ref::<String>()) {
+        (Some(s), _) => s,
+        (_, Some(s)) => s,
+        _ => "a panic without text",
+    }
+}
+
+/// Runs `f`, which calls embedder code (a waker, the `tracing` subscriber): a panic in it is
+/// logged, and the keeper goes on.
+fn caught(prefix: &str, f: impl FnOnce()) {
+    if let Err(p) = panic::catch_unwind(AssertUnwindSafe(f)) {
+        let text = panic_text(&*p);
+        let log = || tracing::warn!("{prefix}: the keeper caught a panic: {text}");
+        let _ = panic::catch_unwind(log);
+    }
+}
+
 /// The keeper's loop. It never calls a blocking machine method (SB3).
-fn run(inner: &Weak<Inner>, shared: &Shared, idle: Option<Duration>) {
+fn run(inner: &Weak<Inner>, shared: &Shared, idle: Option<Duration>, prefix: &str) {
     let start = Instant::now();
     let mut ended_at = start + ENDED_SWEEP;
     let mut idle_at = idle.map(|d| start + sweep_interval(d));
@@ -212,14 +238,14 @@ fn run(inner: &Weak<Inner>, shared: &Shared, idle: Option<Duration>) {
             return;
         };
         for due in work.due {
-            match due {
+            caught(prefix, || match due {
                 Due::Deadline(job) => {
                     if let Some(job) = job.upgrade() {
                         running::stop(&job, Stop::TimedOut);
                     }
                 }
                 Due::Wake(waker) => waker.wake(),
-            }
+            });
         }
         if work.dropped.is_empty() && !work.sweep {
             continue;
@@ -228,7 +254,7 @@ fn run(inner: &Weak<Inner>, shared: &Shared, idle: Option<Duration>) {
             return;
         };
         for owner in work.dropped {
-            close_later(&inner, owner);
+            caught(prefix, || close_later(&inner, owner));
         }
         if work.sweep {
             let now = Instant::now();
@@ -239,7 +265,7 @@ fn run(inner: &Weak<Inner>, shared: &Shared, idle: Option<Duration>) {
             if let Some(d) = due {
                 idle_at = Some(now + sweep_interval(d));
             }
-            sweep(&inner, now, due);
+            caught(prefix, || sweep(&inner, now, due));
         }
     }
 }
@@ -311,7 +337,7 @@ mod tests {
     #[test]
     fn wakes_come_at_their_time_and_stop_wakes_the_rest() {
         let keeper = Keeper::new();
-        keeper.start(Weak::new(), None).unwrap();
+        keeper.start(Weak::new(), None, "test".into()).unwrap();
         let (soon, late) = (
             Arc::new(Count(AtomicUsize::new(0))),
             Arc::new(Count(AtomicUsize::new(0))),
@@ -331,6 +357,30 @@ mod tests {
         assert_eq!(woken(&late), 1, "stop wakes the pollers it held");
         keeper.wake_at(now + Duration::from_secs(60), Waker::from(late.clone()));
         assert_eq!(woken(&late), 2, "a stopped keeper wakes at once");
+    }
+
+    struct Panics;
+
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("an embedder's waker");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_waker_does_not_end_the_keeper() {
+        let keeper = Keeper::new();
+        keeper.start(Weak::new(), None, "test".into()).unwrap();
+        let later = Arc::new(Count(AtomicUsize::new(0)));
+        let now = Instant::now();
+        keeper.wake_at(now, Waker::from(Arc::new(Panics)));
+        keeper.wake_at(now + Duration::from_millis(50), Waker::from(later.clone()));
+        let end = now + Duration::from_secs(5);
+        while woken(&later) == 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(woken(&later), 1, "the keeper ended at the panic");
+        keeper.stop();
     }
 
     #[test]

@@ -610,6 +610,10 @@ impl Inner {
                     .insert(slot.name().to_string(), reason.to_string());
             }
         }
+        drop(machine);
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.release(owner);
+        // Last: the subscriber is embedder code, and a panic in it must not keep the slots.
         tracing::info!(
             owner = %owner.key,
             sandbox = slot.name(),
@@ -618,9 +622,6 @@ impl Inner {
             slot.name(),
             slot.console_end()
         );
-        drop(machine);
-        self.live.fetch_sub(1, Ordering::SeqCst);
-        self.release(owner);
     }
 
     /// Moves every running sandbox whose machine has ended to `Ended`, without a call; it waits

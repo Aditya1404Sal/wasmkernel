@@ -149,10 +149,10 @@ impl Sandboxes {
             maps::register(share);
         }
         let inner = Arc::new(Inner::new(config, set));
-        let idle = inner.config.idle.timeout;
+        let (idle, prefix) = (inner.config.idle.timeout, inner.config.log_prefix.clone());
         inner
             .keeper
-            .start(Arc::downgrade(&inner), idle)
+            .start(Arc::downgrade(&inner), idle, prefix)
             .map_err(|e| Error::Other(format!("no keeper thread: {e}")))?;
         Ok(Sandboxes { inner })
     }
