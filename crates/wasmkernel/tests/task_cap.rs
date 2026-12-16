@@ -49,13 +49,12 @@ fn a_guest_past_max_tasks_ends_the_machine() {
     let (m, log) = set.start(cpus, |o| o.max_tasks = Some(128));
     let bomb = Command::new("/bin/sh").args(["-c", BOMB]).user(root());
     let began = Instant::now();
-    // The exec ends only with the machine, which its guest ends: on a thread of its own.
-    let exec = thread::spawn({
-        let m = m.clone();
-        move || {
-            let _ = m.exec(&bomb);
-        }
-    });
+    // The session ends only with the machine, which its guest ends: waited for on a thread that
+    // holds no `Machine`, so the drop below stops a machine the cap never ended.
+    let exec = match m.spawn(&bomb) {
+        Ok(mut p) => thread::spawn(move || drop(p.wait())),
+        Err(_) => thread::spawn(|| {}),
+    };
     let exit = m.wait_timeout(slack(Duration::from_secs(30)));
     let took = began.elapsed();
     drop(m);
