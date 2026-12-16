@@ -651,7 +651,7 @@ mod tests {
         // A reported sync around the failed FLUSH: that flush started, so it holds the sync.
         control.set_sync_reports(true);
         let c = control.clone();
-        let sync = std::thread::spawn(move || c.sync(Duration::from_millis(300)));
+        let sync = std::thread::spawn(move || c.sync(Duration::from_secs(5)));
         assert_eq!(control.wait_idle(Some(Duration::from_secs(5))), Wake::Sync);
         let mut b = vec![0u8; 64 << 10];
         let mut m = GuestMem::new(&mut b);
@@ -674,7 +674,12 @@ mod tests {
             }
             assert_eq!(m.read_u32(0x1000 + 28), Ok(UNSET), "op {op}");
         }
-        assert_eq!(sync.join().unwrap(), Err(SyncEnd::Timeout));
+        // The failed flush holds the sync, so only the stop ends it; broken wiring answers `Ok`.
+        control.stop(crate::console::Exit {
+            code: 0,
+            reason: "the test ends".into(),
+        });
+        assert_eq!(sync.join().unwrap(), Err(SyncEnd::Stopped));
         assert_eq!(
             lines.into_inner(),
             [
