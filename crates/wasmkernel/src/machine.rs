@@ -1133,6 +1133,11 @@ fn boot(
             .any(|i| i.module() == "unkernel" && i.name() == "wasm_driver_shm_init");
         ShmShared::new(cfg, driver, shared.control.clone(), thread_log(shared))
     });
+    // A kernel that reports its syncs gets a sync answered at the end of one (js/core/kernel.ts).
+    let reports = module
+        .imports()
+        .any(|i| i.module() == "unkernel" && i.name() == "wasm_sync_end");
+    shared.control.set_sync_reports(reports);
     let hook = opts.shm.as_ref().is_some_and(|s| s.clock_hook);
     let next = NextCore {
         shared_memory: kind.shared,
@@ -4902,6 +4907,88 @@ pub(crate) mod tests {
             r.as_ref().is_ok_and(|d| *d < Duration::from_secs(5)),
             "{r:?}"
         );
+    }
+
+    /// The imports of a kernel that reports the syncs IRQ_SYNC runs.
+    pub(crate) const SYNC_IMPORTS: &str = r#"(import "unkernel" "wasm_sync_begin" (func $begin))
+        (import "unkernel" "wasm_sync_end" (func $end))"#;
+
+    /// Yields until bit 4 of wasm_host_irqs is up, then FLUSHes disk 0 (exit 11 if it fails).
+    const FLUSH_AT_BIT_4: &str = r#"(block $up
+          (loop $l
+            (br_if $up (i32.and (i32.load (i32.const 1024)) (i32.const 16)))
+            (drop (call $yield))
+            (br $l)))
+        (if (call $req (i32.const 2) (i64.const 0) (i64.const 0) (i64.const 0))
+          (then (call $exit (i32.const 11))))"#;
+
+    /// Runs `start` with a 4 KiB file disk while another thread syncs with `timeout`; stops the
+    /// machine with code 0 after the sync. The exit, the log and the sync's answer.
+    fn run_with_a_sync(
+        start: &str,
+        timeout: Duration,
+    ) -> (Exit, String, Result<Duration, SyncEnd>) {
+        let k = block_kernel_with(&format!("{YIELD} {SYNC_IMPORTS}"), start);
+        let dir = TempDir::new();
+        let img = disk_file(&dir, "d.img", vec![0; 4096]);
+        let control = Control::new();
+        let syncer = thread::spawn({
+            let c = control.clone();
+            move || {
+                let r = match c.wait_started() {
+                    true => c.sync(timeout),
+                    false => Err(SyncEnd::Stopped),
+                };
+                c.stop(Exit {
+                    code: 0,
+                    reason: "synced".into(),
+                });
+                r
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let disk = disk_arg(&img, false);
+            let _ = tx.send(run_with(&k, control, Box::new(io::sink()), |o, _| {
+                o.disks = vec![disk]
+            }));
+        });
+        let (exit, log) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the kernel did not end within 10 s");
+        (exit, log, syncer.join().unwrap())
+    }
+
+    #[test]
+    fn a_kernel_that_reports_its_syncs_answers_at_their_end() {
+        // A FLUSH before the sync begins, 50 yields, then the sync with its own FLUSH.
+        let start = format!(
+            r#"{FLUSH_AT_BIT_4}
+               (i32.store (i32.const 0x1c00) (i32.const 50))
+               (loop $wait
+                 (drop (call $yield))
+                 (i32.store (i32.const 0x1c00) (i32.sub (i32.load (i32.const 0x1c00)) (i32.const 1)))
+                 (br_if $wait (i32.load (i32.const 0x1c00))))
+               (call $begin)
+               (if (call $req (i32.const 2) (i64.const 0) (i64.const 0) (i64.const 0))
+                 (then (call $exit (i32.const 12))))
+               (call $end)
+               (call $exit (i32.const 0))"#
+        );
+        let (exit, log, r) = run_with_a_sync(&start, Duration::from_secs(5));
+        assert_eq!((exit.code, log.as_str()), (0, ""), "{exit:?}");
+        assert!(
+            r.as_ref().is_ok_and(|d| *d < Duration::from_secs(5)),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_flush_before_a_reported_sync_begins_does_not_answer_it() {
+        let start = format!("{FLUSH_AT_BIT_4} (loop $idle (drop (call $yield)) (br $idle))");
+        let (exit, log, r) = run_with_a_sync(&start, Duration::from_millis(500));
+        assert_eq!(r, Err(SyncEnd::Timeout));
+        assert_eq!((exit.code, log.as_str()), (0, ""), "{exit:?}");
     }
 
     /// A tiny kernel for a JIT budget of 1: compiles `f(a) = a + 2` into slot 1, expects a refusal

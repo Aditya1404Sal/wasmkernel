@@ -631,7 +631,8 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   wasm wait, so the host cannot end them at the point. CPU 0 answers 0 and
   `Shared.discard` is set: console output is dropped and input gives
   EAGAIN, the device imports of CPU 0 are inert (block gives `-EIO`, net
-  and vsock send drop, shm answers 0, every driver `init` gives `-ENODEV`),
+  and vsock send drop, shm answers 0, every driver `init` gives `-ENODEV`,
+  `wasm_sync_begin` and `wasm_sync_end` count nothing),
   the clock hooks and `device_irqs` are skipped, `kw_host_jit_compile`
   answers -1, `wasm_cpu_start` answers -38 and a second `wasm_snapshot_point`
   answers `-EBUSY`. Each CPU ends at its next stop point. An exit or a trap
@@ -836,9 +837,13 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   first.
 - `{sync}` in `--input` logs `[host] sync requested`, raises bit 4
   (IRQ_SYNC) at the next `sched_yield` or `poll_oneoff`, and waits up to
-  10 s, on its own thread, for a FLUSH that succeeded after that raise on
-  every persistent disk (a writable file, not under an overlay); the
-  script goes on at once. Then it logs
+  10 s, on its own thread; the script goes on at once. A kernel that
+  imports `wasm_sync_begin` and `wasm_sync_end` (unkernel 6a1d57d on)
+  reports each sync it runs: the wait ends once a sync that began after
+  the request has ended and the newest flush of each persistent disk (a
+  writable file, not under an overlay) has succeeded. An older kernel
+  keeps the earlier rule: a FLUSH that succeeded after that raise on
+  every persistent disk. Then it logs
   `[host] sync: block flush after N ms`, or
   `[host] sync: no block flush within 10 s` and clears bit 4, which a
   kernel without IRQ_SYNC never does. Without a persistent disk the
@@ -1996,8 +2001,9 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
 - `--data F:ro` with an existing F attaches F read-only; `js/cli.ts`
   creates a writable `F:ro`. A missing `G:ro` is created as `G:ro` in
   both.
-- `{sync}` counts a flush only after bit 4 was raised; `js/cli.ts`
-  counts any flush that starts after the request.
+- With a kernel that does not report its syncs, `{sync}` counts a flush
+  only after bit 4 was raised; `js/cli.ts` counts any flush that starts
+  after the request.
 - The error texts are this host's where `js/cli.ts` throws a JavaScript
   error; a template path is shown as given.
 - `--net-mtu` outside 1 to 65535, and a `--net-wisp` URL that is not
@@ -2719,7 +2725,8 @@ to a host port nobody listens on is reset) and with `--no-vsock` (the
 connect fails with ENODEV).
 `UNKERNEL_TEST_KERNEL=<bundle> cargo test --release` also boots a real
 kernel to the shell, with and without the JIT, and runs `{sync}` on a
-data disk; with `UNKERNEL_TEST_IMAGES` (a folder with `alpine.erofs`,
+data disk at 1, 2 and 4 CPUs and across JIT resets; with
+`UNKERNEL_TEST_IMAGES` (a folder with `alpine.erofs`,
 `debian.erofs` and `ro.ext4`) it boots Alpine and Debian from files and
 over HTTP, keeps a file on the data disk across runs, drops `--snapshot`
 writes, and mounts a read-only disk. With the network the guest gets its

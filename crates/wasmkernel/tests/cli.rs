@@ -872,36 +872,65 @@ fn exit_codes_on_the_real_kernel() {
     }
 }
 
-/// N8 of upstream's host: `{sync}` with a data disk logs the time to the block flush.
+/// N8 of upstream's host: `{sync}` with a data disk logs the time to the block flush, at 1, 2
+/// and 4 CPUs, and with JIT resets while the syncs run.
 #[test]
 fn sync_logs_a_block_flush() {
     let Some(k) = std::env::var_os("UNKERNEL_TEST_KERNEL") else {
         eprintln!("skipped: set UNKERNEL_TEST_KERNEL");
         return;
     };
-    let dir = TempDir::new();
-    let data = dir.0.join("d.img");
     // The guest's sync FLUSHes only a mounted file system: /data must be up first.
-    let input = r"{8}echo x > /data/s\n{sync}{3}poweroff -f\n";
-    let child = host(&dir, &["--distro", "none", "--timeout", "60"])
-        .args(["--no-net", "--no-vsock", "--input", input, "--kernel"])
-        .arg(&k)
-        .arg("--data")
-        .arg(&data)
-        .spawn()
-        .unwrap();
-    let d = wait(child, Duration::from_secs(120));
-    let host_lines: Vec<&str> = d.err.lines().filter(|l| l.starts_with("[host]")).collect();
-    eprintln!("[test] {host_lines:#?}");
-    assert_eq!(d.status.code(), Some(0), "{d:?}");
-    let at = |prefix: &str| host_lines.iter().position(|l| l.starts_with(prefix));
-    let requested = at("[host] sync requested").unwrap_or_else(|| panic!("{d:?}"));
-    let flushed = at("[host] sync: block flush after ").unwrap_or_else(|| panic!("{d:?}"));
-    assert!(requested < flushed, "{d:?}");
-    assert!(host_lines[flushed].ends_with(" ms"), "{d:?}");
-    // The line before the request is empty, as Node writes it.
-    assert!(d.err.contains("\n\n[host] sync requested\n"), "{d:?}");
-    assert!(d.out.contains("echo x > /data/s"), "{d:?}");
+    let once = r"{8}echo x > /data/s\n{sync}{3}poweroff -f\n";
+    // A busy shell loop uses up the small JIT budget, so resets come between the syncs.
+    let busy = r"{8}echo x > /data/s; (i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done) &\n{sync}{2}{sync}{2}{sync}{3}poweroff -f\n";
+    let rows: [(&str, &[&str], &str, usize); 4] = [
+        ("1", &[], once, 1),
+        ("2", &[], once, 1),
+        ("4", &[], once, 1),
+        ("2", &["--jit-budget", "64"], busy, 3),
+    ];
+    for (cpus, more, input, syncs) in rows {
+        let row = format!("--cpus {cpus} {}", more.join(" "));
+        let dir = TempDir::new();
+        let data = dir.0.join("d.img");
+        let child = host(&dir, &["--distro", "none", "--timeout", "60"])
+            .args(["--cpus", cpus])
+            .args(more)
+            .args(["--no-net", "--no-vsock", "--input", input, "--kernel"])
+            .arg(&k)
+            .arg("--data")
+            .arg(&data)
+            .spawn()
+            .unwrap();
+        let d = wait(child, Duration::from_secs(120));
+        let host_lines: Vec<&str> = d.err.lines().filter(|l| l.starts_with("[host]")).collect();
+        eprintln!("[test] {row}: {host_lines:#?}");
+        assert_eq!(d.status.code(), Some(0), "{row}: {d:?}");
+        let at = |prefix: &str| host_lines.iter().position(|l| l.starts_with(prefix));
+        let requested = at("[host] sync requested").unwrap_or_else(|| panic!("{row}: {d:?}"));
+        let flushed =
+            at("[host] sync: block flush after ").unwrap_or_else(|| panic!("{row}: {d:?}"));
+        assert!(requested < flushed, "{row}: {d:?}");
+        let flushes: Vec<&&str> = host_lines
+            .iter()
+            .filter(|l| l.starts_with("[host] sync: block flush after "))
+            .collect();
+        assert_eq!(flushes.len(), syncs, "{row}: {d:?}");
+        assert!(flushes.iter().all(|l| l.ends_with(" ms")), "{row}: {d:?}");
+        // The line before the request is empty, as Node writes it.
+        assert!(
+            d.err.contains("\n\n[host] sync requested\n"),
+            "{row}: {d:?}"
+        );
+        assert!(d.out.contains("echo x > /data/s"), "{row}: {d:?}");
+        if !more.is_empty() {
+            let reset = host_lines
+                .iter()
+                .any(|l| l.starts_with("[host] jit reset:"));
+            assert!(reset, "{row}: {d:?}");
+        }
+    }
 }
 
 /// The kernel set beside `UNKERNEL_TEST_KERNEL`: its bundle's `initramfs/base-test.cpio`.

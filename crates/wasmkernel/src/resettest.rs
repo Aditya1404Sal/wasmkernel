@@ -16,9 +16,9 @@ use sha2::Digest;
 
 use crate::api::{Command, Machine};
 use crate::chanloop::Request as ChanRequest;
-use crate::console::{Control, Exit};
+use crate::console::{Control, Exit, SyncEnd};
 use crate::hostdir::HostDir;
-use crate::machine::tests::{Sink, kernel_options, lookup, wat};
+use crate::machine::tests::{SYNC_IMPORTS, Sink, kernel_options, lookup, wat};
 use crate::machine::{DiskArg, Initrd, Options};
 use crate::mounts::{MountOptions, MountSpec};
 use crate::net::{Net, NetBackendKind};
@@ -527,6 +527,47 @@ fn an_exit_or_a_trap_after_the_reset_copy_records_nothing() {
         assert!(!log.contains("kernel error"), "{after}: {log}");
         assert_eq!(resets(&log), 1, "{after}: {log}");
     }
+}
+
+#[test]
+fn a_sync_end_after_the_reset_copy_answers_no_sync() {
+    // The sync began before the copy; its end in the run that is thrown away is not counted.
+    let setup = format!("{GATE} {WANT}");
+    let at_bit8 = format!("(call $begin) {POINT} (call $end)");
+    let idle = "(loop $idle (drop (call $yield)) (br $idle))";
+    let wasm = reset_kernel(SYNC_IMPORTS, &setup, &at_bit8, idle);
+    let r = start(&wasm, |o, dir| {
+        let img = dir.0.join("d.img");
+        fs::write(&img, vec![0; 64 << 10]).unwrap();
+        o.disks = vec![DiskArg {
+            path: img.to_string_lossy().into_owned(),
+            read_only: false,
+        }];
+    });
+    r.wait_for("wanted\n");
+    let ctl = r.ctl.clone();
+    let sync = thread::spawn(move || ctl.sync(Duration::from_secs(1)));
+    let t = Instant::now();
+    while !r.ctl.sync_waits() {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the sync never waited"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    r.ctl.push_input(b"g");
+    assert_eq!(sync.join().unwrap(), Err(SyncEnd::Timeout));
+    let exit = r.m.stop(Exit {
+        code: 0,
+        reason: "the test ends".into(),
+    });
+    let (out, log) = (r.out.text(), r.log.text());
+    assert_eq!(exit.code, 0, "{out:?} {log}");
+    assert!(
+        out.starts_with("wanted\nbit8\nresumed word="),
+        "{out:?} {log}"
+    );
+    assert_eq!(resets(&log), 1, "{log}");
 }
 
 #[test]

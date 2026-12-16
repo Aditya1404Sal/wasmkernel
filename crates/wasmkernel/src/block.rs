@@ -146,6 +146,7 @@ impl BlockHost {
             }
             Op::Flush => {
                 self.stats.flushes += 1;
+                self.done.control().flush_issued(r.dev);
                 d.flush().map(|()| {
                     self.done.control().flushed(r.dev);
                     0
@@ -642,7 +643,16 @@ mod tests {
             ..Mem::new(1 << 20, flags)
         };
         let all = F_FLUSH | F_DISCARD | F_WRITE_ZEROES;
-        let (mut h, ..) = host(vec![fail(all), fail(all), fail(all), fail(all)]);
+        let flushed = Mem {
+            persistent: true,
+            ..fail(all)
+        };
+        let (mut h, control, _) = host(vec![fail(all), flushed, fail(all), fail(all)]);
+        // A reported sync around the failed FLUSH: that flush started, so it holds the sync.
+        control.set_sync_reports(true);
+        let c = control.clone();
+        let sync = std::thread::spawn(move || c.sync(Duration::from_millis(300)));
+        assert_eq!(control.wait_idle(Some(Duration::from_secs(5))), Wake::Sync);
         let mut b = vec![0u8; 64 << 10];
         let mut m = GuestMem::new(&mut b);
         let lines = RefCell::new(Vec::new());
@@ -655,9 +665,16 @@ mod tests {
                 _ => (4096, &[]),
             };
             req(&mut m, 0x1000, dev as u32, op, 8, bytes, segs);
+            if op == OP_FLUSH {
+                control.sync_began();
+            }
             assert_eq!(h.submit(&mut m, 0x1000, &log), -5, "op {op}");
+            if op == OP_FLUSH {
+                control.sync_ended();
+            }
             assert_eq!(m.read_u32(0x1000 + 28), Ok(UNSET), "op {op}");
         }
+        assert_eq!(sync.join().unwrap(), Err(SyncEnd::Timeout));
         assert_eq!(
             lines.into_inner(),
             [

@@ -60,6 +60,26 @@ pub enum SyncEnd {
     Stopped,
 }
 
+/// A persistent disk's flushes, as `Control::sync` counts them.
+struct Flushes {
+    dev: usize,
+    /// The raise of bit 4 that its last successful flush came after (0: none).
+    raise: u64,
+    /// The flushes started.
+    started: u64,
+    /// The flushes started when one last succeeded: a disk's flushes end in order.
+    succeeded: u64,
+}
+
+/// A `Control::sync` that waits.
+struct SyncWait {
+    id: u64,
+    /// The syncs the kernel had begun at the call.
+    after: u64,
+    /// Each persistent disk's started flushes when a sync that began after the call ended.
+    marks: Option<Vec<u64>>,
+}
+
 struct State {
     input: VecDeque<u8>,
     size: u32,
@@ -82,15 +102,23 @@ struct State {
     snapshot_busy: bool,
     /// CPU 0 waits at a snapshot's point for its commit or hold.
     held: bool,
-    /// Each persistent disk, and the raise of bit 4 that its last flush came after (0: none).
-    persistent: Vec<(usize, u64)>,
+    /// Each persistent disk's flushes.
+    persistent: Vec<Flushes>,
     /// The raises of bit 4 so far.
     raised: u64,
     /// What the CPU thread does to bit 4 at its next `sched_yield` or `poll_oneoff`: raise it,
     /// or clear it.
     sync_irq: Option<bool>,
     /// The syncs that wait.
-    syncs: usize,
+    syncs: Vec<SyncWait>,
+    /// The next `SyncWait::id`.
+    sync_id: u64,
+    /// The kernel reports the syncs it runs (`wasm_sync_begin`, `wasm_sync_end`).
+    sync_reports: bool,
+    /// The kernel's syncs: begun so far, the one it runs, the newest that ended.
+    begun: u64,
+    running: u64,
+    ended: u64,
     /// CPU 0 is in `wait_idle_watched`: an idle period, which `ipi()` ends.
     idle: bool,
     /// The idle periods so far.
@@ -102,6 +130,21 @@ struct State {
 }
 
 impl State {
+    /// The sync `id` has its flushes; `mark` is the raise of bit 4 they come after without
+    /// reports.
+    fn synced(&self, id: u64, mark: u64) -> bool {
+        if !self.sync_reports {
+            return self.persistent.iter().all(|d| d.raise >= mark);
+        }
+        let wait = self.syncs.iter().find(|w| w.id == id);
+        wait.and_then(|w| w.marks.as_ref()).is_some_and(|m| {
+            self.persistent
+                .iter()
+                .zip(m)
+                .all(|(d, &n)| d.succeeded >= n)
+        })
+    }
+
     /// The wake that ends an idle wait now, if any. A stop stays; the others are reported once.
     fn take_wake(&mut self) -> Option<Wake> {
         if self.stop.is_some() {
@@ -183,7 +226,12 @@ impl Control {
                 persistent: Vec::new(),
                 raised: 0,
                 sync_irq: None,
-                syncs: 0,
+                syncs: Vec::new(),
+                sync_id: 0,
+                sync_reports: false,
+                begun: 0,
+                running: 0,
+                ended: 0,
                 idle: false,
                 idle_seq: 0,
                 ipi_wake: false,
@@ -486,9 +534,10 @@ impl Control {
         self.lock().stop.clone()
     }
 
-    /// Raises IRQ_SYNC at the next `sched_yield` or `poll_oneoff` and waits for a flush of every
-    /// persistent disk issued after the call; the time it took. Without persistent disks it is
-    /// `Ok` at once.
+    /// Raises IRQ_SYNC at the next `sched_yield` or `poll_oneoff` and waits; the time it took.
+    /// With reports: a sync begun after the call has ended and each disk's newest flush succeeded.
+    /// Without reports: every persistent disk has a FLUSH that succeeded after the raise.
+    /// Without persistent disks it is `Ok` at once.
     pub fn sync(&self, timeout: Duration) -> Result<Duration, SyncEnd> {
         let t = Instant::now();
         let deadline = t.checked_add(timeout);
@@ -505,13 +554,20 @@ impl Control {
         }
         // A flush counts when it comes after the next raise: one running at the call does not.
         let mark = s.raised + 1;
+        // A reported sync counts when it began after the call: one running at the call does not.
+        let (id, after) = (s.sync_id, s.begun);
+        s.sync_id += 1;
+        s.syncs.push(SyncWait {
+            id,
+            after,
+            marks: None,
+        });
         s.sync_irq = Some(true);
         s.sync_wake = true;
-        s.syncs += 1;
         self.idle.notify_all();
         let end = loop {
             // The flushes first: a power off right after them is no reason to give up.
-            if s.persistent.iter().all(|&(_, after)| after >= mark) {
+            if s.synced(id, mark) {
                 break Ok(t.elapsed());
             }
             if s.stop.is_some() {
@@ -527,9 +583,9 @@ impl Control {
                 None => self.flush.wait(s).unwrap_or_else(PoisonError::into_inner),
             };
         };
-        s.syncs -= 1;
+        s.syncs.retain(|w| w.id != id);
         // The last sync to give up clears the bit: a kernel without IRQ_SYNC never does.
-        if matches!(end, Err(SyncEnd::Timeout)) && s.syncs == 0 {
+        if matches!(end, Err(SyncEnd::Timeout)) && s.syncs.is_empty() {
             s.sync_irq = Some(false);
             s.sync_wake = true;
             self.idle.notify_all();
@@ -539,15 +595,59 @@ impl Control {
 
     /// The disks whose flushes outlive the process: those a sync waits for.
     pub(crate) fn set_persistent(&self, devs: Vec<usize>) {
-        self.lock().persistent = devs.into_iter().map(|d| (d, 0)).collect();
+        let flushes = |dev| Flushes {
+            dev,
+            raise: 0,
+            started: 0,
+            succeeded: 0,
+        };
+        self.lock().persistent = devs.into_iter().map(flushes).collect();
     }
 
-    /// A FLUSH of disk `dev` succeeded.
+    /// The kernel imports `wasm_sync_end`: a sync waits for the end of one it runs.
+    pub(crate) fn set_sync_reports(&self, on: bool) {
+        self.lock().sync_reports = on;
+    }
+
+    /// `wasm_sync_begin`: the kernel starts a sync.
+    pub(crate) fn sync_began(&self) {
+        let mut s = self.lock();
+        s.begun += 1;
+        s.running = s.begun;
+    }
+
+    /// `wasm_sync_end`: the sync it runs has written back and flushed. Each sync that waits for
+    /// one that began after its call notes the disks' started flushes now.
+    pub(crate) fn sync_ended(&self) {
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        s.ended = s.ended.max(s.running);
+        let ended = s.ended;
+        for w in s
+            .syncs
+            .iter_mut()
+            .filter(|w| w.marks.is_none() && w.after < ended)
+        {
+            w.marks = Some(s.persistent.iter().map(|d| d.started).collect());
+        }
+        self.flush.notify_all();
+    }
+
+    /// A FLUSH of disk `dev` starts.
+    pub(crate) fn flush_issued(&self, dev: usize) {
+        let mut s = self.lock();
+        if let Some(d) = s.persistent.iter_mut().find(|d| d.dev == dev) {
+            d.started += 1;
+        }
+    }
+
+    /// A FLUSH of disk `dev` succeeded: the newest one it started.
     pub(crate) fn flushed(&self, dev: usize) {
         let mut s = self.lock();
         let raised = s.raised;
-        if let Some(d) = s.persistent.iter_mut().find(|d| d.0 == dev) {
-            d.1 = raised;
+        if let Some(d) = s.persistent.iter_mut().find(|d| d.dev == dev) {
+            d.raise = raised;
+            d.succeeded = d.started;
             self.flush.notify_all();
         }
     }
@@ -663,7 +763,7 @@ impl Control {
 
     /// A sync waits for its flushes.
     pub(crate) fn sync_waits(&self) -> bool {
-        self.lock().syncs > 0
+        !self.lock().syncs.is_empty()
     }
 }
 
@@ -1031,6 +1131,72 @@ mod tests {
         assert_eq!(ctl.take_sync_irq(), Some(true));
         ctl.flushed(0);
         ctl.stop(exit(0, "halt"));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_reported_sync_waits_for_one_that_began_after_the_call() {
+        let ctl = Control::new();
+        ctl.set_sync_reports(true);
+        ctl.set_persistent(vec![0]);
+        // The kernel runs a sync at the call: it may have passed the data before the request.
+        ctl.sync_began();
+        let rx = syncing(&ctl, Duration::from_secs(5));
+        assert_eq!(ctl.take_sync_irq(), Some(true));
+        ctl.flushed(0);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        ctl.sync_ended();
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        ctl.sync_began();
+        ctl.flush_issued(0);
+        ctl.flushed(0);
+        ctl.sync_ended();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_flush_before_the_sync_begins_does_not_answer_a_reported_sync() {
+        // The guest also flushes for other reasons, before its sync writes back.
+        let ctl = Control::new();
+        ctl.set_sync_reports(true);
+        ctl.set_persistent(vec![0]);
+        let rx = syncing(&ctl, Duration::from_millis(500));
+        assert_eq!(ctl.take_sync_irq(), Some(true));
+        ctl.flush_issued(0);
+        ctl.flushed(0);
+        let end = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(end, Err(SyncEnd::Timeout));
+    }
+
+    #[test]
+    fn a_failed_newest_flush_holds_a_reported_sync() {
+        let ctl = Control::new();
+        ctl.set_sync_reports(true);
+        ctl.set_persistent(vec![0]);
+        let rx = syncing(&ctl, Duration::from_secs(5));
+        assert_eq!(ctl.take_sync_irq(), Some(true));
+        ctl.sync_began();
+        // The sync's FLUSH failed: started, never flushed.
+        ctl.flush_issued(0);
+        ctl.sync_ended();
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        ctl.flush_issued(0);
+        ctl.flushed(0);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_reported_sync_with_an_unflushed_disk_answers_at_its_end() {
+        let ctl = Control::new();
+        ctl.set_sync_reports(true);
+        ctl.set_persistent(vec![0, 1]);
+        let rx = syncing(&ctl, Duration::from_secs(5));
+        assert_eq!(ctl.take_sync_irq(), Some(true));
+        ctl.sync_began();
+        ctl.flush_issued(0);
+        ctl.flushed(0);
+        // Disk 1 had no flush to wait for.
+        ctl.sync_ended();
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
     }
 

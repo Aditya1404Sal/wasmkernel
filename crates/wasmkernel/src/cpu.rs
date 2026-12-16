@@ -578,6 +578,18 @@ fn add_cpu0_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             cycle::snapshot_point(c, result, blocker, free_map, free_bits)
         },
     )?;
+    // The start and end of the sync IRQ_SYNC runs (on SMP the kernel calls them on CPU 0); none
+    // counts past a copy.
+    linker.func_wrap(U, "wasm_sync_begin", |c: Caller<'_, HostState>| {
+        if !c.data().discarding() {
+            c.data().shared.control.sync_began();
+        }
+    })?;
+    linker.func_wrap(U, "wasm_sync_end", |c: Caller<'_, HostState>| {
+        if !c.data().discarding() {
+            c.data().shared.control.sync_ended();
+        }
+    })?;
     add_net_imports(linker)?;
     add_vsock_imports(linker)?;
     add_shm_imports(linker)?;
