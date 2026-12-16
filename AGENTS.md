@@ -345,8 +345,9 @@ kernel's NR_CPUS).
   stop point and the end of 2 s above finds it. The guest-panic tests
   (`crates/wasmkernel/tests/guest_panic.rs`, `crates/wasmkernel/tests/guest_panics_repeated.rs`) check the
   thread count back at its baseline after each of 20 panics at 4 CPUs and
-  the RSS growing by less than the guest memory. Without the fix (a kernel
-  before `17d2448+d7.1`, set N), the other CPUs are parked in the kernel's
+  the RSS growing by less than the guest memory. Without the fix (every
+  upstream build; ours from `17d2448+d7.1`, set N), the other CPUs are
+  parked in the kernel's
   `wait32` on a private address that no import touches and no notify on a
   known address reaches, and wasmtime cannot end a thread parked in a wasm
   wait on an address the host does not know (no epoch, unpark or Store drop
