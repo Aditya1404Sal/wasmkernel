@@ -1535,6 +1535,19 @@ mod tests {
         let want: std::collections::BTreeSet<String> =
             NODE_FLAGS.iter().map(|s| s.to_string()).collect();
         assert_eq!(found, want, "js/cli.ts and NODE_FLAGS differ");
+        // The `{token=...}` names of the --input split regex.
+        let re = text
+            .split("split(/\\{(")
+            .nth(1)
+            .and_then(|r| r.split(")=[^}]+)\\}/)").next())
+            .and_then(|r| r.split("(?:").nth(1))
+            .expect("the --input split regex in js/cli.ts");
+        for t in re.split('|') {
+            assert!(
+                NOT_YET_TOKENS.contains(&t) || SNAPSHOT_TOKENS.contains(&t),
+                "js/cli.ts has the --input token {{{t}=...}} that this host neither runs nor refuses"
+            );
+        }
         for n in NODE_FLAGS {
             if let Parsed::Refused(m) = p(&["k", &format!("--{n}"), "v"]) {
                 assert!(!m.starts_with("unknown flag"), "--{n}: {m}");
