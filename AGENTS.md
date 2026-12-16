@@ -1641,8 +1641,10 @@ egress rules, needs.
 
   No call reaches the host's files or sockets. `wasi_unstable` (preview 0)
   gets the same calls, adapted. A module that imports anything else, has no
-  `_start`, has a 64-bit memory or defines a shared memory of its own is
-  refused with EXIT 126. A reply longer than its request can produce
+  `_start`, has a 64-bit memory, defines a shared memory of its own or
+  exports no memory (`exports no memory`) is refused with EXIT 126. A
+  non-shared `env.memory` import gets a memory made from the import's
+  limits, as Node's `run`. A reply longer than its request can produce
   resets the connection.
 - START gives the version (3), arguments, environment, preopens, the
   module's identity and two clock readings. The module is sent only when
@@ -1731,7 +1733,10 @@ fails with ENOBUFS; a forward resets a TCP connection past its cap. A queue
 cap delays and never drops. The values are clamped where the code needs
 it: the credit to 4 KiB to 2^31 - 1 bytes (as Node), each queue to at
 least four of the kernel's largest packets, each pipe to at least 128 KiB;
-a count of 0 refuses everything it counts.
+a count of 0 refuses everything it counts. In the closed preset the fid
+bytes bind before the fid count: a fid costs its path plus 24 bytes per
+directory on it, so 128 MiB holds about 390K to 730K cached dentries 5 to
+10 levels deep, not 1,048,576.
 
 kwshm and the WASI server have options of their own, since neither needs
 the other's device: `Shm::cli()` and `Shm::closed()`, and
@@ -1858,6 +1863,10 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     program thread until that upload ends or its own connection does. The last
     `Arc` of the WASI core (the Engine and the compiled modules) may drop on
     the loop thread after the machine ends.
+  - A wasi-thread that ends its program (`proc_exit` or a trap) while the
+    main thread is blocked in a write to a kwwasi that does not read waits
+    on the main stream's lock, and the other threads' resets and the
+    reaper wait behind it, until kwwasi reads or its connection ends.
   - kwtty detaches a session only when its connection is reset, which a
     snapshot restore does; `attach` also takes over sessions that are
     still attached.
