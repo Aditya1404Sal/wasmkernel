@@ -77,9 +77,8 @@ impl PolicyInfo {
     }
 }
 
-/// `Refuse` is a reset on a sniffed port, a refused connect on another, ICMP port unreachable
-/// for UDP, NXDOMAIN for a lookup; `Connect` sends the connection there instead (a part left out
-/// keeps the guest's), and lets a lookup go on.
+/// `Refuse`: a reset (sniffed port), a refused connect, ICMP unreachable (UDP), NXDOMAIN (lookup);
+/// `Connect` sends it there (a part left out keeps the guest's), and lets a lookup go on.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Verdict {

@@ -21,9 +21,8 @@ pub enum Egress {
     /// Names, exact or `*.` for subdomains, case-insensitive; any port and scheme. A lookup of
     /// another name is NXDOMAIN and never reaches the host's resolver.
     AllowHosts(Vec<String>),
-    /// Asked for each connection and each DNS lookup (scheme "dns"); false refuses, and a refused
-    /// lookup is NXDOMAIN. Runs on the machine's `net-policy` threads: it must not block and must
-    /// not do a lookup.
+    /// Asked for each connection and DNS lookup (scheme "dns"); false refuses (a lookup: NXDOMAIN).
+    /// Runs on the machine's `net-policy` threads: it must not block nor do a lookup.
     Policy(Arc<dyn Fn(&EgressRequest<'_>) -> bool + Send + Sync>),
 }
 

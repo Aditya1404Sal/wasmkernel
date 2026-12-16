@@ -252,9 +252,8 @@ pub(crate) fn parse_head(head: &[u8]) -> Req {
     }
 }
 
-/// Node's parse(): the complete heads at the front of `text`, each with what it holds (`held_bytes`,
-/// at least its bytes). A request that closes, or 431, sets `closing`; then `text` is dropped. A
-/// whole head over `MAX_HEAD` is 431 too (Node parses it).
+/// Node's parse(): the whole heads at the front of `text`, each with what it holds. A request that
+/// closes, or 431 (also a whole head over `MAX_HEAD`), sets `closing` and drops `text`.
 fn take_requests(text: &mut Vec<u8>, closing: &mut bool) -> Vec<(Req, usize)> {
     let mut out = Vec::new();
     let mut taken = 0;
