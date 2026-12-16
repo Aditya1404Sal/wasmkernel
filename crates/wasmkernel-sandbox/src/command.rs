@@ -526,15 +526,24 @@ pub(crate) fn exit_here(job: &Job, end: &Result<End, SessionError>) -> Result<Ex
     settle(job.stopped(), said)
 }
 
-/// A lost session's wait for its machine's end, polled: the exit wakes the poller, and one keeper
-/// timer ends the wait.
+/// A lost session's wait for its machine's end, polled: the exit wakes the poller, and a keeper
+/// timer for the last poller's waker ends the wait.
 pub(crate) struct LostWait {
     until: Instant,
     otherwise: Error,
-    timer: bool,
+    /// The waker the keeper wakes at `until`.
+    armed: Option<Waker>,
 }
 
 impl LostWait {
+    fn new(until: Instant, otherwise: Error) -> LostWait {
+        LostWait {
+            until,
+            otherwise,
+            armed: None,
+        }
+    }
+
     fn poll(&mut self, cx: &mut Context<'_>, machine: &Machine, keeper: &Keeper) -> Poll<Error> {
         if let Poll::Ready(exit) = machine.poll_wait(cx) {
             return Poll::Ready(Error::SandboxEnded(end_reason(&exit)));
@@ -542,8 +551,10 @@ impl LostWait {
         if Instant::now() >= self.until {
             return Poll::Ready(self.otherwise.clone());
         }
-        if !std::mem::replace(&mut self.timer, true) {
+        // A poll from another task (the handle moved) arms the timer for that task too.
+        if !self.armed.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
             keeper.wake_at(self.until, cx.waker().clone());
+            self.armed = Some(cx.waker().clone());
         }
         Poll::Pending
     }
@@ -560,11 +571,8 @@ pub(crate) fn poll_exit(
     let said = match said(end, &job.machine) {
         Said::Now(said) => said,
         Said::Lost(otherwise) => {
-            let wait = lost.get_or_insert_with(|| LostWait {
-                until: Instant::now() + MACHINE_END_WAIT,
-                otherwise,
-                timer: false,
-            });
+            let wait = lost
+                .get_or_insert_with(|| LostWait::new(Instant::now() + MACHINE_END_WAIT, otherwise));
             Err(ready!(wait.poll(cx, &job.machine, keeper)))
         }
     };
@@ -795,6 +803,42 @@ mod tests {
             (keep.out, keep.err, keep.truncated),
             (b"abc".to_vec(), b"x".to_vec(), true)
         );
+    }
+
+    #[derive(Default)]
+    struct Count(std::sync::atomic::AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A lost session's wait polled by one task, then by another (a `Running` moved between tasks).
+    #[test]
+    fn a_lost_wait_wakes_its_last_poller_at_its_bound() {
+        let Some(cfg) = crate::testing::config() else {
+            return;
+        };
+        let sbs = crate::Sandboxes::new(cfg).unwrap();
+        sbs.open("a").unwrap();
+        let inner = &sbs.inner;
+        let (_, machine) = inner.running(&inner.default_owner, "a").unwrap();
+        let until = Instant::now() + Duration::from_millis(200);
+        let mut wait = LostWait::new(until, Error::Other("lost".into()));
+        let (first, second) = (Arc::new(Count::default()), Arc::new(Count::default()));
+        for count in [&first, &second] {
+            let waker = Waker::from(count.clone());
+            let polled = wait.poll(&mut Context::from_waker(&waker), &machine, &inner.keeper);
+            assert!(polled.is_pending());
+        }
+        let woken = || second.0.load(std::sync::atomic::Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(5);
+        while woken() == 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(woken(), 1, "the second poller is never woken");
+        sbs.shutdown();
     }
 
     #[test]
