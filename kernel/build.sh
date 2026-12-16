@@ -3,7 +3,8 @@
 # unkernel at d972500 plus 0001-stop-secondary-cpus-on-their-own-word.patch.
 #
 # It fails unless the kernels and initramfs files match SHA256SUMS; alpine.erofs needs Alpine's
-# package index from the network and is not checked. It builds no toolchain (see README.md).
+# package index from the network and is not compared: it is not reproducible from run to run (its
+# image id changes). It builds no toolchain (see README.md).
 #
 # Usage: kernel/build.sh WORKDIR
 # Needs: git, node >= 24.20 (runs js/core/kpatch.ts), the toolchain unkernel's kernel/build.sh
@@ -72,6 +73,6 @@ cd "$out"
 sha256sum bundle/unkernel.wasm initramfs/base.cpio initramfs/base-test.cpio smp.wasm alpine.erofs | tee SHA256SUMS.built
 echo "set: $out"
 if ! grep -v ' alpine.erofs$' "$here/SHA256SUMS" | sha256sum -c -; then
-  echo "the kernels differ from $here/SHA256SUMS: is vendor/'s kw-arm64-user branch another series?" >&2
+  echo "the kernels differ from $here/SHA256SUMS: the sums file lists another set" >&2
   exit 1
 fi
