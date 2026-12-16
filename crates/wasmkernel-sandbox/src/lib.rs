@@ -212,7 +212,8 @@ impl Sandboxes {
 pub struct OwnerSpec {
     /// Saved states are keyed by this; the same key in a later process finds them again.
     pub save_key: String,
-    /// Written to the owner's marker file and to every sidecar, for operators.
+    /// Written to the owner's marker file and to every sidecar, for operators. In a sidecar a
+    /// fixed key (`sandbox`, `forked_from`, ...) wins over a label of its name.
     pub labels: Vec<(String, String)>,
 }
 

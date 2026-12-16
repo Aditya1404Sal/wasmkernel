@@ -139,28 +139,44 @@ pub(crate) fn write_saved(
     if !marker.exists() {
         write_json(&marker, &Value::Object(labels.clone()))?;
     }
+    let raw = snap.encoded_len();
     write_pair(&paths.snapshot(&key, name), snap, |stored| {
-        // The labels come first, so a label named like a fixed key cannot replace it.
-        let mut meta = labels;
-        let fixed = json!({
-            "format": FORMAT,
-            "sandbox": name,
-            "kernel_sha256": set.kernel_sha256(),
-            "image_sha256": set.image_sha256(),
-            "cpus": cfg.cpus,
-            "memory_mib": cfg.memory_mib,
-            "saved_at": rfc3339_utc(SystemTime::now()),
-            "raw_bytes": snap.encoded_len(),
-            "stored_bytes": stored,
-        });
-        if let Value::Object(fixed) = fixed {
-            meta.extend(fixed);
-        }
-        if let Some(parent) = forked_from {
-            meta.insert("forked_from".into(), Value::String(parent.into()));
-        }
-        Value::Object(meta)
+        saved_meta(labels, name, cfg, set, raw, stored, forked_from)
     })
+}
+
+/// A sandbox sidecar: the owner's labels, then the fixed keys.
+fn saved_meta(
+    labels: Map<String, Value>,
+    name: &str,
+    cfg: &Config,
+    set: &KernelSet,
+    raw: u64,
+    stored: u64,
+    forked_from: Option<&str>,
+) -> Value {
+    // The labels come first, so a label named like a fixed key cannot replace it; `forked_from`
+    // is read back at a restore, so no label stands in for it.
+    let mut meta = labels;
+    meta.remove("forked_from");
+    let fixed = json!({
+        "format": FORMAT,
+        "sandbox": name,
+        "kernel_sha256": set.kernel_sha256(),
+        "image_sha256": set.image_sha256(),
+        "cpus": cfg.cpus,
+        "memory_mib": cfg.memory_mib,
+        "saved_at": rfc3339_utc(SystemTime::now()),
+        "raw_bytes": raw,
+        "stored_bytes": stored,
+    });
+    if let Value::Object(fixed) = fixed {
+        meta.extend(fixed);
+    }
+    if let Some(parent) = forked_from {
+        meta.insert("forked_from".into(), Value::String(parent.into()));
+    }
+    Value::Object(meta)
 }
 
 /// Saves the base under its key.
@@ -303,6 +319,33 @@ mod tests {
         }
         std::fs::write(sidecar(&snap), b"not json").unwrap();
         assert_eq!(forked_from(&snap), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_label_never_stands_in_for_the_fork_parent() {
+        let dir = std::env::temp_dir().join(format!("wks-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (k, i) = (dir.join("k.wasm"), dir.join("i.erofs"));
+        std::fs::write(&k, b"k").unwrap();
+        std::fs::write(&i, b"i").unwrap();
+        let set = KernelSet::new(&k, &"a".repeat(64), &i, &"b".repeat(64)).unwrap();
+        let labels: Map<String, Value> = [("forked_from", "x"), ("sandbox", "y"), ("team", "t")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.into())))
+            .collect();
+        let cfg = Config::default();
+        let meta = saved_meta(labels.clone(), "b", &cfg, &set, 10, 5, None);
+        assert_eq!(
+            (&meta["sandbox"], &meta["team"]),
+            (&json!("b"), &json!("t"))
+        );
+        let snap = dir.join("b.kwsnap.zst");
+        write_json(&sidecar(&snap), &meta).unwrap();
+        assert_eq!(forked_from(&snap), None, "{meta}");
+        let meta = saved_meta(labels, "b", &cfg, &set, 10, 5, Some("a"));
+        write_json(&sidecar(&snap), &meta).unwrap();
+        assert_eq!(forked_from(&snap).as_deref(), Some("a"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
