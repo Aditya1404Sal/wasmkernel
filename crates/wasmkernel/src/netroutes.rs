@@ -85,7 +85,8 @@ pub enum FetchRoute {
     Handler(RouteHandler),
 }
 
-/// Host code that answers a routed request on a thread of its own; `Err` is a 503.
+/// Host code that answers a routed request on a thread of its own; `Err` is a 503. The machine
+/// keeps it: one that calls the machine holds a `WeakMachine`.
 pub type RouteHandler = Arc<dyn Fn(RouteRequest) -> Result<RouteResponse, String> + Send + Sync>;
 
 impl fmt::Debug for FetchRoute {

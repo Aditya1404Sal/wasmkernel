@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,9 +49,23 @@ const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const CPU_STACK: usize = 8 << 20;
 
 /// One running machine; any thread can wait on it or stop it. Dropping the last clone stops it:
-/// an embedder that wants the machine to run on keeps a clone.
+/// an embedder that wants the machine to run on keeps a clone. A callback the machine keeps (a
+/// host command, a route handler, a name policy, a mounted `Fs`) holds a `WeakMachine` instead:
+/// a clone there would keep the machine running after the embedder's last one is gone.
 #[derive(Clone)]
 pub struct Machine(Arc<Inner>);
+
+/// A handle that does not keep the machine running (`Machine::downgrade`): what a callback the
+/// machine keeps holds to call it.
+#[derive(Clone)]
+pub struct WeakMachine(Weak<Inner>);
+
+impl WeakMachine {
+    /// The machine, while a `Machine` of it lives; None once the last one was dropped.
+    pub fn upgrade(&self) -> Option<Machine> {
+        self.0.upgrade().map(Machine)
+    }
+}
 
 /// What the clones share. No part of the machine holds it, so the last clone's drop comes.
 struct Inner {
@@ -187,6 +201,11 @@ impl Machine {
             // The thread ended before its boot was told.
             _ => Err(exit_of(&exit)),
         }
+    }
+
+    /// A handle for a callback the machine keeps: it calls the machine without keeping it running.
+    pub fn downgrade(&self) -> WeakMachine {
+        WeakMachine(Arc::downgrade(&self.0))
     }
 
     /// The machine's exit, once its CPUs have ended; any number of times, from any clone. A call
@@ -518,7 +537,8 @@ impl Machine {
     }
 
     /// Serves `fs` and mounts it at `path` in the guest, through the guest's own kw9p; the
-    /// guest has mounted it once this returns. A dropped `Mount` stays mounted.
+    /// guest has mounted it once this returns. A dropped `Mount` stays mounted. An `fs` that calls
+    /// this machine holds a `WeakMachine`: the machine keeps it.
     pub fn mount(
         &self,
         path: &str,
@@ -571,7 +591,8 @@ impl Machine {
 
     /// Makes `name` a command of the guest that runs `handler` on a thread of its own, and waits
     /// until the guest has linked it. A name that is already a command gets the new handler at
-    /// once (the guest has its link).
+    /// once (the guest has its link). A `handler` that calls this machine holds a `WeakMachine`
+    /// (`downgrade`), not a clone: the machine keeps the handler.
     pub fn add_command(
         &self,
         name: &str,
@@ -2105,6 +2126,47 @@ mod tests {
         assert_eq!(control.stop_requested(), Some(dropped));
         // Not even "[host] vsock: the channel thread did not stop within 2 s; left running".
         assert_eq!(sink.text(), "");
+    }
+
+    /// A machine whose boot command `x` holds `cell`, as a handler that calls the machine does.
+    fn holding<T: Send + 'static>(
+        cell: Arc<Mutex<Option<T>>>,
+    ) -> (Machine, Arc<Control>, Sink, TempDir) {
+        let dir = TempDir::new();
+        let mut opts = kernel_options(&dir, &idle_kernel());
+        let handler = move |_: &mut crate::commands::CommandContext| {
+            let _held = lock(&cell);
+            Ok(crate::commands::CommandExit::Status(0))
+        };
+        opts.vsock = Some(Vsock {
+            commands: vec![CommandSpec::new("x", handler)],
+            ..Vsock::closed()
+        });
+        let (m, control, sink) = start(&opts);
+        (m.expect("the machine starts"), control, sink, dir)
+    }
+
+    /// Whether the machine is over within 2 s: its Control stopped, its writers dropped.
+    fn over_within_2_s(control: &Control, sink: &Sink) -> bool {
+        let t = Instant::now();
+        let over = || control.stop_requested().is_some() && Arc::strong_count(&sink.buf) == 1;
+        while !over() && t.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        over()
+    }
+
+    #[test]
+    fn a_handler_that_holds_a_weak_machine_does_not_keep_it_running() {
+        let cell = Arc::new(Mutex::new(None));
+        let (m, control, sink, _dir) = holding(cell.clone());
+        let weak = m.downgrade();
+        *lock(&cell) = Some(weak.clone());
+        let up = weak.upgrade().expect("the machine is there");
+        assert_eq!(up.cpus(), 1);
+        drop((m, up));
+        assert!(over_within_2_s(&control, &sink), "the machine runs on");
+        assert!(weak.upgrade().is_none());
     }
 
     const SEC: Duration = Duration::from_secs(1);

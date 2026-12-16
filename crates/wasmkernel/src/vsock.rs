@@ -48,10 +48,11 @@ pub struct Vsock {
     pub limits: ChannelLimits,
     pub forwards: Vec<ForwardSpec>,
     /// The machine's own mounts: made before the kernel runs; exec, spawn and connect wait for
-    /// them.
+    /// them. An `Fs` that calls the machine holds a `WeakMachine`.
     pub mounts: Vec<MountSpec>,
     /// The machine's own host commands: linked in the guest before the kernel's first exec,
-    /// spawn or connect runs (after the mounts).
+    /// spawn or connect runs (after the mounts). A handler that calls the machine holds a
+    /// `WeakMachine`.
     pub commands: Vec<CommandSpec>,
     /// Serves the guest's WASI programs from boot (the CLI's `--wasi`).
     pub wasi: Option<WasiOptions>,

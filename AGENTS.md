@@ -1407,7 +1407,11 @@ egress rules, needs.
   connections it has go on. Dropping the last `Machine` clone stops the
   machine (code 1, `the last machine handle was dropped`) without waiting;
   no part of the machine holds a `Machine`, so an embedder that wants it
-  to run on keeps a clone. A `Control` is one machine's (its stop, input,
+  to run on keeps a clone. A callback the machine keeps (a host command's
+  handler, a route handler, a name policy's `decide`, a mounted `Fs`) must
+  hold a `WeakMachine` (`Machine::downgrade`, `upgrade`), not a clone: a
+  clone there keeps the machine, its threads and its memory, after the
+  embedder's last handle is gone, and nothing reports it. A `Control` is one machine's (its stop, input,
   wake flags and snapshot slot): a start with one that another start took
   is refused with exit 1 `this Control already ran a machine`, and one
   stopped before any start gives that stop without reading the kernel.

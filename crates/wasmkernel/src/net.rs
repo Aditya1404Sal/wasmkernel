@@ -66,10 +66,11 @@ pub struct Net {
     /// What `wasm_driver_net_init` gives the guest.
     pub mac: [u8; 6],
     /// Names the host answers on port 80 (Node's fetchRoutes), in address order: the first is
-    /// 198.51.100.1.
+    /// 198.51.100.1. A handler that calls the machine holds a `WeakMachine`.
     pub routes: Vec<(String, FetchRoute)>,
     /// Asked before each guest connection, UDP flow or DNS lookup leaves the host (Node's
     /// policyBackend, which does not ask for lookups); routed names' port 80 never reaches it.
+    /// A `decide` that calls the machine holds a `WeakMachine`.
     pub name_policy: Option<NamePolicy>,
 }
 

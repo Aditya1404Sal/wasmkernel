@@ -91,7 +91,8 @@ pub enum Verdict {
     },
 }
 
-/// Runs on a `net-policy` thread for each connection, flow and lookup; a panic refuses.
+/// Runs on a `net-policy` thread for each connection, flow and lookup; a panic refuses. The
+/// machine keeps it: one that calls the machine holds a `WeakMachine`.
 pub type PolicyFn = Arc<dyn Fn(&PolicyInfo) -> Verdict + Send + Sync>;
 
 /// Node's policyBackend options with its policy.
