@@ -2,9 +2,9 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! Node's policyBackend (js/core/net-policy.ts): a backend wrapper that asks an embedder's policy
-//! before each guest connection or UDP flow leaves, with the server name sniffed from the first
-//! bytes on chosen ports (a TLS ClientHello's SNI, an HTTP/1.x request's Host). Verdicts run on
-//! a pool of `net-policy` threads, never on the network thread.
+//! before each guest connection, UDP flow or DNS lookup leaves, with the server name sniffed from
+//! the first bytes on chosen ports (a TLS ClientHello's SNI, an HTTP/1.x request's Host). Verdicts
+//! run on a pool of `net-policy` threads, never on the network thread.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -18,7 +18,7 @@ use crate::cpu::panic_text;
 use crate::disk::Log;
 use crate::netdirect::{UDP_QUEUE, UDP_QUEUE_BYTES};
 use crate::netloop::{EventSink, LoopBackend, lock};
-use crate::netstack::{Backend, ConnId, Event, FlowId, NetError, QueryId};
+use crate::netstack::{Backend, ConnId, Event, FlowId, LookupError, NetError, QueryId};
 
 /// Threads that run verdicts.
 pub(crate) const POLICY_THREADS: usize = 4;
@@ -37,13 +37,17 @@ pub enum SniffProtocol {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Transport {
     Tcp,
     Udp,
+    /// A guest's DNS lookup (not Node's): the name is in `dns_name`, `host` is 0.0.0.0, `port` 0.
+    Dns,
 }
 
-/// One guest connection or UDP flow, as the policy sees it.
+/// One guest connection, UDP flow or DNS lookup, as the policy sees it.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct PolicyInfo {
     pub transport: Transport,
     /// The address the guest chose (Wisp's are placeholders in 198.18.0.0/15); 0.0.0.0 for a
@@ -59,9 +63,25 @@ pub struct PolicyInfo {
     pub name: Option<String>,
 }
 
+impl PolicyInfo {
+    /// Nothing looked up or sniffed; a policy's tests set the rest.
+    pub fn new(transport: Transport, host: Ipv4Addr, port: u16) -> PolicyInfo {
+        PolicyInfo {
+            transport,
+            host,
+            port,
+            dns_name: None,
+            protocol: None,
+            name: None,
+        }
+    }
+}
+
 /// `Refuse` is a reset on a sniffed port, a refused connect on another, ICMP port unreachable
-/// for UDP; `Connect` sends the connection there instead (a part left out keeps the guest's).
+/// for UDP, NXDOMAIN for a lookup; `Connect` sends the connection there instead (a part left out
+/// keeps the guest's), and lets a lookup go on.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Verdict {
     Allow,
     Refuse,
@@ -71,7 +91,7 @@ pub enum Verdict {
     },
 }
 
-/// Runs on a `net-policy` thread; a panic refuses.
+/// Runs on a `net-policy` thread for each connection, flow and lookup; a panic refuses.
 pub type PolicyFn = Arc<dyn Fn(&PolicyInfo) -> Verdict + Send + Sync>;
 
 /// Node's policyBackend options with its policy.
@@ -344,6 +364,7 @@ pub fn sniff_http(b: &[u8]) -> Option<Sniffed> {
 enum Key {
     Conn(ConnId),
     Flow(FlowId),
+    Lookup(QueryId),
 }
 
 /// Where an allowed connection goes.
@@ -424,11 +445,12 @@ struct GatedFlow {
     queued: usize,
 }
 
-/// Node's describe(): `tcp H:P (NAME)`.
+/// Node's describe(): `tcp H:P (NAME)`; a lookup is `dns NAME`.
 fn describe(i: &PolicyInfo, by_name: Option<&str>) -> String {
     let t = match i.transport {
         Transport::Tcp => "tcp",
         Transport::Udp => "udp",
+        Transport::Dns => return format!("dns {}", i.dns_name.as_deref().unwrap_or_default()),
     };
     let host = by_name.map_or_else(|| i.host.to_string(), str::to_string);
     let name = i.name.as_ref().map(|n| format!(" ({n})"));
@@ -583,7 +605,7 @@ pub(crate) struct PolicyBackend {
     flows: HashMap<FlowId, GatedFlow>,
     /// Sniffing connections by deadline.
     sniffing: BTreeSet<(Instant, ConnId)>,
-    /// The names of lookups in flight.
+    /// The names of lookups waiting for a verdict or the inner answer.
     lookups: BTreeMap<QueryId, String>,
     names: Names,
     log: Log,
@@ -792,6 +814,22 @@ impl PolicyBackend {
         }
     }
 
+    /// A refused lookup is NXDOMAIN; any other verdict lets it go on.
+    fn lookup_verdict(&mut self, id: QueryId, v: Verdict) {
+        let name = match v {
+            Verdict::Refuse => None,
+            _ => self.lookups.get(&id).cloned(),
+        };
+        match name {
+            Some(name) => self.inner.lookup(id, &name),
+            None => {
+                self.lookups.remove(&id);
+                let nx = Err(LookupError::NotFound);
+                self.sink.push(Event::Lookup(id, nx));
+            }
+        }
+    }
+
     /// An inner event: names are learnt, a gated connection's events pass once it is open.
     fn inner_event(&mut self, ev: Event) {
         let open = |f: &GatedFlow| f.open;
@@ -994,12 +1032,20 @@ impl Backend for PolicyBackend {
         }
     }
 
+    /// Asked as a `Dns` transport; the inner backend sees only an allowed name.
     fn lookup(&mut self, id: QueryId, name: &str) {
         self.lookups.insert(id, name.to_string());
         if self.lookups.len() > MAX_NAMES {
             self.lookups.pop_first();
         }
-        self.inner.lookup(id, name);
+        let dns_name = norm_host(name.as_bytes()).unwrap_or_else(|| name.to_ascii_lowercase());
+        let info = PolicyInfo {
+            dns_name: Some(dns_name),
+            ..PolicyInfo::new(Transport::Dns, Ipv4Addr::UNSPECIFIED, 0)
+        };
+        let label = describe(&info, None);
+        let key = Key::Lookup(id);
+        self.pool.submit(Job { key, info, label });
     }
 
     fn is_name_address(&self, a: Ipv4Addr) -> bool {
@@ -1029,6 +1075,7 @@ impl LoopBackend for PolicyBackend {
             match key {
                 Key::Conn(id) => self.conn_verdict(id, v),
                 Key::Flow(id) => self.flow_verdict(id, v),
+                Key::Lookup(id) => self.lookup_verdict(id, v),
             }
         }
     }
@@ -1088,8 +1135,8 @@ mod tests {
     use crate::netloop::{Probe, lock, make_backend};
     use crate::netpolicy::Policy;
     use crate::netroutes::{FetchRoute, RouteResponse};
-    use crate::netstack::{Event, GATEWAY};
-    use crate::nettest::{BackendHarness, Guest, LoopHarness, MSS_WS, tcp, udp};
+    use crate::netstack::{DNS, Event, GATEWAY, LookupError};
+    use crate::nettest::{BackendHarness, Guest, LoopHarness, MSS_WS, dns_query, tcp, udp};
     use crate::netwisp::{WispBackend, WispConfig};
     use crate::testwisp::{Mode, WispServer};
 
@@ -1293,6 +1340,7 @@ mod tests {
     struct Seen {
         conns: Vec<FakeConn>,
         flows: Vec<FakeFlow>,
+        lookups: Vec<String>,
         closed: bool,
     }
 
@@ -1402,6 +1450,7 @@ mod tests {
         }
 
         fn lookup(&mut self, id: QueryId, name: &str) {
+            lock(&self.seen).lookups.push(name.to_string());
             let a = if name.eq_ignore_ascii_case("dns.test") {
                 Ipv4Addr::new(198, 18, 0, 7)
             } else {
@@ -1864,7 +1913,8 @@ mod tests {
             dns_name: Some("dns.test".into()),
             ..info([198, 18, 0, 7], 22)
         };
-        assert_eq!(r.asked()[0], want);
+        assert_eq!(r.asked()[0].transport, Transport::Dns, "the lookup first");
+        assert_eq!(r.asked()[1], want);
         assert!(r.view(C1).log.is_empty(), "not accepted early");
         r.inner.push(Event::Connected(C1));
         r.turn();
@@ -1970,6 +2020,77 @@ mod tests {
         let got = h.until(|f| !f.is_empty(), LIMIT);
         assert_eq!((got[0].icmp_type, got[0].f[35]), (Some(3), 3), "{got:?}");
         assert!(h.lines().is_empty(), "{:?}", h.lines());
+    }
+
+    fn lookups(r: &Rig) -> usize {
+        let lookup = |e: &&Event| matches!(e, Event::Lookup(..));
+        r.got.iter().filter(lookup).count()
+    }
+
+    #[test]
+    fn a_lookup_is_asked_and_a_refusal_is_nxdomain() {
+        let api = |i: &PolicyInfo| i.dns_name.as_deref() == Some("api.example.test");
+        let mut r = rig(move |i| if api(i) { Allow } else { Refuse });
+        r.h.be.lookup(QueryId(1), "Secret.Attacker.test");
+        r.h.be.lookup(QueryId(2), "api.example.test");
+        r.until("two answers", |r| lookups(r) == 2);
+        let nx = Event::Lookup(QueryId(1), Err(LookupError::NotFound));
+        assert!(r.got.contains(&nx), "{:?}", r.got);
+        let a = Ipv4Addr::new(192, 0, 2, 1);
+        assert!(r.got.contains(&Event::Lookup(QueryId(2), Ok(vec![a]))));
+        let seen = lock(&r.seen).lookups.clone();
+        assert_eq!(seen, ["api.example.test"], "the refused name never left");
+        let mut names: Vec<_> = r.asked().into_iter().map(|i| i.dns_name).collect();
+        names.sort();
+        let want = ["api.example.test", "secret.attacker.test"].map(|n| Some(n.to_string()));
+        assert_eq!(names, want);
+        let secret = PolicyInfo {
+            dns_name: Some("secret.attacker.test".into()),
+            ..PolicyInfo::new(Transport::Dns, Ipv4Addr::UNSPECIFIED, 0)
+        };
+        assert!(r.asked().contains(&secret), "{:?}", r.asked());
+    }
+
+    #[test]
+    fn a_lookup_verdict_that_connects_lets_it_go_on_and_a_panic_refuses() {
+        let mut r = rig(|i| match i.dns_name.as_deref() {
+            Some("boom.test") => panic!("boom"),
+            _ => Verdict::Connect {
+                host: Some("proxy.test".into()),
+                port: None,
+            },
+        });
+        r.h.be.lookup(QueryId(1), "a.test");
+        r.h.be.lookup(QueryId(2), "boom.test");
+        r.until("two answers", |r| lookups(r) == 2);
+        let a = Ipv4Addr::new(192, 0, 2, 1);
+        assert!(r.got.contains(&Event::Lookup(QueryId(1), Ok(vec![a]))));
+        let nx = Event::Lookup(QueryId(2), Err(LookupError::NotFound));
+        assert!(r.got.contains(&nx), "{:?}", r.got);
+        assert_eq!(lock(&r.seen).lookups, ["a.test"]);
+        assert_eq!(r.lines(), ["[net] policy for dns boom.test failed: boom"]);
+    }
+
+    #[test]
+    fn through_the_stack_a_refused_lookup_is_nxdomain() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let s = seen.clone();
+        let mut h = LoopHarness::with_backend(Policy::open(), move |_, sink, log| {
+            let events = sink.detached();
+            let inner = Box::new(Fake {
+                seen: s,
+                sink: events.clone(),
+                auto: true,
+                udp: true,
+            });
+            let p = NamePolicy::new(|_| Refuse);
+            let b: Box<dyn LoopBackend> = Box::new(PolicyBackend::new(inner, events, p, sink, log));
+            Ok(b)
+        });
+        h.send(udp(5353, DNS, 53, &dns_query("data.attacker.test", 1, 7)));
+        let got = h.until(|f| !f.is_empty(), LIMIT);
+        assert_eq!(got[0].payload[3] & 15, 3, "NXDOMAIN: {got:?}");
+        assert!(lock(&seen).lookups.is_empty());
     }
 
     /// A server on 127.0.0.1 without TLS: it keeps what it gets and answers "ok" once `want`
@@ -2162,11 +2283,17 @@ mod tests {
         h.be.connect(C2, SocketAddrV4::new(example, 443));
         h.be.write(C2, HELLO);
         h.until(|e| view(e, C2).closed.is_some(), LIMIT);
+        let lookup = |n: &str| PolicyInfo {
+            dns_name: Some(n.into()),
+            ..PolicyInfo::new(Transport::Dns, Ipv4Addr::UNSPECIFIED, 0)
+        };
         let want = [
+            lookup("other.test"),
             PolicyInfo {
                 dns_name: Some("other.test".into()),
                 ..named(info(other.octets(), 443), Tls, Some("echo.test"))
             },
+            lookup("example.org"),
             PolicyInfo {
                 dns_name: Some("example.org".into()),
                 ..named(info(example.octets(), 443), Tls, Some("example.org"))

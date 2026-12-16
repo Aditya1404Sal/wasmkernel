@@ -68,8 +68,8 @@ pub struct Net {
     /// Names the host answers on port 80 (Node's fetchRoutes), in address order: the first is
     /// 198.51.100.1.
     pub routes: Vec<(String, FetchRoute)>,
-    /// Asked before each guest connection or UDP flow leaves the host (Node's policyBackend);
-    /// routed names' port 80 never reaches it.
+    /// Asked before each guest connection, UDP flow or DNS lookup leaves the host (Node's
+    /// policyBackend, which does not ask for lookups); routed names' port 80 never reaches it.
     pub name_policy: Option<NamePolicy>,
 }
 

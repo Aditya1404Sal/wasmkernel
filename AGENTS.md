@@ -1190,7 +1190,17 @@ egress rules, needs.
   UDP) or `Connect { host, port }`. `PolicyInfo` has the transport, the
   address and port the guest chose, `dns_name` (the name the guest last
   looked up that gave this address, lower case), the sniffed protocol and
-  `name`. A connection to a name (`connect_by_name`, a verdict `Connect`
+  `name`. The policy is also asked for each DNS lookup that would leave the
+  host (not Node's): `Transport::Dns`, host 0.0.0.0, port 0 and the name in
+  `dns_name` (lower case); `Refuse` answers NXDOMAIN without a log line and
+  the inner backend never sees the name, any other verdict lets the lookup
+  go on. So a closure must allow the lookups of the names it lets connect.
+  Routed names are answered before the policy, and with `Policy.dns` off
+  nothing is looked up or asked. The CLI has no name policy: every lookup
+  goes to the host's resolver (Direct) or gets a Wisp placeholder, as in
+  Node. `Transport`, `PolicyInfo` and `Verdict` are `#[non_exhaustive]`
+  (a closure's `match` needs a wildcard arm; `PolicyInfo::new` makes one in
+  a test). A connection to a name (`connect_by_name`, a verdict `Connect`
   with a host, or a routed name's other port) gives the policy host 0.0.0.0
   and the name in `dns_name` (Node: the name as the host). SNI and Host are
   the guest's word, so a rule by name holds only with `connect_by_name:
@@ -2516,10 +2526,12 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     closures (Node: functions that may return a promise); a panic refuses
     with Node's log line (Node: a throw or rejection) and also prints Rust's
     panic line. UDP flows waiting for a verdict are capped at 64 datagrams
-    and 256 KiB (Node: a count only). A connection by name gives the policy
-    the host 0.0.0.0 and the name in `dns_name` (Node: the name as the
-    host). With `NoHost` a name policy is ignored without a log line.
-    There is no `close()` or ping on the policy.
+    and 256 KiB (Node: a count only). The policy is also asked for each DNS
+    lookup (`Transport::Dns`; `Refuse` is NXDOMAIN), so an allowlist can
+    close DNS tunnelling (Node: lookups pass unasked). A connection by name
+    gives the policy the host 0.0.0.0 and the name in `dns_name` (Node: the
+    name as the host). With `NoHost` a name policy is ignored without a log
+    line. There is no `close()` or ping on the policy.
   - **A UDP verdict that names a host** refuses the flow with one log line
     (Node's Direct backend resolves it); no case needs it yet. Direct
     checks the address `Policy` on a connect by name (the first allowed

@@ -73,7 +73,8 @@
 //! - `Config::prepare` runs once as root in the base, exactly as given. The library adds nothing
 //!   before it, so a `prepare` that uses `apk` starts with `/etc/kw-apk-enable &&`.
 //! - `prepare` needs `Config::egress` to reach the package mirror. The default is `Egress::None`:
-//!   no connection and no DNS.
+//!   no connection and no DNS. Each DNS lookup is asked too: `Egress::AllowHosts` answers NXDOMAIN
+//!   for a name it does not list, and an `Egress::Policy` closure gets scheme "dns".
 //! - `Config::guest_state_dir` is where the shell state lives in the guest. The default is
 //!   `/run/wasmkernel-sandbox`. `Config::log_prefix` is the first word of the library's log lines.
 //!   The default is `wasmkernel-sandbox`. The wasmCloud plugin sets `/run/wasmcloud-sandbox` and

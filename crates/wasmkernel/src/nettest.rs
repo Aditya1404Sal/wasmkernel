@@ -1210,6 +1210,7 @@ mod policy {
         let t = match i.transport {
             Transport::Tcp => "tcp",
             Transport::Udp => "udp",
+            Transport::Dns => "dns",
         };
         let p = match i.protocol {
             Some(SniffProtocol::Tls) => "tls",
@@ -1318,7 +1319,10 @@ mod policy {
         thread::sleep(Duration::from_millis(1600));
         let log = s.log.text();
         end(&s);
-        let lines: Vec<String> = asked.lock().unwrap().iter().map(line).collect();
+        // Node's policy is not asked for lookups.
+        let asked = asked.lock().unwrap().clone();
+        let not_dns = asked.iter().filter(|i| i.transport != Transport::Dns);
+        let lines: Vec<String> = not_dns.map(line).collect();
         eprintln!("PO.3 {po3:?}\n{}\n{log}", lines.join("\n"));
         assert!(po1.contains("ok"), "{po1:?}\n{log}");
         assert!(po2.contains("rc=1"), "{po2:?}");

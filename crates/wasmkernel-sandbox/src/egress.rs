@@ -12,15 +12,18 @@ use wasmkernel::{
 
 use crate::config::Config;
 
-/// What a guest connection may reach.
+/// What a guest connection or DNS lookup may reach.
 #[derive(Clone, Default)]
 pub enum Egress {
     /// Nothing, and no DNS.
     #[default]
     None,
-    /// Names, exact or `*.` for subdomains, case-insensitive; any port and scheme.
+    /// Names, exact or `*.` for subdomains, case-insensitive; any port and scheme. A lookup of
+    /// another name is NXDOMAIN and never reaches the host's resolver.
     AllowHosts(Vec<String>),
-    /// Runs on the machine's `net-policy` threads: it must not block and must not do a lookup.
+    /// Asked for each connection and each DNS lookup (scheme "dns"); false refuses, and a refused
+    /// lookup is NXDOMAIN. Runs on the machine's `net-policy` threads: it must not block and must
+    /// not do a lookup.
     Policy(Arc<dyn Fn(&EgressRequest<'_>) -> bool + Send + Sync>),
 }
 
@@ -48,11 +51,12 @@ impl fmt::Debug for Egress {
     }
 }
 
-/// One connection the guest asks for.
+/// One connection or DNS lookup the guest asks for.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct EgressRequest<'a> {
-    /// "https" (sniffed TLS name), "http" (sniffed Host), "tcp" or "udp" (looked-up name).
+    /// "https" (sniffed TLS name), "http" (sniffed Host), "tcp" or "udp" (looked-up name), or
+    /// "dns" (a lookup of `host`, port 0).
     pub scheme: &'a str,
     pub host: &'a str,
     pub port: u16,
@@ -71,7 +75,8 @@ fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
-/// Asks the egress by the sniffed name, else by the looked-up name; no name refuses unasked.
+/// Asks the egress by the sniffed name, else by the looked-up name (a lookup's own name); no
+/// name, or a transport this library does not know, refuses unasked.
 pub(crate) fn decide(egress: &Egress, info: &PolicyInfo, owner: &str, sandbox: &str) -> Verdict {
     let (scheme, host) = match (
         info.protocol,
@@ -83,6 +88,8 @@ pub(crate) fn decide(egress: &Egress, info: &PolicyInfo, owner: &str, sandbox: &
         (_, _, Some(name)) => match info.transport {
             Transport::Tcp => ("tcp", name),
             Transport::Udp => ("udp", name),
+            Transport::Dns => ("dns", name),
+            _ => return Verdict::Refuse,
         },
         _ => return Verdict::Refuse,
     };
@@ -131,14 +138,11 @@ mod tests {
         name: Option<&str>,
         dns_name: Option<&str>,
     ) -> PolicyInfo {
-        PolicyInfo {
-            transport,
-            host: "93.184.216.34".parse().unwrap(),
-            port,
-            dns_name: dns_name.map(String::from),
-            protocol,
-            name: name.map(String::from),
-        }
+        let mut i = PolicyInfo::new(transport, "93.184.216.34".parse().unwrap(), port);
+        i.dns_name = dns_name.map(String::from);
+        i.protocol = protocol;
+        i.name = name.map(String::from);
+        i
     }
 
     #[test]
@@ -147,6 +151,7 @@ mod tests {
         let ask = |host, port, scheme| {
             let info = match scheme {
                 "tcp" => info(Transport::Tcp, port, None, None, Some(host)),
+                "dns" => info(Transport::Dns, port, None, None, Some(host)),
                 _ => info(
                     Transport::Tcp,
                     port,
@@ -164,6 +169,10 @@ mod tests {
             ask("x.dl-cdn.alpinelinux.org", 443, "https"),
             Verdict::Refuse
         );
+        // A lookup of a name it would never allow is refused (NXDOMAIN).
+        assert_eq!(ask("dl-cdn.alpinelinux.org", 0, "dns"), Verdict::Allow);
+        assert_eq!(ask("b.example.com", 0, "dns"), Verdict::Allow);
+        assert_eq!(ask("data.attacker.example", 0, "dns"), Verdict::Refuse);
     }
 
     #[test]
@@ -196,7 +205,9 @@ mod tests {
         );
         let tcp = info(Transport::Tcp, 22, None, None, Some("c.org"));
         let udp = info(Transport::Udp, 53, None, None, Some("d.org"));
-        for i in [tls, http, tcp, udp] {
+        let mut dns = info(Transport::Dns, 0, None, None, Some("e.org"));
+        dns.host = std::net::Ipv4Addr::UNSPECIFIED;
+        for i in [tls, http, tcp, udp, dns] {
             assert_eq!(ask(i), Verdict::Allow);
         }
         assert_eq!(
@@ -205,7 +216,8 @@ mod tests {
                 "https|a.org|443|key|box",
                 "http|b.org|80|key|box",
                 "tcp|c.org|22|key|box",
-                "udp|d.org|53|key|box"
+                "udp|d.org|53|key|box",
+                "dns|e.org|0|key|box"
             ]
         );
         let before = calls.load(Ordering::SeqCst);
