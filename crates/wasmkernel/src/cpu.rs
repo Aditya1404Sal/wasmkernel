@@ -35,7 +35,7 @@ use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::shm::{IRQ_SHM, ShmDevice};
 use crate::smp::{self, Smp};
 use crate::snapshot::{self, DeviceStates, MemImage, Snapshot};
-use crate::tasks::{self, HasSwitch, HostError, Stop, SwitchState, Tasks, TooManyTasks};
+use crate::tasks::{self, HasSwitch, HostError, MAX_DROPS, Stop, SwitchState, Tasks, TooManyTasks};
 use crate::vsock::{IRQ_VSOCK, VsockDevice, VsockDeviceStats};
 use crate::wasi::{self, WasiState};
 
@@ -99,6 +99,14 @@ impl HasSwitch for HostState {
 
     fn before_switch(&mut self) -> wasmtime::Result<()> {
         self.check_stop()
+    }
+
+    fn first_let_go(&mut self) {
+        self.shared.log_line(&format!(
+            "[host] CPU {}: more than {MAX_DROPS} stack drops before one switch; the others keep \
+             their stacks until their tasks start afresh",
+            self.cpu
+        ));
     }
 }
 

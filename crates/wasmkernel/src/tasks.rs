@@ -162,6 +162,8 @@ pub(crate) struct SwitchState {
     resume: Option<i64>,
     /// The tasks whose stacks `wasm_stack_drop` named since the last switch.
     drops: Vec<i64>,
+    /// The ids let go past `MAX_DROPS` (the kernel counts its own as `lost`).
+    let_go: u64,
 }
 
 /// Store data that holds a `SwitchState`. `Send`, because wasmtime's async calls ask for it.
@@ -173,6 +175,9 @@ pub(crate) trait HasSwitch: Send {
     fn before_switch(&mut self) -> wasmtime::Result<()> {
         Ok(())
     }
+
+    /// Called by `wasm_stack_drop` when it first lets an id go in this Store.
+    fn first_let_go(&mut self) {}
 }
 
 /// Defines `unkernel.wasm_switch_to` (i64,i64,i32,i32)->i64: asks `before_switch`, records the
@@ -217,9 +222,14 @@ pub(crate) fn add_stack_drop_import<T: HasSwitch + 'static>(
         "wasm_stack_drop",
         |mut caller: Caller<'_, T>, task: i64| {
             // Only a record: a parked future is never dropped inside another task's poll (R2).
-            let drops = &mut caller.data_mut().switch().drops;
-            if drops.len() < MAX_DROPS {
-                drops.push(task);
+            let s = caller.data_mut().switch();
+            if s.drops.len() < MAX_DROPS {
+                s.drops.push(task);
+                return;
+            }
+            s.let_go += 1;
+            if s.let_go == 1 {
+                caller.data_mut().first_let_go();
             }
         },
     )?;
@@ -480,6 +490,12 @@ impl<T: HasSwitch + 'static> Tasks<T> {
     #[cfg(test)]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// How many ids `wasm_stack_drop` let go past `MAX_DROPS`.
+    #[cfg(test)]
+    pub(crate) fn let_go(&mut self) -> u64 {
+        self.with_switch(|s| s.let_go)
     }
 }
 

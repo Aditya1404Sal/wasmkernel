@@ -400,7 +400,10 @@ kernel's NR_CPUS).
   it from idle too, so an idle CPU frees its moved stacks at its next task
   switch. At most 4,096 ids wait for one switch; a later one is let go, and
   its stack stays until its task starts afresh on that CPU or the CPU's
-  Store ends, as the kernel does when its own list of 32 is full.
+  Store ends, as the kernel does when its own list of 32 is full (it
+  counts those as `lost`). The first let-go of a Store logs `[host] CPU N:
+  more than 4096 stack drops before one switch; the others keep their
+  stacks until their tasks start afresh`.
 - **Patches.** `kpatch.rs` applies KWP1 and the code remap as `kpatch.ts`
   and `kremap.ts` do, walking the patch as Node does (the difference runs
   read across the controls, the extra bytes checked first) with Node's four

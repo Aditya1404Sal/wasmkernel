@@ -238,6 +238,8 @@ struct Model {
     note_mismatches: u64,
     modules_made: u64,
     trap_depth: Option<u32>,
+    /// How often `first_let_go` was called.
+    first_let_go: u32,
     table: Option<Table>,
     jit_wasm: Vec<u8>,
 }
@@ -256,6 +258,10 @@ impl HasSwitch for Model {
             Inject::RefuseSwitch(n) if self.switches == n => Err(wasmtime::Error::new(Refused)),
             _ => Ok(()),
         }
+    }
+
+    fn first_let_go(&mut self) {
+        self.first_let_go += 1;
     }
 }
 
@@ -294,6 +300,7 @@ impl Model {
             note_mismatches: 0,
             modules_made: 0,
             trap_depth: None,
+            first_let_go: 0,
             table: None,
             jit_wasm: wat::parse_str(r#"(module (func (export "f") (result i64) (i64.const 7)))"#)
                 .unwrap(),
@@ -606,6 +613,8 @@ struct Outcome {
     stacks_after_drop: usize,
     /// `Tasks::dropped` at the stop.
     dropped: u64,
+    /// `Tasks::let_go` at the stop, and the calls of `first_let_go`.
+    let_go: (u64, u32),
     /// The parked tasks the model dropped, and the dropped tasks it started again.
     model_drops: u64,
     revived: u64,
@@ -639,6 +648,7 @@ fn run_of(model: Model) -> Outcome {
     let mut tasks = boot(model, "_start");
     let stop = tasks.run();
     let (switches, parked_at_end, dropped) = (tasks.switches(), tasks.parked(), tasks.dropped());
+    let let_go = (tasks.let_go(), tasks.store().data().first_let_go);
     // A stop is final: the driver does not poll anything again.
     assert!(matches!(tasks.run(), Stop::Protocol(_)));
     if let Inject::JitEvery(_) = inject {
@@ -667,6 +677,7 @@ fn run_of(model: Model) -> Outcome {
         stack_miscounts: model.stack_miscounts,
         stacks_after_drop: 0,
         dropped,
+        let_go,
         model_drops: model.drops,
         revived: model.revived,
         starts: model.tasks.iter().map(|t| t.starts).collect(),
@@ -958,7 +969,45 @@ fn drops_past_4096_before_a_switch_are_let_go_and_the_run_goes_on() {
         stop_text(&r.stop)
     );
     assert_eq!(r.note_mismatches, 0);
+    assert_eq!(r.let_go, (1, 1));
     assert_eq!(r.stacks_after_drop, 0);
+}
+
+/// 3's drop comes after 4,096 others, so it is let go.
+static LET_3_GO: [i64; MAX_DROPS + 1] = {
+    let mut ids = [UNKNOWN; MAX_DROPS + 1];
+    ids[0] = 3;
+    ids
+};
+
+/// As `DROP_3`, but 3's drop is let go: its stack stays parked until 3 starts afresh.
+const LET_GO_3: &[Step] = &[
+    Step::new(2),
+    Step::new(3),
+    Step::resume(1),
+    Step {
+        next: 2,
+        is_new: false,
+        drops: &LET_3_GO,
+    },
+    Step::new(3),
+];
+
+#[test]
+fn a_let_go_stack_stays_until_its_task_starts_afresh() {
+    // parked after the drop: 1 and the let-go 3, where the model has only 1
+    let before = run_script(&LET_GO_3[..4]);
+    assert_eq!((before.parked_at_end, before.model_parked_at_end), (2, 1));
+    assert_eq!((before.dropped, before.let_go), (0, (1, 1)));
+    let after = run_script(LET_GO_3);
+    assert!(matches!(&after.stop, Stop::Error(e) if e.is::<Done>()));
+    assert_eq!(after.note_mismatches, 0);
+    // 3's fresh start freed its old stack: the driver and the model agree again
+    assert_eq!(after.starts[3], 2);
+    assert_eq!((after.parked_at_end, after.model_parked_at_end), (2, 2));
+    // it counted as a live task only until then: at the one pick in between
+    assert_eq!(after.live_miscounts, 1);
+    assert_eq!(after.stacks_after_drop, 0);
 }
 
 #[test]
