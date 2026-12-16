@@ -173,7 +173,6 @@ impl fmt::Debug for VsockListener {
     }
 }
 
-/// A raw vsock connection with the shape of std's `TcpStream`; the last clone's drop closes it.
 /// Resets a connection without a stream of it (`VsockStream::resetter`).
 pub(crate) struct Resetter(Weak<Connection>);
 
@@ -185,6 +184,7 @@ impl Resetter {
     }
 }
 
+/// A raw vsock connection with the shape of std's `TcpStream`; the last clone's drop closes it.
 pub struct VsockStream {
     conn: Arc<Connection>,
     local: u32,
