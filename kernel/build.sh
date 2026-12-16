@@ -2,9 +2,12 @@
 # Build the kernel set that wasmkernel's tests and the SHA256SUMS beside this file describe:
 # unkernel at 17d2448 plus 0001-stop-secondary-cpus-on-their-own-word.patch.
 #
-# Not run from this repo yet. The set in SHA256SUMS was built by these steps on 2026-12-08,
-# in an existing unkernel checkout on aarch64 Linux (OrbStack) whose toolchain was already
-# built: this script does not build it (no `kernel/build.sh toolchain`).
+# The set in SHA256SUMS was built by these steps on 2026-12-08. Run from this repo on 2026-12-16
+# (aarch64 Linux, OrbStack, a copy of a built checkout's vendor/, no network), it gave the same
+# kernels and initramfs files; alpine.erofs differed, because the image needs Alpine's package
+# index from the network. This script does not build the toolchain (no `kernel/build.sh
+# toolchain`). A kernel tree in vendor/ whose kw-arm64-user branch holds another series is built
+# as it is: rename that branch so that the series is applied again.
 #
 # Usage: kernel/build.sh WORKDIR
 # Needs: git, node 24 (runs js/core/kpatch.ts), the toolchain unkernel's kernel/build.sh
@@ -24,7 +27,13 @@ mkdir -p "$work"
 src=$work/unkernel
 [ -d "$src/.git" ] || git clone "$repo" "$src"
 git -C "$src" checkout --detach "$base"
-git -C "$src" apply "$here/patches/0001-stop-secondary-cpus-on-their-own-word.patch"
+patch=$here/patches/0001-stop-secondary-cpus-on-their-own-word.patch
+# A second run finds the patch in the tree already.
+if git -C "$src" apply --check -R "$patch" 2>/dev/null; then
+  echo "the patch is already applied in $src"
+else
+  git -C "$src" apply "$patch"
+fi
 if [ -n "${VENDOR_FROM:-}" ] && [ ! -e "$src/vendor" ]; then ln -s "$VENDOR_FROM" "$src/vendor"; fi
 
 cd "$src"

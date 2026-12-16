@@ -14,7 +14,7 @@ It is not upstream yet.
 kernel/build.sh WORKDIR
 ```
 
-The script checks out unkernel at 17d2448 in `WORKDIR`, applies the patch with `git apply`, and builds the UP kernel, the SMP kernel, the base initramfs (with `KW_SMP=1 KW_RELEASE=1`) and the Alpine image, then derives `smp.wasm` from the bundle. It prints the files and their SHA-256 sums. It has not been run from this repository yet: the set in [SHA256SUMS](SHA256SUMS) was built by the same steps on 2026-12-08, in an existing checkout whose toolchain was already built.
+The script checks out unkernel at 17d2448 in `WORKDIR`, applies the patch with `git apply` (a second run finds it applied and goes on), and builds the UP kernel, the SMP kernel, the base initramfs (with `KW_SMP=1 KW_RELEASE=1`) and the Alpine image, then derives `smp.wasm` from the bundle. It prints the files and their SHA-256 sums. The set in [SHA256SUMS](SHA256SUMS) was built by the same steps on 2026-12-08, in an existing checkout whose toolchain was already built. Run from this repository on 2026-12-16 (aarch64 Linux in OrbStack, with a copy of that checkout's `vendor/` and no network), it gave the same `bundle/unkernel.wasm`, `smp.wasm`, `base.cpio` and `base-test.cpio`; `alpine.erofs` differed, because the Alpine image needs Alpine's package index from the network. A kernel tree in `vendor/` whose `kw-arm64-user` branch holds another series is built as it is (unkernel's `kernel/build.sh` never applies the series again): rename that branch first.
 
 The sums (version `17d2448+d7.1`):
 
