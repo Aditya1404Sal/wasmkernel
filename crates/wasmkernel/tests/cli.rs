@@ -1365,6 +1365,34 @@ fn a_failed_suspend_runs_on() {
     assert!(!dir.0.join("nowhere").exists(), "{d:?}");
 }
 
+#[test]
+fn a_restore_with_cpus_above_the_host_warns_once() {
+    let Some(k) = real_kernel() else { return };
+    if thread::available_parallelism().map_or(1, |n| n.get()) >= 32 {
+        return;
+    }
+    let dir = TempDir::new();
+    let one = real_run(
+        &dir,
+        &k,
+        &["--mem", "512"],
+        r"{4}echo up\n{2}{suspend=a.kwsnap}",
+    );
+    assert_eq!(one.status.code(), Some(0), "{one:?}");
+    let two = real_run(
+        &dir,
+        &k,
+        &["--restore", "a.kwsnap", "--cpus", "32"],
+        r"{2}poweroff -f\n",
+    );
+    let n = two
+        .err
+        .lines()
+        .filter(|l| l.starts_with("[host] warning:"))
+        .count();
+    assert_eq!(n, 1, "{two:?}");
+}
+
 #[cfg(feature = "zstd")]
 #[test]
 fn a_zstd_snapshot_restores() {
