@@ -120,8 +120,9 @@
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::pin::Pin;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -453,15 +454,16 @@ impl<T: HasSwitch + 'static> Tasks<T> {
     /// Drops every task (running and parked) first, then the Store, and returns its data (R5's
     /// order). Only between runs: after a stop, or before the first `run`.
     #[allow(dead_code)] // used by the jit reset
-    pub(crate) fn into_data(mut self) -> T {
-        self.running = None;
-        drop(std::mem::take(&mut self.parked));
-        let store = self.store;
-        // `Drop` would free the Store a second time, and the tasks are already gone.
-        std::mem::forget(self);
-        // SAFETY: the `Box` that `new` leaked, taken back once; `self` is forgotten, and no task
-        // future is left to use the Store (R5, R6).
-        let store = unsafe { Box::from_raw(store.as_ptr()) };
+    pub(crate) fn into_data(self) -> T {
+        // `Drop` would free the Store a second time: the fields are let go here instead.
+        let mut this = ManuallyDrop::new(self);
+        this.running = None;
+        drop(std::mem::take(&mut this.parked));
+        // SAFETY: read once each, and `this` is never dropped, so each is dropped once, here.
+        drop(unsafe { (ptr::read(&this.live), ptr::read(&this.ret_from_fork)) });
+        // SAFETY: the `Box` that `new` leaked, taken back once; `this` is never dropped, and no
+        // task future is left to use the Store (R5, R6).
+        let store = unsafe { Box::from_raw(this.store.as_ptr()) };
         (*store).into_data()
     }
 

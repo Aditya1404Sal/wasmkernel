@@ -1094,6 +1094,15 @@ const NOTES_WAT: &str = r#"(module
 /// A `Tasks` over `NOTES_WAT`; `entry` makes the first task from the instance.
 fn notes_tasks(entry: impl FnOnce(&mut Store<Notes>, &Instance) -> Entry) -> Tasks<Notes> {
     let engine = Engine::new(&engine::config()).unwrap();
+    notes_tasks_on(engine, LiveTasks::new(None), entry)
+}
+
+/// `notes_tasks` on `engine`, counted in `live`.
+fn notes_tasks_on(
+    engine: Engine,
+    live: Arc<LiveTasks>,
+    entry: impl FnOnce(&mut Store<Notes>, &Instance) -> Entry,
+) -> Tasks<Notes> {
     let module = Module::new(&engine, NOTES_WAT).unwrap();
     let mut linker = Linker::new(&engine);
     add_switch_import(&mut linker).unwrap();
@@ -1114,7 +1123,21 @@ fn notes_tasks(entry: impl FnOnce(&mut Store<Notes>, &Instance) -> Entry) -> Tas
         .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")
         .unwrap();
     let entry = entry(&mut store, &instance);
-    Tasks::new(store, entry, ret_from_fork, LiveTasks::new(None))
+    Tasks::new(store, entry, ret_from_fork, live)
+}
+
+#[test]
+fn into_data_lets_go_of_the_task_count_and_the_engine() {
+    let engine = Engine::new(&engine::config()).unwrap();
+    let weak = engine.weak();
+    let live = LiveTasks::new(None);
+    let mut tasks = notes_tasks_on(engine, live.clone(), |store, i| {
+        Entry::Resume(i.get_typed_func::<(), ()>(&mut *store, "resume").unwrap())
+    });
+    assert!(matches!(tasks.run(), Stop::Returned { entry: false }));
+    drop(tasks.into_data());
+    assert_eq!(Arc::strong_count(&live), 1, "the count's Arc was kept");
+    assert!(weak.upgrade().is_none(), "ret_from_fork kept the engine");
 }
 
 #[test]
