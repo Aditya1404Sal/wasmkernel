@@ -1215,7 +1215,11 @@ egress rules, needs.
   a count only). A UDP verdict that names a host refuses the flow with one
   log line, `[net] policy for udp A:P: a udp flow cannot go to H by name;
   refused`; a panicking policy logs `[net] policy for tcp A:P (NAME) failed:
-  WHY` (`dns NAME` for a lookup) and refuses.
+  WHY` (`dns NAME` for a lookup) and refuses. Over Wisp, an allowed TCP
+  connection to a placeholder with a `dns_name` goes to that name, the one
+  judged, even when a lookup since gave the placeholder to another name. A
+  UDP flow has no open by name: it goes to the placeholder's name when the
+  verdict lands, so a lookup in between can move it.
 - **Lookups and the name policy (not Node's).** The policy is also asked
   for each DNS lookup that would leave the host: `Transport::Dns`, host
   0.0.0.0, port 0 and the name in `dns_name` (lower case). `Refuse` answers
@@ -2590,8 +2594,11 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     lookup (`Transport::Dns`; `Refuse` is NXDOMAIN), so an allowlist can
     close DNS tunnelling (Node: lookups pass unasked). A lookup of a name
     that does not normalize makes its addresses forget their old name (Node
-    keeps it, so a reused Wisp placeholder kept an allowed name). A routed
-    name's other port gives the policy the host 0.0.0.0 and the name in
+    keeps it, so a reused Wisp placeholder kept an allowed name). Over Wisp
+    an allowed TCP connection to a placeholder CONNECTs the name in
+    `dns_name`, lower case and without a trailing dot (Node: the
+    placeholder's name when the stream opens, as the guest spelled it). A
+    routed name's other port gives the policy the host 0.0.0.0 and the name in
     `dns_name` (Node: the name as the host). With `NoHost` a name policy is
     ignored without a log line. There is no `close()` or ping on the policy.
   - **A UDP verdict that names a host** refuses the flow with one log line

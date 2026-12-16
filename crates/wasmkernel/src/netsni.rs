@@ -742,6 +742,13 @@ impl PolicyBackend {
             self.conns.remove(&id);
             return self.sink.push(Event::Closed(id, refused()));
         };
+        // A placeholder may stand for another name by now: connect by the name that was judged.
+        let t = match (t, &g.info.dns_name) {
+            (Target::Addr(a), Some(n)) if self.is_name_address(*a.ip()) => {
+                Target::Name(n.clone(), a.port())
+            }
+            (t, _) => t,
+        };
         if let Some(g) = self.conns.get_mut(&id) {
             g.connecting = true;
         }
@@ -2405,6 +2412,48 @@ mod tests {
         assert_eq!(tcp[0].dns_name, None, "P stands for another name now");
         let last = format!("{}:22", names.last().unwrap());
         assert!(!srv.hosts().contains(&last), "{:?}", srv.hosts());
+    }
+
+    #[test]
+    fn over_wisp_a_connection_goes_to_the_name_it_was_judged_by() {
+        let srv = WispServer::start(Mode::Echo);
+        // The TCP verdict waits, so a lookup asked after the SYN is applied before it.
+        let policy = NamePolicy::new(|i: &PolicyInfo| {
+            if i.transport == Transport::Tcp {
+                thread::sleep(Duration::from_millis(200));
+            }
+            by_looked_up_name(i)
+        });
+        let (log, _lines) = collector();
+        let url = srv.url.clone();
+        let mut h = BackendHarness::new(move |_, sink| {
+            let events = sink.detached();
+            let wisp = WispBackend::new(&url, events.clone(), log.clone(), WispConfig::default());
+            PolicyBackend::new(Box::new(wisp), events, policy, sink, log)
+        });
+        let p = lookup(&mut h, QueryId(1), "allowed.test");
+        // Every other slot of Wisp's 2^17 - 1, so P is the least recent one and still allowed.test.
+        let names: Vec<String> = (0..(1u32 << 17) - 2).map(|i| format!("x{i}!.t")).collect();
+        let mut q = 1;
+        for batch in names.chunks(256) {
+            for n in batch {
+                q += 1;
+                h.be.lookup(QueryId(q), n);
+            }
+            h.until(|e| e.len() == batch.len(), LIMIT);
+        }
+        h.be.connect(C1, SocketAddrV4::new(p, 22));
+        h.be.lookup(QueryId(q + 1), "evil!.t");
+        let answered = |e: &Event| matches!(e, Event::Lookup(id, _) if *id == QueryId(q + 1));
+        let done = |e: &[Event]| e.iter().any(answered) && !view(e, C1).log.is_empty();
+        let got = h.until(done, LIMIT);
+        assert_eq!(view(&got, C1).log, ["connect"]);
+        let t = Instant::now();
+        while srv.hosts().is_empty() {
+            assert!(t.elapsed() < LIMIT, "no CONNECT reached the server");
+            h.run_for(Duration::from_millis(10));
+        }
+        assert_eq!(srv.hosts(), ["allowed.test:22"]);
     }
 
     #[test]
