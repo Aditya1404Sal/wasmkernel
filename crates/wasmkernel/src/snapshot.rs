@@ -164,12 +164,12 @@ impl Default for SnapshotOptions {
     }
 }
 
-/// Why a snapshot failed, by kind; each text is Node's.
+/// Why a snapshot failed, by kind.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum SnapshotError {
-    /// Refused, or failed before or at the consistent point, for a reason a retry does not
-    /// change (no `kw_resume`, a disk it cannot save, a park that failed, a file).
+    /// Refused, or failed before or at the consistent point, and not `Busy`: a retry is not
+    /// known to help (no `kw_resume`, a disk it cannot save, a park that failed, a file).
     Failed(String),
     /// Work in flight at the consistent point, or another snapshot in progress: a later try
     /// may succeed.
