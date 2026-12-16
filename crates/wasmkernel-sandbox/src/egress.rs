@@ -107,8 +107,8 @@ pub(crate) fn decide(egress: &Egress, info: &PolicyInfo, owner: &str, sandbox: &
     }
 }
 
-/// The sandbox's network: direct backend, closed, capped; connects by the sniffed name so a rule by
-/// name holds against a guest that lies about it. `owner` is the owner's save key.
+/// The sandbox's network: direct backend, closed, capped; connects by the sniffed name, so a rule by
+/// name binds the first request of a connection (not later ones). `owner` is the owner's save key.
 pub(crate) fn net(cfg: &Config, owner: &str, sandbox: &str) -> Net {
     let mut net = Net::cli(NetBackendKind::Direct, None);
     net.policy = Policy {

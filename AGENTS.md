@@ -1152,7 +1152,9 @@ egress rules, needs.
   handler keeps its slot); one past it is reset with
   `[net] fetchRoutes: 64 connections are being served; NAME:80 reset`.
   Policy verdicts run on at most 4 threads, started as jobs come (a stuck
-  verdict holds its own connection and one thread only). Up to 254 routes
+  verdict holds its own connection, flow or lookup and one thread; four
+  stuck verdicts stall every later connection, flow and lookup of the
+  machine, so the closure must not block). Up to 254 routes
   (`MAX_ROUTES`). The names the policy remembers from the guest's lookups
   are the 4,096 most recent. Node has none of these caps.
 - **Routes.** `Net.routes` is `Vec<(String, FetchRoute)>`; route N (from 1)
@@ -1191,25 +1193,33 @@ egress rules, needs.
   address and port the guest chose, `dns_name` (the name the guest last
   looked up that gave this address, lower case; None after a lookup of a
   name that does not normalize, such as `x!.test`, gave it), the sniffed
-  protocol and `name`. The policy is also asked for each DNS lookup that would leave the
-  host (not Node's): `Transport::Dns`, host 0.0.0.0, port 0 and the name in
-  `dns_name` (lower case); `Refuse` answers NXDOMAIN without a log line and
-  the inner backend never sees the name, any other verdict lets the lookup
-  go on. So a closure must allow the lookups of the names it lets connect.
-  Routed names are answered before the policy, and with `Policy.dns` off
-  nothing is looked up or asked. The CLI has no name policy: every lookup
-  goes to the host's resolver (Direct) or gets a Wisp placeholder, as in
-  Node. `Transport`, `PolicyInfo` and `Verdict` are `#[non_exhaustive]`
-  (a closure's `match` needs a wildcard arm; `PolicyInfo::new` makes one in
-  a test). A connection to a name (`connect_by_name`, a verdict `Connect`
-  with a host, or a routed name's other port) gives the policy host 0.0.0.0
-  and the name in `dns_name` (Node: the name as the host). SNI and Host are
-  the guest's word, so a rule by name holds only with `connect_by_name:
-  true`. UDP flows wait for a verdict, queued up to 64 datagrams and 256 KiB
-  (Node: a count only). A UDP verdict that names a host refuses the flow
-  with one log line, `[net] policy for udp A:P: a udp flow cannot go to H by
-  name; refused`; a panicking policy logs `[net] policy for tcp A:P (NAME)
-  failed: WHY` and refuses.
+  protocol and `name`. The policy is asked before the target is chosen:
+  with `connect_by_name` or a verdict `Connect` with a host, it sees the
+  guest's address. Only a routed name's other port reaches it as a name:
+  host 0.0.0.0 and the name in `dns_name` (Node: the name as the host).
+  UDP flows wait for a verdict, queued up to 64 datagrams and 256 KiB (Node:
+  a count only). A UDP verdict that names a host refuses the flow with one
+  log line, `[net] policy for udp A:P: a udp flow cannot go to H by name;
+  refused`; a panicking policy logs `[net] policy for tcp A:P (NAME) failed:
+  WHY` (`dns NAME` for a lookup) and refuses.
+- **Lookups and the name policy (not Node's).** The policy is also asked
+  for each DNS lookup that would leave the host: `Transport::Dns`, host
+  0.0.0.0, port 0 and the name in `dns_name` (lower case). `Refuse` answers
+  NXDOMAIN without a log line and the inner backend never sees the name;
+  any other verdict lets the lookup go on. So a closure must allow the
+  lookups of the names it lets connect. Routed names are answered before
+  the policy, and with `Policy.dns` off nothing is looked up or asked. The
+  CLI has no name policy: every lookup goes to the host's resolver (Direct)
+  or gets a Wisp placeholder, as in Node. `Transport`, `PolicyInfo` and
+  `Verdict` are `#[non_exhaustive]` (a closure's `match` needs a wildcard
+  arm; `PolicyInfo::new` makes one in a test).
+- **What a rule by name holds.** SNI and Host are the guest's word, so a
+  rule by name needs `connect_by_name: true`, and even then it binds only
+  the first ClientHello or request head of a connection: later requests on
+  a kept-alive HTTP connection, and the Host inside TLS, are not seen. A
+  front end that routes by Host (a CDN) lets a guest allowed one of its
+  names reach the other sites behind it (domain fronting); allowing an
+  address or a name is allowing that server.
 - **Logs.** Node's lines, with the route fetch's `[net] fetch http://NAME/PATH:
   WHY` (the guest's path escaped). A refused connect through a policy reads
   `[net] tcp A:P: connection refused by policy`.
@@ -2531,8 +2541,8 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     lookup (`Transport::Dns`; `Refuse` is NXDOMAIN), so an allowlist can
     close DNS tunnelling (Node: lookups pass unasked). A lookup of a name
     that does not normalize makes its addresses forget their old name (Node
-    keeps it, so a reused Wisp placeholder kept an allowed name). A
-    connection by name gives the policy the host 0.0.0.0 and the name in
+    keeps it, so a reused Wisp placeholder kept an allowed name). A routed
+    name's other port gives the policy the host 0.0.0.0 and the name in
     `dns_name` (Node: the name as the host). With `NoHost` a name policy is
     ignored without a log line. There is no `close()` or ping on the policy.
   - **A UDP verdict that names a host** refuses the flow with one log line

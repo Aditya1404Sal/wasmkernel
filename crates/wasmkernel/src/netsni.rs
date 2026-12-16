@@ -105,7 +105,7 @@ pub struct NamePolicy {
     /// From connect to a whole ClientHello or request head, before it is asked without a name.
     pub timeout: Duration,
     /// Connect to the sniffed name instead of the guest's address (unless the verdict routes
-    /// elsewhere): SNI and Host are the guest's word, so a rule by name holds only then.
+    /// elsewhere): a rule by name needs it, and binds the connection's first request only.
     pub connect_by_name: bool,
 }
 
