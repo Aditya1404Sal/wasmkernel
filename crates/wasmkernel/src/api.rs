@@ -279,8 +279,8 @@ impl Machine {
         self.0.exit.wait(Some(d)).map(ended)
     }
 
-    /// `wait` without a thread: Pending until the exit, and `cx` is woken when it comes. Any
-    /// number of tasks may poll, each from its own clone or the same one.
+    /// `wait` without a thread: Pending until the exit, then every task that polled is woken.
+    /// Each distinct waker stays until the exit: poll from long-lived tasks, not one per try.
     pub fn poll_wait(&self, cx: &mut Context<'_>) -> Poll<Exit> {
         let look = || self.0.exit.peek().map(ended);
         if let Some(e) = look() {

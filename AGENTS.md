@@ -1404,17 +1404,20 @@ egress rules, needs.
   `std::process::Child` and `GuestStream` that of `std::net::TcpStream`
   (read and write timeouts, `shutdown`, `try_clone`); `StreamReader` and
   `StreamWriter` are std's `Read` and `Write`. No call holds a thread
-  other than the caller's. Three handles also have a poll front for a caller
+  other than the caller's. Four handles also have a poll front for a caller
   that must not hold a thread at all (an async runtime's task):
   `StreamReader::poll_read(cx, buf)` (`Ready(Ok(0))` at the end),
-  `StreamWriter::poll_write(cx, buf)` and `Process::poll_wait(cx)`; and
-  `Machine::poll_wait(cx)`, which any number of tasks may poll (each
-  task's waker is kept once and all are woken at the exit). Each
+  `StreamWriter::poll_write(cx, buf)`, `Process::poll_wait(cx)` and
+  `Machine::poll_wait(cx)`. Each
   looks with the `try_` call and, when that has nothing yet, arms the
-  handle's one wake slot with the context's waker and looks once more before
+  handle's wake slot with the context's waker and looks once more before
   it answers `Pending` (a wake hook fires only on an edge, so the second
-  look closes the race). One poller per handle: a new poll replaces the
-  waker. The set timeout does not apply to a poll (the caller has its own
+  look closes the race). One poller per handle for the first three: a new
+  poll replaces the waker. `Machine::poll_wait` instead keeps every
+  distinct waker until the exit and wakes them all then, so any number of
+  tasks may poll; a task that gives up leaves its waker (and its task's
+  memory) until the exit, so poll it from one long-lived task, not a fresh
+  task per try. The set timeout does not apply to a poll (the caller has its own
   deadline), and `poll_wait` leaves stdin open, where `wait` closes it first,
   so the caller drops or closes `stdin` when the input is done. A poll read
   fills the caller's buffer from the pipe without an allocation
