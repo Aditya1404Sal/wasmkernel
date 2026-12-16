@@ -716,6 +716,10 @@ fn tail(r: &Ran) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release only: the debug JIT's compiles outlast kwtest's 2.5 s waits"
+)]
 fn kwtest_passes_across_resets() {
     let Some(runs) = kwtest_runs(true) else {
         return;
@@ -775,6 +779,10 @@ fn stats_count_every_core() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release only: the debug JIT's compiles outlast kwtest's 2.5 s waits"
+)]
 fn with_jit_reset_off_the_budget_behaves_as_before() {
     let Some(runs) = kwtest_runs(false) else {
         return;
