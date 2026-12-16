@@ -400,6 +400,20 @@ fn write_file_replaces_atomically() {
 }
 
 #[test]
+fn a_write_given_up_before_its_rename_leaves_the_file_as_it_was() {
+    let dir = TempDir::new();
+    let path = dir.0.join("a.kwsnap");
+    std::fs::write(&path, b"old").unwrap();
+    let token = crate::CancelToken::new();
+    token.cancel();
+    let s = Snapshot::decode(SMP).unwrap();
+    let written = s.write_file_unless(&path, || token.is_cancelled());
+    assert!(written.is_err(), "{written:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2); // cache, a.kwsnap
+}
+
+#[test]
 fn no_truncation_or_flip_of_a_fixture_panics() {
     let n = SMP.len();
     for len in (0..2048.min(n)).chain((2048..n).step_by(4096)) {

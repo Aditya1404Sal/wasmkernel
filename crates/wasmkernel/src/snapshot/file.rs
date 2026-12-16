@@ -305,18 +305,25 @@ impl Snapshot {
 
     /// Through a temporary file in the same folder, a rename and a folder sync.
     pub fn write_file(&self, path: &Path) -> io::Result<u64> {
-        self.write_atomic(path, |w| self.write_to(w))
+        self.write_file_unless(path, || false)
+    }
+
+    /// `write_file`, given up before the rename once `given_up()` holds: `path` keeps its bytes
+    /// and no temporary file is left.
+    pub fn write_file_unless(&self, path: &Path, given_up: impl Fn() -> bool) -> io::Result<u64> {
+        self.write_atomic(path, |w| self.write_to(w), &given_up)
     }
 
     /// `write_file` with the bytes zstd-compressed at `level`; the size on disk.
     #[cfg(feature = "zstd")]
     pub fn write_file_zstd(&self, path: &Path, level: i32) -> io::Result<u64> {
-        self.write_atomic(path, |w| {
+        let write = |w: &mut dyn Write| {
             let mut enc = zstd::Encoder::new(w, level)?;
             self.write_to(&mut enc)?;
             enc.finish()?;
             Ok(0)
-        })?;
+        };
+        self.write_atomic(path, write, &|| false)?;
         Ok(std::fs::metadata(path)?.len())
     }
 
@@ -324,6 +331,7 @@ impl Snapshot {
         &self,
         path: &Path,
         body: impl FnOnce(&mut dyn Write) -> io::Result<u64>,
+        given_up: &dyn Fn() -> bool,
     ) -> io::Result<u64> {
         let mut tmp = Temp::new(path, ".tmp-", 0o666)?;
         let mut w = BufWriter::new(tmp.file());
@@ -331,6 +339,12 @@ impl Snapshot {
         w.flush()?;
         drop(w);
         tmp.file().sync_all()?;
+        // The temporary file's drop removes it.
+        if given_up() {
+            return Err(io::Error::other(
+                "the snapshot was given up before its rename",
+            ));
+        }
         tmp.rename(path)?;
         let folder = path.parent().filter(|d| !d.as_os_str().is_empty());
         File::open(folder.unwrap_or(Path::new(".")))?.sync_all()?;

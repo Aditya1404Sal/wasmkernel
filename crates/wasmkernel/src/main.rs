@@ -310,8 +310,9 @@ fn write_snapshot(control: &Control, file: &Path, stop: bool) {
         let file = file.to_path_buf();
         control
             .snapshot(SnapshotOptions {
-                commit: Some(Box::new(move |snap, _| {
-                    persist(&snap, &file, t).map_err(|e| e.to_string())
+                commit: Some(Box::new(move |snap, token| {
+                    let given_up = || token.is_cancelled();
+                    persist(&snap, &file, t, given_up).map_err(|e| e.to_string())
                 })),
                 commit_timeout: COMMIT_WAIT,
                 ..SnapshotOptions::default()
@@ -321,18 +322,24 @@ fn write_snapshot(control: &Control, file: &Path, stop: bool) {
     } else {
         let taken = control.snapshot(SnapshotOptions::default());
         let taken = taken.map_err(|e| e.to_string());
-        taken.and_then(|s| persist(&s, file, t).map_err(|e| e.to_string()))
+        taken.and_then(|s| persist(&s, file, t, || false).map_err(|e| e.to_string()))
     };
     if let Err(e) = taken {
         say(&format!("\n[host] snapshot failed: {e}"));
     }
 }
 
-/// Writes `snap` to `file` and says so; `t` is when the snapshot was asked for.
-fn persist(snap: &Snapshot, file: &Path, t: Instant) -> io::Result<()> {
+/// Writes `snap` to `file`, unless given up first, and says so; `t` is when the snapshot was
+/// asked for.
+fn persist(
+    snap: &Snapshot,
+    file: &Path,
+    t: Instant,
+    given_up: impl Fn() -> bool,
+) -> io::Result<()> {
     let copied = t.elapsed();
     let w = Instant::now();
-    let n = snap.write_file(file)?;
+    let n = snap.write_file_unless(file, given_up)?;
     say(&cli::snapshot_line(file, n, snap, copied, w.elapsed()));
     Ok(())
 }

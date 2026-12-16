@@ -579,6 +579,10 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   host runs 32-bit kernels`. A repeated chunk index: the last wins. Writing
   goes through a temporary file in the target's folder, `sync_all`, a
   rename and a folder sync, so a failed write leaves neither file.
+  `write_file_unless(path, given_up)` checks `given_up()` before the
+  rename and gives the write up there (the CLI's `{suspend=}` passes its
+  commit's token, so a write given up after a timeout or a stop leaves FILE
+  as it was, as js/cli.ts).
 - **Compressed files.** With the cargo feature `zstd`,
   `Snapshot::write_file_zstd(path, level)` writes the same `KWSNAP1` bytes
   through a zstd encoder (the same temporary file, rename and folder sync;
