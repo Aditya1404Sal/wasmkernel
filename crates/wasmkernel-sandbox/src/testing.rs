@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Test-only helpers: pause points that hold a thread at a window a test must hit, and the real
+//! kernel set named by `WASMKERNEL_TEST_SET`.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use wasmkernel::KernelSet;
+
+use crate::config::{Config, Kernels};
+use crate::slot::lock;
+
+/// A command after its lookup, before its admission (`command::start`).
+pub(crate) static BEFORE_ADMIT: Point = Point::new();
+/// A fork that holds its op, before its snapshot.
+pub(crate) static FORK_HELD: Point = Point::new();
+
+/// A place in the code where the next thread waits while a test holds it.
+pub(crate) struct Point(Mutex<Option<Arc<Gate>>>);
+
+#[derive(Default)]
+struct Gate {
+    /// Reached, released.
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+/// A test's hold on an armed point; dropped, it lets the thread go.
+pub(crate) struct Hold(Arc<Gate>);
+
+impl Point {
+    const fn new() -> Point {
+        Point(Mutex::new(None))
+    }
+
+    pub(crate) fn arm(&self) -> Hold {
+        let gate = Arc::new(Gate::default());
+        *lock(&self.0) = Some(gate.clone());
+        Hold(gate)
+    }
+
+    /// Waits here while a test holds the point; once per `arm`.
+    pub(crate) fn pass(&self) {
+        let Some(gate) = lock(&self.0).take() else {
+            return;
+        };
+        let mut s = lock(&gate.state);
+        s.0 = true;
+        gate.changed.notify_all();
+        while !s.1 {
+            s = gate.changed.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Hold {
+    /// True once a thread waits at the point, within `d`.
+    pub(crate) fn reached(&self, d: Duration) -> bool {
+        let end = Instant::now() + d;
+        let mut s = lock(&self.0.state);
+        while !s.0 {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            s = self
+                .0
+                .changed
+                .wait_timeout(s, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
+    pub(crate) fn release(&self) {
+        lock(&self.0.state).1 = true;
+        self.0.changed.notify_all();
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The config of the set in `WASMKERNEL_TEST_SET` at `WASMKERNEL_TEST_CPUS` (2), or None after
+/// the skip line CHECK looks for.
+pub(crate) fn config() -> Option<Config> {
+    let Some(dir) = std::env::var_os("WASMKERNEL_TEST_SET") else {
+        eprintln!("skipped: set WASMKERNEL_TEST_SET");
+        return None;
+    };
+    let cpus = std::env::var("WASMKERNEL_TEST_CPUS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let cache = std::env::var_os("WASMKERNEL_TEST_CACHE").map_or_else(
+        || std::env::temp_dir().join(format!("wks-unit-cache-{}", std::process::id())),
+        PathBuf::from,
+    );
+    Some(Config {
+        kernels: Kernels::Set(KernelSet::from_dir(&dir).expect("the test set")),
+        cpus,
+        cache_dir: Some(cache),
+        ..Config::default()
+    })
+}

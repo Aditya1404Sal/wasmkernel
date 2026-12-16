@@ -26,6 +26,7 @@ use crate::keeper::Keeper;
 use crate::maps;
 use crate::names::check_name;
 use crate::options::options;
+use crate::running::Job;
 use crate::slot::{EndedTable, Op, Phase, Slot, SlotState, lock};
 use crate::store::{self, Paths};
 use crate::{Info, Opened, OwnerSpec, State, StateView};
@@ -502,6 +503,23 @@ impl Inner {
                 // Closed while this call waited: look the name up again.
                 Phase::Closed | Phase::Starting | Phase::Suspended => continue,
             }
+        }
+    }
+
+    /// A new command in `slot`'s table; while an op holds it, once the op ends, in the sandbox its
+    /// name then finds (a suspended one restored).
+    pub(crate) fn admit(
+        &self,
+        owner: &OwnerState,
+        slot: &Arc<Slot>,
+        max: usize,
+    ) -> Result<Arc<Job>, Error> {
+        let mut slot = slot.clone();
+        loop {
+            if let Some(job) = slot.admit(max)? {
+                return Ok(job);
+            }
+            slot = self.running(owner, slot.name())?.0;
         }
     }
 

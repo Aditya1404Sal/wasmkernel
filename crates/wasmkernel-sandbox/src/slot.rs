@@ -141,17 +141,26 @@ impl Slot {
         last_line(&self.ring.text()).to_string()
     }
 
-    /// A new command of `machine` in the table, unless `max` run already.
-    pub(crate) fn admit(self: &Arc<Self>, max: usize, machine: Machine) -> Result<Arc<Job>, Error> {
+    /// A new command of the running machine in the table, unless `max` run already; under the
+    /// state lock, as an op begins. None while an op holds it or it does not run: look it up again.
+    pub(crate) fn admit(self: &Arc<Self>, max: usize) -> Result<Option<Arc<Job>>, Error> {
+        let state = self.lock();
+        let Phase::Running(machine) = &state.phase else {
+            return Ok(None);
+        };
+        if state.op.is_some() {
+            return Ok(None);
+        }
         let mut jobs = lock(&self.jobs);
         if jobs.running.len() >= max {
             return Err(Error::LimitReached(Limit::RunningPerSandbox));
         }
         jobs.next = jobs.next.wrapping_add(1);
         let slot = Arc::downgrade(self);
-        let job = Arc::new(Job::new(jobs.next, machine, slot, self.prefix.clone()));
+        let job = Job::new(jobs.next, machine.clone(), slot, self.prefix.clone());
+        let job = Arc::new(job);
         jobs.running.insert(job.id(), job.clone());
-        Ok(job)
+        Ok(Some(job))
     }
 
     /// Out of the table; the command's end is a use.

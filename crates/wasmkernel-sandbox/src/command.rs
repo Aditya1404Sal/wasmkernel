@@ -261,9 +261,10 @@ fn start(
     limit: Duration,
 ) -> Result<Started, Error> {
     let cfg = at.cfg();
-    let job = at
-        .slot
-        .admit(cfg.limits.max_running_per_sandbox, at.machine.clone())?;
+    #[cfg(test)]
+    crate::testing::BEFORE_ADMIT.pass();
+    let max = cfg.limits.max_running_per_sandbox;
+    let job = at.owner.inner.admit(&at.owner.state, at.slot, max)?;
     let timer = at.keeper().deadline(Instant::now() + limit, &job);
     let guard = EndGuard::new(at.owner.clone(), job.clone(), timer);
     let mut process = job

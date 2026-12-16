@@ -32,6 +32,8 @@ impl Inner {
             Ok(held) => held,
             Err(e) => return self.finish_start(owner, &slot, Err(e)),
         };
+        #[cfg(test)]
+        crate::testing::FORK_HELD.pass();
         let permit = self.permits.acquire();
         let began = Instant::now();
         let snap = match self.state_now(owner, parent, held, "fork") {
@@ -144,5 +146,71 @@ impl Inner {
             self.settle(owner, &slot);
         }
         taken
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crate::testing::{self, BEFORE_ADMIT, FORK_HELD};
+    use crate::{Exit, Limits, Sandboxes};
+
+    /// A command whose lookup came before a fork took its op, admitted while the fork holds it.
+    #[test]
+    fn a_fork_never_copies_a_command_admitted_at_once() {
+        let Some(cfg) = testing::config() else { return };
+        let sbs = Sandboxes::new(cfg).unwrap();
+        let a = sbs.open("a").unwrap();
+        let admit = BEFORE_ADMIT.arm();
+        let script = "echo half > /tmp/admitted; echo started; sleep 30";
+        let spawning = thread::spawn({
+            let a = a.clone();
+            move || a.spawn(script, Limits::default())
+        });
+        assert!(admit.reached(Duration::from_secs(60)), "no admission");
+        let op = FORK_HELD.arm();
+        let forking = thread::spawn({
+            let a = a.clone();
+            move || a.fork("c")
+        });
+        assert!(op.reached(Duration::from_secs(60)), "no fork op");
+        admit.release();
+        // An admission that ignores the op runs the command now, inside the fork's window.
+        let end = Instant::now() + Duration::from_secs(2);
+        while !spawning.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut spawning = Some(spawning);
+        let mut early = None;
+        if spawning
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            let mut r = spawning.take().unwrap().join().unwrap().unwrap();
+            let mut got = [0; 8];
+            let n = r.take_stdout().unwrap().read(&mut got).unwrap();
+            let got = String::from_utf8_lossy(&got[..n]).into_owned();
+            eprintln!("admitted inside the fork's op, it said {got:?}");
+            early = Some(r);
+        }
+        op.release();
+        let c = forking.join().unwrap().unwrap();
+        let running = match (early, spawning) {
+            (Some(r), _) => r,
+            (None, Some(h)) => h.join().unwrap().unwrap(),
+            (None, None) => unreachable!(),
+        };
+        let seen = c.run("test -e /tmp/admitted", Limits::default()).unwrap();
+        assert_eq!(
+            seen.exit,
+            Exit::Status(1),
+            "the fork copied the half-run command"
+        );
+        running.kill();
+        drop(running);
+        sbs.shutdown();
     }
 }

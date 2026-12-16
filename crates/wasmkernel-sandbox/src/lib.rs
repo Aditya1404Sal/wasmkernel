@@ -107,6 +107,8 @@ mod save;
 mod shell;
 mod slot;
 mod store;
+#[cfg(test)]
+mod testing;
 
 use std::fmt;
 use std::sync::Arc;
