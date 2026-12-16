@@ -36,7 +36,7 @@ if [ -n "${VENDOR_FROM:-}" ] && [ ! -e "$src/vendor" ]; then
   # unkernel's build never re-applies the series to an existing branch: move the copied one aside.
   k=$src/vendor/src/linux-wasm-kernel
   if [ -e "$k/.git" ] && git -C "$k" rev-parse -q --verify refs/heads/kw-arm64-user >/dev/null; then
-    git -C "$k" branch -m kw-arm64-user kw-arm64-user-copied
+    git -C "$k" branch -M kw-arm64-user kw-arm64-user-copied
     echo "renamed kw-arm64-user to kw-arm64-user-copied in the copied $k"
   fi
 fi
