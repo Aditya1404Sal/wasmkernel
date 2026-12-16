@@ -1407,7 +1407,11 @@ egress rules, needs.
   connections it has go on. Dropping the last `Machine` clone stops the
   machine (code 1, `the last machine handle was dropped`) without waiting;
   no part of the machine holds a `Machine`, so an embedder that wants it
-  to run on keeps a clone. Without the device every call answers ENODEV.
+  to run on keeps a clone. A `Control` is one machine's (its stop, input,
+  wake flags and snapshot slot): a start with one that another start took
+  is refused with exit 1 `this Control already ran a machine`, and one
+  stopped before any start gives that stop without reading the kernel.
+  Without the device every call answers ENODEV.
 
 - 9p (`--mount`, `Machine::mount`, `Vsock::mounts`) serves an `Fs` to the
   guest over vsock port 564, 9P2000.L, one connection per mount. The

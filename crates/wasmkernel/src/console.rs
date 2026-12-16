@@ -14,6 +14,8 @@ use crate::cycle::{Answer, Request};
 use crate::snapshot::{Snapshot, SnapshotError, SnapshotOptions};
 use crate::stream::Waiter;
 
+/// A start's exit with a `Control` that another start took: its state is per machine.
+pub(crate) const CONTROL_USED: &str = "this Control already ran a machine";
 /// Console input bytes that wait for the kernel at most.
 const INPUT_MAX: usize = 1 << 20;
 /// The bytes of fd 2 kept as the panic text.
@@ -111,7 +113,7 @@ impl State {
 }
 
 /// Shared by the CPU thread and the threads that feed it input, window sizes, stop and sync
-/// requests.
+/// requests. One machine's: a second start with it is refused.
 pub struct Control {
     state: Mutex<State>,
     idle: Condvar,
@@ -125,6 +127,8 @@ pub struct Control {
     stopping: AtomicBool,
     /// A snapshot request waits for CPU 0: read without the lock at each `device_irqs`.
     snapshot_queued: AtomicBool,
+    /// A start took it: its state is one machine's.
+    claimed: AtomicBool,
     #[cfg(test)]
     reset_probe: Mutex<ResetProbe>,
 }
@@ -179,6 +183,7 @@ impl Control {
             watch: Condvar::new(),
             stopping: AtomicBool::new(false),
             snapshot_queued: AtomicBool::new(false),
+            claimed: AtomicBool::new(false),
             #[cfg(test)]
             reset_probe: Mutex::new(ResetProbe::default()),
         })
@@ -186,6 +191,18 @@ impl Control {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the Control for one machine; Err is the start's exit when another start took it
+    /// first, or the stop that came before any did.
+    pub(crate) fn claim(&self) -> Result<(), Exit> {
+        if self.claimed.swap(true, Ordering::SeqCst) {
+            return Err(Exit {
+                code: 1,
+                reason: CONTROL_USED.into(),
+            });
+        }
+        self.stop_requested().map_or(Ok(()), Err)
     }
 
     #[cfg(test)]

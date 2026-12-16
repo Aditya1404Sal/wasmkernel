@@ -269,6 +269,7 @@ impl Shared {
 
 /// Boots the kernel and returns once it exits; `out` gets the console, `log` the host's lines as
 /// they happen. A NAME's or the default kernel's release is the environment's (`Lookup::from_env`).
+/// `control` runs one machine, as with `Machine::start`.
 pub fn run(
     opts: &Options,
     control: Arc<Control>,
@@ -290,6 +291,9 @@ pub(crate) fn run_in(
     out: Box<dyn Write + Send>,
     log: Box<dyn Write + Send>,
 ) -> Exit {
+    if let Err(exit) = control.claim() {
+        return exit;
+    }
     run_machine(opts.clone(), l, control, out, log, |_| {}, |_| {})
 }
 

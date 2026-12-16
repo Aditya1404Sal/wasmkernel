@@ -120,7 +120,9 @@ impl Drop for Inner {
 
 impl Machine {
     /// Returns once the kernel is loaded, compiled and instantiated (with `Options::restore`, its
-    /// snapshot restored); Err is the exit `run` would have returned. `out` and `log` are called on the machine's threads and must not block.
+    /// snapshot restored); Err is the exit `run` would have returned. `control` is this machine's
+    /// alone: one another start took gives exit 1 `this Control already ran a machine`, and one
+    /// stopped before the start gives that stop. `out` and `log` are called on the machine's threads and must not block.
     pub fn start(
         opts: Options,
         control: Arc<Control>,
@@ -143,6 +145,7 @@ impl Machine {
         out: Box<dyn Write + Send>,
         log: Box<dyn Write + Send>,
     ) -> Result<Machine, Exit> {
+        control.claim()?;
         let (done, exit) = oneshot();
         let (over, joined) = oneshot();
         let (booted, boot) = oneshot();
@@ -1986,6 +1989,51 @@ mod tests {
         assert_eq!(accepted, Ok(Ok(false)), "{}", sink.text());
         // The accept ended because the machine did: its exit is told.
         assert_eq!(m.wait_timeout(Duration::ZERO), Some(test_stop()));
+    }
+
+    fn control_used() -> Exit {
+        Exit {
+            code: 1,
+            reason: "this Control already ran a machine".into(),
+        }
+    }
+
+    #[test]
+    fn a_control_runs_one_machine() {
+        let dir = TempDir::new();
+        let opts = kernel_options(&dir, &idle_kernel());
+        let (a, control, _) = start(&opts);
+        let a = a.expect("the machine starts");
+        let again = || {
+            let (o, g) = (Box::new(io::sink()), Box::new(io::sink()));
+            Machine::start_in(opts.clone(), lookup(&opts), control.clone(), o, g).err()
+        };
+        // A second machine on it is refused, and leaves the first and its Control alone.
+        assert_eq!(again(), Some(control_used()));
+        assert_eq!(a.wait_timeout(100 * MS), None);
+        assert_eq!(control.stop_requested(), None);
+        // After the end too, also for run.
+        assert_eq!(a.stop(test_stop()), test_stop());
+        assert_eq!(again(), Some(control_used()));
+        let (o, g) = (Box::new(io::sink()), Box::new(io::sink()));
+        assert_eq!(run(&opts, control.clone(), o, g), control_used());
+        assert_eq!(control.stop_requested(), Some(test_stop()));
+    }
+
+    #[test]
+    fn a_control_stopped_before_the_start_gives_its_stop_at_once() {
+        let dir = TempDir::new();
+        // No kernel file: the stop is the answer, before anything is read.
+        let opts = options(dir.0.join("no-such.wasm"), &dir.cache());
+        let control = Control::new();
+        control.stop(test_stop());
+        let (o, g) = (Box::new(io::sink()), Box::new(io::sink()));
+        let m = Machine::start_in(opts.clone(), lookup(&opts), control, o, g);
+        assert_eq!(m.err(), Some(test_stop()));
+        let control = Control::new();
+        control.stop(test_stop());
+        let (o, g) = (Box::new(io::sink()), Box::new(io::sink()));
+        assert_eq!(run(&opts, control, o, g), test_stop());
     }
 
     #[test]
