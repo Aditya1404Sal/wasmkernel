@@ -123,6 +123,18 @@ impl Slot {
         state
     }
 
+    /// The state once no op holds it; a start may still run.
+    pub(crate) fn after_op(&self) -> MutexGuard<'_, SlotState> {
+        let mut state = self.lock();
+        while state.op.is_some() {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state
+    }
+
     /// Wakes the calls that wait for the phase or the op.
     pub(crate) fn notify(&self) {
         self.changed.notify_all();

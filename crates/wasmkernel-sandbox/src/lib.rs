@@ -158,6 +158,7 @@ impl Sandboxes {
     }
 
     /// Builds the base (boot, `prepare`, save) unless it is there; `open` calls it when needed.
+    /// After `shutdown`, `OwnerClosed`.
     pub fn prepare(&self) -> Result<(), Error> {
         self.inner.base(false).map(drop)
     }
@@ -191,8 +192,8 @@ impl Sandboxes {
         self.inner.stats()
     }
 
-    /// Closes every sandbox without saving and stops the keeper; returns once the machines have
-    /// ended. Later calls answer `OwnerClosed`.
+    /// Closes every sandbox without saving, stops a base build and the keeper; returns once the
+    /// machines have ended. Later calls answer `OwnerClosed`.
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }
@@ -279,6 +280,7 @@ impl Owner {
     }
 
     /// Closes this owner's sandboxes without saving; later calls answer `OwnerClosed`. Idempotent.
+    /// A sandbox still starting is not waited for: it stops once its start ends.
     pub fn close(&self) {
         self.inner.close_owner(&self.state);
     }

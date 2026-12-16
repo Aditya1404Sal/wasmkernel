@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use wasmkernel::{Control, Exit as MachineExit, KernelSet, Machine, Snapshot};
@@ -42,6 +42,10 @@ pub(crate) struct Inner {
     pub(crate) registry: Mutex<Registry>,
     pub(crate) permits: Permits,
     base: BaseCell,
+    /// The base build's machine while it runs: `shutdown` stops it.
+    building: Mutex<Option<Arc<Control>>>,
+    /// The keeper's threads that close dropped owners: `shutdown` waits for them.
+    pub(crate) closing: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) live: AtomicUsize,
     bases_built: AtomicUsize,
     pub(crate) default_owner: Arc<OwnerState>,
@@ -136,6 +140,17 @@ enum Source {
     Base(Arc<Snapshot>),
 }
 
+/// What `close_slot` closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    /// Any sandbox, once its start or op ends.
+    Any,
+    /// Only a suspended one.
+    Suspended,
+    /// Any but one still starting, without waiting for it.
+    NotStarting,
+}
+
 /// What `open` found under a name.
 enum Found {
     /// Made now, its slots taken: its start is the caller's.
@@ -205,6 +220,8 @@ impl Inner {
             set,
             registry: Mutex::new(registry),
             base: BaseCell::new(),
+            building: Mutex::new(None),
+            closing: Mutex::new(Vec::new()),
             live: AtomicUsize::new(0),
             bases_built: AtomicUsize::new(0),
             default_owner,
@@ -223,6 +240,9 @@ impl Inner {
     /// The base: built on this thread by the first caller, the others wait. `covered`: the
     /// caller's slot reservation covers the base machine, which stops before the slot's starts.
     pub(crate) fn base(&self, covered: bool) -> Result<Arc<Snapshot>, Error> {
+        if lock(&self.registry).shut {
+            return Err(Error::OwnerClosed);
+        }
         self.base.get(|| {
             let key = base::base_key(&self.config, &self.set);
             if let Some(paths) = &self.paths {
@@ -237,8 +257,20 @@ impl Inner {
                     }
                 }
             }
+            // Under the registry's lock: `shutdown` stops this machine, or the build sees `shut`.
+            let control = {
+                let reg = lock(&self.registry);
+                if reg.shut {
+                    return Err(Error::OwnerClosed);
+                }
+                let control = Control::new();
+                *lock(&self.building) = Some(control.clone());
+                control
+            };
             self.bases_built.fetch_add(1, Ordering::SeqCst);
-            let made = base::build(&self.config, &self.set, covered)?;
+            let made = base::build(&self.config, &self.set, control, covered);
+            *lock(&self.building) = None;
+            let made = made?;
             if let Some(paths) = &self.paths
                 && let Err(e) = store::write_base(paths, &key, &self.config, &self.set, &made)
             {
@@ -713,7 +745,12 @@ impl Inner {
         };
         let paths = self.save_paths()?;
         if let Some(slot) = live {
-            let _ = self.close_slot(owner, &slot, "its saved state was deleted", true);
+            let _ = self.close_slot(
+                owner,
+                &slot,
+                "its saved state was deleted",
+                Closing::Suspended,
+            );
         }
         store::delete_saved(paths, &owner.okey, name)
     }
@@ -742,22 +779,29 @@ impl Inner {
                 }
             }
         };
-        self.close_slot(owner, &slot, "closed", false)
+        self.close_slot(owner, &slot, "closed", Closing::Any)
     }
 
-    /// Op `Close`: waits for a start or an op, frees the name, then stops the machine. With
-    /// `suspended_only`, a sandbox that is not suspended stays as it is.
+    /// Op `Close`: waits for a start (unless `NotStarting`) or an op, frees the name, then stops
+    /// the machine.
     fn close_slot(
         &self,
         owner: &OwnerState,
         slot: &Arc<Slot>,
         why: &str,
-        suspended_only: bool,
+        how: Closing,
     ) -> Result<(), Error> {
         {
-            let mut state = slot.ready();
-            if suspended_only && !matches!(state.phase, Phase::Suspended) {
-                return Ok(());
+            let mut state = match how {
+                Closing::NotStarting => slot.after_op(),
+                Closing::Any | Closing::Suspended => slot.ready(),
+            };
+            match (how, &state.phase) {
+                (Closing::Suspended, Phase::Suspended) => {}
+                (Closing::Suspended, _) => return Ok(()),
+                // Its start finds the owner closed and stops what it started.
+                (Closing::NotStarting, Phase::Starting) => return Ok(()),
+                _ => {}
             }
             match state.phase {
                 Phase::Closed => return Err(Error::NoSuchSandbox),
@@ -802,36 +846,52 @@ impl Inner {
         table.live.drain().map(|(_, slot)| slot).collect()
     }
 
-    /// Closes the owner's sandboxes without saving; later calls answer `OwnerClosed`.
+    /// Closes the owner's sandboxes without saving; later calls answer `OwnerClosed`. A sandbox
+    /// still starting (a base build) is not waited for: its start stops it.
     pub(crate) fn close_owner(&self, owner: &Arc<OwnerState>) {
         let slots = Self::drain(owner);
         lock(&self.registry).owners.remove(&owner.id);
         let all = slots.into_iter().map(|s| (owner.clone(), s)).collect();
-        self.close_all(all, "the owner is closed");
+        self.close_all(all, "the owner is closed", Closing::NotStarting);
     }
 
-    /// Closes every owner's sandboxes without saving and stops the keeper; returns once the
-    /// machines have ended.
+    /// Closes every owner's sandboxes without saving, stops a base build and the keeper; returns
+    /// once the machines have ended, a dropped owner's too.
     pub(crate) fn shutdown(&self) {
-        let owners: Vec<Arc<OwnerState>> = {
+        let (owners, building) = {
             let mut reg = lock(&self.registry);
             reg.shut = true;
-            reg.owners.drain().map(|(_, owner)| owner).collect()
+            let owners: Vec<Arc<OwnerState>> = reg.owners.drain().map(|(_, o)| o).collect();
+            (owners, lock(&self.building).clone())
         };
+        // The build fails at once, and so does every start that waits for it.
+        if let Some(control) = building {
+            control.stop(MachineExit {
+                code: 0,
+                reason: "shut down".into(),
+            });
+        }
         let all = owners
             .iter()
             .flat_map(|o| Self::drain(o).into_iter().map(|s| (o.clone(), s)))
             .collect();
-        self.close_all(all, "shut down");
+        self.close_all(all, "shut down", Closing::Any);
         self.keeper.stop();
+        let closing = std::mem::take(&mut *lock(&self.closing));
+        for handle in closing {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        self.base.wait_built();
     }
 
     /// Closes the sandboxes in parallel, each on a scoped thread, and waits for them all.
-    fn close_all(&self, slots: Vec<(Arc<OwnerState>, Arc<Slot>)>, why: &str) {
+    fn close_all(&self, slots: Vec<(Arc<OwnerState>, Arc<Slot>)>, why: &str, how: Closing) {
         thread::scope(|scope| {
             for (owner, slot) in &slots {
                 let close = || {
-                    let _ = self.close_slot(owner, slot, why, false);
+                    let _ = self.close_slot(owner, slot, why, how);
                 };
                 let spawned = thread::Builder::new()
                     .name("wks-job".into())

@@ -126,6 +126,17 @@ impl BaseCell {
         building.made = made.as_ref().ok().cloned();
         made
     }
+
+    /// Returns once no build runs.
+    pub(crate) fn wait_built(&self) {
+        let mut state = lock(&self.state);
+        while matches!(*state, Cell::Building) {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 fn root() -> User {
@@ -142,8 +153,14 @@ fn end_text(end: &End) -> String {
 }
 
 /// Boots the base, runs its three steps, and takes a stop snapshot with the caches dropped.
-/// Blocks for the boot and `prepare`. `covered`: the caller holds a map budget for its machine.
-pub(crate) fn build(cfg: &Config, set: &KernelSet, covered: bool) -> Result<Arc<Snapshot>, Error> {
+/// Blocks for the boot and `prepare`, or until `control` is stopped. `covered`: the caller holds
+/// a map budget for its machine.
+pub(crate) fn build(
+    cfg: &Config,
+    set: &KernelSet,
+    control: Arc<Control>,
+    covered: bool,
+) -> Result<Arc<Snapshot>, Error> {
     let prefix = cfg.log_prefix.as_str();
     let began = Instant::now();
     tracing::info!("{prefix}: building the base (first open): boot, prepare, save");
@@ -157,7 +174,7 @@ pub(crate) fn build(cfg: &Config, set: &KernelSet, covered: bool) -> Result<Arc<
     };
     let machine = Machine::start(
         options(cfg, set, net, None),
-        Control::new(),
+        control,
         Box::new(RingWriter(ring.clone())),
         Box::new(LogLines::new("-", "base")),
     )

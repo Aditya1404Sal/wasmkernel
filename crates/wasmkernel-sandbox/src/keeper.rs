@@ -247,12 +247,17 @@ fn run(inner: &Weak<Inner>, shared: &Shared, idle: Option<Duration>) {
 /// Closes an owner whose last handle went without `close`, on a `wks-job` thread.
 fn close_later(inner: &Arc<Inner>, owner: Arc<OwnerState>) {
     let prefix = inner.config.log_prefix.clone();
-    let inner = inner.clone();
+    let closing = inner.clone();
     let spawned = thread::Builder::new()
         .name("wks-job".into())
-        .spawn(move || inner.close_owner(&owner));
-    if let Err(e) = spawned {
-        tracing::warn!("{prefix}: no thread to close a dropped owner: {e}");
+        .spawn(move || closing.close_owner(&owner));
+    match spawned {
+        Ok(handle) => {
+            let mut threads = lock(&inner.closing);
+            threads.retain(|t| !t.is_finished());
+            threads.push(handle);
+        }
+        Err(e) => tracing::warn!("{prefix}: no thread to close a dropped owner: {e}"),
     }
 }
 

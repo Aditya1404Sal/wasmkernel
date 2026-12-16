@@ -6,8 +6,10 @@
 mod common;
 
 use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use common::{config, stdout, test_set};
+use common::{config, slack, stdout, test_set};
 use wasmkernel_sandbox::{
     Cmd, Config, Error, Info, Limit, Limits, Opened, OwnerSpec, Sandboxes, StateView, Who,
 };
@@ -230,6 +232,82 @@ fn shutdown_ends_everything() {
     sbs.open("a").unwrap();
     sbs.owner(spec("y")).unwrap().open("b").unwrap();
     assert_eq!(sbs.stats().live, 2);
+    sbs.shutdown();
+    assert_eq!(sbs.stats().live, 0);
+}
+
+#[test]
+fn prepare_after_shutdown_is_owner_closed() {
+    let Some(sbs) = sandboxes(|_| {}) else { return };
+    sbs.shutdown();
+    assert_eq!(sbs.prepare(), Err(Error::OwnerClosed));
+    assert_eq!(sbs.stats().bases_built, 0);
+}
+
+/// A base whose `prepare` runs for 40 s, its first open started on a thread of its own.
+fn building(
+    open: impl FnOnce() -> Result<(), Error> + Send + 'static,
+) -> thread::JoinHandle<Result<(), Error>> {
+    let opening = thread::spawn(open);
+    // The build is under way (its boot or its `prepare`).
+    thread::sleep(Duration::from_secs(2));
+    opening
+}
+
+fn slow_base(c: &mut Config) {
+    c.prepare = "sleep 600".into();
+    c.prepare_time_limit = Duration::from_secs(40);
+}
+
+#[test]
+fn shutdown_during_a_base_build_stops_it() {
+    let Some(sbs) = sandboxes(slow_base) else {
+        return;
+    };
+    let opening = building({
+        let sbs = sbs.clone();
+        move || sbs.open("a").map(drop)
+    });
+    let began = Instant::now();
+    sbs.shutdown();
+    let took = began.elapsed();
+    assert!(
+        took < slack(Duration::from_secs(5)),
+        "shutdown took {took:?}"
+    );
+    assert!(opening.join().unwrap().is_err());
+    assert_eq!(sbs.stats().live, 0);
+}
+
+#[test]
+fn owner_close_does_not_wait_for_a_base_build() {
+    let Some(sbs) = sandboxes(slow_base) else {
+        return;
+    };
+    let x = sbs.owner(spec("x")).unwrap();
+    let opening = building({
+        let x = x.clone();
+        move || x.open("a").map(drop)
+    });
+    let began = Instant::now();
+    x.close();
+    let took = began.elapsed();
+    assert!(took < slack(Duration::from_secs(2)), "close took {took:?}");
+    assert_eq!(x.open("b").unwrap_err(), Error::OwnerClosed);
+    sbs.shutdown();
+    assert!(opening.join().unwrap().is_err());
+    assert_eq!(sbs.stats().live, 0);
+}
+
+#[test]
+fn shutdown_waits_for_a_dropped_owners_close() {
+    let Some(sbs) = sandboxes(|_| {}) else { return };
+    let y = sbs.owner(spec("y")).unwrap();
+    y.open("a").unwrap();
+    assert_eq!(sbs.stats().live, 1);
+    // The keeper closes `y` on a job thread of its own; shutdown waits for that close too.
+    drop(y);
+    thread::sleep(Duration::from_millis(20));
     sbs.shutdown();
     assert_eq!(sbs.stats().live, 0);
 }
