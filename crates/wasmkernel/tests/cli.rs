@@ -1333,6 +1333,23 @@ fn a_failed_save_prints_nodes_line() {
 }
 
 #[test]
+fn a_failed_suspend_runs_on() {
+    let Some(k) = real_kernel() else { return };
+    let dir = TempDir::new();
+    let d = real_run(
+        &dir,
+        &k,
+        &["--mem", "512"],
+        r"{4}{suspend=nowhere/a.kwsnap}{2}echo still-here\n{2}poweroff -f\n",
+    );
+    eprintln!("[test] {:#?}", host_lines(&d));
+    assert!(d.err.contains("\n[host] snapshot failed: "), "{d:?}");
+    assert!(d.out.contains("still-here"), "{d:?}");
+    assert!(!d.err.contains("stopped after a snapshot"), "{d:?}");
+    assert!(!dir.0.join("nowhere").exists(), "{d:?}");
+}
+
+#[test]
 fn mem_initrd_and_append_are_ignored_on_a_restore() {
     let Some(k) = real_kernel() else { return };
     let dir = TempDir::new();

@@ -244,11 +244,13 @@ Where this host differs from js/cli.ts:
   due to virtual machine fork" and one "[host] jit reset:" line.
 
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
-it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown),
-and --restore FILE resumes one instead of booting, with the same kernel (the
-snapshot carries the memory size; --mem, --initrd and --append do not apply)
-and the same devices (--shm, --no-vsock and --no-net as when it was saved), on
-as many CPUs (--cpus defaults to the snapshot's; another count is refused).
+it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
+when FILE cannot be written within 600 s, the machine runs on and FILE stays as
+it was), and --restore FILE resumes one instead of booting, with the same
+kernel (the snapshot carries the memory size; --mem, --initrd and --append do
+not apply) and the same devices (--shm, --no-vsock and --no-net as when it was
+saved), on as many CPUs (--cpus defaults to the snapshot's; another count is
+refused).
 --mount directories survive, with the guest's open files on them: pass the same
 --mount options again. Other vsock sessions (--forward connections) and the
 guest's TCP connections do not survive a restore: the guest's ends are reset.

@@ -754,7 +754,9 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   and writes them in order while the input goes on. A saved file prints
   `\n[host] snapshot: FILE, X.X MiB of Y MiB (F MiB free left out, parked
   and copied in T ms, written in W ms)`, a failure `\n[host] snapshot
-  failed: MSG`. `main` waits for the queue after the run returns.
+  failed: MSG`. `main` waits for the queue after the run returns. A
+  `{suspend=}` writes FILE inside the snapshot's commit (600 s), so the
+  kernel runs on when FILE cannot be written.
 - **Tests.** The rows that boot a real kernel need `UNKERNEL_TEST_KERNEL`;
   those that restore Node's files need `UNKERNEL_TEST_NODE_SNAPSHOTS` (a
   folder of files Node saved), and `UNKERNEL_TEST_SNAPSHOT_OUT`,
@@ -2488,10 +2490,12 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   - **No worker mode.** Node refuses a save with host mounts when it runs
     SMP in a worker; this host saves them at any CPU count.
   - **The CLI waits** for queued snapshot writes in `main`, after `run`
-    returns, so a `{suspend=}` is written before the exit, also after a
-    `--timeout` (the stop goes through the machine; Node waits only on the
-    kernel's exit). The grace exit (a kernel that reaches no stop point in
-    2 s) does not wait. The size
+    returns, also after a `--timeout` (the stop goes through the machine;
+    Node waits only on the kernel's exit). A `{suspend=}` commits as Node's
+    (js/cli.ts, f6a33f4): the kernel stops only once FILE is in place, within
+    600 s, and runs on when FILE cannot be written (`[host] snapshot failed:
+    MSG`). The grace exit (a kernel that reaches no stop point in 2 s) does
+    not wait. The size
     uses `{:.1}`, which differs from `toFixed(1)` only at an exact `.x5`
     tie. Error texts for a failed stat of a disk file
     (`cannot stat its file: E`) and a failed sidecar write (`cannot write

@@ -19,6 +19,8 @@ use wasmkernel::{Control, Exit, Snapshot, SnapshotOptions, SyncEnd, run};
 
 /// How long a stop waits for the kernel to reach a stop point.
 const GRACE: Duration = Duration::from_secs(2);
+/// How long a `{suspend=FILE}` may take to write its file (js/cli.ts: 600 s).
+const COMMIT_WAIT: Duration = Duration::from_secs(600);
 /// How long `{sync}` waits for the block flush (js/cli.ts).
 const SYNC_WAIT: Duration = Duration::from_secs(10);
 /// Ctrl-] on a terminal quits with code 0.
@@ -146,7 +148,6 @@ fn main() {
         code: 255,
         reason: "host error: a panic".into(),
     });
-    // A {suspend=FILE} stops the kernel before its file is written (js/cli.ts).
     wait_for_snapshots();
     finish(&exit)
 }
@@ -290,23 +291,39 @@ fn take_snapshots(control: &Control, rx: Receiver<(PathBuf, bool)>) {
     }
 }
 
-/// One snapshot and its file, with js/cli.ts's line.
+/// One snapshot and its file, with js/cli.ts's line. A `{suspend=}` commits: the kernel stops
+/// only once the file is in place, and runs on when it cannot be written.
 fn write_snapshot(control: &Control, file: &Path, stop: bool) {
     let t = Instant::now();
-    let failed = |e: &dyn std::fmt::Display| say(&format!("\n[host] snapshot failed: {e}"));
-    let snap = match control.snapshot(SnapshotOptions {
-        stop,
-        ..SnapshotOptions::default()
-    }) {
-        Ok(s) => s,
-        Err(e) => return failed(&e),
+    let taken = if stop {
+        let file = file.to_path_buf();
+        control
+            .snapshot(SnapshotOptions {
+                commit: Some(Box::new(move |snap, _| {
+                    persist(&snap, &file, t).map_err(|e| e.to_string())
+                })),
+                commit_timeout: COMMIT_WAIT,
+                ..SnapshotOptions::default()
+            })
+            .map(drop)
+            .map_err(|e| e.to_string())
+    } else {
+        let taken = control.snapshot(SnapshotOptions::default());
+        let taken = taken.map_err(|e| e.to_string());
+        taken.and_then(|s| persist(&s, file, t).map_err(|e| e.to_string()))
     };
-    let copied = t.elapsed();
-    let t = Instant::now();
-    match snap.write_file(file) {
-        Ok(n) => say(&cli::snapshot_line(file, n, &snap, copied, t.elapsed())),
-        Err(e) => failed(&e),
+    if let Err(e) = taken {
+        say(&format!("\n[host] snapshot failed: {e}"));
     }
+}
+
+/// Writes `snap` to `file` and says so; `t` is when the snapshot was asked for.
+fn persist(snap: &Snapshot, file: &Path, t: Instant) -> io::Result<()> {
+    let copied = t.elapsed();
+    let w = Instant::now();
+    let n = snap.write_file(file)?;
+    say(&cli::snapshot_line(file, n, snap, copied, w.elapsed()));
+    Ok(())
 }
 
 /// Waits until every queued snapshot is written (or given up).
