@@ -452,7 +452,6 @@ impl<T: HasSwitch + 'static> Tasks<T> {
 
     /// Drops every task (running and parked) first, then the Store, and returns its data (R5's
     /// order). Only between runs: after a stop, or before the first `run`.
-    #[allow(dead_code)] // used by the jit reset
     pub(crate) fn into_data(self) -> T {
         // `Drop` would free the Store a second time: the fields are let go here instead.
         let mut this = ManuallyDrop::new(self);

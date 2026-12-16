@@ -227,10 +227,10 @@ fn make(cfg: &Config, machine: &Machine) -> Result<Arc<Snapshot>, String> {
         .open_timeout(BASE_OPEN_TIMEOUT);
     let written = machine
         .exec(&write)
-        .map_err(|e| format!("base: threads-max {t}: {e}"))?;
+        .map_err(|e| format!("base: threads-max {t}, jiffies_till_first_fqs 0: {e}"))?;
     if written.status != End::Exited(0) {
         return Err(format!(
-            "base: threads-max {t} ended with {}: {}",
+            "base: threads-max {t}, jiffies_till_first_fqs 0 ended with {}: {}",
             end_text(&written.status),
             String::from_utf8_lossy(&written.stderr).trim_end()
         ));
