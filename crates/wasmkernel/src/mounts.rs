@@ -201,7 +201,7 @@ impl Mount {
         &self.info.path
     }
 
-    /// False once it is unmounted, by `unmount` or in the guest, or the machine has ended.
+    /// False once it is unmounted, by `unmount` or in the guest, or once `Machine::join` returns.
     pub fn mounted(&self) -> bool {
         self.info.shared.mounted.load(Acquire)
     }

@@ -1426,13 +1426,14 @@ egress rules, needs.
   stream, so `wait()` still returns; a dropped writer ends the input (end
   of file). A dropped `Process` or `Pty` hangs its session up, and the
   last `GuestStream` clone's drop closes the stream. A dropped `Forward`
-  goes on until the machine ends; `close()` stops its accepting, and the
+  goes on until `Machine::join` returns; `close()` stops its accepting, and the
   connections it has go on. Dropping the last `Machine` clone stops the
   machine (code 1, `the last machine handle was dropped`) without waiting;
   no part of the machine holds a `Machine`, so an embedder that wants it
   to run on keeps a clone. A callback the machine keeps (a host command's
-  handler, a route handler, a name policy's `decide`, a mounted `Fs`) must
-  hold a `WeakMachine` (`Machine::downgrade`, `upgrade`), not a clone: a
+  handler, a route handler, a name policy's `decide`, a mounted `Fs`, the
+  `out` and `log` writers) must hold a `WeakMachine` (`Machine::downgrade`,
+  `upgrade`), not a clone: a
   clone there keeps the machine, its threads and its memory, after the
   embedder's last handle is gone, and nothing reports it. A `Control` is
   one machine's (its stop, input, wake flags and snapshot slot): a start
@@ -1768,11 +1769,14 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
 
 - At the machine's end the exit is told first (`Machine::wait` returns,
   the `Control` is stopped), as Node's `exited` settles before vsock and
-  shm close: a call that the end aborts finds the exit already there.
-  Then the channel thread shuts, shm closes and the `--stats` lines are
-  logged; `Machine::join` (and `stop`) returns after that. A panic in
-  those steps still tells the exit, with 255 `host panic: TEXT` when none
-  was recorded. The channel thread shuts in this order. Every session ends as the kernel's exit says: one
+  shm close: a guest channel call that the end aborts finds the exit
+  already there. A snapshot CPU 0 had raised fails with `Ended` when CPU 0
+  ends, before the other CPUs end and the exit is told (up to 2 s), so its
+  caller may not see the exit yet. Then the channel thread shuts, shm
+  closes and the `--stats` lines are logged; `Machine::join` (and `stop`)
+  returns after that. A panic in the `[host] fatal:` line before the exit
+  is told still tells it, with 255 `host panic: TEXT` unless a stop or an
+  exit came first. The channel thread shuts in this order. Every session ends as the kernel's exit says: one
   still opening fails with ECONNABORTED, an open one ends `End::Lost`,
   and an exec whose OPEN went out returns ECONNRESET, since kwtty sends
   OPENED only after the program started, which may end the kernel first

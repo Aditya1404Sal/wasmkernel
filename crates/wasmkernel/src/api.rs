@@ -49,8 +49,8 @@ const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const CPU_STACK: usize = 8 << 20;
 
 /// One running machine; any thread can wait on it or stop it. Dropping the last clone stops it:
-/// an embedder that wants the machine to run on keeps a clone. A callback the machine keeps (a
-/// host command, a route handler, a name policy, a mounted `Fs`) holds a `WeakMachine` instead:
+/// an embedder that wants the machine to run on keeps a clone. What the machine keeps (a host
+/// command, a route, a name policy, a mounted `Fs`, `out`, `log`) holds a `WeakMachine` instead:
 /// a clone there would keep the machine running after the embedder's last one is gone.
 #[derive(Clone)]
 pub struct Machine(Arc<Inner>);
@@ -502,7 +502,7 @@ impl Machine {
         }
     }
 
-    /// The vsock counts; after the machine's end, the last counts.
+    /// The vsock counts; once `join` returns, the last counts.
     pub fn vsock_stats(&self) -> Result<VsockStats, VsockError> {
         let api = self.vsock_channel("vsock_stats")?;
         let (done, result) = oneshot();
@@ -580,7 +580,7 @@ impl Machine {
     }
 
     /// Forwards TCP connections to `host` (port 0 picks one) to `guest_port` on the guest's
-    /// 127.0.0.1, each through a CONNECT session; a dropped `Forward` goes on until the end.
+    /// 127.0.0.1, each through a CONNECT session; a dropped `Forward` goes on until `join` returns.
     pub fn forward(&self, host: SocketAddr, guest_port: u16) -> io::Result<Forward> {
         let Some(api) = &self.0.chan else {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
