@@ -891,7 +891,9 @@ fn sync_logs_a_block_flush() {
         ("2", &["--jit-budget", "64"], busy, 3),
     ];
     for (cpus, more, input, syncs) in rows {
-        let row = format!("--cpus {cpus} {}", more.join(" "));
+        let row = format!("--cpus {cpus} {}", more.join(" "))
+            .trim_end()
+            .to_string();
         let dir = TempDir::new();
         let data = dir.0.join("d.img");
         let child = host(&dir, &["--distro", "none", "--timeout", "60"])

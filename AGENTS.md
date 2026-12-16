@@ -2736,7 +2736,7 @@ to a host port nobody listens on is reset) and with `--no-vsock` (the
 connect fails with ENODEV).
 `UNKERNEL_TEST_KERNEL=<bundle> cargo test --release` also boots a real
 kernel to the shell, with and without the JIT, and runs `{sync}` on a
-data disk at 1, 2 and 4 CPUs and across JIT resets; with
+data disk at 1, 2 and 4 CPUs and with JIT resets between and after the syncs; with
 `UNKERNEL_TEST_IMAGES` (a folder with `alpine.erofs`,
 `debian.erofs` and `ro.ext4`) it boots Alpine and Debian from files and
 over HTTP, keeps a file on the data disk across runs, drops `--snapshot`
