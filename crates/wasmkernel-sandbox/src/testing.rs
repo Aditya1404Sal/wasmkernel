@@ -5,6 +5,7 @@
 //! kernel set named by `WASMKERNEL_TEST_SET`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,9 @@ pub(crate) static FORK_HELD: Point = Point::new();
 pub(crate) static LISTED: Point = Point::new();
 /// A start that has its snapshot and a permit, before its boot (`start_machine`).
 pub(crate) static BEFORE_BOOT: Point = Point::new();
+
+/// Set: a group kill finds no thread for itself (`running::end_later`).
+pub(crate) static NO_KILL_THREAD: AtomicBool = AtomicBool::new(false);
 
 /// One test at a time that arms a point or starts a machine: any start may pass a point.
 pub(crate) fn serial() -> MutexGuard<'static, ()> {

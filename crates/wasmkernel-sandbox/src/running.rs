@@ -254,15 +254,29 @@ fn end_group(job: &Job, pid: u32) {
     }
 }
 
-/// `end_group` on a `wks-job` thread; never waits.
+/// `end_group` on a `wks-job` thread; never waits. With no thread the session is hung up, so
+/// it still ends and leaves the job table.
 pub(crate) fn end_later(job: Arc<Job>, pid: u32) {
-    let prefix = job.prefix.clone();
-    let spawned = thread::Builder::new()
-        .name("wks-job".into())
-        .spawn(move || end_group(&job, pid));
-    if let Err(e) = spawned {
-        tracing::warn!(pid, "{prefix}: no thread for a group kill: {e}");
+    let killed = job.clone();
+    if let Err(e) = spawn_kill(move || end_group(&killed, pid)) {
+        tracing::warn!(
+            pid,
+            "{}: no thread for a group kill: {e}; hung up",
+            job.prefix
+        );
+        job.hang_up();
     }
+}
+
+fn spawn_kill(kill: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    #[cfg(test)]
+    if crate::testing::NO_KILL_THREAD.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(io::Error::other("refused by a test"));
+    }
+    thread::Builder::new()
+        .name("wks-job".into())
+        .spawn(kill)
+        .map(drop)
 }
 
 /// Stops `job` as `why` and starts its group kill (§6.7); false once it had ended.
@@ -488,5 +502,49 @@ pub struct Guard {
 impl fmt::Debug for Guard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Guard").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crate::testing::{self, NO_KILL_THREAD};
+    use crate::{Error, Limits, Sandboxes};
+
+    /// Upper bounds: `d` in release, 3 x `d` in debug.
+    fn slack(d: Duration) -> Duration {
+        if cfg!(debug_assertions) { d * 3 } else { d }
+    }
+
+    /// A dropped command whose kill finds no thread is hung up, so it leaves the job table.
+    #[test]
+    fn a_dropped_command_with_no_kill_thread_still_ends() {
+        let Some(mut cfg) = testing::config() else {
+            return;
+        };
+        let _serial = testing::serial();
+        let dir = std::env::temp_dir().join(format!("wks-nokill-{}", std::process::id()));
+        cfg.save_dir = Some(dir.clone());
+        let sbs = Sandboxes::new(cfg).unwrap();
+        let a = sbs.open("a").unwrap();
+        let running = a.spawn("sleep 30", Limits::default()).unwrap();
+        NO_KILL_THREAD.store(true, Ordering::SeqCst);
+        drop(running);
+        NO_KILL_THREAD.store(false, Ordering::SeqCst);
+        let end = Instant::now() + slack(Duration::from_secs(5));
+        let saved = loop {
+            match a.save() {
+                Err(Error::Busy(_)) if Instant::now() < end => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                saved => break saved,
+            }
+        };
+        sbs.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved.is_ok(), "{saved:?}");
     }
 }
