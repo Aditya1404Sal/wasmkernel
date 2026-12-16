@@ -76,8 +76,9 @@ pub struct Net {
 
 impl Net {
     /// `backend` under `policy` (a tenant's: `Policy::closed()` and its caps), with the default
-    /// MAC and no MTU, routes or name policy.
-    pub fn new(backend: NetBackendKind, policy: Policy) -> Net {
+    /// MAC and no MTU, routes or name policy. Over Wisp, loopback is the server's: it is cleared.
+    pub fn new(backend: NetBackendKind, mut policy: Policy) -> Net {
+        policy.host_loopback &= !matches!(backend, NetBackendKind::Wisp(_));
         Net {
             backend,
             policy,
@@ -91,11 +92,9 @@ impl Net {
     /// The CLI's network: Node's open policy (10.0.2.2 is not the host's loopback through Wisp)
     /// and the default MAC.
     pub fn cli(backend: NetBackendKind, mtu: Option<u16>) -> Net {
-        let mut policy = Policy::open();
-        policy.host_loopback = !matches!(backend, NetBackendKind::Wisp(_));
         Net {
             mtu,
-            ..Net::new(backend, policy)
+            ..Net::new(backend, Policy::open())
         }
     }
 }
@@ -509,6 +508,8 @@ mod tests {
         );
         let wisp = Net::cli(NetBackendKind::Wisp("ws://h:1".into()), None);
         assert!(!wisp.policy.host_loopback);
+        let wisp = Net::new(NetBackendKind::Wisp("ws://h:1".into()), Policy::open());
+        assert!(!wisp.policy.host_loopback, "the server's loopback");
     }
 
     #[test]

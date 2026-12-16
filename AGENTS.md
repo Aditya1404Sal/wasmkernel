@@ -1060,7 +1060,8 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   opens no flow: each datagram gets port unreachable. The CLI uses the
   open one (`Net::cli`): the guest reaches whatever the host process
   reaches, as in Node. A library host starts from `Net::new(backend,
-  policy)`, which takes the policy and adds only the default MAC. With Wisp the address rules see addresses only, not where a name
+  policy)`, which takes the policy and adds only the default MAC; with Wisp
+  it clears `host_loopback`, since loopback there is the server's. With Wisp the address rules see addresses only, not where a name
   goes, nor an address that a sniffed name or a verdict gives (it goes to
   the server as given, as a name would).
 - Memory is bounded part by part, in bytes held: the receive queue by the
