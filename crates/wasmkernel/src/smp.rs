@@ -160,11 +160,19 @@ impl Smp {
         else {
             return ENOSYS;
         };
-        if self.ending() || self.parts.shared.discard.load(Ordering::Relaxed) {
+        let shared = &self.parts.shared;
+        // As Node's startCpu: none once the machine has its exit, or a stop is on its way.
+        if self.ending()
+            || shared.discard.load(Ordering::Relaxed)
+            || shared.control.stopping()
+            || shared.exited().is_some()
+        {
             return ENOSYS;
         }
-        let log = |line: &str| self.parts.shared.log_line(line);
-        if self.started[n as usize].swap(true, Ordering::SeqCst) {
+        let log = |line: &str| shared.log_line(line);
+        // Held to the end: one start at a time, and `started` is set only once the thread runs.
+        let mut threads = lock(&self.threads);
+        if self.started[n as usize].load(Ordering::SeqCst) {
             log(&format!(
                 "[host] cannot start CPU {n}: it was started before"
             ));
@@ -187,7 +195,8 @@ impl Smp {
             .spawn(move || cpu_thread(smp, n, idle));
         match spawned {
             Ok(t) => {
-                lock(&self.threads).push((n, t));
+                threads.push((n, t));
+                self.started[n as usize].store(true, Ordering::SeqCst);
                 0
             }
             Err(e) => {
@@ -677,6 +686,54 @@ mod tests {
     #[test]
     fn a_host_panic_on_cpu_0_ends_the_machine() {
         a_host_panic_ends_the_machine(0, &[1, 2, 4]);
+    }
+
+    /// 2 CPUs over a module with no exports, whose CPU 1 would fail at its build.
+    fn bare_smp(ctl: Arc<Control>) -> Arc<Smp> {
+        let engine = Engine::new(&crate::engine::config()).unwrap();
+        let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)).unwrap();
+        let module = Module::new(&engine, "(module)").unwrap();
+        let shared = Shared::new(ctl, Box::new(io::sink()), Box::new(io::sink()));
+        Smp::new(SmpParts {
+            shared: Arc::new(shared),
+            engine,
+            module,
+            memory,
+            cpus: 2,
+            clock: MachineClock::new(),
+            jit: JitConfig {
+                enabled: false,
+                tuning: Default::default(),
+                fma: false,
+                wide_mul: false,
+            },
+            budget: JitBudget::new(0),
+            word0: WORD,
+            init_flag: 0,
+            prof: None,
+            resume: false,
+        })
+    }
+
+    #[test]
+    fn no_cpu_starts_after_a_stop_or_an_exit() {
+        for recorded in [false, true] {
+            let ctl = Control::new();
+            let smp = bare_smp(ctl.clone());
+            let exit = Exit {
+                code: 0,
+                reason: "halt".into(),
+            };
+            match recorded {
+                true => assert!(smp.parts.shared.exit_once(exit)),
+                false => ctl.stop(exit),
+            }
+            let p = &smp.parts;
+            let (ram, mut store) = (Ram::Shared(p.memory.clone()), Store::new(&p.engine, ()));
+            assert_eq!(smp.start(&ram.view(&mut store), 1, 0), ENOSYS, "{recorded}");
+            assert!(!smp.all_started(), "{recorded}");
+            assert!(smp.end().is_empty(), "{recorded}");
+        }
     }
 
     fn count(asked: u32, smp: bool, shared: bool) -> (u32, String) {

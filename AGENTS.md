@@ -277,8 +277,10 @@ kernel's NR_CPUS).
   returns -38 (ENOSYS) for `cpu` below 1 or not below the count, in discard
   mode (Snapshots, below), for a CPU
   started before (`[host] cannot start CPU N: it was started before`), once
-  the machine is ending and when a thread cannot be spawned (`[host] cannot
-  start CPU N: ERR`); else it spawns the thread and returns 0 at once. The
+  the machine is ending, has its exit or was asked to stop (Node's
+  `startCpu`), and when a thread cannot be spawned (`[host] cannot start
+  CPU N: ERR`); else it spawns the thread and returns 0 at once. A CPU
+  counts as started only once its thread is spawned. The
   thread checks that the data-segment flag reads 2 (else the fatal
   `the data-segment flag at X is not 2: a new instance would initialise
   the memory again`), instantiates, takes `kw_secondary_entry` (else the
