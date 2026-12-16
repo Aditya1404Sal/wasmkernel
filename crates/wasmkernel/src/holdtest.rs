@@ -505,7 +505,8 @@ fn a_rejected_commit_runs_on() {
     let Some(vm) = Vm::boot(&dir, false) else {
         return;
     };
-    let (u1, h1) = (vm.uptime(), Instant::now());
+    let h1 = Instant::now();
+    let u1 = vm.uptime();
     let wait = SEC;
     let r = vm.m.snapshot(commit(move |_, _| {
         thread::sleep(wait);
