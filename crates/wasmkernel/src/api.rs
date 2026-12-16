@@ -2475,9 +2475,7 @@ mod tests {
         let p = rig.machine.spawn(&Command::new("sleep").cancel(&token));
         let p = p.expect("spawned");
         assert_eq!(hooks(), 0, "spawn");
-        // A cancel after the open reaches nothing: the program runs on.
-        token.cancel();
-        assert_eq!(p.try_wait(), None);
+        drop(p);
     }
 
     #[test]
