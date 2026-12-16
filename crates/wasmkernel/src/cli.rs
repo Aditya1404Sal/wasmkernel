@@ -235,9 +235,9 @@ Where this host differs from js/cli.ts:
   only when it is given); the default MAC is js/cli.ts's, so its files cross
   both ways. A save with --mount works at any number of CPUs (js/cli.ts
   refuses it with SMP, which runs in a worker).
-- The exit waits for the queued saves once the machine has ended, also
-  after a --timeout; the 2 s grace exit (a kernel that reaches no stop point)
-  does not wait.
+- The exit waits for the queued {save=} writes once the machine has ended,
+  also after a --timeout; the 2 s grace exit (a kernel that reaches no stop
+  point) does not wait.
   The MiB of the "[host] snapshot:" line round half to even (js/cli.ts: up).
 - Past the JIT budget the host resets the kernel's code on its own (see
   --jit-budget); each reset prints the guest's line "random: crng reseeded
@@ -247,11 +247,11 @@ Where this host differs from js/cli.ts:
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
 it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
 when FILE cannot be written within 600 s, the machine runs on and FILE stays as
-it was), and --restore FILE resumes one instead of booting, with the same
-kernel (the snapshot carries the memory size; --mem, --initrd and --append do
-not apply) and the same devices (--shm, --no-vsock and --no-net as when it was
-saved), on as many CPUs (--cpus defaults to the snapshot's; another count is
-refused).
+it was; a stop while it writes FILE gives it up, with the stop's exit code),
+and --restore FILE resumes one instead of booting, with the same kernel (the
+snapshot carries the memory size; --mem, --initrd and --append do not apply)
+and the same devices (--shm, --no-vsock and --no-net as when it was saved), on
+as many CPUs (--cpus defaults to the snapshot's; another count is refused).
 --mount directories survive, with the guest's open files on them: pass the same
 --mount options again. Other vsock sessions (--forward connections) and the
 guest's TCP connections do not survive a restore: the guest's ends are reset.

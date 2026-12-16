@@ -763,7 +763,8 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   and copied in T ms, written in W ms)`, a failure `\n[host] snapshot
   failed: MSG`. `main` waits for the queue after the run returns. A
   `{suspend=}` writes FILE inside the snapshot's commit (600 s), so the
-  kernel runs on when FILE cannot be written.
+  kernel runs on when FILE cannot be written, and a stop while it writes
+  gives it up (the stop's exit code, FILE as it was), as js/cli.ts.
 - **Tests.** The rows that boot a real kernel need `UNKERNEL_TEST_KERNEL`;
   those that restore Node's files need `UNKERNEL_TEST_NODE_SNAPSHOTS` (a
   folder of files Node saved), and `UNKERNEL_TEST_SNAPSHOT_OUT`,
@@ -2522,15 +2523,13 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     Node's. Both decoders read by key.
   - **No worker mode.** Node refuses a save with host mounts when it runs
     SMP in a worker; this host saves them at any CPU count.
-  - **The CLI waits** for queued snapshot writes in `main`, after `run`
+  - **The CLI waits** for queued `{save=}` writes in `main`, after `run`
     returns, also after a `--timeout` (the stop goes through the machine;
-    Node waits only on the kernel's exit). A `{suspend=}` commits as Node's
-    (js/cli.ts, f6a33f4): the kernel stops only once FILE is in place, within
-    600 s, and runs on when FILE cannot be written (`[host] snapshot failed:
-    MSG`). The grace exit (a kernel that reaches no stop point in 2 s) does
-    not wait, but it never fires once `run` has returned. The size
-    uses `{:.1}`, which differs from `toFixed(1)` only at an exact `.x5`
-    tie. Error texts for a failed stat of a disk file
+    Node waits only on the kernel's exit). A `{suspend=}` is no difference:
+    it commits as Node's (js/cli.ts, f6a33f4). The grace exit (a kernel that
+    reaches no stop point in 2 s) does not wait, but it never fires once
+    `run` has returned. The size uses `{:.1}`, which differs from
+    `toFixed(1)` only at an exact `.x5` tie. Error texts for a failed stat of a disk file
     (`cannot stat its file: E`) and a failed sidecar write (`cannot write
     its P.kwsnap: E`) are ours.
   - **`Options.cpus` 0 means not given** (item 5 read it as 1): the CLI's
