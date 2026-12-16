@@ -384,6 +384,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A save that ends while another lists the folder counts: the listing is taken again.
+    #[test]
+    fn a_save_that_ends_during_a_listing_counts_against_the_cap() {
+        let _serial = testing::serial();
+        let dir = std::env::temp_dir().join(format!("wks-relist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = testing::stand_in(&dir, |c| c.limits.max_saved_per_owner = 1);
+        let owner = inner.default_owner.clone();
+        let paths = inner.save_paths().unwrap();
+        let listed = LISTED.arm();
+        thread::scope(|s| {
+            let saving = s.spawn(|| inner.reserve_saved(paths, &owner, "a").map(drop));
+            assert!(listed.reached(Duration::from_secs(5)), "no listing");
+            let b = inner.reserve_saved(paths, &owner, "b").unwrap();
+            let file = paths.snapshot(&owner.okey, "b");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"b").unwrap();
+            drop(b);
+            listed.release();
+            let got = saving.join().unwrap();
+            assert_eq!(got, Err(Error::LimitReached(Limit::SavedPerOwner)));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_snapshot_busy_for_half_a_second_is_taken_and_one_busy_for_good_is_not() {
         let began = Instant::now();
