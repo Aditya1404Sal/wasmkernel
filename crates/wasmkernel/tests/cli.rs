@@ -1487,6 +1487,8 @@ fn cpus_defaults_to_the_snapshots_and_another_count_is_refused() {
     let _ = k;
 }
 
+/// A `{save=}` whose write (about 0.2 s) outlasts the run: the guest powers off once the copy
+/// is taken, and `main` waits for the file before its exit line.
 #[test]
 fn the_exit_waits_for_the_file() {
     let Some(k) = real_kernel() else { return };
@@ -1495,7 +1497,7 @@ fn the_exit_waits_for_the_file() {
         &dir,
         &k,
         &["--mem", "2048"],
-        r"{4}mkdir -p /mnt/t\nmount -t tmpfs -o size=400m tmpfs /mnt/t\nyes abcdefghijklmnopqrstuvwxyz | head -c 314572800 > /mnt/t/big\necho filled\n{40}{suspend=big.kwsnap}",
+        r"{4}mkdir -p /mnt/t\nmount -t tmpfs -o size=400m tmpfs /mnt/t\nyes abcdefghijklmnopqrstuvwxyz | head -c 314572800 > /mnt/t/big\necho filled\n{40}{save=big.kwsnap}{0.1}poweroff -f\n",
     );
     let lines = host_lines(&d);
     eprintln!("[test] {lines:#?}");
@@ -1507,7 +1509,7 @@ fn the_exit_waits_for_the_file() {
         .unwrap_or_else(|| panic!("{d:?}"));
     let exit = lines
         .iter()
-        .position(|l| l.starts_with("[host] kernel exited: stopped after a snapshot"))
+        .position(|l| l.starts_with("[host] kernel exited"))
         .unwrap_or_else(|| panic!("{d:?}"));
     assert!(snap < exit, "{lines:?}");
     let s = wasmkernel::Snapshot::read_file(&dir.0.join("big.kwsnap")).unwrap();
