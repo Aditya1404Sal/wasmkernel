@@ -3,7 +3,7 @@
 
 [package]
 name = "wasmkernel-sandbox"
-description = "wasmkernel sandbox crate"
+description = "Named Linux sandboxes on wasmkernel: fork, save and restore, no async runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
