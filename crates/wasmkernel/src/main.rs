@@ -152,9 +152,14 @@ fn main() {
         code: 255,
         reason: "host error: a panic".into(),
     });
+    after_run();
+    finish(&exit)
+}
+
+/// `run` has returned: `main` owns the exit from now on, once the queued snapshots are written.
+fn after_run() {
     RUN_ENDED.store(true, Ordering::SeqCst);
     wait_for_snapshots();
-    finish(&exit)
 }
 
 /// js/cli.ts's `--restore FILE` read: `[host] cannot load the snapshot REL: MSG`, exit 1.
@@ -561,7 +566,9 @@ mod tests {
             code: 124,
             reason: "timeout".into(),
         });
-        assert_eq!(grace_exit(&control, true), None);
-        assert_eq!(grace_exit(&control, false).map(|e| e.code), Some(124));
+        let grace = || grace_exit(&control, RUN_ENDED.load(Ordering::SeqCst)).map(|e| e.code);
+        assert_eq!(grace(), Some(124));
+        after_run();
+        assert_eq!(grace(), None);
     }
 }

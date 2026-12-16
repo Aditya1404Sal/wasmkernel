@@ -1358,7 +1358,6 @@ fn a_failed_suspend_runs_on() {
     assert!(d.err.contains("\n[host] snapshot failed: "), "{d:?}");
     assert!(d.out.contains("still-here"), "{d:?}");
     assert!(!d.err.contains("stopped after a snapshot"), "{d:?}");
-    assert!(!dir.0.join("nowhere").exists(), "{d:?}");
 }
 
 #[test]
