@@ -44,9 +44,11 @@ fi
 cd "$src"
 export PATH=$TOOLS_BIN:$ZIG_DIR:$PATH ZIG=$ZIG_DIR/zig
 kernel/build.sh kernel
-# The kernel tree's commits must export to this checkout's series, the patched one included.
-kernel/tools/export-patches.sh --check vendor/src/linux-wasm-kernel \
-  "$(sed -n 's/^LINUX_BASE=//p' kernel/build.sh)..kw-arm64-user" kernel/patches/linux
+# The tree unkernel compiled, clean, must export to this checkout's series, the patched one included.
+ktree=${KSRC:-vendor/src/linux-wasm-kernel}
+git -C "$ktree" diff --quiet HEAD || { echo "the kernel tree $ktree has uncommitted changes" >&2; exit 1; }
+kernel/tools/export-patches.sh --check "$ktree" \
+  "$(sed -n 's/^LINUX_BASE=//p' kernel/build.sh)..HEAD" kernel/patches/linux
 kernel/build.sh smp
 KW_SMP=1 KW_RELEASE=1 kernel/build.sh base
 guest/build.sh distro alpine
