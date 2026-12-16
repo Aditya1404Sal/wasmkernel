@@ -50,7 +50,6 @@ mod netstack;
 #[cfg(test)]
 mod nettest;
 mod netwisp;
-#[allow(dead_code)] // the reply codes, NOTAG and NOFID are read by tests only
 mod p9;
 #[cfg(test)]
 #[allow(dead_code)] // used by the 9p rule tests (Task 4)

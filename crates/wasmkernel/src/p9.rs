@@ -31,66 +31,85 @@ pub(crate) const DEFAULT_OWNER: u32 = 1000;
 /// A frame's header: size, type, tag.
 pub(crate) const HDR: usize = 7;
 pub(crate) const NOTAG: u16 = 0xffff;
+#[cfg(test)]
 pub(crate) const NOFID: u32 = 0xffff_ffff;
 pub(crate) const R_LERROR: u8 = 7;
 const QT_DIR: u8 = 0x80;
 const QT_SYMLINK: u8 = 0x02;
 
+// A reply's type is its request's + 1: the server builds most from that, the tests by name.
 pub(crate) const T_STATFS: u8 = 8;
+#[cfg(test)]
 pub(crate) const R_STATFS: u8 = 9;
 pub(crate) const T_LOPEN: u8 = 12;
+#[cfg(test)]
 pub(crate) const R_LOPEN: u8 = 13;
 pub(crate) const T_LCREATE: u8 = 14;
+#[cfg(test)]
 pub(crate) const R_LCREATE: u8 = 15;
 pub(crate) const T_SYMLINK: u8 = 16;
+#[cfg(test)]
 pub(crate) const R_SYMLINK: u8 = 17;
 pub(crate) const T_MKNOD: u8 = 18;
-pub(crate) const R_MKNOD: u8 = 19;
 pub(crate) const T_RENAME: u8 = 20;
+#[cfg(test)]
 pub(crate) const R_RENAME: u8 = 21;
 pub(crate) const T_READLINK: u8 = 22;
+#[cfg(test)]
 pub(crate) const R_READLINK: u8 = 23;
 pub(crate) const T_GETATTR: u8 = 24;
+#[cfg(test)]
 pub(crate) const R_GETATTR: u8 = 25;
 pub(crate) const T_SETATTR: u8 = 26;
+#[cfg(test)]
 pub(crate) const R_SETATTR: u8 = 27;
 pub(crate) const T_XATTRWALK: u8 = 30;
-pub(crate) const R_XATTRWALK: u8 = 31;
 pub(crate) const T_XATTRCREATE: u8 = 32;
-pub(crate) const R_XATTRCREATE: u8 = 33;
 pub(crate) const T_READDIR: u8 = 40;
+#[cfg(test)]
 pub(crate) const R_READDIR: u8 = 41;
 pub(crate) const T_FSYNC: u8 = 50;
+#[cfg(test)]
 pub(crate) const R_FSYNC: u8 = 51;
 pub(crate) const T_LOCK: u8 = 52;
+#[cfg(test)]
 pub(crate) const R_LOCK: u8 = 53;
 pub(crate) const T_GETLOCK: u8 = 54;
+#[cfg(test)]
 pub(crate) const R_GETLOCK: u8 = 55;
 pub(crate) const T_LINK: u8 = 70;
+#[cfg(test)]
 pub(crate) const R_LINK: u8 = 71;
 pub(crate) const T_MKDIR: u8 = 72;
+#[cfg(test)]
 pub(crate) const R_MKDIR: u8 = 73;
 pub(crate) const T_RENAMEAT: u8 = 74;
+#[cfg(test)]
 pub(crate) const R_RENAMEAT: u8 = 75;
 pub(crate) const T_UNLINKAT: u8 = 76;
+#[cfg(test)]
 pub(crate) const R_UNLINKAT: u8 = 77;
 pub(crate) const T_VERSION: u8 = 100;
 pub(crate) const R_VERSION: u8 = 101;
 pub(crate) const T_AUTH: u8 = 102;
-pub(crate) const R_AUTH: u8 = 103;
 pub(crate) const T_ATTACH: u8 = 104;
+#[cfg(test)]
 pub(crate) const R_ATTACH: u8 = 105;
 pub(crate) const T_FLUSH: u8 = 108;
 pub(crate) const R_FLUSH: u8 = 109;
 pub(crate) const T_WALK: u8 = 110;
+#[cfg(test)]
 pub(crate) const R_WALK: u8 = 111;
 pub(crate) const T_READ: u8 = 116;
 pub(crate) const R_READ: u8 = 117;
 pub(crate) const T_WRITE: u8 = 118;
+#[cfg(test)]
 pub(crate) const R_WRITE: u8 = 119;
 pub(crate) const T_CLUNK: u8 = 120;
+#[cfg(test)]
 pub(crate) const R_CLUNK: u8 = 121;
 pub(crate) const T_REMOVE: u8 = 122;
+#[cfg(test)]
 pub(crate) const R_REMOVE: u8 = 123;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
