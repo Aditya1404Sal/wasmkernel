@@ -193,7 +193,8 @@ impl Sandboxes {
     }
 
     /// Closes every sandbox without saving, stops a base build and the keeper; returns once the
-    /// machines have ended. Later calls answer `OwnerClosed`.
+    /// machines have ended and every start has ended, also one a closed owner left. Later calls
+    /// answer `OwnerClosed`.
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }
