@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Programs the host runs in the guest as root (Node's `guestRun`): kwtty exec on pipes with one
-//! deadline over the whole run. The tables of mounts and of host commands own one each; it never
-//! waits: its sessions are the loop's, and the loop starts and cancels them from `take_ops`.
+//! Programs the host runs in the guest as root (Node's `guestRun`): kwtty exec on pipes, one
+//! deadline per run; it never waits, as the loop starts and cancels its sessions from `take_ops`.
 
 use std::time::{Duration, Instant};
 

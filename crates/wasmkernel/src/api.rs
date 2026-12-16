@@ -5213,7 +5213,7 @@ mod tests {
             streams.push(s.expect("every connection is accepted"));
         }
         assert_eq!((streams.len(), ends.len()), (N, N));
-        // A lost connection is reset; an end may still wait for its RESPONSE under load.
+        // The N accepts above catch a lost connection; an end may still wait for its RESPONSE.
         eventually("every guest end is open", LONG, || {
             ends.iter().all(|e| e.state() == GuestEndState::Open)
         });
