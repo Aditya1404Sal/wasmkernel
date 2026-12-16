@@ -2555,8 +2555,9 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     checks the address `Policy` on a connect by name (the first allowed
     address; 127/8 and 0/8 only with `host_loopback`; else `NAME: A denied
     by the network policy`), also when the name is an IPv4 literal (a
-    sniffed SNI or Host, or a verdict's host: Node connects to it
-    unchecked), and on a UDP verdict's address (refused as port
+    sniffed SNI or Host, a verdict's host, or a route named by one, through
+    a name policy too: Node connects to it unchecked), and on a UDP
+    verdict's address (refused as port
     unreachable); by-name lookups share Direct's 4 DNS threads.
   - **The guest WebSocket** is a blocking Rust API (`recv`, `send`,
     `close`, `closed`); `send` returns whether the frame went out (Node's

@@ -898,10 +898,12 @@ impl Backend for PolicyBackend {
         self.gate(id, info, Target::Addr(to));
     }
 
-    /// A name (a routed name's other port) has no address: `host` is 0.0.0.0, `dns_name` it.
+    /// A name (a routed name's other port) has no address: `host` is 0.0.0.0, `dns_name` it. A
+    /// literal is asked as its address and stays by name, so the inner backend checks it.
     fn connect_host(&mut self, id: ConnId, host: &str, port: u16) {
         if let Ok(a) = host.parse::<Ipv4Addr>() {
-            return self.connect(id, SocketAddrV4::new(a, port));
+            let info = self.info(Transport::Tcp, SocketAddrV4::new(a, port));
+            return self.gate(id, info, Target::Name(host.to_string(), port));
         }
         let name = norm_host(host.as_bytes()).unwrap_or_else(|| host.to_ascii_lowercase());
         let info = PolicyInfo {
@@ -2243,6 +2245,29 @@ mod tests {
         let h = sniffed_host_to(80, "169.254.169.254");
         let why = "169.254.169.254: 169.254.169.254 denied by the network policy";
         assert_eq!(h.lines(), [format!("[net] tcp 93.184.215.14:80: {why}")]);
+    }
+
+    #[test]
+    fn a_routed_literals_other_port_meets_the_address_policy_past_the_policy() {
+        let (port, got, accepted) = raw_server(1);
+        let base = FetchRoute::Base("http://x.test/".into());
+        let net = Net {
+            policy: Policy::closed(),
+            routes: vec![("127.0.0.1".into(), base)],
+            name_policy: Some(NamePolicy::new(|_| Allow)),
+            ..Net::cli(NetBackendKind::Direct, None)
+        };
+        let mut h = LoopHarness::with_backend(net.policy.clone(), move |registry, sink, log| {
+            make_backend(&net, registry, sink, log)
+        });
+        let route = Ipv4Addr::new(198, 51, 100, 1);
+        h.send(tcp(40400, route, port, 1000, 0, SYN, &[], &MSS));
+        let sa = h.until(|f| !f.is_empty(), LIMIT);
+        assert_eq!(sa[0].flags.unwrap() & RST, RST, "{sa:?}");
+        assert_eq!(accepted.load(SeqCst), 0, "{:?}", lock(&got));
+        let why = "127.0.0.1: 127.0.0.1 denied by the network policy";
+        let line = format!("[net] tcp connect 198.51.100.1:{port}: {why}");
+        assert_eq!(h.lines(), [line]);
     }
 
     /// The backend's answer for `name`.
