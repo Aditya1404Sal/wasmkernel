@@ -2660,11 +2660,23 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
 ## Not there yet
 
 Item 7's scope (the owner's, 2026-12-07) is the server parts and the
-catch-up with upstream's main 8a09fc1. The desktop and newer parts are
+catch-up with upstream's main d972500. The desktop and newer parts are
 refused by name until a real use needs them, and then each comes with its
 own snapshot state (a saved state of a device this host lacks is kept in the
 file and not restored, so snapshots from Node still restore here).
 
+- Rows of the d972500 catch-up that were left out (upstream's commits):
+  - 9ee2bda: the 9p mount option `inodes: "path"` does not exist here. A Node
+    snapshot made with it restores here with other inode numbers, so the
+    guest gets ESTALE, instead of being refused.
+  - 00fc8eb: `snapshot({ forkDisks })` files (version 2) are refused.
+  - 5e4e6ce: the host never sets `KWBLK_F_ANY_CPU`, so reads of a disk go
+    to CPU 0.
+  - 29f3bb1: the knock to host port 1022 is refused like any other connect.
+  - 9ef069f: kwtty's longer OPENED (the replay count) is read and ignored.
+  - 8d0d14a: string routes answer pipelined requests one at a time.
+  - 294f213: a disk request is one pread or pwrite per segment, not
+    preadv/pwritev.
 - The desktop and device parts: display, input (the tokens `fb`, `key`,
   `rel`, `btn`, `wheel`, `abs`, `abtn`, `awheel`), virtio-gpu and GL,
   Vulkan and VA-API, sound out and capture (`--sound*`, `--sound-in*`),
