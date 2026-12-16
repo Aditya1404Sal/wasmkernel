@@ -18,7 +18,7 @@ use crate::cpu::panic_text;
 use crate::disk::Log;
 use crate::netdirect::{UDP_QUEUE, UDP_QUEUE_BYTES};
 use crate::netloop::{EventSink, LoopBackend, lock};
-use crate::netstack::{Backend, ConnId, Event, FlowId, LookupError, NetError, QueryId};
+use crate::netstack::{Backend, ConnId, Event, FlowId, LookupError, NetError, QueryId, escape};
 
 /// Threads that run verdicts.
 pub(crate) const POLICY_THREADS: usize = 4;
@@ -451,7 +451,10 @@ fn describe(i: &PolicyInfo, by_name: Option<&str>) -> String {
     let t = match i.transport {
         Transport::Tcp => "tcp",
         Transport::Udp => "udp",
-        Transport::Dns => return format!("dns {}", i.dns_name.as_deref().unwrap_or_default()),
+        Transport::Dns => {
+            let name = i.dns_name.as_deref().unwrap_or_default();
+            return format!("dns {}", escape(name.as_bytes()));
+        }
     };
     let host = by_name.map_or_else(|| i.host.to_string(), str::to_string);
     let name = i.name.as_ref().map(|n| format!(" ({n})"));
@@ -2081,6 +2084,15 @@ mod tests {
         assert!(r.got.contains(&nx), "{:?}", r.got);
         assert_eq!(lock(&r.seen).lookups, ["a.test"]);
         assert_eq!(r.lines(), ["[net] policy for dns boom.test failed: boom"]);
+    }
+
+    #[test]
+    fn a_lookups_log_line_escapes_the_guests_name() {
+        let mut r = rig(|_| panic!("boom"));
+        r.h.be.lookup(QueryId(1), "a\n[host] forged\x1b.test");
+        r.until("the answer", |r| lookups(r) == 1);
+        let line = "[net] policy for dns a\\x0a[host] forged\\x1b.test failed: boom";
+        assert_eq!(r.lines(), [line]);
     }
 
     #[test]
