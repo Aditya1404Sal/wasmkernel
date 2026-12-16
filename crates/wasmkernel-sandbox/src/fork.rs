@@ -13,7 +13,7 @@ use crate::Opened;
 use crate::command::end_reason;
 use crate::error::Error;
 use crate::names::check_name;
-use crate::registry::{Inner, OwnerState};
+use crate::registry::{InFlight, Inner, OwnerState};
 use crate::save::{Held, OpGuard, snapshot_now};
 use crate::slot::{Op, Slot, lock};
 use crate::store;
@@ -26,11 +26,11 @@ impl Inner {
         parent: &str,
         child: &str,
     ) -> Result<Opened, Error> {
-        let slot = self.claim_new(owner, child)?;
+        let (slot, inflight) = self.claim_new(owner, child)?;
         slot.set_forked_from(parent);
         let held = match self.begin_op(owner, parent, Op::Fork) {
             Ok(held) => held,
-            Err(e) => return self.finish_start(owner, &slot, Err(e)),
+            Err(e) => return self.finish_start(owner, &slot, Err(e), inflight),
         };
         #[cfg(test)]
         crate::testing::FORK_HELD.pass();
@@ -40,7 +40,7 @@ impl Inner {
             Ok(snap) => snap,
             Err(e) => {
                 drop(permit);
-                return self.finish_start(owner, &slot, Err(e));
+                return self.finish_start(owner, &slot, Err(e), inflight);
             }
         };
         let paused = began.elapsed();
@@ -58,7 +58,7 @@ impl Inner {
                     slot.console_end()
                 ))
             });
-        let opened = self.finish_start(owner, &slot, booted)?;
+        let opened = self.finish_start(owner, &slot, booted, inflight)?;
         tracing::info!(
             owner = %owner.key,
             sandbox = child,
@@ -84,7 +84,7 @@ impl Inner {
         name: &str,
         snap: Arc<Snapshot>,
     ) -> Result<Opened, Error> {
-        let slot = self.claim_new(owner, name)?;
+        let (slot, inflight) = self.claim_new(owner, name)?;
         let booted = {
             let _permit = self.permits.acquire();
             self.boot(owner, &slot, snap)
@@ -92,12 +92,16 @@ impl Inner {
         let booted = booted
             .map(|machine| (machine, Opened::Forked))
             .map_err(|e| Error::RestoreFailed(end_reason(&e)));
-        self.finish_start(owner, &slot, booted)
+        self.finish_start(owner, &slot, booted, inflight)
     }
 
     /// The new sandbox `name` of a fork or an open_from, `Starting` with its slots taken; a name
     /// in use or with a saved state is `Busy`.
-    fn claim_new(&self, owner: &OwnerState, name: &str) -> Result<Arc<Slot>, Error> {
+    fn claim_new(
+        &self,
+        owner: &OwnerState,
+        name: &str,
+    ) -> Result<(Arc<Slot>, InFlight<'_>), Error> {
         check_name(name)?;
         let saved = self
             .paths

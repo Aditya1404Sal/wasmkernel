@@ -160,10 +160,23 @@ enum Closing {
 }
 
 /// What `open` found under a name.
-enum Found {
-    /// Made now, its slots taken: its start is the caller's.
-    New(Arc<Slot>),
+enum Found<'a> {
+    /// Made now, its slots taken: its start is the caller's, and so is its count.
+    New(Arc<Slot>, InFlight<'a>),
     Old(Arc<Slot>),
+}
+
+/// One start in `Inner::starts`, from its raise to `finish_start`; dropped, also on an unwind, it
+/// lowers the count and wakes `shutdown`.
+pub(crate) struct InFlight<'a>(&'a Inner);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut starts = lock(&self.0.starts);
+        *starts = starts.saturating_sub(1);
+        drop(starts);
+        self.0.start_ended.notify_all();
+    }
 }
 
 /// A host slot, one of the owner's and the machine's map budget, else the limit that refuses.
@@ -322,11 +335,14 @@ impl Inner {
                 }
                 match table.live.get(name) {
                     Some(slot) => Found::Old(slot.clone()),
-                    None => Found::New(self.add_slot(&mut reg, &mut table, owner, name)?),
+                    None => {
+                        let (slot, inflight) = self.add_slot(&mut reg, &mut table, owner, name)?;
+                        Found::New(slot, inflight)
+                    }
                 }
             };
             let slot = match found {
-                Found::New(slot) => return self.start(owner, &slot, false),
+                Found::New(slot, inflight) => return self.start(owner, &slot, false, inflight),
                 Found::Old(slot) => slot,
             };
             let mut state = slot.ready();
@@ -362,19 +378,24 @@ impl Inner {
         table: &mut OwnerTable,
         owner: &OwnerState,
         name: &str,
-    ) -> Result<Arc<Slot>, Error> {
+    ) -> Result<(Arc<Slot>, InFlight<'_>), Error> {
         take_slot(reg, table, &self.config)?;
         let slot = Slot::new(&owner.key, name, &self.config.log_prefix);
         table.live.insert(name.to_string(), slot.clone());
         table.ended.remove(name);
+        Ok((slot, self.in_flight()))
+    }
+
+    /// Counts a start until the returned guard drops.
+    fn in_flight(&self) -> InFlight<'_> {
         *lock(&self.starts) += 1;
-        Ok(slot)
+        InFlight(self)
     }
 
     /// Restores the suspended `slot` from its saved file, taking its slots; None when it is no
     /// longer suspended (another call woke it).
     fn wake(&self, owner: &OwnerState, slot: &Arc<Slot>) -> Result<Option<Opened>, Error> {
-        {
+        let inflight = {
             let mut reg = lock(&self.registry);
             let mut table = lock(&owner.table);
             if reg.shut || table.closed {
@@ -386,16 +407,22 @@ impl Inner {
             }
             take_slot(&mut reg, &mut table, &self.config)?;
             state.phase = Phase::Starting;
-            *lock(&self.starts) += 1;
-        }
-        self.start(owner, slot, true).map(Some)
+            self.in_flight()
+        };
+        self.start(owner, slot, true, inflight).map(Some)
     }
 
     /// Starts `slot` (in its owner's table, its slots taken) from its saved state, else from the
     /// base unless `restore`.
-    fn start(&self, owner: &OwnerState, slot: &Arc<Slot>, restore: bool) -> Result<Opened, Error> {
+    fn start(
+        &self,
+        owner: &OwnerState,
+        slot: &Arc<Slot>,
+        restore: bool,
+        inflight: InFlight<'_>,
+    ) -> Result<Opened, Error> {
         let started = self.start_machine(owner, slot, restore);
-        self.finish_start(owner, slot, started)
+        self.finish_start(owner, slot, started, inflight)
     }
 
     /// Makes `slot` `Running` with its started machine, unless the owner closed meanwhile; a
@@ -405,12 +432,10 @@ impl Inner {
         owner: &OwnerState,
         slot: &Arc<Slot>,
         started: Result<(Machine, Opened), Error>,
+        inflight: InFlight<'_>,
     ) -> Result<Opened, Error> {
         let finished = self.keep_start(owner, slot, started);
-        let mut starts = lock(&self.starts);
-        *starts = starts.saturating_sub(1);
-        drop(starts);
-        self.start_ended.notify_all();
+        drop(inflight);
         finished
     }
 
@@ -491,6 +516,10 @@ impl Inner {
         };
         #[cfg(test)]
         crate::testing::BEFORE_BOOT.pass();
+        #[cfg(test)]
+        if crate::testing::PANIC_BEFORE_BOOT.swap(false, Ordering::SeqCst) {
+            panic!("a start that panics");
+        }
         let machine = self.boot(owner, slot, snap).map_err(|e| {
             if opened == Opened::Restored {
                 return Error::RestoreFailed(format!("exit {}: {}", e.code, e.reason));
@@ -945,6 +974,7 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::thread;
     use std::time::Duration;
 
@@ -980,6 +1010,30 @@ mod tests {
             assert!(!early, "shutdown returned while a start ran");
         });
         assert_eq!(sbs.stats().live, 0);
+    }
+
+    /// A start that panics between its raise and finish_start still lets shutdown end.
+    #[test]
+    fn shutdown_ends_after_a_start_that_panicked() {
+        let Some(cfg) = testing::config() else { return };
+        let _serial = testing::serial();
+        let sbs = Sandboxes::new(cfg).unwrap();
+        sbs.prepare().unwrap();
+        let x = sbs.owner(spec("x")).unwrap();
+        testing::PANIC_BEFORE_BOOT.store(true, Ordering::SeqCst);
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| x.open("a")));
+        assert!(opened.is_err(), "the start did not panic");
+        // The panicked start's slot stays `Starting`, which close skips: only the count can hold shutdown.
+        x.close();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            sbs.shutdown();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "shutdown did not return within 10 s"
+        );
     }
 
     /// The keeper closes a dropped owner on a thread of its own; `shutdown` waits for that close.

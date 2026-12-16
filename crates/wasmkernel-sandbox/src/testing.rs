@@ -26,6 +26,9 @@ pub(crate) static BEFORE_BOOT: Point = Point::new();
 /// An owner's close that has taken its sandboxes out, before it closes them (`close_owner`).
 pub(crate) static DRAINED: Point = Point::new();
 
+/// Set: the next start panics after its boot point (`start_machine`), once.
+pub(crate) static PANIC_BEFORE_BOOT: AtomicBool = AtomicBool::new(false);
+
 /// Set: a group kill finds no thread for itself (`running::end_later`).
 pub(crate) static NO_KILL_THREAD: AtomicBool = AtomicBool::new(false);
 
