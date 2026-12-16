@@ -1770,9 +1770,10 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   forward of the options, and `[host] forward to guest port G: why` for a
   CONNECT that failed (the guest's bytes escaped as `\xNN`); this host's
   `[host] forward to guest port G: more than N connections; resetting new
-  ones` (once per forward), `[host] vsock: poll failed: why` and
-  `[host] vsock: the channel thread did not stop within 2 s; left
-  running`. A start that fails ends with `command name "NAME": ...` (a
+  ones` (once per forward), `[host] forward to guest port G: accept: why`
+  (once per forward; the listener tries again every 100 ms),
+  `[host] vsock: poll failed: why` and `[host] vsock: the channel thread
+  did not stop within 2 s; left running`. A start that fails ends with `command name "NAME": ...` (a
   boot command's name that is not valid, as Node's `CommandError`),
   `cannot forward ADDR to guest port G: why` or `cannot start the guest
   channel: why` (exit 1).
@@ -1858,9 +1859,6 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   - kwtty detaches a session only when its connection is reset, which a
     snapshot restore does; `attach` also takes over sessions that are
     still attached.
-  - An accept error of a forward's listener (EMFILE) is not logged, and
-    the clients that wait in its backlog wait until another client comes;
-    `js/cli.ts` logs `[host] forward H: why`.
 
 ## Differences from `js/cli.ts`
 
