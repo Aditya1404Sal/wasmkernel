@@ -449,16 +449,18 @@ impl<F: FnOnce(&Exit)> Drop for EndGuard<'_, F> {
             return;
         }
         let why = self.why.take();
-        let exit = self.exit.take().or_else(|| self.shared.exited());
-        let exit = exit.unwrap_or_else(|| Exit {
+        let fallback = self.exit.take().unwrap_or_else(|| Exit {
             code: 255,
             reason: why.unwrap_or_else(|| "host panic: in the machine's end".into()),
         });
+        // As `fatal`: a stop or an exit that came first wins.
+        cpu::record(self.shared, fallback.clone());
+        let exit = self.shared.exited().unwrap_or(fallback);
         self.control.stop(exit.clone());
-        self.control.end_snapshots(&exit);
         if let Some(f) = self.on_exit.take() {
             f(&exit);
         }
+        self.control.end_snapshots(&exit);
     }
 }
 
@@ -663,6 +665,10 @@ fn reset(
     drop(smp);
     #[cfg(test)]
     if std::mem::take(&mut shared.control.reset_probe().panic) {
+        let first = shared.control.reset_probe().stop_first.take();
+        if let Some(stop) = first {
+            shared.control.stop(stop);
+        }
         panic!("test panic in the reset");
     }
     carry.add(cpu.counts(), &ends);

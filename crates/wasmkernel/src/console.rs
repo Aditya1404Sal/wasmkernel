@@ -156,6 +156,8 @@ pub(crate) struct ResetProbe {
     pub(crate) block_busy: Vec<bool>,
     /// The next reset panics on the machine's thread after the other CPUs ended.
     pub(crate) panic: bool,
+    /// That panic comes right after a stop with this exit.
+    pub(crate) stop_first: Option<Exit>,
 }
 
 impl Control {

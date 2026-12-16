@@ -416,6 +416,34 @@ fn a_panic_in_the_end_still_stops_the_control_and_tells_the_exit() {
 }
 
 #[test]
+fn a_stop_before_a_panic_in_the_end_is_the_one_exit() {
+    let dir = TempDir::new();
+    let mut opts = kernel_options(&dir, &reset_kernel("", WANT, POINT, EXIT_0));
+    opts.jit_budget = Some(0);
+    let (ctl, log) = (Control::new(), Sink::default());
+    ctl.reset_probe().panic = true;
+    // A stop lands just before the reset panics, and then the fatal line panics too.
+    let stop = Exit {
+        code: 7,
+        reason: "stopped first".into(),
+    };
+    ctl.reset_probe().stop_first = Some(stop.clone());
+    let g = Box::new(PanicOn(log.clone(), "[host] fatal:"));
+    let m = Machine::start_in(
+        opts.clone(),
+        lookup(&opts),
+        ctl.clone(),
+        Box::new(Sink::default()),
+        g,
+    )
+    .unwrap_or_else(|e| panic!("the machine starts: {e:?} {}", log.text()));
+    let exit = m.wait_timeout(Duration::from_secs(20)).as_ref().map(code);
+    let stopped = ctl.stop_requested().as_ref().map(code);
+    let want = Some(code(&stop));
+    assert_eq!((exit, stopped), (want.clone(), want), "{}", log.text());
+}
+
+#[test]
 fn a_snapshot_queued_at_a_reset_that_panics_fails() {
     // Queued at the reset's point: CPU 0 never takes it.
     let queued = Arc::new(Mutex::new(None));
