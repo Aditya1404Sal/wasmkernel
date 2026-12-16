@@ -25,7 +25,7 @@ The engine needs `Config::wasm_component_model_async(true)`, and a tokio runtime
 
 ## Threads
 
-A library call can wait: for a start permit, for another call on the same sandbox, or for the base build (up to `prepare_time_limit`). The binding runs each call on a thread of its own, never on tokio's blocking pool, so a component's waits never take the threads that file and stdio calls need. At most `total` calls hold a thread at once, and `per_owner` of them for one owner; a call past either bound waits as a task and holds no thread. A call the guest cancels runs on to its end and keeps its place until then. Clones of a `Binding` share the bounds, so an embedder that adds the interface to many linkers passes clones of one `Binding`. A running command holds no thread.
+A library call can wait: for a start permit, for another call on the same sandbox, or for the base build (up to `prepare_time_limit`). The binding runs each call on a thread of its own, never on tokio's blocking pool, so a component's waits never take the threads that file and stdio calls need. At most `total` calls hold a thread at once, and `per_owner` of them for one owner; a call past either bound waits as a task and holds no thread. A call the guest cancels runs on to its end and keeps its place until then. Opens of one name that wait for its start are bounded only by `per_owner`, so `total / per_owner` owners that each send that many during the first base build hold every thread for up to `prepare_time_limit`. Clones of a `Binding` share the bounds, so an embedder that adds the interface to many linkers passes clones of one `Binding`. A running command holds no thread.
 
 ## Dependencies
 
