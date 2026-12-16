@@ -1156,7 +1156,9 @@ egress rules, needs.
   - N3: after the stack's `pause`, a served or gated connection pushes at
     most one more `Data` until `resume`. Bytes held while sniffing are at
     most `max_bytes` plus one guest segment, and count in `buffered`; so do
-    requests queued for a route (the TCP window closes while they wait).
+    requests queued for a route, by what each holds parsed (its strings, 64
+    bytes per header and the request's own size, at least its head's bytes),
+    so the TCP window closes on the memory they hold while they wait.
   - N5: a handler or policy that panics is caught on its own thread: a 503
     or a refusal, with Node's log line (and Rust's panic line on stderr). One
     that never returns keeps its own thread; the machine's end does not

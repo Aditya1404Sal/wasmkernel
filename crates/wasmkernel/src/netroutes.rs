@@ -187,6 +187,13 @@ impl Req {
             status: Some(status),
         }
     }
+
+    /// The memory it holds while queued: its strings, plus a constant per header and request.
+    fn held_bytes(&self) -> usize {
+        const HEADER: usize = 64;
+        let headers = self.headers.iter().map(|(n, v)| HEADER + n.len() + v.len());
+        std::mem::size_of::<Req>() + self.method.len() + self.path.len() + headers.sum::<usize>()
+    }
 }
 
 /// Node's parseHead: the head without its blank line, as Latin-1.
@@ -245,9 +252,9 @@ pub(crate) fn parse_head(head: &[u8]) -> Req {
     }
 }
 
-/// Node's parse(): the complete heads at the front of `text`, each with the bytes it took. A
-/// request that closes, or 431, sets `closing`; then `text` is dropped. A whole head over
-/// `MAX_HEAD` is 431 too (Node parses it).
+/// Node's parse(): the complete heads at the front of `text`, each with what it holds (`held_bytes`,
+/// at least its bytes). A request that closes, or 431, sets `closing`; then `text` is dropped. A
+/// whole head over `MAX_HEAD` is 431 too (Node parses it).
 fn take_requests(text: &mut Vec<u8>, closing: &mut bool) -> Vec<(Req, usize)> {
     let mut out = Vec::new();
     let mut taken = 0;
@@ -257,7 +264,9 @@ fn take_requests(text: &mut Vec<u8>, closing: &mut bool) -> Vec<(Req, usize)> {
         let rest = &text[taken..];
         let end = find(rest, b"\r\n\r\n");
         if end.unwrap_or(rest.len()) > MAX_HEAD {
-            out.push((Req::bad("GET".into(), 431), 0));
+            let bad = Req::bad("GET".into(), 431);
+            let n = bad.held_bytes();
+            out.push((bad, n));
             *closing = true;
             break;
         }
@@ -267,7 +276,8 @@ fn take_requests(text: &mut Vec<u8>, closing: &mut bool) -> Vec<(Req, usize)> {
         let req = parse_head(&rest[..i]);
         taken += i + 4;
         *closing = req.close;
-        out.push((req, i + 4));
+        let n = req.held_bytes().max(i + 4);
+        out.push((req, n));
     }
     if *closing {
         *text = Vec::new();
@@ -399,7 +409,7 @@ struct Gate {
 #[derive(Default)]
 struct GateState {
     queue: VecDeque<(Req, usize)>,
-    /// The queued requests' bytes, counted in `buffered`.
+    /// What the queued requests hold (`Req::held_bytes`), counted in `buffered`.
     queued: usize,
     /// The guest ended: answer what is queued, then end.
     ended: bool,
@@ -1634,6 +1644,32 @@ mod tests {
         edge.extend_from_slice(b"\r\n\r\n");
         let g = r.ask(2, &edge, |g| text(&g.bytes).ends_with("hi"));
         assert!(text(&g.bytes).starts_with("HTTP/1.1 200 OK\r\n"), "{g:?}");
+    }
+
+    #[test]
+    fn queued_requests_count_the_memory_they_hold() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        // The first request holds the route thread, so the others queue.
+        let api = handler(move |_| {
+            let _ = wait.lock().unwrap().recv_timeout(LIMIT);
+            Ok(RouteResponse::new(200, "x"))
+        });
+        let mut r = rig(vec![("api.local", api)], None);
+        r.open(1, API);
+        let mut head = b"GET / HTTP/1.1\r\n".to_vec();
+        for _ in 0..100 {
+            head.extend_from_slice(b"a:b\r\n");
+        }
+        head.extend_from_slice(b"\r\n");
+        let flood = head.repeat(50);
+        r.h.be.write(ConnId(1), &flood);
+        // Each header holds two strings, far more than its 5 bytes on the wire.
+        let held = r.h.be.buffered(ConnId(1));
+        assert!(held >= 49 * 100 * 64, "{held} for {} bytes", flood.len());
+        drop(release);
+        r.until(1, |g| text(&g.bytes).matches("200 OK").count() == 50);
+        assert_eq!(r.h.be.buffered(ConnId(1)), 0);
     }
 
     /// Reads `parts`, one per read.
