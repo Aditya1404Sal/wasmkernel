@@ -477,17 +477,19 @@ impl Names {
         self.by_addr.get(&a).map(|(n, _)| n.clone())
     }
 
+    /// Each address forgets its old name, also for a name that is not kept (not Node's).
     fn learn(&mut self, name: &str, ips: &[Ipv4Addr]) {
-        let Some(n) = norm_host(name.as_bytes()) else {
-            return;
-        };
+        let n = norm_host(name.as_bytes());
         for &ip in ips {
-            if ip.to_string() == n {
+            if n.as_ref().is_some_and(|n| ip.to_string() == *n) {
                 continue;
             }
             if let Some((_, t)) = self.by_addr.remove(&ip) {
                 self.order.remove(&t);
             }
+            let Some(n) = &n else {
+                continue;
+            };
             self.tick += 1;
             self.by_addr.insert(ip, (n.clone(), self.tick));
             self.order.insert(self.tick, ip);
@@ -2306,6 +2308,77 @@ mod tests {
             ["echo.test:443", "example.org:443"],
             "the names, not the addresses"
         );
+    }
+
+    /// Allows every lookup, and a connection only by the looked-up name allowed.test.
+    fn by_looked_up_name(i: &PolicyInfo) -> Verdict {
+        let allowed = i.dns_name.as_deref() == Some("allowed.test");
+        if i.transport == Transport::Dns || allowed {
+            Allow
+        } else {
+            Refuse
+        }
+    }
+
+    #[test]
+    fn a_name_that_does_not_normalize_still_replaces_the_old_one() {
+        let mut r = rig(by_looked_up_name);
+        r.h.be.lookup(QueryId(1), "allowed.test");
+        // A literal stands for itself: the address keeps its name.
+        r.h.be.lookup(QueryId(2), "192.0.2.1");
+        r.until("two answers", |r| lookups(r) == 2);
+        r.h.be.connect(C1, at([192, 0, 2, 1], 22));
+        r.until("the allowed connect", |r| r.conns() == 1);
+        // Fake answers 192.0.2.1 for this name too, which norm_host refuses.
+        r.h.be.lookup(QueryId(3), "x1!.t");
+        r.until("the third answer", |r| lookups(r) == 3);
+        r.h.be.connect(C2, at([192, 0, 2, 1], 22));
+        r.until("the refusal", |r| r.view(C2).closed.is_some());
+        let tcp = |i: &PolicyInfo| i.transport == Transport::Tcp;
+        let names: Vec<_> = r
+            .asked()
+            .into_iter()
+            .filter(tcp)
+            .map(|i| i.dns_name)
+            .collect();
+        assert_eq!(names, [Some("allowed.test".to_string()), None]);
+        assert_eq!(r.view(C2).closed, Some(refused_by_policy()));
+        assert_eq!(r.conns(), 1);
+    }
+
+    #[test]
+    fn over_wisp_a_reused_placeholder_loses_its_old_name() {
+        let srv = WispServer::start(Mode::Echo);
+        let asked = Asked::default();
+        let policy = recorded(NamePolicy::new(by_looked_up_name), &asked);
+        let (log, _lines) = collector();
+        let url = srv.url.clone();
+        let mut h = BackendHarness::new(move |_, sink| {
+            let events = sink.detached();
+            let wisp = WispBackend::new(&url, events.clone(), log.clone(), WispConfig::default());
+            PolicyBackend::new(Box::new(wisp), events, policy, sink, log)
+        });
+        let p = lookup(&mut h, QueryId(1), "allowed.test");
+        // Wisp's table holds 2^17 - 1 names: these take every slot, the last one P's. In batches
+        // of 256, as the stack sends them.
+        let names = (0..(1u32 << 17) - 1).map(|i| format!("x{i}!.t"));
+        let names: Vec<String> = names.collect();
+        let mut q = 1;
+        for batch in names.chunks(256) {
+            for n in batch {
+                q += 1;
+                h.be.lookup(QueryId(q), n);
+            }
+            h.until(|e| e.len() == batch.len(), LIMIT);
+        }
+        h.be.connect(C1, SocketAddrV4::new(p, 22));
+        h.until(|e| view(e, C1).closed.is_some(), LIMIT);
+        let is_tcp = |i: &&PolicyInfo| i.transport == Transport::Tcp;
+        let tcp: Vec<_> = lock(&asked).iter().filter(is_tcp).cloned().collect();
+        assert_eq!(tcp.len(), 1);
+        assert_eq!(tcp[0].dns_name, None, "P stands for another name now");
+        let last = format!("{}:22", names.last().unwrap());
+        assert!(!srv.hosts().contains(&last), "{:?}", srv.hosts());
     }
 
     #[test]

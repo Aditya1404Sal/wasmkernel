@@ -1189,8 +1189,9 @@ egress rules, needs.
   a sniffed port, a refused connect on another, ICMP port unreachable for
   UDP) or `Connect { host, port }`. `PolicyInfo` has the transport, the
   address and port the guest chose, `dns_name` (the name the guest last
-  looked up that gave this address, lower case), the sniffed protocol and
-  `name`. The policy is also asked for each DNS lookup that would leave the
+  looked up that gave this address, lower case; None after a lookup of a
+  name that does not normalize, such as `x!.test`, gave it), the sniffed
+  protocol and `name`. The policy is also asked for each DNS lookup that would leave the
   host (not Node's): `Transport::Dns`, host 0.0.0.0, port 0 and the name in
   `dns_name` (lower case); `Refuse` answers NXDOMAIN without a log line and
   the inner backend never sees the name, any other verdict lets the lookup
@@ -2528,10 +2529,12 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
     panic line. UDP flows waiting for a verdict are capped at 64 datagrams
     and 256 KiB (Node: a count only). The policy is also asked for each DNS
     lookup (`Transport::Dns`; `Refuse` is NXDOMAIN), so an allowlist can
-    close DNS tunnelling (Node: lookups pass unasked). A connection by name
-    gives the policy the host 0.0.0.0 and the name in `dns_name` (Node: the
-    name as the host). With `NoHost` a name policy is ignored without a log
-    line. There is no `close()` or ping on the policy.
+    close DNS tunnelling (Node: lookups pass unasked). A lookup of a name
+    that does not normalize makes its addresses forget their old name (Node
+    keeps it, so a reused Wisp placeholder kept an allowed name). A
+    connection by name gives the policy the host 0.0.0.0 and the name in
+    `dns_name` (Node: the name as the host). With `NoHost` a name policy is
+    ignored without a log line. There is no `close()` or ping on the policy.
   - **A UDP verdict that names a host** refuses the flow with one log line
     (Node's Direct backend resolves it); no case needs it yet. Direct
     checks the address `Policy` on a connect by name (the first allowed
