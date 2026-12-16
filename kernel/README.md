@@ -1,6 +1,6 @@
 # The kernel fix and the kernel set
 
-`patches/0001-stop-secondary-cpus-on-their-own-word.patch` is GPL-2.0-only ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), because it changes unkernel's Linux patch (`kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch`). It applies to an unkernel checkout at 17d2448.
+`patches/0001-stop-secondary-cpus-on-their-own-word.patch` is GPL-2.0-only ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), because it changes unkernel's Linux patch (`kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch`). It applies to an unkernel checkout at d972500.
 
 ## What it does
 
@@ -14,18 +14,18 @@ It is not upstream yet.
 kernel/build.sh WORKDIR
 ```
 
-The script checks out unkernel at 17d2448 in `WORKDIR`, applies the patch with `git apply` (a second run finds it applied and goes on), and builds the UP kernel, the SMP kernel, the base initramfs (with `KW_SMP=1 KW_RELEASE=1`) and the Alpine image, then derives `smp.wasm` from the bundle. It prints the files and their SHA-256 sums, and fails unless the kernels and the two initramfs files match [SHA256SUMS](SHA256SUMS); `alpine.erofs` is not checked, because the Alpine image needs Alpine's package index from the network. The set in SHA256SUMS was built by the same steps on 2026-12-08, in an existing checkout whose toolchain was already built. Run from this repository on 2026-12-16 (aarch64 Linux in OrbStack, with a copy of that checkout's `vendor/` and no network), it gave the same four files; `alpine.erofs` differed.
+The script checks out unkernel at d972500 in `WORKDIR`, applies the patch with `git apply` (a second run finds it applied and goes on), and builds the UP kernel, the SMP kernel, the base initramfs (with `KW_SMP=1 KW_RELEASE=1`) and the Alpine image, then derives `smp.wasm` from the bundle. It prints the files and their SHA-256 sums, and fails unless the kernels and the two initramfs files match [SHA256SUMS](SHA256SUMS); `alpine.erofs` is not checked, because the Alpine image is not reproducible from run to run (its image id changes). The set in SHA256SUMS was built by this script on 2026-12-16 (aarch64 Linux in OrbStack, with a copy of the `vendor/` that built set P, and the network only for busybox-static r32). Its second run gave the same four files, and SHA256SUMS lists that run's `alpine.erofs`.
 
-The script builds no toolchain: set `VENDOR_FROM` to a built checkout's `vendor/`, and the script copies it (a reflink where the file system has them), never links it. A kernel tree in `vendor/` whose `kw-arm64-user` branch holds another series is built as it is (unkernel's `kernel/build.sh` never applies the series again), and the sum check then fails: rename that branch in the copy, then run again.
+The script builds no toolchain: set `VENDOR_FROM` to a built checkout's `vendor/`, and the script copies it (a reflink where the file system has them), never links it. In a fresh copy it renames the kernel tree's `kw-arm64-user` branch to `kw-arm64-user-copied`, because that branch holds the series of the checkout the copy came from and unkernel's `kernel/build.sh` never applies the series to an existing branch. After the UP kernel it runs `kernel/tools/export-patches.sh --check` on the tree's `kw-arm64-user`: the build fails unless the tree's commits export to this checkout's series, the patched architecture patch and its diffstat lines included.
 
-The sums (version `17d2448+d7.1`):
+The sums (version `d972500+d7.1`):
 
 ```
-c65686d6513b4f4ec35d8470dcd8cf3cc17da7b781f7752a8a74252deb331cb4  bundle/unkernel.wasm
-359478070ad38174c2555d09d3707bcfb6ff5a9330f13a33b57953d65965eacd  initramfs/base.cpio
-1c9c6467108580c55ce2e3431a32c8f4ea4dfd0eba1fe5fda1e30ecc3b0fcf05  initramfs/base-test.cpio
-dc80cbf124e081ebce5d874739050a407d0c92cedf3837fa79a8a10539b40942  smp.wasm
-e0a744178498fb00c1db690867447adc3a0bcdb0e47f83249ed30d9a1472a024  alpine.erofs
+7f2e32eba1610813f7b6ea26b399801d19a11ce9f822aec26e031dd0b68c8ead  bundle/unkernel.wasm
+f1a88e59fd1ada9549324e681bd81f5e9df9754e6837200af9fbf92b2fb89f98  initramfs/base.cpio
+1a38ed62322bd6edec52ba0b20de77391ac48e676ffc20b2e4e1f5ddeaba1d42  initramfs/base-test.cpio
+60f39e69e5b2fbb5c63b7f81c67da75d85c9b181c0b02d641dad9100155da9b6  smp.wasm
+a888c1f750960ab1ddeb08fee267fa848eefe505a98682b7c4647180d7895f95  alpine.erofs
 ```
 
 The tests find the set through `UNKERNEL_TEST_KERNEL` (the bundle) and the related `UNKERNEL_TEST_*` variables listed in [AGENTS.md](../AGENTS.md).
@@ -39,7 +39,7 @@ A program does not have to build the set. `wasmkernel::SET_P` pins the two files
 | `smp.wasm` | 12,231,447 bytes | `dc80cbf124e081ebce5d874739050a407d0c92cedf3837fa79a8a10539b40942` |
 | `alpine.erofs` | 4,046,848 bytes | `e0a744178498fb00c1db690867447adc3a0bcdb0e47f83249ed30d9a1472a024` |
 
-These are the same sums as in [SHA256SUMS](SHA256SUMS), and a test keeps them equal. In Rust:
+They are set P's (`17d2448+d7.1`); a test keeps them. In Rust:
 
 ```rust
 use wasmkernel_sandbox::{Config, Download, Kernels};

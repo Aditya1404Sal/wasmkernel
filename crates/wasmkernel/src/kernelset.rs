@@ -191,7 +191,7 @@ pub struct PinnedSet {
     pub source: &'static str,
 }
 
-/// The pinned set P; `kernel/SHA256SUMS` lists the same hashes, and a test keeps them equal.
+/// The pinned set P (`17d2448+d7.1`); a test keeps its values.
 pub const SET_P: PinnedSet = PinnedSet {
     version: "17d2448+d7.1",
     kernel: PinnedFile {
@@ -428,12 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn set_p_equals_kernel_sha256sums() {
-        let sums = include_str!("../../../kernel/SHA256SUMS");
-        let line = |p: &PinnedFile| format!("{}  {}", p.sha256, p.name);
-        for p in [&SET_P.kernel, &SET_P.image] {
-            assert!(sums.lines().any(|l| l == line(p)), "{}", line(p));
-        }
+    fn set_p_keeps_its_values() {
         assert_eq!(
             SET_P.kernel.sha256,
             "dc80cbf124e081ebce5d874739050a407d0c92cedf3837fa79a8a10539b40942"

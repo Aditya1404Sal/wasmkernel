@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Build the kernel set that wasmkernel's tests and the SHA256SUMS beside this file describe:
-# unkernel at 17d2448 plus 0001-stop-secondary-cpus-on-their-own-word.patch.
+# unkernel at d972500 plus 0001-stop-secondary-cpus-on-their-own-word.patch.
 #
 # It fails unless the kernels and initramfs files match SHA256SUMS; alpine.erofs needs Alpine's
 # package index from the network and is not checked. It builds no toolchain (see README.md).
 #
 # Usage: kernel/build.sh WORKDIR
-# Needs: git, node 24 (runs js/core/kpatch.ts), the toolchain unkernel's kernel/build.sh
+# Needs: git, node >= 24.20 (runs js/core/kpatch.ts), the toolchain unkernel's kernel/build.sh
 # expects (tools in $TOOLS_BIN, zig at $ZIG_DIR), and a vendor/ the toolchain was built in
 # (VENDOR_FROM: an existing checkout's vendor/ folder, which is copied, never linked).
 # UNKERNEL_REPO: where to clone unkernel from (default: upstream).
@@ -14,7 +14,7 @@ set -euo pipefail
 
 work=${1:?usage: kernel/build.sh WORKDIR}
 repo=${UNKERNEL_REPO:-https://github.com/pithings/unkernel}
-base=17d2448
+base=d972500
 here=$(cd "$(dirname "$0")" && pwd)
 TOOLS_BIN=${TOOLS_BIN:-$HOME/unkernel-up-tools/bin}
 ZIG_DIR=${ZIG_DIR:-/opt/zig}
@@ -33,11 +33,20 @@ fi
 # A copy: a branch renamed in vendor/ must not move another checkout's.
 if [ -n "${VENDOR_FROM:-}" ] && [ ! -e "$src/vendor" ]; then
   cp -a --reflink=auto "$VENDOR_FROM" "$src/vendor"
+  # unkernel's build never re-applies the series to an existing branch: move the copied one aside.
+  k=$src/vendor/src/linux-wasm-kernel
+  if [ -e "$k/.git" ] && git -C "$k" rev-parse -q --verify refs/heads/kw-arm64-user >/dev/null; then
+    git -C "$k" branch -m kw-arm64-user kw-arm64-user-copied
+    echo "renamed kw-arm64-user to kw-arm64-user-copied in the copied $k"
+  fi
 fi
 
 cd "$src"
 export PATH=$TOOLS_BIN:$ZIG_DIR:$PATH ZIG=$ZIG_DIR/zig
 kernel/build.sh kernel
+# The kernel tree's commits must export to this checkout's series, the patched one included.
+kernel/tools/export-patches.sh --check vendor/src/linux-wasm-kernel \
+  "$(sed -n 's/^LINUX_BASE=//p' kernel/build.sh)..kw-arm64-user" kernel/patches/linux
 kernel/build.sh smp
 KW_SMP=1 KW_RELEASE=1 kernel/build.sh base
 guest/build.sh distro alpine

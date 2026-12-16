@@ -1,4 +1,4 @@
-From 0a785b2c8cb29b834f73ab2007c957dcf365ffca Mon Sep 17 00:00:00 2001
+From 047bbb84787dc1608a757ae1fba927d77d3c1e0c Mon Sep 17 00:00:00 2001
 From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
 Date: Tue, 8 Dec 2026 13:35:03 +0530
 Subject: [PATCH] kernel: stop secondary cpus on their own interrupt word so
@@ -6,32 +6,41 @@ Subject: [PATCH] kernel: stop secondary cpus on their own interrupt word so
 
 After a panic, secondary CPUs waited on a private static that no notify reaches, and wasmtime cannot end a thread in a wasm wait, so an embedding host kept their threads and the guest memory until it exited. Waiting on the CPU's own word and calling sched_yield after each wake gives the host's end path a stop point.
 ---
- ...dd-the-Wasm-WebAssembly-architecture.patch | 24 ++++++++++++-------
- 1 file changed, 16 insertions(+), 8 deletions(-)
+ ...dd-the-Wasm-WebAssembly-architecture.patch | 26 ++++++++++++-------
+ 1 file changed, 17 insertions(+), 9 deletions(-)
 
 diff --git a/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch b/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch
-index 1a010f7..f02207d 100644
+index da6a9bb..5b7b6aa 100644
 --- a/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch
 +++ b/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch
-@@ -252,7 +252,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
+@@ -258,7 +258,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
   arch/wasm/kernel/reboot.c                |   46 +
   arch/wasm/kernel/setup.c                 |   70 ++
   arch/wasm/kernel/signal.c                |  324 ++++++
-- arch/wasm/kernel/smp.c                   |  291 +++++
-+ arch/wasm/kernel/smp.c                   |  299 +++++
-  arch/wasm/kernel/sync.c                  |   35 +
+- arch/wasm/kernel/smp.c                   |  314 ++++++
++ arch/wasm/kernel/smp.c                   |  322 ++++++
+  arch/wasm/kernel/sync.c                  |   75 ++
   arch/wasm/kernel/sys.c                   |   27 +
   arch/wasm/kernel/syscall_table.c         |   24 +
-@@ -8966,7 +8966,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+@@ -279,7 +279,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
+  drivers/tty/hvc/Makefile                 |    1 +
+  drivers/tty/hvc/hvc_wasm.c               |  183 ++++
+  scripts/Makefile.clang                   |    1 +
+- 106 files changed, 10878 insertions(+)
++ 106 files changed, 10886 insertions(+)
+  create mode 100644 arch/wasm/Kbuild
+  create mode 100644 arch/wasm/Kconfig
+  create mode 100644 arch/wasm/Kconfig.debug
+@@ -8985,7 +8985,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
  new file mode 100644
  --- /dev/null
  +++ b/arch/wasm/kernel/smp.c
--@@ -0,0 +1,291 @@
-+@@ -0,0 +1,299 @@
+-@@ -0,0 +1,314 @@
++@@ -0,0 +1,322 @@
  +// SPDX-License-Identifier: GPL-2.0-only
  +/*
  + * SMP: one instance of the kernel module per CPU, each in its own host
-@@ -9200,9 +9200,10 @@ new file mode 100644
+@@ -9242,9 +9242,10 @@ new file mode 100644
  +
  +static void __noreturn kw_ipi_stop(void)
  +{
@@ -44,7 +53,7 @@ index 1a010f7..f02207d 100644
  +	local_irq_disable();
  +	for (;;) {
  +		/*
-@@ -9214,11 +9215,18 @@ new file mode 100644
+@@ -9256,11 +9257,18 @@ new file mode 100644
  +		 * session ended) would end every wait at once, and the host,
  +		 * resuming CPU 0 without end, would never get to that exit.
  +		 */
