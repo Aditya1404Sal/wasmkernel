@@ -471,6 +471,11 @@ fn advancing(s: &Started, label: &str) {
     panic!("{label}: {a:?} -> {b:?}");
 }
 
+/// Whether `n` is Node's `\d+`.
+fn digits(n: &str) -> bool {
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// A `FAIL` line of `kwtest smp` that Node's `smpOk` accepts: a placement miss with nothing
 /// failed, wrong or abnormal in it.
 fn placement_miss(line: &str, cpus: usize) -> bool {
@@ -478,14 +483,50 @@ fn placement_miss(line: &str, cpus: usize) -> bool {
         "FAIL move: spread: {} threads started on CPU 0 ran on CPUs ",
         2 * cpus
     );
-    if line.starts_with(&spread) {
-        return line.ends_with(" (0 bad)");
+    if let Some(rest) = line.strip_prefix(&spread) {
+        let Some((mask, rest)) = rest.split_once(", ") else {
+            return false;
+        };
+        let mask = mask.strip_prefix("0x").unwrap_or(mask);
+        let Some((per_cpu, rest)) = rest.split_once(" per CPU after 1.2 s, ") else {
+            return false;
+        };
+        let Some((changes, rounds)) = rest
+            .strip_suffix(" fphot rounds (0 bad)")
+            .and_then(|r| r.split_once(" CPU changes in "))
+        else {
+            return false;
+        };
+        return !mask.is_empty()
+            && mask
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && !per_cpu.is_empty()
+            && per_cpu.bytes().all(|b| b.is_ascii_digit() || b == b'/')
+            && digits(changes)
+            && digits(rounds);
     }
-    if line.starts_with("FAIL move: a thread woken in read() on a CPU a busy thread keeps: ") {
-        return line.contains(" away, 0 bad, err 0)");
+    if let Some(rest) =
+        line.strip_prefix("FAIL move: a thread woken in read() on a CPU a busy thread keeps: ")
+    {
+        return rest
+            .match_indices(" away, 0 bad, err 0)")
+            .any(|(i, _)| rest[..i].rsplit_once('(').is_some_and(|(_, n)| digits(n)));
     }
-    if line.starts_with("FAIL move: exec beside a busy thread on CPU 0: ") {
-        return line.ends_with("; err 0, abnormal 0, bad 0)");
+    if let Some(rest) = line.strip_prefix("FAIL move: exec beside a busy thread on CPU 0: ") {
+        let Some(rest) = rest.strip_suffix("; err 0, abnormal 0, bad 0)") else {
+            return false;
+        };
+        let Some((moved, rest)) = rest.split_once(" of ") else {
+            return false;
+        };
+        let Some((total, cpus)) = rest.split_once(" new images started on another CPU (") else {
+            return false;
+        };
+        return digits(moved)
+            && digits(total)
+            && !cpus.is_empty()
+            && cpus.bytes().all(|b| b.is_ascii_digit() || b == b'+');
     }
     let Some(rest) = line.strip_prefix("FAIL smp: ") else {
         return false;
@@ -503,25 +544,76 @@ fn placement_miss(line: &str, cpus: usize) -> bool {
         && got[0] == want[0]
         && got[1].strip_prefix("cas ") == Some(want[1])
         && got[2].strip_prefix("mutex ") == Some(want[2])
+        && want.iter().all(|n| digits(n))
+}
+
+/// Node's check of `kwtest smp` after a restore: the summary line is there, and every `FAIL`
+/// line is a placement miss.
+fn restored_smp_ok(out: &str, cpus: usize) -> bool {
+    let summary = out.match_indices("kwtest: ").any(|(i, m)| {
+        out[i + m.len()..]
+            .split_once(" failure(s)")
+            .is_some_and(|(n, _)| digits(n))
+    });
+    summary
+        && out
+            .lines()
+            .filter(|l| l.starts_with("FAIL"))
+            .all(|l| placement_miss(l, cpus))
 }
 
 #[test]
 fn placement_misses_are_nodes() {
     let spread = "FAIL move: spread: 4 threads started on CPU 0 ran on CPUs 0x1, 1/0 per CPU after 1.2 s, 0 CPU changes in 1 fphot rounds (0 bad)";
     assert!(placement_miss(spread, 2));
+    assert!(!placement_miss(spread, 3));
+    assert!(!placement_miss(&spread.replace("(0 bad)", "(1 bad)"), 2));
+    assert!(!placement_miss(
+        &spread.replace("(0 bad)", "(5 bad) (0 bad)"),
+        2
+    ));
+    assert!(!placement_miss(&spread.replace("1.2 s", "1.3 s"), 2));
+    let woken = "FAIL move: a thread woken in read() on a CPU a busy thread keeps: 3 of 4 (2 away, 0 bad, err 0)";
+    assert!(placement_miss(woken, 2));
+    assert!(!placement_miss(&woken.replace("(2 away", "(x away"), 2));
+    assert!(!placement_miss(&woken.replace("0 bad", "1 bad"), 2));
+    let exec = "FAIL move: exec beside a busy thread on CPU 0: 1 of 4 new images started on another CPU (1+0; err 0, abnormal 0, bad 0)";
+    assert!(placement_miss(exec, 2));
+    assert!(!placement_miss(
+        &exec.replace("abnormal 0", "abnormal 1"),
+        2
+    ));
+    assert!(!placement_miss(&exec.replace("1 of 4", "x of 4"), 2));
     assert!(placement_miss(
         "FAIL smp: x atomic add 5, cas 6, mutex 7 (want 5, 6, 7)",
         2
     ));
-    assert!(!placement_miss(&spread.replace("(0 bad)", "(1 bad)"), 2));
     assert!(!placement_miss(
         "FAIL smp: x atomic add 5, cas 6, mutex 7 (want 5, 6, 8)",
+        2
+    ));
+    assert!(!placement_miss(
+        "FAIL smp: x atomic add x, cas x, mutex x (want x, x, x)",
         2
     ));
     assert!(!placement_miss(
         "FAIL move: sched_setaffinity on a busy thread: 5/6 moved, call took <= 0 ms, move <= 2192 ms",
         2
     ));
+}
+
+#[test]
+fn restored_smp_ok_is_nodes() {
+    let miss = "FAIL move: spread: 4 threads started on CPU 0 ran on CPUs 0x1, 1/0 per CPU after 1.2 s, 0 CPU changes in 1 fphot rounds (0 bad)";
+    let affinity = "FAIL move: sched_setaffinity on a busy thread: 5/6 moved, call took <= 0 ms, move <= 2192 ms";
+    assert!(!restored_smp_ok("sh: kwtest: not found", 2));
+    assert!(restored_smp_ok("kwtest: 0 failure(s)", 2));
+    assert!(restored_smp_ok(&format!("{miss}\nkwtest: 1 failure(s)"), 2));
+    assert!(!restored_smp_ok(
+        &format!("{affinity}\nkwtest: 1 failure(s)"),
+        2
+    ));
+    assert!(!restored_smp_ok(&format!("{miss}\n"), 2));
 }
 
 const COUNTER: &str = "n % 50";
@@ -572,13 +664,7 @@ fn smp_busy_on_every_cpu_saved_repeatedly_and_restored() {
     let cmd = "kwtest smp > /tmp/smp.log 2>&1; echo ok=$(grep -c '^ok' /tmp/smp.log); grep -v '^ok' /tmp/smp.log";
     let smp = sh(&r, cmd, Duration::from_secs(600));
     eprintln!("kwtest smp after the restore:\n{smp}");
-    assert!(smp.contains("kwtest: "), "{smp}");
-    assert!(
-        smp.lines()
-            .filter(|l| l.starts_with("FAIL"))
-            .all(|l| placement_miss(l, 2)),
-        "{smp}"
-    );
+    assert!(restored_smp_ok(&smp, 2), "{smp}");
     r.m.stop(Exit {
         code: 124,
         reason: "test".into(),
