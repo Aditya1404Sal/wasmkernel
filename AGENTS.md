@@ -1832,10 +1832,11 @@ the other's device: `Shm::cli()` and `Shm::closed()`, and
   - `out` and `log` (of `Machine::start` and `run`) are called on the
     machine's threads: the CPU thread writes the console and log lines of
     its own (the JIT's, at `sched_yield` and `poll_oneoff`), and the
-    channel and network threads write theirs. A writer that blocks stalls
-    the guest's CPU or the channel, as a slow terminal stalls the CLI. A
-    bounded queue to a writer thread, for an embedder whose writers block,
-    is not built yet.
+    channel and network threads write theirs; `log` also gets the
+    distro's missing-account warning on the thread of the `exec` or
+    `spawn` that met it. A writer that blocks stalls the guest's CPU or
+    the channel, as a slow terminal stalls the CLI. A bounded queue to a
+    writer thread, for an embedder whose writers block, is not built yet.
   - A SIGNAL goes behind the input written before it, and kwtty does not
     read its socket while the program's stdin is full, so a program that
     does not read its input may never get a `kill`. `close()` or a drop

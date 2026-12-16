@@ -221,7 +221,8 @@ pub struct Download {
 }
 
 impl Download {
-    /// `SET_P` at its URL.
+    /// `SET_P` at its URL, a release that answers 404 until it is published: until then give
+    /// `url` a copy, or use `KernelSet::from_dir`.
     pub fn pinned() -> Download {
         Download::of(&SET_P)
     }

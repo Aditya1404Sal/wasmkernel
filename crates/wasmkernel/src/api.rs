@@ -167,7 +167,8 @@ impl Machine {
     /// snapshot restored); Err holds the exit `run` would have returned and its kind. `control`
     /// is this machine's alone: one another start took gives exit 1 `this Control already ran a
     /// machine` (`ControlUsed`), and one stopped before the start gives that stop (`Stopped`).
-    /// `out` and `log` are called on the machine's threads and must not block.
+    /// `out` and `log` are called on the machine's threads and must not block; `log` also on an
+    /// `exec` or `spawn` caller's thread, for the distro's missing-account warning.
     pub fn start(
         opts: Options,
         control: Arc<Control>,

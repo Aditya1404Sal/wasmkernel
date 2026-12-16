@@ -58,7 +58,7 @@ pub enum Distro {
     /// checkout, the release's image, downloaded once.
     Name(String),
     /// An image file; `sha256` (64 lowercase hex digits) is its identity in a snapshot, so the
-    /// snapshot restores from any copy of the image.
+    /// snapshot restores from any copy of the image. It is the caller's word, not checked.
     File {
         path: PathBuf,
         sha256: Option<String>,
