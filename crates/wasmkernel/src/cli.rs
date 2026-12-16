@@ -641,7 +641,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                 let v = value("N")?;
                 match count::<u32>(v).filter(|n| (1..=32).contains(n)) {
                     Some(n) => once(&mut cpus, n, a)?,
-                    None => return Err(format!("--cpus {v}: 1 to 32 CPUs")),
+                    // Node's text, with its literal N.
+                    None => return Err("--cpus N: 1 to 32 CPUs".into()),
                 }
             }
             "--smp" => {
@@ -1143,10 +1144,7 @@ mod tests {
             assert_eq!(cpus(&["k", "--cpus", &n.to_string()]), n);
         }
         for bad in ["0", "33", "x", "-1", "", "2.5"] {
-            assert_eq!(
-                refused(&["k", "--cpus", bad]),
-                format!("--cpus {bad}: 1 to 32 CPUs")
-            );
+            assert_eq!(refused(&["k", "--cpus", bad]), "--cpus N: 1 to 32 CPUs");
         }
         assert!(refused(&["k", "--cpus"]).contains("--cpus"));
         assert!(refused(&["k", "--cpus", "2", "--cpus", "3"]).contains("--cpus"));

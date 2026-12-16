@@ -1058,11 +1058,7 @@ fn cpus_33_exits_255_with_nodes_text() {
             Duration::from_secs(20),
         );
         assert_eq!(d.status.code(), Some(255), "{d:?}");
-        assert_eq!(
-            d.err,
-            format!("[host] --cpus {bad}: 1 to 32 CPUs\n"),
-            "{d:?}"
-        );
+        assert_eq!(d.err, "[host] --cpus N: 1 to 32 CPUs\n", "{d:?}");
     }
 }
 
