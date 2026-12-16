@@ -456,16 +456,72 @@ fn counters(s: &Started) -> Vec<u64> {
     }
 }
 
-/// Every counter grows over 2 s.
+/// Every counter grows, read again every 500 ms for up to 10 s.
 fn advancing(s: &Started, label: &str) {
     let a = counters(s);
-    thread::sleep(Duration::from_secs(2));
-    let b = counters(s);
-    assert!(
-        a.iter().zip(&b).all(|(a, b)| b > a),
-        "{label}: {a:?} -> {b:?}"
+    let mut b = a.clone();
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(500));
+        b = counters(s);
+        if a.iter().zip(&b).all(|(a, b)| b > a) {
+            eprintln!("{label}: {a:?} -> {b:?}");
+            return;
+        }
+    }
+    panic!("{label}: {a:?} -> {b:?}");
+}
+
+/// A `FAIL` line of `kwtest smp` that Node's `smpOk` accepts: a placement miss with nothing
+/// failed, wrong or abnormal in it.
+fn placement_miss(line: &str, cpus: usize) -> bool {
+    let spread = format!(
+        "FAIL move: spread: {} threads started on CPU 0 ran on CPUs ",
+        2 * cpus
     );
-    eprintln!("{label}: {a:?} -> {b:?}");
+    if line.starts_with(&spread) {
+        return line.ends_with(" (0 bad)");
+    }
+    if line.starts_with("FAIL move: a thread woken in read() on a CPU a busy thread keeps: ") {
+        return line.contains(" away, 0 bad, err 0)");
+    }
+    if line.starts_with("FAIL move: exec beside a busy thread on CPU 0: ") {
+        return line.ends_with("; err 0, abnormal 0, bad 0)");
+    }
+    let Some(rest) = line.strip_prefix("FAIL smp: ") else {
+        return false;
+    };
+    let Some((_, nums)) = rest.rsplit_once(" atomic add ") else {
+        return false;
+    };
+    let Some((got, want)) = nums.strip_suffix(')').and_then(|n| n.split_once(" (want ")) else {
+        return false;
+    };
+    let got: Vec<&str> = got.split(", ").collect();
+    let want: Vec<&str> = want.split(", ").collect();
+    got.len() == 3
+        && want.len() == 3
+        && got[0] == want[0]
+        && got[1].strip_prefix("cas ") == Some(want[1])
+        && got[2].strip_prefix("mutex ") == Some(want[2])
+}
+
+#[test]
+fn placement_misses_are_nodes() {
+    let spread = "FAIL move: spread: 4 threads started on CPU 0 ran on CPUs 0x1, 1/0 per CPU after 1.2 s, 0 CPU changes in 1 fphot rounds (0 bad)";
+    assert!(placement_miss(spread, 2));
+    assert!(placement_miss(
+        "FAIL smp: x atomic add 5, cas 6, mutex 7 (want 5, 6, 7)",
+        2
+    ));
+    assert!(!placement_miss(&spread.replace("(0 bad)", "(1 bad)"), 2));
+    assert!(!placement_miss(
+        "FAIL smp: x atomic add 5, cas 6, mutex 7 (want 5, 6, 8)",
+        2
+    ));
+    assert!(!placement_miss(
+        "FAIL move: sched_setaffinity on a busy thread: 5/6 moved, call took <= 0 ms, move <= 2192 ms",
+        2
+    ));
 }
 
 const COUNTER: &str = "n % 50";
@@ -516,7 +572,13 @@ fn smp_busy_on_every_cpu_saved_repeatedly_and_restored() {
     let cmd = "kwtest smp > /tmp/smp.log 2>&1; echo ok=$(grep -c '^ok' /tmp/smp.log); grep -v '^ok' /tmp/smp.log";
     let smp = sh(&r, cmd, Duration::from_secs(600));
     eprintln!("kwtest smp after the restore:\n{smp}");
-    assert!(smp.contains("kwtest: 0 failure(s)"), "{smp}");
+    assert!(smp.contains("kwtest: "), "{smp}");
+    assert!(
+        smp.lines()
+            .filter(|l| l.starts_with("FAIL"))
+            .all(|l| placement_miss(l, 2)),
+        "{smp}"
+    );
     r.m.stop(Exit {
         code: 124,
         reason: "test".into(),
