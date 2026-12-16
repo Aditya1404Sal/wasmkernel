@@ -422,7 +422,7 @@ impl Running {
 
     fn poll_settle(
         &mut self,
-        cx: &Context<'_>,
+        cx: &mut Context<'_>,
         end: &Result<End, SessionError>,
     ) -> Poll<Result<Exit, Error>> {
         let keeper = &self.owner.inner.keeper;

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::{block_on, config, eventually, ps, slack, stdout, test_set};
 use wasmkernel_sandbox::{
-    Exit, Limits, Output, Owner, OwnerSpec, Running, Sandbox, Sandboxes, Stream,
+    Cmd, Error, Exit, Limits, Output, Owner, OwnerSpec, Running, Sandbox, Sandboxes, Stream,
 };
 
 fn secs(n: u64) -> Duration {
@@ -149,6 +149,25 @@ fn poll_output_runs_without_a_thread() {
         block_on(poll_fn(|cx| running.poll_wait(cx))),
         Ok(Exit::Status(3))
     );
+    owner.close();
+}
+
+#[test]
+fn a_polled_command_whose_sandbox_powers_off_ends_sandbox_ended() {
+    let Some((owner, sb)) = sandbox("poll-poweroff") else {
+        return;
+    };
+    let mut running = sb
+        .spawn(Cmd::new("poweroff -f").root(), Limits::default())
+        .unwrap();
+    let t = Instant::now();
+    let exit = block_on(poll_fn(|cx| running.poll_wait(cx)));
+    // The exit is told before the session ends: no wait for a timer.
+    assert!(
+        matches!(&exit, Err(Error::SandboxEnded(why)) if why.starts_with("exit ")),
+        "{exit:?}"
+    );
+    assert!(t.elapsed() < slack(secs(2)), "{:?}", t.elapsed());
     owner.close();
 }
 

@@ -22,10 +22,9 @@ use crate::running::{EndGuard, Job, Running, Stop, end_later, stop};
 use crate::shell;
 use crate::slot::Slot;
 
-/// How long a lost session waits for its machine's end to show.
+/// How long a lost session waits for its machine's end to show: a guest that shuts down kills
+/// kwtty before the kernel halts.
 const MACHINE_END_WAIT: Duration = Duration::from_secs(3);
-/// How often a poller that waits for a lost session's machine end looks again.
-const LOST_LOOK: Duration = Duration::from_millis(20);
 /// The group kill's bound for reaching kwtty and for running.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 /// One read of a command's output.
@@ -526,30 +525,25 @@ pub(crate) fn exit_here(job: &Job, end: &Result<End, SessionError>) -> Result<Ex
     settle(job.stopped(), said)
 }
 
-/// A lost session's wait for its machine's end, polled: a keeper timer wakes the poller.
+/// A lost session's wait for its machine's end, polled: the exit wakes the poller, and one keeper
+/// timer ends the wait.
 pub(crate) struct LostWait {
     until: Instant,
     otherwise: Error,
-    look: Option<Duration>,
-}
-
-/// The delay after `prev`: 1 ms doubling up to `LOST_LOOK`, since the first look misses by microseconds.
-fn next_look(prev: Option<Duration>) -> Duration {
-    prev.map_or(Duration::from_millis(1), |p| (p * 2).min(LOST_LOOK))
+    timer: bool,
 }
 
 impl LostWait {
-    fn poll(&mut self, cx: &Context<'_>, machine: &Machine, keeper: &Keeper) -> Poll<Error> {
-        if let Some(ended) = ended_now(machine) {
-            return Poll::Ready(ended);
+    fn poll(&mut self, cx: &mut Context<'_>, machine: &Machine, keeper: &Keeper) -> Poll<Error> {
+        if let Poll::Ready(exit) = machine.poll_wait(cx) {
+            return Poll::Ready(Error::SandboxEnded(end_reason(&exit)));
         }
-        let now = Instant::now();
-        if now >= self.until {
+        if Instant::now() >= self.until {
             return Poll::Ready(self.otherwise.clone());
         }
-        let look = next_look(self.look);
-        self.look = Some(look);
-        keeper.wake_at((now + look).min(self.until), cx.waker().clone());
+        if !std::mem::replace(&mut self.timer, true) {
+            keeper.wake_at(self.until, cx.waker().clone());
+        }
         Poll::Pending
     }
 }
@@ -559,7 +553,7 @@ pub(crate) fn poll_exit(
     job: &Job,
     end: &Result<End, SessionError>,
     lost: &mut Option<LostWait>,
-    cx: &Context<'_>,
+    cx: &mut Context<'_>,
     keeper: &Keeper,
 ) -> Poll<Result<Exit, Error>> {
     let said = match said(end, &job.machine) {
@@ -568,7 +562,7 @@ pub(crate) fn poll_exit(
             let wait = lost.get_or_insert_with(|| LostWait {
                 until: Instant::now() + MACHINE_END_WAIT,
                 otherwise,
-                look: None,
+                timer: false,
             });
             Err(ready!(wait.poll(cx, &job.machine, keeper)))
         }
@@ -720,18 +714,6 @@ pub(crate) fn read_file(at: &Place<'_>, path: &str, who: Who) -> Result<Vec<u8>,
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_lost_wait_looks_again_after_1_2_4_8_16_then_20_ms() {
-        let mut prev = None;
-        let mut seen = Vec::new();
-        for _ in 0..7 {
-            let next = next_look(prev);
-            seen.push(next.as_millis());
-            prev = Some(next);
-        }
-        assert_eq!(seen, [1, 2, 4, 8, 16, 20, 20]);
-    }
 
     #[test]
     fn the_time_limit_is_the_default_or_within_the_max() {
