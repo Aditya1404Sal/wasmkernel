@@ -2,25 +2,33 @@
 
 Named Linux sandboxes with no async runtime. Each sandbox is a wasmkernel machine with 1 to 16 CPUs. It starts from one prepared base, runs commands with time limits and streamed output, takes files in and out as bytes, saves, and comes back after a restart. `fork` branches a running sandbox into a new one, and both run on. Owners keep their sandboxes apart.
 
-```rust
+```rust,no_run
 use std::time::Duration;
 use wasmkernel_sandbox::{Config, Egress, KernelSet, Kernels, Limits, Sandboxes};
 
-let sandboxes = Sandboxes::new(Config {
-    kernels: Kernels::Set(KernelSet::from_dir("kernels/d972500-d7.1")?),
-    cpus: 4,
-    prepare: "/etc/kw-apk-enable && apk add python3 git".into(),
-    egress: Egress::allow_hosts(["dl-cdn.alpinelinux.org"]),
-    save_dir: Some("saves".into()),
-    ..Default::default()
-})?;
-let sb = sandboxes.open("task-42")?;            // about 25 ms from the base in memory
-let out = sb.run("python3 -c 'print(1)'", Limits::time(Duration::from_secs(5)))?;
-let try_b = sb.fork("task-42-b")?;              // about 35 ms; the parent pauses about 10 ms
-sb.save()?;                                     // survives a restart
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let sandboxes = Sandboxes::new(Config {
+        kernels: Kernels::Set(KernelSet::from_dir("kernels")?),
+        cpus: 4,
+        prepare: "/etc/kw-apk-enable && apk add python3".into(),
+        egress: Egress::allow_hosts(["dl-cdn.alpinelinux.org"]),
+        save_dir: Some("saves".into()),
+        ..Default::default()
+    })?;
+
+    let sb = sandboxes.open("task-42")?; // about 25 ms from the base in memory
+    let out = sb.run("python3 -c 'print(6 * 7)'", Limits::time(Duration::from_secs(5)))?;
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+
+    let copy = sb.fork("task-42-b")?; // about 35 ms; the parent pauses about 10 ms
+    copy.run("echo only in the copy > /root/note", Limits::default())?;
+
+    sb.save()?; // survives a restart
+    Ok(())
+}
 ```
 
-The numbers and their sources are in the [top README](../../README.md#what-it-costs) and in the crate docs (`cargo doc -p wasmkernel-sandbox --open`).
+The [quick start](../../README.md#quick-start) shows how to get the kernel set and add the crate. The numbers and their sources are in the [top README](../../README.md#what-it-costs) and in the crate docs (`cargo doc -p wasmkernel-sandbox --open`).
 
 ## Config
 

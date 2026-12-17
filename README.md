@@ -1,46 +1,115 @@
-# wasmkernel
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wasmkernel-logo-dark.svg">
+    <img src="assets/wasmkernel-logo-light.svg" alt="wasmkernel" width="360">
+  </picture>
+</p>
 
-Named Linux sandboxes for Rust programs and AI agents, on wasmtime. A sandbox starts in tens of milliseconds, forks while it runs, saves its whole state and comes back after a restart. It runs [unkernel](https://github.com/pithings/unkernel)'s Linux kernel, compiled to wasm, on wasmtime 48. Each sandbox is one machine with 1 to 16 CPUs.
+<p align="center">
+  <b>Linux sandboxes for Rust programs and AI agents, on wasmtime.</b><br>
+  Open one in 25 ms. Fork it while it runs. Save it, and get it back after a restart.
+</p>
 
-```rust
+<p align="center">
+  Rust 1.95+ · wasmtime 48 · macOS and Linux · 1 to 16 CPUs · MIT
+</p>
+
+Each sandbox is a Linux machine with Alpine and `apk`. It runs [unkernel](https://github.com/pithings/unkernel)'s Linux kernel, compiled to WebAssembly, inside your process: no VM, no container and no root.
+
+With it you can:
+
+- run code that an agent wrote, with a time limit, a CPU count, a memory size and a list of the hosts it can reach;
+- try two ideas from the same point: `fork` copies a running sandbox in about 35 ms;
+- keep a sandbox across restarts: `save` it, and the next `open` of its name restores it.
+
+## Quick start
+
+**1. Get the kernel set** (16 MB): the kernel and the Alpine image, from a release of this repository.
+
+```sh
+gh release download kernels-d972500-d7.1 --repo Aditya1404Sal/wasmkernel \
+    --dir kernels --pattern smp.wasm --pattern alpine.erofs --pattern SHA256SUMS
+```
+
+**2. Add the crate.** While this repository is private, Cargo must fetch it with your git login: set `CARGO_NET_GIT_FETCH_WITH_CLI=true`, or `net.git-fetch-with-cli = true` in `.cargo/config.toml`.
+
+```toml
+[dependencies]
+wasmkernel-sandbox = { git = "https://github.com/Aditya1404Sal/wasmkernel" }
+```
+
+**3. Write `src/main.rs`.**
+
+```rust,no_run
 use std::time::Duration;
 use wasmkernel_sandbox::{Config, Egress, KernelSet, Kernels, Limits, Sandboxes};
 
-let sandboxes = Sandboxes::new(Config {
-    kernels: Kernels::Set(KernelSet::from_dir("kernels/d972500-d7.1")?),
-    cpus: 4,
-    prepare: "/etc/kw-apk-enable && apk add python3 git".into(),
-    egress: Egress::allow_hosts(["dl-cdn.alpinelinux.org"]),
-    save_dir: Some("saves".into()),
-    ..Default::default()
-})?;
-let sb = sandboxes.open("task-42")?;            // about 25 ms from the base in memory
-let out = sb.run("python3 -c 'print(1)'", Limits::time(Duration::from_secs(5)))?;
-let try_b = sb.fork("task-42-b")?;              // about 35 ms; the parent pauses about 10 ms
-sb.save()?;                                     // survives a restart
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let sandboxes = Sandboxes::new(Config {
+        kernels: Kernels::Set(KernelSet::from_dir("kernels")?),
+        cpus: 4,
+        prepare: "/etc/kw-apk-enable && apk add python3".into(),
+        egress: Egress::allow_hosts(["dl-cdn.alpinelinux.org"]),
+        save_dir: Some("saves".into()),
+        ..Default::default()
+    })?;
+
+    let sb = sandboxes.open("task-42")?;
+    let out = sb.run("python3 -c 'print(6 * 7)'", Limits::time(Duration::from_secs(5)))?;
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+
+    let copy = sb.fork("task-42-b")?;
+    copy.run("echo only in the copy > /root/note", Limits::default())?;
+
+    sb.save()?;
+    Ok(())
+}
 ```
+
+**4. Run it** with `cargo run --release`. It prints `42`.
+
+- The first run builds the base that every sandbox starts from: it compiles the kernel (about 0.5 s, then cached), boots it and runs `prepare`, which installs Python from the Alpine mirror (about 4 s).
+- Later runs load the base from `saves/`, and `open("task-42")` restores the saved sandbox. The whole program then takes about 0.8 s.
 
 `prepare` runs once as root in the base, exactly as given. A `prepare` that uses `apk` starts with `/etc/kw-apk-enable &&`, and it needs `egress` to reach the package mirror: the default, `Egress::None`, allows no connection and no DNS.
 
+## Requirements
+
+- Rust 1.95 or later (wasmtime 48's floor). The first build of your project compiles wasmtime and Cranelift: about 1 min 15 s on an Apple M5 Pro.
+- macOS or Linux. Tested on arm64: an Apple M5 Pro Mac and an arm64 Linux VM. x86_64 is a target too, but it is not tested.
+- Disk:
+  - the compiled kernel, 24 MB, in the cache folder (`Config::cache_dir`; by default `~/Library/Caches/wasmkernel` on macOS and `~/.cache/wasmkernel` on Linux). Each kernel build adds one file, and old files stay. You can delete the folder at any time: the next start compiles again.
+  - the base, in `save_dir`: 3.4 to 3.8 MB with an empty `prepare`, about 30 MB with Python, git, curl and jq. A base is built once for each kernel set, CPU count, memory size, task limit, state folder and `prepare`.
+  - each saved sandbox, in `save_dir`: 3.6 to 4.7 MB with an empty `prepare`, 30 to 32 MB with Python, git, curl and jq.
+- Memory: each sandbox has `Config::memory_mib` of guest memory (default 512 MiB). An idle sandbox uses 48 to 100 MiB of RSS.
+- On Linux, `vm.max_map_count` limits how many sandboxes one process can hold. `Sandboxes::new` lowers `limits.max_sandboxes` to fit.
+
 ## What it costs
 
-Measured on an Apple M5 Pro Mac and on an arm64 Linux VM, with the pinned kernel set, at 1, 2 and 4 CPUs. Each figure is a median, and the range covers both machines and the three CPU counts. To measure your own machine, run `cargo test --release -p wasmkernel-sandbox --test probes numbers -- --exact --ignored --nocapture` with `WASMKERNEL_TEST_CPUS` set to the CPU count.
+Measured on an Apple M5 Pro Mac with the pinned kernel set (`d972500+d7.1`), at 1, 2 and 4 CPUs, on 2026-12-17. Each figure is a median, and a range covers the three CPU counts. To measure your own machine, run `cargo test --release -p wasmkernel-sandbox --test probes numbers -- --exact --ignored --nocapture` with `WASMKERNEL_TEST_SET` set to a kernel set folder and `WASMKERNEL_TEST_CPUS` to the CPU count.
 
-| What | Median |
+| Once | Median |
 |---|---|
-| `Sandboxes::new` with a kernel set you have | 27 to 29 ms |
-| `open` from the base in memory | about 25 ms |
-| `fork`, call to return | 34 to 38 ms |
-| The parent's pause during `fork` (the live snapshot) | 9 to 11 ms |
-| The first command in a new fork | 23 ms at 1 CPU, 6 to 7 ms at 2 and 4 CPUs |
-| A command in a warm sandbox (`true`) | 3.5 to 4.3 ms |
-| `save`, empty `prepare` | 37 to 64 ms; 3.3 to 4.7 MB on disk (zstd), 28 to 50 MB raw |
-| `save`, with Python, git, curl and jq | 0.22 to 0.34 s (all runs); 33 to 35 MB on disk, 118 to 139 MB raw |
-| A restore in a new `Sandboxes`, empty `prepare` | 35 to 49 ms |
-| A restore in a new `Sandboxes`, with Python, git, curl and jq | 0.12 to 0.13 s |
+| Compile the kernel (the first start on a machine) | about 0.5 s; 24 MB in the cache folder |
+| Build the base, empty `prepare` | 0.23 to 0.37 s; 3.4 to 3.8 MB on disk |
+| Build the base with `apk add python3 git curl jq` | 4.2 to 4.5 s, mostly the download; about 30 MB on disk |
+| Load the base in a later process | about 45 ms |
+
+| Every time | Median |
+|---|---|
+| `Sandboxes::new` with a kernel set you have | 27 to 28 ms |
+| `open` from the base in memory | 24 to 25 ms |
+| `fork`, call to return | 34 to 36 ms |
+| The parent's pause during `fork` (the live snapshot) | 9 to 10 ms |
+| The first command in a new fork | 15 ms at 1 CPU, 6 ms at 2 and 4 CPUs |
+| A command in a warm sandbox (`true`) | 3.0 to 4.6 ms |
+| `save`, empty `prepare` | 46 to 63 ms; 3.6 to 4.7 MB on disk |
+| `save`, with Python, git, curl and jq | 0.22 to 0.26 s; 30 to 32 MB on disk |
+| A restore in a new `Sandboxes`, empty `prepare` | 36 to 51 ms |
+| A restore in a new `Sandboxes`, with Python, git, curl and jq | about 0.1 s |
 | One idle sandbox adds | 3, 5 and 7 threads at 1, 2 and 4 CPUs; 48 to 100 MiB of RSS |
 
-At 2 CPUs and more, the first `fork` right after a command takes 80 to 170 ms: the kernel is still finishing the grace periods that the command started. Later forks take the time above.
+The first `fork` right after a command takes a little longer: 38 to 58 ms.
 
 ## CPUs
 
@@ -74,11 +143,11 @@ cd examples/native-agent
 cargo +stable run --release -- --set ../../kernels/d972500-d7.1 --offline --save-dir saves --cache-dir cache
 ```
 
-Offline, at 2 CPUs, a save is about 3.7 MB. Online, the base has `python3` (installed by the `prepare` text `/etc/kw-apk-enable && apk add python3`), and a save is about 24 MB.
+Offline, at 2 CPUs, a save is about 3.7 MB. Online, the base has `python3` (installed by the `prepare` text `/etc/kw-apk-enable && apk add python3`), and a save is about 25 MB.
 
 ## The kernel set
 
-A sandbox needs a kernel and an Alpine image. `KernelSet::from_dir` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both. `Download::pinned()` fetches the pinned set into a cache and checks it; its URL is a release of this repository. While the repository is private that URL answers 404 to a download without a token, and `Download` sends none: fetch the two files by hand (for example `gh release download kernels-d972500-d7.1 --repo Aditya1404Sal/wasmkernel`) and load them with `KernelSet::from_dir`, or point `Download::url` at a copy. See [kernel/README.md](kernel/README.md).
+A sandbox needs a kernel and an Alpine image. `KernelSet::from_dir` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both (the release's own `SHA256SUMS` does). `Download::pinned()` fetches the pinned set into a cache and checks it; its URL is a release of this repository. While the repository is private that URL answers 404 to a download without a token, and `Download` sends none: fetch the files as in step 1 of the quick start and load them with `KernelSet::from_dir`, or point `Download::url` at a copy. See [kernel/README.md](kernel/README.md).
 
 The tests and the CLI need the full set: a bundle, an SMP kernel, initramfs files and an Alpine image. The tests that read an unkernel checkout (`js/cli.ts`) take its folder from `UNKERNEL_DIR` and fail without it.
 

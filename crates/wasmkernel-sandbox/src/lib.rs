@@ -34,28 +34,34 @@
 //!
 //! # What it costs
 //!
-//! Measured on an Apple M5 Pro Mac and on an arm64 Linux VM, with the pinned kernel set, at 1, 2
-//! and 4 CPUs. Each figure is a median, and the range covers both machines and the three CPU
-//! counts. To measure your own machine, run `cargo test --release -p wasmkernel-sandbox --test
-//! probes numbers -- --exact --ignored --nocapture` with `WASMKERNEL_TEST_CPUS` set to the CPU
-//! count.
+//! Measured on an Apple M5 Pro Mac with the pinned kernel set (`d972500+d7.1`), at 1, 2 and 4
+//! CPUs, on 2026-12-17. Each figure is a median, and a range covers the three CPU counts. To
+//! measure your own machine, run `cargo test --release -p wasmkernel-sandbox --test probes numbers
+//! -- --exact --ignored --nocapture` with `WASMKERNEL_TEST_SET` set to a kernel set folder and
+//! `WASMKERNEL_TEST_CPUS` to the CPU count.
 //!
-//! | What | Median |
+//! | Once | Median |
 //! |---|---|
-//! | `Sandboxes::new` with a kernel set you have | 27 to 29 ms |
-//! | `open` from the base in memory | about 25 ms |
-//! | `fork`, call to return | 34 to 38 ms |
-//! | The parent's pause during `fork` (the live snapshot) | 9 to 11 ms |
-//! | The first command in a new fork | 23 ms at 1 CPU, 6 to 7 ms at 2 and 4 CPUs |
-//! | A command in a warm sandbox (`true`) | 3.5 to 4.3 ms |
-//! | `save`, empty `prepare` | 37 to 64 ms; 3.3 to 4.7 MB on disk (zstd), 28 to 50 MB raw |
-//! | `save`, with Python, git, curl and jq | 0.22 to 0.34 s (all runs); 33 to 35 MB on disk, 118 to 139 MB raw |
-//! | A restore in a new `Sandboxes`, empty `prepare` | 35 to 49 ms |
-//! | A restore in a new `Sandboxes`, with Python, git, curl and jq | 0.12 to 0.13 s |
+//! | Compile the kernel (the first start on a machine) | about 0.5 s; 24 MB in the cache folder |
+//! | Build the base, empty `prepare` | 0.23 to 0.37 s; 3.4 to 3.8 MB on disk |
+//! | Build the base with `apk add python3 git curl jq` | 4.2 to 4.5 s, mostly the download; about 30 MB on disk |
+//! | Load the base in a later process | about 45 ms |
+//!
+//! | Every time | Median |
+//! |---|---|
+//! | `Sandboxes::new` with a kernel set you have | 27 to 28 ms |
+//! | `open` from the base in memory | 24 to 25 ms |
+//! | `fork`, call to return | 34 to 36 ms |
+//! | The parent's pause during `fork` (the live snapshot) | 9 to 10 ms |
+//! | The first command in a new fork | 15 ms at 1 CPU, 6 ms at 2 and 4 CPUs |
+//! | A command in a warm sandbox (`true`) | 3.0 to 4.6 ms |
+//! | `save`, empty `prepare` | 46 to 63 ms; 3.6 to 4.7 MB on disk (zstd), 29 to 48 MB raw |
+//! | `save`, with Python, git, curl and jq | 0.22 to 0.26 s; 30 to 32 MB on disk |
+//! | A restore in a new `Sandboxes`, empty `prepare` | 36 to 51 ms |
+//! | A restore in a new `Sandboxes`, with Python, git, curl and jq | about 0.1 s |
 //! | One idle sandbox adds | 3, 5 and 7 threads at 1, 2 and 4 CPUs; 48 to 100 MiB of RSS |
 //!
-//! At 2 CPUs and more, the first `fork` right after a command takes 80 to 170 ms: the kernel is
-//! still finishing the grace periods that the command started. Later forks take the time above.
+//! The first `fork` right after a command takes a little longer: 38 to 58 ms.
 //!
 //! # CPUs
 //!
@@ -123,6 +129,16 @@ pub use wasmkernel::{Download, KernelSet, PinnedSet, SET_Q, Snapshot};
 use command::Place;
 use keeper::OwnerAlive;
 use registry::{Inner, OwnerState};
+
+/// The quick start in the top README compiles as written.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct WorkspaceReadme;
+
+/// The example in this crate's README compiles as written.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct CrateReadme;
 
 /// Every sandbox of one config: the base, the limits and the keeper thread. Clones share them.
 #[derive(Clone)]
