@@ -105,9 +105,8 @@ pub(crate) struct CpuLane {
     _memory: SharedMemory,
 }
 
-// SAFETY: a LaneCpu stays on its CPU's thread (L1) because it lives in that CPU's HostState, and
-// each Store with its data is made, used and dropped on its CPU's thread (T1); wasmtime asks for
-// Send only because an async call could move a Store, which this host never does.
+// SAFETY: it lives in its CPU's HostState, and that Store is made, used and dropped on the CPU's
+// thread (T1), so the LaneCpu never leaves it (L1); wasmtime asks Send of every Store's data.
 unsafe impl Send for CpuLane {}
 
 /// The base and length of `memory`, for the lane's stage 2.

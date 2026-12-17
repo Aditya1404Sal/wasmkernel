@@ -2,46 +2,15 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The native lane in the machine (design 6.11): selection, fallback and kernel set R on the
-//! lane. Hypervisor.framework gives a process one VM, so a test that can open one holds `LANE`.
-
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
+//! lane. The checks that need no VM run on every host; `hvf` opens the lane on an arm64 Mac.
 
 use wasmkernel_lane::{Off, Stats};
 
-use crate::console::{Control, Exit};
-use crate::machine::tests::{
-    EXIT_PROBE, PROBE, Run, START_1, Sink, real_smp_options, run, run_real_smp_with, run_wasm,
-    smp_kernel, tiny, wat,
-};
+use crate::machine::tests::{EXIT_PROBE, PROBE, START_1, run_wasm, smp_kernel, tiny, wat};
 use crate::machine::{self, CpuEngine};
-use crate::testdir::TempDir;
 
-/// One VM per process: every test that may open the lane holds this.
-static LANE: Mutex<()> = Mutex::new(());
-
-fn lane_lock() -> MutexGuard<'static, ()> {
-    LANE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-const KWTEST: &str = "console=hvc0 rdinit=/usr/bin/kwtest";
-const ON_1: &str = "[host] native lane: on (Hypervisor.framework, 1 CPU)";
-const KERNEL_ON: &str = "wkcpu: native lane on (version 1)";
-
-/// kwtest's rows that failed: `FAIL name: text`.
-fn failed_rows(out: &str) -> Vec<&str> {
-    out.lines()
-        .filter_map(|l| l.trim_end().strip_prefix("FAIL "))
-        .collect()
-}
-
-/// Set R's `smp.wasm` on one CPU with `engine`, stopped after `secs`.
-fn real(engine: CpuEngine, cpio: &str, append: &str, secs: u64, stats: bool) -> Option<Run> {
-    run_real_smp_with(1, cpio, append, secs, "the test gave up", |o| {
-        o.cpu_engine = engine;
-        o.stats = stats;
-    })
+fn shared(k: String) -> String {
+    k.replace("(memory 1 65536)", "(memory 1 65536 shared)")
 }
 
 #[test]
@@ -73,37 +42,84 @@ fn off_reasons_read_as_the_design() {
         );
         assert_eq!(machine::lane_refused(&off), format!("native lane: {why}"));
     }
-    assert_eq!(machine::lane_on_line(1), ON_1);
+    let backend = if cfg!(target_os = "macos") {
+        "Hypervisor.framework"
+    } else {
+        "KVM"
+    };
+    assert_eq!(
+        machine::lane_on_line(1),
+        format!("[host] native lane: on ({backend}, 1 CPU)")
+    );
     assert_eq!(
         machine::lane_on_line(4),
-        "[host] native lane: on (Hypervisor.framework, 4 CPUs)"
+        format!("[host] native lane: on ({backend}, 4 CPUs)")
     );
 }
 
-/// A kernel without the probe, or one whose memory is not shared, is known before it runs.
+/// A kernel without the probe, one whose memory is not shared, and a `kw.isa=` that masks
+/// features are known before the kernel runs.
 #[test]
 fn a_kernel_the_lane_cannot_run_is_known_before_the_boot() {
-    let shared = |k: String| k.replace("(memory 1 65536)", "(memory 1 65536 shared)");
     let cases = [
         (
             shared(tiny("", "(call $exit (i32.const 7))")),
+            "",
             Off::NoLaneKernel,
         ),
-        (tiny(PROBE, EXIT_PROBE), Off::NotShared),
+        (tiny(PROBE, EXIT_PROBE), "", Off::NotShared),
+        (
+            shared(tiny(PROBE, EXIT_PROBE)),
+            "console=hvc0 kw.isa=-aes",
+            Off::IsaMasked,
+        ),
     ];
-    for (k, off) in cases {
-        let r = run_wasm(&wat(&k), |o| o.cpu_engine = CpuEngine::Native);
+    for (k, append, off) in cases {
+        let tune = |o: &mut machine::Options, engine| {
+            o.cpu_engine = engine;
+            if !append.is_empty() {
+                o.append = Some(append.into());
+            }
+        };
+        let r = run_wasm(&wat(&k), |o| tune(o, CpuEngine::Native));
         let why = machine::lane_refused(&off);
         assert_eq!((r.exit.code, &r.exit.reason), (1, &why), "{r:?}");
-        let r = run_wasm(&wat(&k), |o| o.cpu_engine = CpuEngine::Auto);
+        assert!(!r.log.contains("native lane: on"), "{r:?}");
+        let r = run_wasm(&wat(&k), |o| tune(o, CpuEngine::Auto));
         assert!(r.log.contains(&machine::lane_off_line(&off)), "{r:?}");
+        assert!(!r.log.contains("native lane: on"), "{r:?}");
         // The kernel runs on kwemu: a probe there is told why.
-        let want = if off == Off::NotShared {
-            -off.errno()
-        } else {
+        let want = if off == Off::NoLaneKernel {
             7
+        } else {
+            -off.errno()
         };
         assert_eq!(r.exit.code, want, "{r:?}");
+    }
+}
+
+/// Only `armv8` and `-feat` can turn a feature off; `+feat` adds, and words after `--` are init's.
+#[test]
+fn a_kw_isa_that_only_adds_leaves_the_lane_on() {
+    let masked = [
+        "kw.isa=-aes",
+        "console=hvc0 kw.isa=armv8,+crc32",
+        "kw.isa=+aes kw.isa=-lse",
+        "kw.isa=aes,-sha2 -- smp",
+    ];
+    for c in masked {
+        assert!(machine::isa_masked(c), "{c}");
+    }
+    let kept = [
+        "",
+        "console=hvc0",
+        "kw.isa=+aes",
+        "kw.isa=aes,lse,+dotprod",
+        "console=hvc0 -- kw.isa=-aes",
+        "kw.isas=-aes",
+    ];
+    for c in kept {
+        assert!(!machine::isa_masked(c), "{c}");
     }
 }
 
@@ -153,89 +169,184 @@ fn the_stats_line_has_lane_counters() {
         machine::lane_line(&s, true),
         format!("{want}, check: 1 mismatches, 2 stale")
     );
-
-    let _lane = lane_lock();
-    // The shell's output, never the command line the console echoes, has the product.
-    let say = r#"console=hvc0 rdinit=/bin/sh -- -c "echo lane-$((6*7)); poweroff -f""#;
-    let Some(r) = real(CpuEngine::Native, "base.cpio", say, 300, true) else {
-        return;
-    };
-    assert!(r.out.contains("lane-42"), "{r:?}");
-    let line = r.log.lines().find(|l| l.starts_with("[host] lane: exits "));
-    let line = line.unwrap_or_else(|| panic!("no lane line: {r:?}"));
-    let syscalls = line
-        .split("(syscall ")
-        .nth(1)
-        .and_then(|t| t.split(',').next())
-        .and_then(|n| n.parse::<u64>().ok());
-    assert!(syscalls.is_some_and(|n| n > 0), "{line}");
-    assert_eq!(r.exit.code, 0, "{r:?}");
 }
 
-#[test]
-fn kwtest_passes_on_the_lane_on_one_cpu() {
-    let _lane = lane_lock();
-    let Some(r) = real(CpuEngine::Native, "base-test.cpio", KWTEST, 900, false) else {
-        return;
-    };
-    assert!(r.out.contains(KERNEL_ON), "{r:?}");
-    assert!(r.log.contains(ON_1), "{r:?}");
-    let failed = failed_rows(&r.out);
-    let other: Vec<_> = failed
-        .iter()
-        .filter(|row| !LANE_FAILS.iter().any(|known| row.starts_with(known)))
-        .collect();
-    assert!(other.is_empty(), "{other:#?}\n{r:?}");
-    let summary = format!("kwtest: {} failure(s)", failed.len());
-    assert!(r.out.contains(&summary), "{summary}\n{r:?}");
-    assert_eq!(r.exit.code, i32::from(!failed.is_empty()), "{r:?}");
-}
+/// The lane itself, on Hypervisor.framework. A process has one VM, so each test holds `LANE`.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+mod hvf {
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
 
-/// The rows kwtest may fail on the lane: FPCR keeps the hardware's bits (design 6.12).
-const LANE_FAILS: [&str; 1] = ["fp: FPCR reads back"];
+    use wasmkernel_lane::Off;
 
-/// Review Focus 1: while one machine holds the process's VM another runs on kwemu with the line,
-/// and once the first has ended the next one gets the lane.
-#[test]
-fn a_second_machine_falls_back_and_the_next_one_gets_the_lane() {
-    let _lane = lane_lock();
-    let dir = TempDir::new();
-    let hold = r#"console=hvc0 rdinit=/bin/sh -- -c "echo first-$((6*7)); sleep 600""#;
-    let Some(mut first) = real_smp_options(1, "base.cpio", hold, &dir) else {
-        return;
-    };
-    first.cpu_engine = CpuEngine::Native;
-    let control = Control::new();
-    let (out, log) = (Sink::default(), Sink::default());
-    let holder = {
-        let (control, out, log) = (control.clone(), out.clone(), log.clone());
-        thread::spawn(move || run(&first, control, Box::new(out), Box::new(log)))
-    };
-    let t = Instant::now();
-    while !out.text().contains("first-42") {
-        assert!(!holder.is_finished(), "{}\n{}", out.text(), log.text());
-        assert!(t.elapsed() < Duration::from_secs(300), "{}", log.text());
-        thread::sleep(Duration::from_millis(50));
+    use crate::console::{Control, Exit};
+    use crate::load;
+    use crate::machine::tests::{Run, Sink, real_smp_options, run, run_real_smp_with};
+    use crate::machine::{self, CpuEngine};
+    use crate::testdir::TempDir;
+
+    static LANE: Mutex<()> = Mutex::new(());
+
+    fn lane_lock() -> MutexGuard<'static, ()> {
+        LANE.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    assert!(log.text().contains(ON_1), "{}", log.text());
 
-    let say = r#"console=hvc0 rdinit=/bin/sh -- -c "echo ran-$((6*7)); poweroff -f""#;
-    let second = real(CpuEngine::Auto, "base.cpio", say, 300, false).unwrap();
-    let off = machine::lane_off_line(&Off::VmTaken);
-    assert!(second.log.contains(&off), "{second:?}");
-    assert!(second.out.contains("wkcpu: native lane off"), "{second:?}");
-    assert!(second.out.contains("ran-42"), "{second:?}");
-    assert_eq!(second.exit.code, 0, "{second:?}");
+    const KWTEST: &str = "console=hvc0 rdinit=/usr/bin/kwtest";
+    const ON_1: &str = "[host] native lane: on (Hypervisor.framework, 1 CPU)";
+    const KERNEL_ON: &str = "wkcpu: native lane on (version 1)";
 
-    control.stop(Exit {
-        code: 0,
-        reason: "the test is done with it".into(),
-    });
-    let ended = holder.join().unwrap();
-    assert_eq!(ended.code, 0, "{ended:?}\n{}", log.text());
+    /// The rows kwtest may fail on the lane: FPCR keeps the hardware's bits (design 6.12).
+    const LANE_FAILS: [&str; 1] = ["fp: FPCR reads back"];
 
-    let third = real(CpuEngine::Native, "base.cpio", say, 300, false).unwrap();
-    assert!(third.log.contains(ON_1), "{third:?}");
-    assert!(third.out.contains(KERNEL_ON), "{third:?}");
-    assert_eq!(third.exit.code, 0, "{third:?}");
+    /// kwtest's rows that failed: `FAIL name: text`.
+    fn failed_rows(out: &str) -> Vec<&str> {
+        out.lines()
+            .filter_map(|l| l.trim_end().strip_prefix("FAIL "))
+            .collect()
+    }
+
+    /// False, with a skip line, when the environment's SMP kernel has no lane support (set Q).
+    fn set_r() -> bool {
+        let Some(smp) = std::env::var_os("UNKERNEL_TEST_SMP_KERNEL") else {
+            return true;
+        };
+        let lane = std::fs::read(&smp)
+            .ok()
+            .and_then(|b| load::kernel_kind(&b).ok())
+            .is_some_and(|k| k.lane);
+        if !lane {
+            eprintln!(
+                "skipped: set UNKERNEL_TEST_SMP_KERNEL (and UNKERNEL_TEST_KERNEL) to a set R kernel: {} has no lane support",
+                std::path::Path::new(&smp).display()
+            );
+        }
+        lane
+    }
+
+    /// Set R's `smp.wasm` on one CPU with `engine`, stopped after `secs`.
+    fn real(engine: CpuEngine, cpio: &str, append: &str, secs: u64, stats: bool) -> Option<Run> {
+        if !set_r() {
+            return None;
+        }
+        run_real_smp_with(1, cpio, append, secs, "the test gave up", |o| {
+            o.cpu_engine = engine;
+            o.stats = stats;
+        })
+    }
+
+    #[test]
+    fn a_lane_run_prints_its_counters() {
+        let _lane = lane_lock();
+        // The shell's output, never the command line the console echoes, has the product.
+        let say = r#"console=hvc0 rdinit=/bin/sh -- -c "echo lane-$((6*7)); poweroff -f""#;
+        let Some(r) = real(CpuEngine::Native, "base.cpio", say, 300, true) else {
+            return;
+        };
+        assert!(r.out.contains("lane-42"), "{r:?}");
+        let line = r.log.lines().find(|l| l.starts_with("[host] lane: exits "));
+        let line = line.unwrap_or_else(|| panic!("no lane line: {r:?}"));
+        let syscalls = line
+            .split("(syscall ")
+            .nth(1)
+            .and_then(|t| t.split(',').next())
+            .and_then(|n| n.parse::<u64>().ok());
+        assert!(syscalls.is_some_and(|n| n > 0), "{line}");
+        assert_eq!(r.exit.code, 0, "{r:?}");
+    }
+
+    #[test]
+    fn kwtest_passes_on_the_lane_on_one_cpu() {
+        let _lane = lane_lock();
+        let Some(r) = real(CpuEngine::Native, "base-test.cpio", KWTEST, 900, false) else {
+            return;
+        };
+        assert!(r.out.contains(KERNEL_ON), "{r:?}");
+        assert!(r.log.contains(ON_1), "{r:?}");
+        let failed = failed_rows(&r.out);
+        let other: Vec<_> = failed
+            .iter()
+            .filter(|row| !LANE_FAILS.iter().any(|known| row.starts_with(known)))
+            .collect();
+        assert!(other.is_empty(), "{other:#?}\n{r:?}");
+        let summary = format!("kwtest: {} failure(s)", failed.len());
+        assert!(r.out.contains(&summary), "{summary}\n{r:?}");
+        assert_eq!(r.exit.code, i32::from(!failed.is_empty()), "{r:?}");
+    }
+
+    /// A machine on its own thread, stopped and joined when dropped: a failed assertion never
+    /// leaves it holding the VM for the tests after it.
+    struct Holder {
+        control: Arc<Control>,
+        thread: Option<JoinHandle<Exit>>,
+    }
+
+    impl Holder {
+        fn running(&self) -> bool {
+            self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        }
+
+        fn end(&mut self) -> Option<Exit> {
+            self.control.stop(Exit {
+                code: 0,
+                reason: "the test is done with it".into(),
+            });
+            self.thread.take()?.join().ok()
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    /// Review Focus 1: while one machine holds the process's VM another runs on kwemu with the
+    /// line, and once the first has ended the next one gets the lane.
+    #[test]
+    fn a_second_machine_falls_back_and_the_next_one_gets_the_lane() {
+        let _lane = lane_lock();
+        if !set_r() {
+            return;
+        }
+        let dir = TempDir::new();
+        let hold = r#"console=hvc0 rdinit=/bin/sh -- -c "echo first-$((6*7)); sleep 600""#;
+        let Some(mut first) = real_smp_options(1, "base.cpio", hold, &dir) else {
+            return;
+        };
+        first.cpu_engine = CpuEngine::Native;
+        let control = Control::new();
+        let (out, log) = (Sink::default(), Sink::default());
+        let mut holder = {
+            let (c, out, log) = (control.clone(), out.clone(), log.clone());
+            let thread = thread::spawn(move || run(&first, c, Box::new(out), Box::new(log)));
+            Holder {
+                control,
+                thread: Some(thread),
+            }
+        };
+        let t = Instant::now();
+        while !out.text().contains("first-42") {
+            assert!(holder.running(), "{}\n{}", out.text(), log.text());
+            assert!(t.elapsed() < Duration::from_secs(300), "{}", log.text());
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(log.text().contains(ON_1), "{}", log.text());
+
+        let say = r#"console=hvc0 rdinit=/bin/sh -- -c "echo ran-$((6*7)); poweroff -f""#;
+        let second = real(CpuEngine::Auto, "base.cpio", say, 300, false).unwrap();
+        let off = machine::lane_off_line(&Off::VmTaken);
+        assert!(second.log.contains(&off), "{second:?}");
+        assert!(second.out.contains("wkcpu: native lane off"), "{second:?}");
+        assert!(second.out.contains("ran-42"), "{second:?}");
+        assert_eq!(second.exit.code, 0, "{second:?}");
+
+        let ended = holder.end().expect("the holder's exit");
+        assert_eq!(ended.code, 0, "{ended:?}\n{}", log.text());
+
+        let third = real(CpuEngine::Native, "base.cpio", say, 300, false).unwrap();
+        assert!(third.log.contains(ON_1), "{third:?}");
+        assert!(third.out.contains(KERNEL_ON), "{third:?}");
+        assert_eq!(third.exit.code, 0, "{third:?}");
+    }
 }

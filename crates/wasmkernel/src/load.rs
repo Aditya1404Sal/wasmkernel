@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use wasmkernel_lane::contract;
+
 pub(crate) struct KernelFile {
     pub wasm: Vec<u8>,
     pub initrd: Option<Vec<u8>>,
@@ -129,6 +131,8 @@ pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
 pub(crate) struct KernelKind {
     pub smp: bool,
     pub shared: bool,
+    /// It imports the native lane's probe (kernel set R).
+    pub lane: bool,
 }
 
 /// A LEB128 of up to 10 bytes (a u64 limit or a heap type); only skipped.
@@ -168,7 +172,8 @@ fn skip_valtype(b: &[u8], pos: &mut usize) -> Result<(), LoadError> {
 }
 
 /// Reads the import section: `unkernel.wasm_cpu_start` makes the kernel SMP, `env.memory`'s
-/// flags say whether its memory is shared (`js/core/kernel.ts`). Never panics on bad bytes.
+/// flags say whether its memory is shared (`js/core/kernel.ts`), the lane's probe gives `lane`.
+/// Never panics on bad bytes.
 pub(crate) fn kernel_kind(wasm: &[u8]) -> Result<KernelKind, LoadError> {
     if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
         return Err(LoadError::NotWasm);
@@ -176,6 +181,7 @@ pub(crate) fn kernel_kind(wasm: &[u8]) -> Result<KernelKind, LoadError> {
     let mut kind = KernelKind {
         smp: false,
         shared: false,
+        lane: false,
     };
     let mut pos = 8;
     while pos < wasm.len() {
@@ -231,6 +237,9 @@ pub(crate) fn kernel_kind(wasm: &[u8]) -> Result<KernelKind, LoadError> {
                 }
                 if k == 0 && m == b"unkernel" && f == b"wasm_cpu_start" {
                     kind.smp = true;
+                }
+                if k == 0 && m == b"unkernel" && f == contract::PROBE.as_bytes() {
+                    kind.lane = true;
                 }
             }
         }
@@ -407,7 +416,13 @@ mod tests {
         r#"(import "unkernel" "wasm_cpu_start" (func (param i32 i64) (result i32)))"#;
     #[test]
     fn kernel_kind_reads_smp_and_shared_from_the_imports() {
-        let k = |smp, shared| Ok(KernelKind { smp, shared });
+        let k = |smp, shared| {
+            Ok(KernelKind {
+                smp,
+                shared,
+                lane: false,
+            })
+        };
         assert_eq!(
             kind_of(r#"(module (import "env" "memory" (memory 1 2)))"#),
             k(false, false)
@@ -422,6 +437,19 @@ mod tests {
             kind_of(r#"(module (import "env" "memory" (memory 1 8192 shared)))"#),
             k(false, true)
         );
+    }
+    #[test]
+    fn kernel_kind_reads_the_lane_probe() {
+        let probe = r#"(import "unkernel" "wasm_driver_wkcpu_init" (func (result i32)))"#;
+        let k = kind_of(&format!(
+            r#"(module {probe} (import "env" "memory" (memory 1 8192 shared)))"#
+        ));
+        assert_eq!(k.map(|k| k.lane), Ok(true));
+        // The name alone, as a global, is not the probe.
+        let k = kind_of(
+            r#"(module (import "unkernel" "wasm_driver_wkcpu_init" (global i32)) (import "env" "memory" (memory 1 2)))"#,
+        );
+        assert_eq!(k.map(|k| k.lane), Ok(false));
     }
     #[test]
     fn kernel_kind_of_cut_or_bad_bytes_is_an_error() {

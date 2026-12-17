@@ -514,8 +514,10 @@ a restore keeps today's rule.
 
 - The probe on CPU 0 opens the process's one VM (`Lane::open`). `auto`
   logs `[host] native lane: off (WHY); kwemu runs user code` and goes on;
-  `native` ends the machine with `native lane: WHY`, exit 1 (a kernel
-  without the probe or a shared memory is refused before the boot).
+  `native` ends the machine with `native lane: WHY`, exit 1. Refused
+  before the boot: a kernel file without the probe (then no SMP kernel is
+  derived for the lane), a memory that is not shared, and a `kw.isa=` with
+  `armv8` or `-feat` (the kernel would keep user code on kwemu).
   On: `[host] native lane: on (Hypervisor.framework, N CPU[s])`.
 - One machine at a time holds the VM; a second one is off with "another
   machine in this process holds the macOS VM". A machine lets the VM go
@@ -524,7 +526,8 @@ a restore keeps today's rule.
   (L1); a call with the lane off is a fatal, exit 255. `run` is a stop
   point. An IPI kicks the target vCPU.
 - `--lane-check` (needs `auto` or `native`) compares the shadow tables
-  with the kernel's on every fill; `--stats` adds `[host] lane: exits N
+  with the kernel's page tables at every entry and checks each new leaf a
+  fill writes against its PTE; `--stats` adds `[host] lane: exits N
   (...), fills N, ...`, with the check's counts when on.
 - Signing: Hypervisor.framework needs the `com.apple.security.hypervisor`
   entitlement. A plain `cargo build` binary gets "no hypervisor

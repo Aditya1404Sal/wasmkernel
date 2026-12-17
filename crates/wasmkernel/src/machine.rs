@@ -32,7 +32,7 @@ use crate::vsock::{Vsock, VsockDevice, VsockDeviceStats, VsockShared};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
 use crate::{commands, engine, images, kpatch, kwsparse, load, mounts, netroutes};
-use wasmkernel_lane::{Kicker, Lane, Off, Stats, contract};
+use wasmkernel_lane::{Kicker, Lane, Off, Stats};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
 /// bundle has a command line, or there are disks and no initramfs.
@@ -704,24 +704,33 @@ pub(crate) fn lane_off(shared: &Shared, slot: &mut LaneSlot, off: Off) -> Result
 }
 
 /// The selection's checks that need no VM, before the kernel runs (6.11): a kernel that imports
-/// the probe, over a shared memory. The rest is known at CPU 0's probe, which opens the VM.
-fn check_lane_kernel(
-    module: &wasmtime::Module,
-    shared_memory: bool,
-    shared: &Shared,
-) -> Result<(), String> {
-    if shared.cpu_engine == CpuEngine::Kwemu {
+/// the probe, over a shared memory, with no `kw.isa=` mask. The rest is known at CPU 0's probe.
+fn check_lane_kernel(kind: load::KernelKind, cmdline: &str, shared: &Shared) -> Result<(), String> {
+    let mut slot = shared.lane();
+    if shared.cpu_engine == CpuEngine::Kwemu || !matches!(*slot, LaneSlot::Unasked) {
         return Ok(());
     }
-    let probe = module
-        .imports()
-        .any(|i| i.module() == "unkernel" && i.name() == contract::PROBE);
-    let off = match (probe, shared_memory) {
-        (false, _) => Off::NoLaneKernel,
-        (true, false) => Off::NotShared,
-        (true, true) => return Ok(()),
+    let off = if !kind.lane {
+        Off::NoLaneKernel
+    } else if !kind.shared {
+        Off::NotShared
+    } else if isa_masked(cmdline) {
+        Off::IsaMasked
+    } else {
+        return Ok(());
     };
-    lane_off(shared, &mut shared.lane(), off)
+    lane_off(shared, &mut slot, off)
+}
+
+/// Whether a `kw.isa=` of the kernel's command line can turn a feature off (`armv8` or `-feat`):
+/// the kernel then keeps user code on kwemu. Words after `--` are init's.
+pub(crate) fn isa_masked(cmdline: &str) -> bool {
+    cmdline
+        .split_whitespace()
+        .take_while(|w| *w != "--")
+        .filter_map(|w| w.strip_prefix("kw.isa="))
+        .flat_map(|v| v.split(','))
+        .any(|t| t == "armv8" || t.starts_with('-'))
 }
 
 /// A JIT reset's new memory under the machine's lane, in place of the old (6.10).
@@ -1170,7 +1179,12 @@ fn boot(
     // As js/cli.ts: with more than one CPU, a UP kernel that carries the patch becomes the SMP one.
     // So it does for the lane, which runs a shared memory, also on one CPU (6.11); a restore
     // keeps the kernel of the snapshot's CPU count.
-    let lane = opts.cpu_engine != CpuEngine::Kwemu && restore.is_none();
+    let mut lane = opts.cpu_engine != CpuEngine::Kwemu && restore.is_none();
+    // A file without the probe is refused before any kernel is swapped for the lane.
+    if lane && load::kernel_kind(&bytes).is_ok_and(|k| !k.lane) {
+        lane_off(shared, &mut shared.lane(), Off::NoLaneKernel)?;
+        lane = false;
+    }
     let bytes = derive_smp(bytes, asked > 1 || lane, &log)?;
     let load::KernelFile {
         wasm,
@@ -1242,7 +1256,6 @@ fn boot(
     }
     drop(wasm);
     let compile = read + t.elapsed();
-    check_lane_kernel(&module, kind.shared, shared)?;
     // A restore's memory is the snapshot's size, whatever `mem_mib` says.
     let pages = match restore {
         Some(s) => load::check_pages(&module, s.memory_bytes() / 65_536),
@@ -1282,6 +1295,7 @@ fn boot(
     if opts.aslr {
         cmdline.push_str(KW_ASLR);
     }
+    check_lane_kernel(kind, &cmdline, shared)?;
     let wasi = WasiState::new(&cmdline, initrd, shared.clock.clone());
     // Before the kernel starts: the probe is a Store of its own, never run inside an import.
     let fma = opts.jit && jit::fma_fused(&engine);
@@ -2469,6 +2483,29 @@ pub(crate) mod tests {
             (0, "up\n", ""),
             "{r:?}"
         );
+    }
+
+    /// The lane asks for the SMP kernel on one CPU only of a file that imports its probe.
+    #[test]
+    fn the_lane_on_a_bundle_without_the_probe_keeps_the_up_kernel() {
+        let bundle = tiny_bundle(include_bytes!("kpatch/fixtures/boot-up-smp.kwpatch"));
+        let off = Off::NoLaneKernel;
+        let r = run_wasm(&bundle, |o| {
+            o.initrd = Initrd::Bundled;
+            o.cpu_engine = CpuEngine::Auto;
+        });
+        assert_eq!((r.exit.code, r.out.as_str()), (0, "up\n"), "{r:?}");
+        assert_eq!(r.log, format!("{}\n", lane_off_line(&off)), "{r:?}");
+        let r = run_wasm(&bundle, |o| {
+            o.initrd = Initrd::Bundled;
+            o.cpu_engine = CpuEngine::Native;
+        });
+        assert_eq!(
+            (r.exit.code, &r.exit.reason),
+            (1, &lane_refused(&off)),
+            "{r:?}"
+        );
+        assert!(!r.log.contains(SMP_LINE), "{r:?}");
     }
 
     #[test]

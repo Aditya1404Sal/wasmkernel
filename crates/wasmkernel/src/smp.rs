@@ -749,7 +749,12 @@ mod tests {
             s.push_str(l);
             s.push('\n');
         };
-        let n = cpu_count(asked, KernelKind { smp, shared }, &log);
+        let kind = KernelKind {
+            smp,
+            shared,
+            lane: false,
+        };
+        let n = cpu_count(asked, kind, &log);
         (n, lines.into_inner().unwrap())
     }
 
