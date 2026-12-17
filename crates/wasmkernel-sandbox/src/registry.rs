@@ -394,7 +394,8 @@ impl Inner {
         Ok((slot, inflight))
     }
 
-    /// Counts the start of `slot` until the returned guard drops.
+    /// Counts the start of `slot` until the returned guard drops. It is made last under the locks
+    /// its drop takes, and it is never dropped while they are held.
     fn in_flight<'a>(&'a self, owner: &'a OwnerState, slot: &Arc<Slot>) -> InFlight<'a> {
         *lock(&self.starts) += 1;
         InFlight {
@@ -404,7 +405,7 @@ impl Inner {
     }
 
     /// Restores the suspended `slot` from its saved file, taking its slots; None when it is no
-    /// longer suspended (another call woke it).
+    /// longer suspended (another call woke it) or an op (a close) holds it: look it up again.
     fn wake(&self, owner: &OwnerState, slot: &Arc<Slot>) -> Result<Option<Opened>, Error> {
         let inflight = {
             let mut reg = lock(&self.registry);
@@ -413,7 +414,8 @@ impl Inner {
                 return Err(Error::OwnerClosed);
             }
             let mut state = slot.lock();
-            if !matches!(state.phase, Phase::Suspended) || !table.holds(slot) {
+            let suspended = matches!(state.phase, Phase::Suspended);
+            if !suspended || state.op.is_some() || !table.holds(slot) {
                 return Ok(None);
             }
             take_slot(&mut reg, &mut table, &self.config)?;
@@ -1001,7 +1003,7 @@ mod tests {
 
     use super::{InFlight, Inner, OwnerState};
     use crate::maps;
-    use crate::slot::{Slot, lock};
+    use crate::slot::{Op, Phase, Slot, lock};
     use crate::testing::{self, BEFORE_BOOT, DRAINED};
     use crate::{Error, Opened, OwnerSpec, Sandboxes};
 
@@ -1180,6 +1182,31 @@ mod tests {
             "shutdown did not return within 10 s"
         );
         assert_eq!(taken(&inner, &owner), before, "the start kept its slots");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wake yields to a close that holds the suspended sandbox: it starts nothing and takes no
+    /// slots, so the close's overwrite of the phase cannot strand a start's slots.
+    #[test]
+    fn a_wake_yields_to_a_close_in_progress() {
+        let _serial = testing::serial();
+        let dir = std::env::temp_dir().join(format!("wks-yield-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = testing::stand_in(&dir, |_| {});
+        let owner = inner.add_owner(spec("z")).unwrap();
+        let before = taken(&inner, &owner);
+        // Suspended, as a suspend leaves it: in the table, its slots given back.
+        let (a, a_start) = claim(&inner, &owner, "a");
+        a.lock().phase = Phase::Suspended;
+        drop(a_start);
+        inner.release(&owner);
+        assert_eq!(taken(&inner, &owner), before);
+        // A close has claimed it and not yet taken it out of the table.
+        a.lock().op = Some(Op::Close);
+        assert_eq!(inner.wake(&owner, &a), Ok(None));
+        assert_eq!(taken(&inner, &owner), before, "the wake took the slots");
+        assert!(matches!(a.lock().phase, Phase::Suspended));
+        assert!(lock(&owner.table).holds(&a));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
