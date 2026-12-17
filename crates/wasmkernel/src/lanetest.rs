@@ -4,13 +4,133 @@
 //! The native lane in the machine: selection, fallback and kernel set R on the
 //! lane. The checks that need no VM run on every host; `hvf` opens the lane on an arm64 Mac.
 
+use std::path::PathBuf;
+
 use wasmkernel_lane::{Lane, Off, Stats};
 
-use crate::machine::tests::{EXIT_PROBE, PROBE, START_1, run_wasm, smp_kernel, tiny, wat};
-use crate::machine::{self, CpuEngine};
+use crate::load;
+use crate::machine::tests::{
+    EXIT_PROBE, PROBE, Run, START_1, run_real_smp_with, run_wasm, smp_kernel, tiny, wat,
+};
+use crate::machine::{self, CpuEngine, Initrd};
 
 fn shared(k: String) -> String {
     k.replace("(memory 1 65536)", "(memory 1 65536 shared)")
+}
+
+const KWTEST: &str = "console=hvc0 rdinit=/usr/bin/kwtest";
+
+/// False, with a skip line, when the environment's SMP kernel has no lane support (set Q).
+fn set_r() -> bool {
+    let Some(smp) = std::env::var_os("UNKERNEL_TEST_SMP_KERNEL") else {
+        return true;
+    };
+    let lane = std::fs::read(&smp)
+        .ok()
+        .and_then(|b| load::kernel_kind(&b).ok())
+        .is_some_and(|k| k.lane);
+    if !lane {
+        eprintln!(
+            "skipped: set UNKERNEL_TEST_SMP_KERNEL (and UNKERNEL_TEST_KERNEL) to a set R kernel: {} has no lane support",
+            std::path::Path::new(&smp).display()
+        );
+    }
+    lane
+}
+
+/// Kernel set Q's folder (`smp.wasm`, `initramfs/`) from `WASMKERNEL_TEST_SET_Q`; else the skip line.
+fn set_q() -> Option<PathBuf> {
+    let Some(q) = std::env::var_os("WASMKERNEL_TEST_SET_Q") else {
+        eprintln!("skipped: set WASMKERNEL_TEST_SET_Q to kernel set Q's folder");
+        return None;
+    };
+    Some(PathBuf::from(q))
+}
+
+/// A kwtest or abitest row: `ok   NAME: text` or `FAIL NAME: text` (NAME is the whole text
+/// when it has no ": ").
+#[derive(Debug)]
+struct Row<'a> {
+    ok: bool,
+    name: &'a str,
+    text: &'a str,
+}
+
+fn rows(out: &str) -> Vec<Row<'_>> {
+    out.lines()
+        .filter_map(|l| {
+            let l = l.trim_end();
+            let (ok, text) = match l.strip_prefix("ok   ") {
+                Some(t) => (true, t),
+                None => (false, l.strip_prefix("FAIL ")?),
+            };
+            let name = text.split_once(": ").map_or(text, |(n, _)| n);
+            Some(Row { ok, name, text })
+        })
+        .collect()
+}
+
+/// The rows' verdicts and names, in order.
+fn verdicts<'a>(rows: &[Row<'a>]) -> Vec<(bool, &'a str)> {
+    rows.iter().map(|r| (r.ok, r.name)).collect()
+}
+
+/// `prog`'s summary line agrees with its FAIL rows, and the exit with the summary: 0, or halt (1).
+fn assert_summary(r: &Run, prog: &str, what: &str) {
+    let failed = rows(&r.out).iter().filter(|x| !x.ok).count();
+    let summary = format!("{prog}: {failed} failure(s)");
+    assert!(r.out.contains(&summary), "{what}: no {summary:?}\n{r:?}");
+    assert_eq!(r.exit.code, i32::from(failed > 0), "{what}: {r:?}");
+}
+
+/// Kernel set R with the lane off (kwemu, the default engine) runs kwtest row for row as set Q,
+/// at 1, 2 and 4 CPUs. Set Q has no vDSO: set R's `vdso` row is the one it lacks, and its
+/// `clock_gettime` row is named `clock_gettime without a vDSO`.
+#[test]
+fn set_r_with_the_lane_off_equals_set_q() {
+    let Some(q) = set_q() else {
+        return;
+    };
+    if !set_r() {
+        return;
+    }
+    let (q_smp, q_cpio) = (
+        q.join("smp.wasm"),
+        q.join("initramfs").join("base-test.cpio"),
+    );
+    for cpus in [1, 2, 4] {
+        let what = format!("{cpus} CPU(s)");
+        let Some(r) = run_real_smp_with(cpus, "base-test.cpio", KWTEST, 900, "gave up", |_| {})
+        else {
+            return;
+        };
+        let on_q = |o: &mut machine::Options| {
+            o.kernel = Some(q_smp.clone());
+            o.initrd = Initrd::File(q_cpio.clone());
+        };
+        let set_q = run_real_smp_with(cpus, "base-test.cpio", KWTEST, 900, "gave up", on_q)
+            .expect("set Q's run");
+        assert!(r.out.contains("wkcpu: native lane off"), "{what}: {r:?}");
+        assert!(
+            !set_q.out.contains("wkcpu:"),
+            "{what}: set Q has no shim: {set_q:?}"
+        );
+        let (mut r_rows, mut q_rows) = (rows(&r.out), rows(&set_q.out));
+        let vdso = r_rows.iter().filter(|x| x.name == "vdso").count();
+        assert_eq!(vdso, 1, "{what}: set R's vdso row: {r:?}");
+        r_rows.retain(|x| x.name != "vdso");
+        let clock = q_rows
+            .iter_mut()
+            .filter(|x| x.name == "clock_gettime without a vDSO")
+            .map(|x| x.name = "clock_gettime")
+            .count();
+        assert_eq!(clock, 1, "{what}: set Q's clock_gettime row: {set_q:?}");
+        assert_eq!(verdicts(&r_rows), verdicts(&q_rows), "{what}");
+        assert!(r_rows.iter().all(|x| x.ok), "{what}: {r:?}");
+        assert_summary(&r, "kwtest", &format!("set R, {what}"));
+        assert_summary(&set_q, "kwtest", &format!("set Q, {what}"));
+        assert_eq!(r.exit.code, 0, "{what}: {r:?}");
+    }
 }
 
 #[test]
@@ -178,11 +298,16 @@ mod hvf {
 
     use wasmkernel_lane::Off;
 
+    use super::{KWTEST, Row, assert_summary, rows, set_r, verdicts};
+    use crate::api::{Command, Machine};
     use crate::console::{Control, Exit};
-    use crate::load;
-    use crate::machine::tests::{Run, Sink, real_smp_options, run, run_real_smp_with};
-    use crate::machine::{self, CpuEngine};
+    use crate::hostdir::HostDir;
+    use crate::machine::tests::{Run, Sink, lookup, real_smp_options, run, run_real_smp_with};
+    use crate::machine::{self, CpuEngine, Options};
+    use crate::mounts::{MountOptions, MountSpec};
     use crate::testdir::TempDir;
+    use crate::tty::{End, Output};
+    use crate::vsock::Vsock;
 
     static LANE: Mutex<()> = Mutex::new(());
 
@@ -190,36 +315,57 @@ mod hvf {
         LANE.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    const KWTEST: &str = "console=hvc0 rdinit=/usr/bin/kwtest";
     const ON_1: &str = "[host] native lane: on (Hypervisor.framework, 1 CPU)";
     const KERNEL_ON: &str = "wkcpu: native lane on (version 1)";
 
-    /// The rows kwtest may fail on the lane: FPCR keeps the hardware's bits, a known difference.
-    const LANE_FAILS: [&str; 1] = ["fp: FPCR reads back"];
+    /// What differs between kwemu and the lane by design (6.12), and why: a prefix of a kwtest or
+    /// abitest row's text (after `ok   ` or `FAIL `) or of an A64 guest's output line.
+    pub(crate) const EXCUSED: &[(&str, &str)] = &[
+        (
+            "fp: FPCR reads back",
+            "FPCR keeps the bits the CPU implements (AFP, the trap enables, EBF, FZ16); kwemu clears them",
+        ),
+        (
+            "cntfrq_el0",
+            "CNTFRQ_EL0 is the hardware's (24 MHz here); kwemu's is 1 GHz",
+        ),
+        (
+            "stxr status",
+            "an STXR to another address in the LDXR's 64-byte granule is CONSTRAINED UNPREDICTABLE: \
+             this CPU lets it pass (as arm64 Linux on it), kwemu fails it",
+        ),
+        (
+            "jit: hot() and fphot() on ",
+            "the loops end in a few ms natively, so a thread can take fewer than 3 SIGUSR2; \
+             0 bad still holds (EXCUSED_KEEPS)",
+        ),
+    ];
 
-    /// kwtest's rows that failed: `FAIL name: text`.
-    fn failed_rows(out: &str) -> Vec<&str> {
-        out.lines()
-            .filter_map(|l| l.trim_end().strip_prefix("FAIL "))
-            .collect()
+    /// What an EXCUSED row must still say: only the rest of the row is excused.
+    const EXCUSED_KEEPS: &[(&str, &str)] = &[("jit: hot() and fphot() on ", " 0 bad; ")];
+
+    /// Why `text` may differ between the engines, if it may: never when it lacks its kept part.
+    fn excused(text: &str) -> Option<&'static str> {
+        let kept = EXCUSED_KEEPS
+            .iter()
+            .all(|(prefix, keep)| !text.starts_with(prefix) || text.contains(keep));
+        EXCUSED
+            .iter()
+            .find(|(prefix, _)| kept && text.starts_with(prefix))
+            .map(|&(_, why)| why)
     }
 
-    /// False, with a skip line, when the environment's SMP kernel has no lane support (set Q).
-    fn set_r() -> bool {
-        let Some(smp) = std::env::var_os("UNKERNEL_TEST_SMP_KERNEL") else {
-            return true;
+    #[test]
+    fn a_hot_jit_row_with_a_bad_count_is_never_excused() {
+        let row = |bad| {
+            format!(
+                "jit: hot() and fphot() on 2 CPUs at once, 3 times each: {bad} bad; at least 2 \
+                 signals per thread, 7 ms"
+            )
         };
-        let lane = std::fs::read(&smp)
-            .ok()
-            .and_then(|b| load::kernel_kind(&b).ok())
-            .is_some_and(|k| k.lane);
-        if !lane {
-            eprintln!(
-                "skipped: set UNKERNEL_TEST_SMP_KERNEL (and UNKERNEL_TEST_KERNEL) to a set R kernel: {} has no lane support",
-                std::path::Path::new(&smp).display()
-            );
-        }
-        lane
+        assert!(excused(&row(0)).is_some());
+        assert_eq!(excused(&row(1)), None);
+        assert_eq!(excused(&row(10)), None);
     }
 
     /// Set R's `smp.wasm` on one CPU with `engine`, stopped after `secs`.
@@ -261,15 +407,78 @@ mod hvf {
         };
         assert!(r.out.contains(KERNEL_ON), "{r:?}");
         assert!(r.log.contains(ON_1), "{r:?}");
-        let failed = failed_rows(&r.out);
-        let other: Vec<_> = failed
-            .iter()
-            .filter(|row| !LANE_FAILS.iter().any(|known| row.starts_with(known)))
+        let other: Vec<_> = rows(&r.out)
+            .into_iter()
+            .filter(|row| !row.ok && excused(row.text).is_none())
             .collect();
         assert!(other.is_empty(), "{other:#?}\n{r:?}");
-        let summary = format!("kwtest: {} failure(s)", failed.len());
-        assert!(r.out.contains(&summary), "{summary}\n{r:?}");
-        assert_eq!(r.exit.code, i32::from(!failed.is_empty()), "{r:?}");
+        assert_summary(&r, "kwtest", "1 CPU");
+    }
+
+    /// Rows that fail on kwemu, or on the lane unless EXCUSED, or are not the same rows.
+    fn disagreements(kwemu: &[Row], lane: &[Row]) -> Vec<String> {
+        let (kn, ln) = (verdicts(kwemu), verdicts(lane));
+        if kn.iter().map(|v| v.1).ne(ln.iter().map(|v| v.1)) {
+            return vec![format!("other rows:\nkwemu {kn:?}\nlane  {ln:?}")];
+        }
+        let fails = |r: &Row| if r.ok { "ok  " } else { "FAIL" };
+        kwemu
+            .iter()
+            .zip(lane)
+            .filter(|(k, l)| !k.ok || (!l.ok && excused(l.text).is_none()))
+            .map(|(k, l)| {
+                format!(
+                    "kwemu {} {}\nlane  {} {}",
+                    fails(k),
+                    k.text,
+                    fails(l),
+                    l.text
+                )
+            })
+            .collect()
+    }
+
+    /// Design 8: kwtest and abitest on set R pass on both engines at 1, 2 and 4 CPUs with the
+    /// same rows; only EXCUSED rows may differ, each printed with its reason.
+    #[test]
+    fn kwtest_and_abitest_agree_on_both_engines() {
+        let _lane = lane_lock();
+        if !set_r() {
+            return;
+        }
+        for cpus in [1, 2, 4] {
+            for prog in ["kwtest", "abitest"] {
+                let what = format!("{prog} on {cpus} CPU(s)");
+                let append = format!("console=hvc0 rdinit=/usr/bin/{prog}");
+                let ran = |engine| {
+                    run_real_smp_with(cpus, "base-test.cpio", &append, 900, "gave up", |o| {
+                        o.cpu_engine = engine;
+                    })
+                };
+                let Some(kwemu) = ran(CpuEngine::Kwemu) else {
+                    return;
+                };
+                let lane = ran(CpuEngine::Native).expect("the lane's run");
+                assert!(lane.out.contains(KERNEL_ON), "{what}: {lane:?}");
+                assert!(
+                    lane.log.contains(&machine::lane_on_line(cpus)),
+                    "{what}: {lane:?}"
+                );
+                let (k, l) = (rows(&kwemu.out), rows(&lane.out));
+                assert!(k.len() > 5, "{what}: {kwemu:?}");
+                let d = disagreements(&k, &l);
+                assert!(d.is_empty(), "{what}:\n{}", d.join("\n"));
+                assert_summary(&kwemu, prog, &format!("{what}, kwemu"));
+                assert_summary(&lane, prog, &format!("{what}, lane"));
+                for (a, b) in k.iter().zip(&l).filter(|(_, b)| !b.ok) {
+                    let why = excused(b.text).unwrap_or_default();
+                    eprintln!(
+                        "{what}: excused: kwemu {:?}, lane {:?}: {why}",
+                        a.text, b.text
+                    );
+                }
+            }
+        }
     }
 
     /// A machine on its own thread, stopped and joined when dropped: a failed assertion never
@@ -346,5 +555,553 @@ mod hvf {
         assert!(third.log.contains(ON_1), "{third:?}");
         assert!(third.out.contains(KERNEL_ON), "{third:?}");
         assert_eq!(third.exit.code, 0, "{third:?}");
+    }
+
+    // ---- Guests: small programs from `WASMKERNEL_TEST_LANE_GUESTS` (unkernel-cmp/lane/guests,
+    // built by its tools/agree.sh), mounted read-only at /mnt/g. ----
+
+    /// The guests' folder; without `WASMKERNEL_TEST_LANE_GUESTS`, None and the skip line.
+    fn guest_dir() -> Option<std::path::PathBuf> {
+        let Some(d) = std::env::var_os("WASMKERNEL_TEST_LANE_GUESTS") else {
+            eprintln!("skipped: set WASMKERNEL_TEST_LANE_GUESTS to the lane's guest folder");
+            return None;
+        };
+        Some(d.into())
+    }
+
+    /// Set R on `cpus` CPUs with the shell's init (guest ASLR off), the guests at /mnt/g and
+    /// `--stats`; stopped and joined when dropped, so a failed assertion never keeps the VM.
+    struct Guests {
+        m: Machine,
+        control: Arc<Control>,
+        log: Sink,
+        what: String,
+        _dir: TempDir,
+    }
+
+    impl Guests {
+        fn start(cpus: u32, engine: CpuEngine, tune: impl FnOnce(&mut Options)) -> Option<Self> {
+            let host = guest_dir()?;
+            if !set_r() {
+                return None;
+            }
+            let dir = TempDir::new();
+            let append = "console=hvc0 rdinit=/init";
+            let mut o = real_smp_options(cpus, "base-test.cpio", append, &dir)?;
+            let mount = MountSpec {
+                path: "/mnt/g".into(),
+                fs: Arc::new(HostDir::new(&host).expect("the guests' folder")),
+                opts: MountOptions {
+                    read_only: true,
+                    ..MountOptions::default()
+                },
+            };
+            o.vsock = Some(Vsock {
+                mounts: vec![mount],
+                ..Vsock::cli()
+            });
+            o.cpu_engine = engine;
+            o.stats = true;
+            tune(&mut o);
+            let (control, out, log) = (Control::new(), Sink::default(), Sink::default());
+            let (bo, bl) = (Box::new(out), Box::new(log.clone()));
+            let m = Machine::start_in(o.clone(), lookup(&o), control.clone(), bo, bl)
+                .unwrap_or_else(|e| panic!("the machine starts: {e:?} {}", log.text()));
+            let g = Guests {
+                m,
+                control,
+                log,
+                what: format!("{engine:?} on {cpus} CPU(s)"),
+                _dir: dir,
+            };
+            if engine != CpuEngine::Kwemu {
+                // The probe runs before init: the line is there once a program can run.
+                g.run("/bin/true", &[], 120);
+                assert!(
+                    g.log.text().contains(&machine::lane_on_line(cpus)),
+                    "{}",
+                    g.log()
+                );
+            }
+            Some(g)
+        }
+
+        fn log(&self) -> String {
+            self.log.text()
+        }
+
+        /// Runs `prog` with `args` to its end (SIGKILL after `secs`): its output.
+        fn run(&self, prog: &str, args: &[&str], secs: u64) -> Output {
+            let cmd = Command::new(prog)
+                .args(args.iter().copied())
+                .run_timeout(Duration::from_secs(secs));
+            self.m
+                .exec(&cmd)
+                .unwrap_or_else(|e| panic!("{}: {prog} {args:?}: {e:?}\n{}", self.what, self.log()))
+        }
+
+        /// `/mnt/g/NAME args`, which must exit with `status`: its stdout.
+        fn guest(&self, name: &str, args: &[&str], secs: u64, status: u8) -> String {
+            let o = self.run(&format!("/mnt/g/{name}"), args, secs);
+            let out = String::from_utf8_lossy(&o.stdout).into_owned();
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(
+                o.status,
+                End::Exited(status),
+                "{}: {name} {args:?}:\n{out}\n{err}\n{}",
+                self.what,
+                self.log()
+            );
+            eprintln!("{}: {name} {args:?}:\n{out}", self.what);
+            out
+        }
+
+        /// Stops the machine; the log with its `--stats` lines. The machine must not have ended
+        /// on its own (a lane fatal is exit 255).
+        fn end(self) -> String {
+            let exit = self.m.stop(Exit {
+                code: 0,
+                reason: "the test is done with it".into(),
+            });
+            let log = self.log();
+            assert_eq!(
+                exit.reason, "the test is done with it",
+                "{}: {log}",
+                self.what
+            );
+            log
+        }
+    }
+
+    impl Drop for Guests {
+        fn drop(&mut self) {
+            self.control.stop(Exit {
+                code: 0,
+                reason: "the test is done with it".into(),
+            });
+            let _ = self.m.wait_timeout(Duration::from_secs(30));
+        }
+    }
+
+    /// The `[host] lane:` line's counter `name` (`emulate`, `fills`, `mismatches`, `stale`, ...).
+    fn lane_count(log: &str, name: &str) -> u64 {
+        let line = log
+            .lines()
+            .find(|l| l.starts_with("[host] lane: exits "))
+            .unwrap_or_else(|| panic!("no lane line: {log}"));
+        let after = |key: &str| line.split(key).nth(1);
+        let n = match name {
+            "mismatches" | "stale" => after("check: ").and_then(|t| {
+                let (m, rest) = t.split_once(" mismatches, ")?;
+                Some(if name == "mismatches" {
+                    m
+                } else {
+                    rest.split(' ').next()?
+                })
+            }),
+            _ => after(&format!("{name} ")).and_then(|t| t.split([',', ')']).next()),
+        };
+        n.and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in {line}"))
+    }
+
+    /// Check mode found no confirmed mismatch (R30); stale suspects are printed, not failed.
+    fn assert_no_mismatch(log: &str, what: &str) {
+        let (m, stale) = (lane_count(log, "mismatches"), lane_count(log, "stale"));
+        eprintln!("{what}: check mode: {m} confirmed mismatches, {stale} stale");
+        assert_eq!(
+            m, 0,
+            "{what}: a confirmed check-mode mismatch (stop rule): {log}"
+        );
+    }
+
+    /// The same guest on kwemu and on the lane: their outputs, which must agree line for line
+    /// apart from `skip` lines (each with its reason) and EXCUSED ones.
+    fn on_both(name: &str, args: &[&str], status: u8, skip: &[(&str, &str)]) -> Option<String> {
+        let kwemu = Guests::start(1, CpuEngine::Kwemu, |_| {})?;
+        let k = kwemu.guest(name, args, 600, status);
+        kwemu.end();
+        let lane = Guests::start(1, CpuEngine::Native, |_| {})?;
+        let l = lane.guest(name, args, 600, status);
+        lane.end();
+        let (kl, ll): (Vec<_>, Vec<_>) = (k.lines().collect(), l.lines().collect());
+        assert_eq!(kl.len(), ll.len(), "{name} {args:?}: kwemu\n{k}\nlane\n{l}");
+        for (a, b) in kl.iter().zip(&ll).filter(|(a, b)| a != b) {
+            let why = skip
+                .iter()
+                .find(|(p, _)| a.starts_with(p))
+                .map(|&(_, w)| w)
+                .or_else(|| excused(a.trim_start()));
+            let Some(why) = why else {
+                panic!("{name} {args:?}: kwemu {a:?}, lane {b:?}\nkwemu\n{k}\nlane\n{l}");
+            };
+            eprintln!("{name}: excused: kwemu {a:?}, lane {b:?}: {why}");
+        }
+        Some(l)
+    }
+
+    /// Escape test 1 (design 7): loads, stores and jumps to never-mapped user addresses, the
+    /// upper half (the stub, its tables, a data page) and addresses at or above 2^48 are SIGSEGV.
+    #[test]
+    fn unmapped_upper_half_and_high_addresses_segfault() {
+        let _lane = lane_lock();
+        let Some(out) = on_both("segv", &[], 0, &[]) else {
+            return;
+        };
+        let cases = out.lines().filter(|l| l.contains(": signal 11 ")).count();
+        assert_eq!(cases, 14 * 3, "{out}");
+        assert!(out.contains("segv: 0 case(s) without SIGSEGV"), "{out}");
+    }
+
+    /// Escape test 2: HVC, SMC, MSR and MRS of EL1 registers, ERET, DAIF access and EL1 system
+    /// instructions are SIGILL at EL0, and so is EL0 PMU access (kwemu refuses it).
+    #[test]
+    fn el1_instructions_at_el0_sigill() {
+        let _lane = lane_lock();
+        let Some(out) = on_both("sigill", &[], 0, &[]) else {
+            return;
+        };
+        assert_eq!(
+            out.lines().filter(|l| l.contains(" signal 4 ")).count(),
+            23,
+            "{out}"
+        );
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("pmu: ")).count(),
+            4,
+            "{out}"
+        );
+        assert!(
+            out.contains("sigill: 0 instruction(s) without SIGILL"),
+            "{out}"
+        );
+    }
+
+    /// Escape test 3: a write to a read-only page, a jump into a page without exec, a read of
+    /// an execute-only page and the rest of `prot` fault (or not) as the kernel says on kwemu.
+    #[test]
+    fn ro_nx_and_xo_pages_fault_as_the_kernel_says() {
+        let _lane = lane_lock();
+        let Some(out) = on_both("prot", &[], 0, &[]) else {
+            return;
+        };
+        let line = |what: &str| {
+            out.lines()
+                .find(|l| l.starts_with(what))
+                .unwrap_or_else(|| panic!("no {what}: {out}"))[what.len()..]
+                .trim()
+                .to_string()
+        };
+        for what in [
+            "read-only: write",
+            "read-write, no exec: exec",
+            "exec-only: read",
+            "PROT_NONE: read",
+            "mprotect to read-only: write",
+            "mprotect exec to no exec: exec",
+        ] {
+            assert_eq!(line(what), "signal 11 code 2", "{what}: {out}");
+        }
+        assert_eq!(line("after munmap: read"), "signal 11 code 1", "{out}");
+        assert_eq!(line("exec-only: exec"), "ok 0x2a", "{out}");
+        assert_eq!(line("mprotect no exec to exec: exec"), "ok 0x2a", "{out}");
+    }
+
+    /// Escape test 4 at 2 and 4 CPUs with check mode: a page read in a loop on the other CPUs
+    /// while CPU 0 unmaps it is never read after munmap returned, nor its reused memory (10,000
+    /// rounds); after fork, parent and child (and a parent thread) see only their own writes.
+    #[test]
+    fn a_munmapped_page_is_never_read_again() {
+        let _lane = lane_lock();
+        for cpus in [2, 4] {
+            let check = |o: &mut Options| o.lane_check = true;
+            let Some(g) = Guests::start(cpus, CpuEngine::Native, check) else {
+                return;
+            };
+            let out = g.guest("munmap", &["munmap", "10000"], 900, 0);
+            assert!(out.contains("10000 rounds"), "{out}");
+            assert!(
+                out.contains(": 0 read(s) after munmap returned, 0 wrong value(s)"),
+                "{out}"
+            );
+            let out = g.guest("munmap", &["cow", "1000"], 900, 0);
+            assert!(out.contains("cow: 1000 forks"), "{out}");
+            assert!(
+                out.contains("parent saw 0 foreign word(s), child 0, the reader 0 in "),
+                "{out}"
+            );
+            let log = g.end();
+            assert_no_mismatch(&log, &format!("{cpus} CPUs"));
+            assert!(
+                lane_count(&log, "kick") > 0,
+                "{cpus} CPUs: shootdowns kick: {log}"
+            );
+        }
+    }
+
+    /// Escape test 6: with `while (1);` on every CPU a stop, and a timeout (a stop with 124 as
+    /// `--timeout` makes), still end the machine within 2 s (W:AGENTS.md, the stop points).
+    #[test]
+    fn spinning_cpus_still_stop_in_time() {
+        let _lane = lane_lock();
+        for cpus in [1, 2, 4] {
+            for (code, reason) in [(124, "timeout"), (130, "stopped")] {
+                let Some(g) = Guests::start(cpus, CpuEngine::Native, |_| {}) else {
+                    return;
+                };
+                let mut p =
+                    g.m.spawn(&Command::new("/mnt/g/spin"))
+                        .expect("spin starts");
+                // A spin that never prints still ends: its reader then sees the end.
+                let watchdog = g.control.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(300));
+                    watchdog.stop(Exit {
+                        code: 124,
+                        reason: "no spinning line".into(),
+                    });
+                });
+                let mut out = p.stdout.take().expect("stdout");
+                let mut seen = Vec::new();
+                let want = format!("spinning on {cpus} CPUs");
+                while !String::from_utf8_lossy(&seen).contains(&want) {
+                    let mut b = [0; 256];
+                    let n = std::io::Read::read(&mut out, &mut b).expect("spin's output");
+                    assert!(n > 0, "spin ended: {:?}\n{}", seen, g.log());
+                    seen.extend_from_slice(&b[..n]);
+                }
+                // Spinning for a while first: every CPU's slices run out with no syscall.
+                thread::sleep(Duration::from_millis(500));
+                let t = Instant::now();
+                g.control.stop(Exit {
+                    code,
+                    reason: reason.into(),
+                });
+                let exit = g.m.wait_timeout(Duration::from_secs(10));
+                let took = t.elapsed();
+                eprintln!("{cpus} CPU(s), {reason}: ended {took:?} after the stop");
+                let exit = exit.unwrap_or_else(|| panic!("no end in 10 s: {}", g.log()));
+                assert_eq!(
+                    (exit.code, exit.reason.as_str()),
+                    (code, reason),
+                    "{}",
+                    g.log()
+                );
+                assert!(
+                    took < Duration::from_secs(2),
+                    "{cpus} CPU(s): {took:?}: {}",
+                    g.log()
+                );
+                drop(p);
+            }
+        }
+    }
+
+    /// Design 8 with R30 on 4 CPUs: threads map, touch and unmap their ranges while all read
+    /// them, beside fork storms, with check mode: no stale read and no confirmed mismatch.
+    /// `WASMKERNEL_TEST_STRESS_SECS` shortens the 300 s.
+    #[test]
+    fn shootdown_stress_for_five_minutes() {
+        let _lane = lane_lock();
+        let secs: u64 = std::env::var("WASMKERNEL_TEST_STRESS_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        let Some(g) = Guests::start(4, CpuEngine::Native, |o| o.lane_check = true) else {
+            return;
+        };
+        let s = secs.to_string();
+        let out = g.guest("stress", &[&s], secs + 300, 0);
+        assert!(
+            out.contains(&format!("stress: {secs} s on 4 CPUs")),
+            "{out}"
+        );
+        assert!(
+            out.contains("stale reads 0, reads in a gone window 0, bad children 0"),
+            "{out}"
+        );
+        let log = g.end();
+        assert_no_mismatch(&log, "4 CPUs");
+    }
+
+    /// C10 (6.6): CPUs 1 and 2 run an instruction the lane gives to kwemu (mrs midr_el1) hot
+    /// while CPU 0 unmaps their data page, with check mode; nothing reads after munmap returned.
+    #[test]
+    fn a_hot_emulated_instruction_survives_a_remote_unmap() {
+        let _lane = lane_lock();
+        let Some(g) = Guests::start(4, CpuEngine::Native, |o| o.lane_check = true) else {
+            return;
+        };
+        let out = g.guest("hotemu", &["20"], 300, 0);
+        assert!(out.contains("(midr 0xf0000, 0 wrong)"), "{out}");
+        assert!(
+            out.contains(": 0 read(s) after munmap returned, 0 wrong value(s)"),
+            "{out}"
+        );
+        let log = g.end();
+        assert!(lane_count(&log, "emulate") > 100_000, "{log}");
+        assert_no_mismatch(&log, "4 CPUs");
+    }
+
+    /// Review Focus 5: with a 1 MiB shadow pool, 16,384 pages in 2 MiB strides (each its own
+    /// last-level table: 64 MiB of shadow tables) are written and read back right twice.
+    #[test]
+    fn a_big_heap_outgrows_the_pool_and_stays_correct() {
+        let _lane = lane_lock();
+        let tune = |o: &mut Options| {
+            o.lane_pool_bytes = Some(1 << 20);
+            o.lane_check = true;
+        };
+        let Some(g) = Guests::start(1, CpuEngine::Native, tune) else {
+            return;
+        };
+        let out = g.guest("bigheap", &[], 600, 0);
+        assert!(out.contains("bigheap: 16384 pages (64 MiB)"), "{out}");
+        assert!(out.contains("checked twice: 0 wrong byte(s)"), "{out}");
+        let log = g.end();
+        // Two passes over 16,384 tables in a pool of 256 pages: each pass fills every page again.
+        assert!(lane_count(&log, "fills") > 2 * 16_384, "{log}");
+        assert_no_mismatch(&log, "1 CPU");
+    }
+
+    /// kwemu's A64 guests (unkernel's test/guest/a64 and kbench, a64-test.mjs's arguments) give
+    /// the same output and status on both engines, EXCUSED lines aside.
+    #[test]
+    fn a64_guests_agree() {
+        let _lane = lane_lock();
+        let cases: [(&str, &[&str], u8); 12] = [
+            ("hello", &["x", "y z"], 42),
+            ("inttest", &[], 0),
+            ("simdmovetest", &[], 0),
+            ("cryptotest", &[], 0),
+            ("atomictest", &[], 0),
+            ("lsetest", &[], 0),
+            ("simdtest", &[], 0),
+            ("fptest", &[], 0),
+            ("simdfptest", &[], 0),
+            ("dottest", &[], 0),
+            ("bench", &["200000", "2", "20"], 0),
+            ("kbench", &["interp", "2"], 0),
+        ];
+        let mut outs = Vec::new();
+        for engine in [CpuEngine::Kwemu, CpuEngine::Native] {
+            let Some(g) = Guests::start(1, engine, |_| {}) else {
+                return;
+            };
+            let each: Vec<String> = cases
+                .iter()
+                .map(|&(name, args, status)| g.guest(&format!("a64/{name}"), args, 900, status))
+                .collect();
+            g.end();
+            outs.push(each);
+        }
+        for ((case, k), l) in cases.iter().zip(&outs[0]).zip(&outs[1]) {
+            let name = case.0;
+            let (kl, ll): (Vec<_>, Vec<_>) = (k.lines().collect(), l.lines().collect());
+            assert_eq!(kl.len(), ll.len(), "{name}: kwemu\n{k}\nlane\n{l}");
+            for (a, b) in kl.iter().zip(&ll).filter(|(a, b)| a != b) {
+                let Some(why) = excused(a) else {
+                    panic!("{name}: kwemu {a:?}, lane {b:?}");
+                };
+                eprintln!("{name}: excused: kwemu {a:?}, lane {b:?}: {why}");
+            }
+        }
+    }
+
+    /// R21: a guest runs mrs midr_el1 (EMULATE) hot at X, rewrites X natively to mrs mpidr_el1
+    /// with DC CVAU, DSB, IC IVAU, DSB, ISB and runs X again: it gets MPIDR's value.
+    #[test]
+    fn an_emulate_after_a_native_rewrite_runs_the_new_instruction() {
+        let _lane = lane_lock();
+        let Some(out) = on_both("rewrite", &[], 0, &[]) else {
+            return;
+        };
+        assert!(out.contains("all right), after the rewrite 0x80000000, mpidr 0x80000000: the new instruction ran"), "{out}");
+    }
+
+    /// A guest sets FPCR's trap enables and raises each FP exception: on the lane the CPU keeps
+    /// those bits and may trap (EC 0x2C), which must be an event, never a machine end; results
+    /// and FPSR equal kwemu's.
+    #[test]
+    fn fp_trap_enables_are_an_event_not_fatal() {
+        let _lane = lane_lock();
+        let why = "FPCR keeps the trap enables the CPU implements; kwemu keeps none (6.12)";
+        let Some(out) = on_both("fptrap", &[], 0, &[("fpcr: trap bits", why)]) else {
+            return;
+        };
+        assert!(
+            out.contains("divzero    result 0x7ff0000000000000 signal 0"),
+            "{out}"
+        );
+        assert!(out.contains("fptrap: done"), "{out}");
+    }
+
+    /// Every op0 = 3 MRS encoding at EL0 (16,384) is a native read, the stub's answer, kwemu's
+    /// answer or SIGILL, and none ends the machine. What kwemu answers, the lane answers too;
+    /// the ID registers (op1 0, CRn 0) go to kwemu, with kwemu's values. Prints the table.
+    #[test]
+    fn every_el0_mrs_encoding_is_an_event_not_fatal() {
+        let _lane = lane_lock();
+        let mut outs = Vec::new();
+        for engine in [CpuEngine::Kwemu, CpuEngine::Native] {
+            let Some(g) = Guests::start(1, engine, |_| {}) else {
+                return;
+            };
+            outs.push(g.guest("mrssweep", &[], 900, 0));
+            g.end();
+        }
+        // name -> (ticks, value)
+        let answers = |out: &str| -> std::collections::BTreeMap<String, (u64, String)> {
+            out.lines()
+                .filter_map(|l| {
+                    let w: Vec<&str> = l.split(' ').collect();
+                    match w.as_slice() {
+                        [name, "ticks", t, "value", v] => {
+                            Some((name.to_string(), (t.parse().ok()?, v.to_string())))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        let (kwemu, lane) = (answers(&outs[0]), answers(&outs[1]));
+        assert!(outs[1].contains("16384 encodings"), "{}", outs[1]);
+        let missing: Vec<_> = kwemu.keys().filter(|k| !lane.contains_key(*k)).collect();
+        assert!(
+            missing.is_empty(),
+            "kwemu answers, the lane raised SIGILL: {missing:?}"
+        );
+        // Natively a few ticks of 24 MHz for 8 reads, the stub's trap tens, kwemu's hundreds.
+        let class = |t: u64| match t {
+            0..=4 => "native",
+            5..=199 => "stub",
+            _ => "kwemu",
+        };
+        let mut table = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for (name, (t, v)) in &lane {
+            let c = class(*t);
+            table.entry(c).or_default().push(name);
+            if name.starts_with("s3_0_c0_") {
+                assert_eq!(c, "kwemu", "{name}: {t} ticks");
+                assert_eq!(Some(v), kwemu.get(name).map(|x| &x.1), "{name}");
+            }
+            if !kwemu.contains_key(name) {
+                eprintln!(
+                    "mrs {name}: {c} on the lane ({v}), SIGILL on kwemu (6.12: the CPU has it)"
+                );
+            }
+        }
+        let sigill = 16384 - lane.len();
+        for (c, names) in &table {
+            eprintln!(
+                "mrs on the lane: {c}: {} encodings: {}",
+                names.len(),
+                names.join(" ")
+            );
+        }
+        eprintln!(
+            "mrs on the lane: SIGILL: {sigill} encodings; on kwemu {}",
+            16384 - kwemu.len()
+        );
     }
 }

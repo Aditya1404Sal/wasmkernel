@@ -463,6 +463,11 @@ fn probe(h: &mut HostState) -> wasmtime::Result<i32> {
                 check: shared.lane_check,
                 ..LaneOptions::default()
             };
+            #[cfg(test)]
+            let o = LaneOptions {
+                pool_bytes: shared.lane_pool_bytes.unwrap_or(o.pool_bytes),
+                ..o
+            };
             // SAFETY: the slot and every CPU's lane keep the memory alive past the Lane, and the
             // host reaches its bytes only through GuestMem's raw views, never a lasting reference.
             unsafe { Lane::open(base, len, cpus, o) }.map(|lane| (lane, memory.clone()))

@@ -192,6 +192,9 @@ pub struct Options {
     /// That CPU's next `sched_yield` once every CPU runs panics with "test panic".
     #[cfg(test)]
     pub(crate) panic_on_yield: Option<u32>,
+    /// The lane's shadow pool per vCPU (`LaneOptions::pool_bytes`); None: the lane's default.
+    #[cfg(test)]
+    pub(crate) lane_pool_bytes: Option<usize>,
 }
 
 impl Options {
@@ -243,6 +246,8 @@ impl Default for Options {
             lane_check: false,
             #[cfg(test)]
             panic_on_yield: None,
+            #[cfg(test)]
+            lane_pool_bytes: None,
         }
     }
 }
@@ -271,6 +276,9 @@ pub(crate) struct Shared {
     /// `Options::panic_on_yield`.
     #[cfg(test)]
     pub panic_on_yield: Option<u32>,
+    /// `Options::lane_pool_bytes`.
+    #[cfg(test)]
+    pub lane_pool_bytes: Option<usize>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -298,6 +306,8 @@ impl Shared {
             log: Mutex::new(log),
             #[cfg(test)]
             panic_on_yield: None,
+            #[cfg(test)]
+            lane_pool_bytes: None,
         }
     }
 
@@ -406,6 +416,7 @@ pub(crate) fn run_machine(
     #[cfg(test)]
     let shared = Shared {
         panic_on_yield: opts.panic_on_yield,
+        lane_pool_bytes: opts.lane_pool_bytes,
         ..shared
     };
     let shared = Arc::new(shared);
@@ -1690,6 +1701,7 @@ pub(crate) mod tests {
             cpu_engine: CpuEngine::Kwemu,
             lane_check: false,
             panic_on_yield: None,
+            lane_pool_bytes: None,
         }
     }
 
