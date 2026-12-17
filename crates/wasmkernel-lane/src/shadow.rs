@@ -20,6 +20,8 @@ const VA_BITS: u32 = 48;
 const BATCH: usize = 64;
 /// Pages flushed one by one; more become one flush by ASID (6.6).
 const TLBI_PAGES: usize = 32;
+/// Table levels below the root, each with its own pages in the pool.
+const LEVELS: usize = ROOT as usize;
 
 /// Sv48 PTE bits (kw_emu.h:24-33).
 mod pte {
@@ -199,6 +201,8 @@ pub(crate) enum TlbOp {
     Pages(Vec<u64>),
     /// TLBI ASIDE1IS.
     Asid,
+    /// TLBI VMALLE1IS: every entry of the VM, global ones too, after the pool re-levels.
+    Vm,
 }
 
 /// A shadow leaf that grants more than the kernel's leaf allows now, or maps another page.
@@ -220,14 +224,27 @@ struct Cleared {
 }
 
 /// One vCPU's shadow tree over a pool of 4 KiB table pages; page 0 is the root.
+///
+/// Pool invariant (R26): a page keeps its table level from its first use until a re-level. A drop
+/// returns each page to its level's free list, and an allocation takes from that list before any
+/// page with no level yet. So while a queued TLBI ASIDE1IS has not run, a stale descriptor in a
+/// walk cache at level k leads only to a page of level k - 1, zeroed or holding what the shadow
+/// wrote at that level, and every leaf it reaches is shadow-made (nG = 1, inside the memory), which
+/// that TLBI removes. Only a re-level (a level starved while another level has free pages) lets
+/// a page change level, and it queues TLBI VMALLE1IS, which removes global entries too.
 pub(crate) struct Shadow {
     pool: *mut u8,
     pool_ipa: u64,
     pages: usize,
-    /// The first page no table uses.
+    /// The first page with no level yet.
     next: usize,
+    /// The free and the used table pages of each level below the root.
+    free: [Vec<usize>; LEVELS],
+    used: [Vec<usize>; LEVELS],
     /// A fill dropped the tree for room: the stub owes a flush by ASID.
     dropped: bool,
+    /// A fill re-levelled the pool: the stub owes a flush of the whole VM.
+    relevelled: bool,
 }
 
 impl Shadow {
@@ -256,7 +273,10 @@ impl Shadow {
             pool_ipa,
             pages,
             next: 1,
+            free: Default::default(),
+            used: Default::default(),
             dropped: false,
+            relevelled: false,
         };
         s.zero(0);
         s
@@ -364,22 +384,29 @@ impl Shadow {
 
     /// Drops the whole tree; its table pages go back to the pool.
     pub(crate) fn clear_all(&mut self) -> TlbOp {
-        if self.next == 1 {
+        if self.used.iter().all(Vec::is_empty) {
             return TlbOp::None;
         }
         self.zero(0);
-        self.next = 1;
-        // Walk caches may hold the old table descriptors, whose pages will be reused.
+        for (free, used) in self.free.iter_mut().zip(&mut self.used) {
+            free.append(used);
+        }
+        // Walk caches may hold the old table descriptors; their pages keep their levels.
         TlbOp::Asid
     }
 
-    /// The TLB operation a fill that found the pool full left behind, once.
+    /// The TLB operation fills left by dropping the tree (Asid) or re-levelling the pool (Vm,
+    /// which outranks it), once.
     pub(crate) fn take_pending(&mut self) -> TlbOp {
-        if std::mem::take(&mut self.dropped) {
+        let op = if self.relevelled {
+            TlbOp::Vm
+        } else if self.dropped {
             TlbOp::Asid
         } else {
             TlbOp::None
-        }
+        };
+        (self.dropped, self.relevelled) = (false, false);
+        op
     }
 
     /// The shadow's valid leaf descriptor for `va`, if any.
@@ -441,11 +468,17 @@ impl Shadow {
         }
     }
 
-    /// The leaf table for `va`, made as needed; a full pool drops the tree first (6.6).
+    /// The leaf table for `va`, made as needed. Short of tables, a fill drops the tree (6.6) if no
+    /// level has a free page, and re-levels the pool (R26) if some other level has.
     fn leaf_table(&mut self, va: u64) -> Option<usize> {
-        if self.missing(va) > self.pages - self.next {
-            self.clear_all();
-            self.dropped = true;
+        if !self.fits(self.missing(va)) {
+            if self.free.iter().all(Vec::is_empty) {
+                self.clear_all();
+                self.dropped = true;
+            }
+            if !self.fits(self.missing(va)) {
+                self.relevel();
+            }
         }
         let mut page = 0;
         for level in (1..=ROOT).rev() {
@@ -453,7 +486,7 @@ impl Shadow {
             page = match self.child(self.load(page, i)) {
                 Some(child) => child,
                 None => {
-                    let child = self.alloc()?;
+                    let child = self.alloc(level - 1)?;
                     self.store(page, i, self.table_desc(child));
                     child
                 }
@@ -474,13 +507,34 @@ impl Shadow {
         0
     }
 
-    /// A zeroed table page, if the pool has one left.
-    fn alloc(&mut self) -> Option<usize> {
-        let page = self.next;
-        if page >= self.pages {
-            return None;
+    /// Whether the pool has one table for each of the `n` lowest levels.
+    fn fits(&self, n: usize) -> bool {
+        let fresh = self.free.iter().take(n).filter(|f| f.is_empty()).count();
+        fresh <= self.pages - self.next
+    }
+
+    /// Drops the tree and frees every page for any level; the stub then flushes the whole VM.
+    fn relevel(&mut self) {
+        self.zero(0);
+        for list in self.free.iter_mut().chain(&mut self.used) {
+            list.clear();
         }
-        self.next += 1;
+        self.next = 1;
+        self.relevelled = true;
+    }
+
+    /// A zeroed table page of `level`: a free one of that level, else one with no level yet.
+    fn alloc(&mut self, level: u32) -> Option<usize> {
+        let l = level as usize;
+        let page = match self.free.get_mut(l)?.pop() {
+            Some(page) => page,
+            None if self.next < self.pages => {
+                self.next += 1;
+                self.next - 1
+            }
+            None => return None,
+        };
+        self.used.get_mut(l)?.push(page);
         self.zero(page);
         Some(page)
     }
@@ -563,6 +617,7 @@ mod tests {
     const AP_EL0_RW: u64 = 0b01 << 6;
     const AP_EL1_ONLY: u64 = 0;
     const UXN: u64 = 1 << 54;
+    const NG: u64 = 1 << 11;
     const OA: u64 = 0x0000_ffff_ffff_f000;
     /// Page type, inner shareable, AF, nG, PXN, AttrIndx 0.
     const LEAF_BITS: u64 = 0b11 | (0b11 << 8) | (1 << 10) | (1 << 11) | (1 << 53);
@@ -691,6 +746,65 @@ mod tests {
             // SAFETY: the pool lives in `_buf` for as long as the test keeps `self`, and only this
             // Shadow writes it.
             unsafe { Shadow::new(self.base, POOL_IPA, self.len) }
+        }
+
+        /// Entry `i` of the pool table at `ipa`, or None if that table is not in the pool.
+        fn entry(&self, ipa: u64, i: u64) -> Option<u64> {
+            assert!(i < 512);
+            let off = ipa.checked_sub(POOL_IPA)?;
+            if !off.is_multiple_of(P) || off + P > self.len as u64 {
+                return None;
+            }
+            // SAFETY: inside the pool (checked above); the Shadow is idle meanwhile.
+            Some(unsafe { self.base.add((off + i * 8) as usize).cast::<u64>().read() })
+        }
+
+        fn set_entry(&self, ipa: u64, i: u64, v: u64) {
+            assert!(self.entry(ipa, i).is_some());
+            let off = ipa - POOL_IPA;
+            // SAFETY: inside the pool (asserted above); the Shadow is idle meanwhile.
+            unsafe { self.base.add((off + i * 8) as usize).cast::<u64>().write(v) }
+        }
+
+        /// Every table page of the tree as (IPA, level), the root included.
+        fn tables(&self, root_ipa: u64) -> Vec<(u64, u32)> {
+            let mut out = vec![(root_ipa, 3u32)];
+            let mut k = 0;
+            while let Some(&(ipa, level)) = out.get(k) {
+                k += 1;
+                for i in (0..512).filter(|_| level > 0) {
+                    let d = self.entry(ipa, i).expect("a table outside the pool");
+                    if d & 1 != 0 {
+                        out.push((d & OA, level - 1));
+                    }
+                }
+            }
+            out
+        }
+
+        /// What a walker reaches from the table at `ipa` read as `level` (a stale walk cache's
+        /// view) that the shadow would not make for a memory of `len` bytes.
+        fn reach(&self, ipa: u64, level: u32, len: u64, bad: &mut Vec<String>) {
+            for i in 0..512 {
+                let Some(d) = self.entry(ipa, i) else {
+                    bad.push(format!(
+                        "a level {level} table at 0x{ipa:x}, outside the pool"
+                    ));
+                    return;
+                };
+                if d & 1 == 0 {
+                    continue;
+                }
+                if level == 0 {
+                    if d & !(AP | UXN | OA) != LEAF_BITS || (d & OA) + P > len {
+                        bad.push(format!("leaf 0x{d:x} in 0x{ipa:x}"));
+                    }
+                } else if d & 0b11 != 0b11 {
+                    bad.push(format!("block 0x{d:x} at level {level}"));
+                } else {
+                    self.reach(d & OA, level - 1, len, bad);
+                }
+            }
         }
 
         /// Every valid leaf as (va, descriptor), read from the pool by IPA without `Shadow`'s code.
@@ -1201,6 +1315,252 @@ mod tests {
         assert!(pool.leaves(s.root_ipa()).is_empty());
     }
 
+    #[test]
+    fn stale_table_descriptors_reach_only_shadow_made_leaves() {
+        let (mut mem, pgd, _) = setup();
+        let m = mem.view(LEN);
+        let pool = Pool::new(16 * P as usize);
+        let mut s = pool.shadow();
+        // One root entry over three regions: tables of levels 2, 1, 0, 1, 0 and 0.
+        let old = [1 << 39, (1 << 39) + (1 << 30), (1 << 39) + (1 << 21)];
+        // Three root entries, each wanting a table at every level.
+        let new = [2 << 39, 3 << 39, 4 << 39];
+        for (k, va) in old.into_iter().chain(new).enumerate() {
+            mem.map(pgd, va, pte(data(k as u64), R | U | A));
+        }
+        for va in old {
+            assert_eq!(s.fill(&m, pgd, va, Read), Fill::Mapped { exec: false });
+        }
+        // Each old table descriptor, as the table it points to and the level it was read at.
+        let stale: Vec<(u64, u32)> = pool.tables(s.root_ipa()).into_iter().skip(1).collect();
+        assert_eq!(stale.len(), 6);
+        assert_eq!(s.clear_all(), TlbOp::Asid);
+        for va in new {
+            assert_eq!(s.fill(&m, pgd, va, Read), Fill::Mapped { exec: false });
+        }
+        // Until the queued TLBI runs, a walk cache may still follow them into the reused pages.
+        let mut bad = Vec::new();
+        for (ipa, level) in stale {
+            pool.reach(ipa, level, LEN, &mut bad);
+        }
+        assert!(bad.is_empty(), "stale descriptors reach: {bad:?}");
+    }
+
+    #[test]
+    fn a_starved_level_relevels_with_a_vm_flush() {
+        let (mut mem, pgd, _) = setup();
+        let m = mem.view(LEN);
+        let pool = Pool::new(16 * P as usize);
+        let mut s = pool.shadow();
+        // One path, then 12 more leaf tables: every page has a level, most of them 0.
+        let near = |k: u64| (5 << 39) + (k << 21);
+        let far = |k: u64| (6 + k) << 39;
+        for k in 0..13 {
+            mem.map(pgd, near(k), pte(data(k), R | U | A));
+        }
+        for k in 0..5 {
+            mem.map(pgd, far(k), pte(data(16 + k), R | U | A));
+        }
+        for k in 0..13 {
+            assert_eq!(s.fill(&m, pgd, near(k), Read), Fill::Mapped { exec: false });
+            assert_eq!(s.take_pending(), TlbOp::None);
+        }
+        assert_eq!(pool.tables(s.root_ipa()).len(), 16, "the pool is full");
+        assert_eq!(s.clear_all(), TlbOp::Asid);
+        // The first far path takes the one free table of levels 2 and 1; the second finds none
+        // while 12 leaf tables are free.
+        assert_eq!(s.fill(&m, pgd, far(0), Read), Fill::Mapped { exec: false });
+        assert_eq!(s.take_pending(), TlbOp::None);
+        assert_eq!(s.fill(&m, pgd, far(1), Read), Fill::Mapped { exec: false });
+        assert_eq!(s.take_pending(), TlbOp::Vm);
+        assert_eq!(s.take_pending(), TlbOp::None);
+        assert_eq!(
+            pool.leaves(s.root_ipa()),
+            vec![(far(1), s.leaf(far(1)).unwrap())]
+        );
+        // Later fills are correct.
+        for va in [far(2), far(3), far(4), near(0)] {
+            assert_eq!(s.fill(&m, pgd, va, Read), Fill::Mapped { exec: false });
+            assert_eq!(s.take_pending(), TlbOp::None);
+        }
+        let leaves = pool.leaves(s.root_ipa());
+        assert_eq!(leaves.len(), 5);
+        for (va, d) in leaves {
+            assert_eq!(
+                reference(&mem, LEN, pgd, va, Read),
+                Some(d & OA),
+                "va 0x{va:x}"
+            );
+        }
+        assert!(s.compare(&m, pgd).is_empty());
+    }
+
+    /// A change to the kernel's leaf that the shadow has not been flushed for.
+    struct Change {
+        what: &'static str,
+        flags: u64,
+        access: AccessKind,
+        change: fn(u64) -> u64,
+        /// AP and exec of the kernel's leaf after it, if it still maps.
+        kernel: Option<(u64, bool)>,
+    }
+
+    #[test]
+    fn compare_reports_each_change_the_shadow_has_not_seen() {
+        let rw = R | W | U | A | D;
+        let changes = [
+            Change {
+                what: "RW D=1 to RO",
+                flags: rw,
+                access: Write,
+                change: |e| e & !W,
+                kernel: Some((AP_EL0_RO, false)),
+            },
+            Change {
+                what: "D cleared",
+                flags: rw,
+                access: Write,
+                change: |e| e & !D,
+                kernel: Some((AP_EL0_RO, false)),
+            },
+            Change {
+                what: "U cleared",
+                flags: R | U | A,
+                access: Read,
+                change: |e| e & !U,
+                kernel: None,
+            },
+            Change {
+                what: "A cleared",
+                flags: R | U | A,
+                access: Read,
+                change: |e| e & !A,
+                kernel: None,
+            },
+            Change {
+                what: "invalidated",
+                flags: R | U | A,
+                access: Read,
+                change: |_| 0,
+                kernel: None,
+            },
+            Change {
+                what: "OA changed",
+                flags: R | U | A,
+                access: Read,
+                change: |e| e + (1 << 10),
+                kernel: Some((AP_EL0_RO, false)),
+            },
+            Change {
+                what: "X removed",
+                flags: R | X | U | A,
+                access: Exec,
+                change: |e| e & !X,
+                kernel: Some((AP_EL0_RO, false)),
+            },
+        ];
+        for c in changes {
+            let (mut mem, pgd, pool) = setup();
+            let m = mem.view(LEN);
+            let mut s = pool.shadow();
+            let va = GROUP + 5 * P;
+            let slot = mem.slot(pgd, va);
+            mem.set(slot, pte(data(0), c.flags));
+            assert!(
+                matches!(s.fill(&m, pgd, va, c.access), Fill::Mapped { .. }),
+                "{}",
+                c.what
+            );
+            assert!(
+                s.compare(&m, pgd).is_empty(),
+                "{}: before the change",
+                c.what
+            );
+            let shadow = s.leaf(va).unwrap();
+            mem.set(slot, (c.change)(mem.get(slot)));
+            let found = s.compare(&m, pgd);
+            assert_eq!(found.len(), 1, "{}: {found:x?}", c.what);
+            assert_eq!((found[0].va, found[0].shadow), (va, shadow), "{}", c.what);
+            assert_eq!(rights(found[0].kernel), c.kernel, "{}", c.what);
+            if let Some(k) = found[0].kernel {
+                let pa = if c.what == "OA changed" {
+                    data(1)
+                } else {
+                    data(0)
+                };
+                assert_eq!(k & OA, pa, "{}", c.what);
+            }
+        }
+    }
+
+    #[test]
+    fn compare_reports_a_shadow_entry_it_did_not_make() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        let va = GROUP;
+        mem.map(pgd, va, pte(data(0), R | W | U | A | D));
+        assert_eq!(s.fill(&m, pgd, va, Write), Fill::Mapped { exec: false });
+        let root = s.root_ipa();
+        let l2 = pool.entry(root, idx(va, 3)).unwrap() & OA;
+        let l1 = pool.entry(l2, idx(va, 2)).unwrap() & OA;
+        let l0 = pool.entry(l1, idx(va, 1)).unwrap() & OA;
+        let block = data(0) | 0b01 | AP_EL0_RW | (0b11 << 8) | (1 << 10) | NG;
+        let leaf = s.leaf(va).unwrap();
+        // (table, index, what goes there, the va compare names, the kernel's descriptor)
+        let wrong = [
+            (
+                root,
+                idx(va, 3),
+                pool.entry(root, idx(va, 3)).unwrap() | 1 << 61,
+                va & !((1 << 39) - 1),
+                None,
+            ),
+            (
+                l2,
+                idx(va, 2),
+                pool.entry(l2, idx(va, 2)).unwrap() | 1 << 63,
+                va & !((1 << 30) - 1),
+                None,
+            ),
+            (l1, idx(va, 1), block, va & !((1 << 21) - 1), None),
+            (l0, idx(va, 0), leaf & !NG, va, Some(leaf)),
+            (l0, idx(va, 0), leaf & !(1 << 53), va, Some(leaf)),
+        ];
+        for (table, i, d, at, kernel) in wrong {
+            let good = pool.entry(table, i).unwrap();
+            pool.set_entry(table, i, d);
+            let want = Mismatch {
+                va: at,
+                shadow: d,
+                kernel,
+            };
+            assert_eq!(s.compare(&m, pgd), vec![want], "0x{d:x}");
+            pool.set_entry(table, i, good);
+            assert!(s.compare(&m, pgd).is_empty());
+        }
+    }
+
+    #[test]
+    fn compare_ignores_an_entry_that_grants_less() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        let (clean, xonly) = (GROUP, GROUP + 64 * P);
+        let cs = mem.slot(pgd, clean);
+        mem.set(cs, pte(data(0), R | W | U | A));
+        let xs = mem.slot(pgd, xonly);
+        mem.set(xs, pte(data(1), X | U | A));
+        assert_eq!(s.fill(&m, pgd, clean, Read), Fill::Mapped { exec: false });
+        assert_eq!(s.fill(&m, pgd, xonly, Exec), Fill::Mapped { exec: true });
+        // The kernel gains D on one and R W on the other, a gain this CPU is not flushed for (F9).
+        mem.set(cs, pte(data(0), R | W | U | A | D));
+        mem.set(xs, pte(data(1), R | W | X | U | A | D));
+        assert!(s.compare(&m, pgd).is_empty());
+        assert_eq!(rights(s.leaf(clean)), Some((AP_EL0_RO, false)));
+        assert_eq!(rights(s.leaf(xonly)), Some((AP_EL1_ONLY, true)));
+    }
+
     // ---- random trees --------------------------------------------------------------------------
 
     struct Rng(u64);
@@ -1329,7 +1689,11 @@ mod tests {
         } else {
             t.new_table(rng)
         };
-        let regions = [0, 1].map(|_| rng.next() & VA_MASK & !((1 << 21) - 1));
+        let mut regions = [0, 1].map(|_| rng.next() & VA_MASK & !((1 << 21) - 1));
+        if rng.pct(50) {
+            // Another 2 MiB in the first region's 1 GiB: a second leaf table under one table.
+            regions[1] = (regions[0] & !((1 << 30) - 1)) | (regions[1] & ((1 << 30) - 1));
+        }
         for _ in 0..1 + rng.below(10) {
             let va = if rng.pct(10) {
                 rng.next() & VA_MASK & !(P - 1)
@@ -1447,11 +1811,13 @@ mod tests {
         let start = std::time::Instant::now();
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let mut mem = Mem::new(MEM_PAGES * P);
-        // Five pages: one region's path and a little more, so fills find it full too.
-        let pool = Pool::new(5 * P as usize);
+        // Seven pages: two paths and one more table, so fills drop the tree and re-level the pool.
+        let pool = Pool::new(7 * P as usize);
         let mut s = pool.shadow();
         let mut used = 0;
-        let (mut fills, mut mapped, mut drops) = (0u64, 0u64, 0u64);
+        let (mut fills, mut mapped, mut drops, mut relevels) = (0u64, 0u64, 0u64, 0u64);
+        // Each pool page's table level, which only a re-level may change (R26).
+        let mut levels = [None; 7];
         for _ in 0..TREES {
             let mut t = random_tree(&mut rng, &mut mem, used);
             s.clear_all();
@@ -1465,7 +1831,19 @@ mod tests {
                 let f = s.fill(&m, t.pgd, va, a);
                 let theirs = reference(&mem, t.len, t.pgd, va, a);
                 fills += 1;
-                drops += u64::from(s.take_pending() == TlbOp::Asid);
+                match s.take_pending() {
+                    TlbOp::Asid => drops += 1,
+                    TlbOp::Vm => {
+                        relevels += 1;
+                        levels = [None; 7];
+                    }
+                    _ => {}
+                }
+                for (ipa, level) in pool.tables(s.root_ipa()) {
+                    let page = ((ipa - POOL_IPA) / P) as usize;
+                    let was = *levels[page].get_or_insert(level);
+                    assert_eq!(was, level, "page {page} changed level with no re-level");
+                }
                 match f {
                     Fill::Mapped { .. } | Fill::Upgraded { .. } => {
                         mapped += 1;
@@ -1507,9 +1885,11 @@ mod tests {
         }
         assert!(mapped * 10 > fills, "{mapped} of {fills} fills mapped");
         assert!(drops > 0, "no fill found the pool full");
+        assert!(relevels > 0, "no fill re-levelled the pool");
         let took = start.elapsed();
         println!(
-            "fuzz: {TREES} trees, {fills} fills, {mapped} mapped, {drops} pool drops, {took:?}"
+            "fuzz: {TREES} trees, {fills} fills, {mapped} mapped, {drops} drops, \
+             {relevels} re-levels, {took:?}"
         );
     }
 
