@@ -51,14 +51,13 @@ const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
 
-/// `struct kw_cpu`'s public part on wasm32 (kw_emu.h:149-160).
+/// `struct kw_cpu`'s public part (kw_emu.h:149-160); the kernel's pointers are 8 bytes.
 #[repr(C)]
 pub struct KwCpu {
     pub phys_base: u64,
     pub pgd: u64,
-    /// A wasm32 pointer: the interrupt word's physical address.
-    pub irq_pending: u32,
-    _pad: u32,
+    /// A pointer: the interrupt word's physical address.
+    pub irq_pending: u64,
     pub budget: u64,
     pub icount: u64,
     pub ev_kind: u32,
@@ -135,7 +134,7 @@ impl MiniKernel {
         let root = k.alloc_page();
         let cpu = k.cpu_mut();
         cpu.pgd = root;
-        cpu.irq_pending = IRQ_PA as u32;
+        cpu.irq_pending = IRQ_PA;
         cpu.budget = KW_SLICE;
         k
     }

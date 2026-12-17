@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Hypervisor.framework on arm64 macOS: the calls the design uses, checked wrappers, and `Hvf`.
+//! Hypervisor.framework on arm64 macOS, loaded at run time: checked wrappers, and `Hvf`.
 //! Public but hidden so that `tests/facts.rs` measures these exact calls.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr;
+use std::sync::OnceLock;
 
 use crate::Off;
 use crate::backend::{Backend, ExitHandle, MapFlags, RawExit, SysReg};
@@ -160,78 +161,121 @@ pub struct Exit {
     pub ipa: u64,
 }
 
-mod ffi {
-    use super::ExitRecord;
-    use std::ffi::c_void;
+/// The framework's binary. It is opened at run time, so a binary that links the lane still starts
+/// on a macOS without the calls this file needs.
+const FRAMEWORK: &CStr = c"/System/Library/Frameworks/Hypervisor.framework/Hypervisor";
 
-    #[link(name = "Hypervisor", kind = "framework")]
-    unsafe extern "C" {
-        pub fn hv_vm_create(config: *mut c_void) -> i32;
-        pub fn hv_vm_destroy() -> i32;
-        pub fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> i32;
-        pub fn hv_vm_unmap(ipa: u64, size: usize) -> i32;
-        pub fn hv_vm_get_max_vcpu_count(count: *mut u32) -> i32;
-        pub fn hv_vm_config_create() -> *mut c_void;
-        pub fn hv_vm_config_set_ipa_size(config: *mut c_void, bits: u32) -> i32;
-        pub fn hv_vm_config_get_max_ipa_size(bits: *mut u32) -> i32;
-        pub fn hv_vm_config_get_default_ipa_size(bits: *mut u32) -> i32;
-        pub fn hv_vcpu_config_create() -> *mut c_void;
-        pub fn hv_vcpu_config_get_feature_reg(
-            config: *mut c_void,
-            reg: u32,
-            value: *mut u64,
-        ) -> i32;
-        pub fn hv_vcpu_create(
-            vcpu: *mut u64,
-            exit: *mut *mut ExitRecord,
-            config: *mut c_void,
-        ) -> i32;
-        pub fn hv_vcpu_destroy(vcpu: u64) -> i32;
-        pub fn hv_vcpu_run(vcpu: u64) -> i32;
-        pub fn hv_vcpus_exit(vcpus: *const u64, count: u32) -> i32;
-        pub fn hv_vcpu_get_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
-        pub fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> i32;
-        pub fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u16, value: *mut u64) -> i32;
-        pub fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u16, value: u64) -> i32;
-        pub fn hv_vcpu_get_pending_interrupt(vcpu: u64, kind: u32, pending: *mut bool) -> i32;
-        pub fn hv_vcpu_set_pending_interrupt(vcpu: u64, kind: u32, pending: bool) -> i32;
-        pub fn hv_vcpu_get_vtimer_mask(vcpu: u64, masked: *mut bool) -> i32;
-        pub fn hv_vcpu_set_vtimer_mask(vcpu: u64, masked: bool) -> i32;
-        pub fn hv_vcpu_get_vtimer_offset(vcpu: u64, offset: *mut u64) -> i32;
-        pub fn hv_vcpu_set_vtimer_offset(vcpu: u64, offset: u64) -> i32;
-    }
-
-    unsafe extern "C" {
-        /// Releases an OS object such as a VM or vCPU configuration (os/object.h).
-        pub fn os_release(object: *mut c_void);
-    }
+unsafe extern "C" {
+    /// Releases an OS object such as a VM or vCPU configuration (os/object.h, in libSystem).
+    fn os_release(object: *mut c_void);
 }
 
-/// Creates the process's VM, with the default IPA size or `ipa_bits`.
-pub fn vm_create(ipa_bits: Option<u32>) -> Result<(), HvError> {
-    let Some(bits) = ipa_bits else {
-        // SAFETY: a null configuration asks for the defaults.
-        return check(unsafe { ffi::hv_vm_create(ptr::null_mut()) });
+fn dl_error() -> String {
+    // SAFETY: no arguments; returns null or a C string valid until the next dl call on this thread.
+    let e = unsafe { libc::dlerror() };
+    if e.is_null() {
+        return "unknown error".to_string();
+    }
+    // SAFETY: a non-null dlerror result is a NUL-terminated string, read before any other dl call.
+    unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
+}
+
+/// Opens the framework at `path`; the handle is never closed.
+fn open(path: &CStr) -> Result<*mut c_void, Off> {
+    // SAFETY: `path` is NUL-terminated; dlopen has no other precondition.
+    let lib = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if lib.is_null() {
+        return Err(Off::Failed(format!(
+            "cannot load Hypervisor.framework: {}",
+            dl_error()
+        )));
+    }
+    Ok(lib)
+}
+
+fn symbol(lib: *mut c_void, name: &CStr) -> Result<*mut c_void, Off> {
+    // SAFETY: `lib` is a live dlopen handle (never closed) and `name` is NUL-terminated.
+    let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
+    if p.is_null() {
+        return Err(Off::Failed(format!(
+            "{} missing: Hypervisor.framework of macOS 13 or later is needed",
+            name.to_string_lossy()
+        )));
+    }
+    Ok(p)
+}
+
+/// Declares the table of framework functions, each field named after its C symbol.
+macro_rules! framework_fns {
+    ($($name:ident: fn($($arg:ty),*) -> $ret:ty;)*) => {
+        struct Fns {
+            $($name: unsafe extern "C" fn($($arg),*) -> $ret,)*
+        }
+
+        impl Fns {
+            fn resolve(lib: *mut c_void) -> Result<Fns, Off> {
+                Ok(Fns {
+                    $($name: {
+                        let name = concat!(stringify!($name), "\0");
+                        let name = CStr::from_bytes_with_nul(name.as_bytes())
+                            .map_err(|e| Off::Failed(e.to_string()))?;
+                        let p = symbol(lib, name)?;
+                        // SAFETY: the framework exports this symbol as a function with this C
+                        // signature (the SDK's hv_*.h headers).
+                        unsafe {
+                            std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($arg),*) -> $ret>(p)
+                        }
+                    },)*
+                })
+            }
+        }
     };
-    // SAFETY: no arguments; returns a retained object or null.
-    let config = unsafe { ffi::hv_vm_config_create() };
-    if config.is_null() {
-        return Err(HvError::NO_RESOURCES);
-    }
-    // SAFETY: `config` is the live object made above.
-    let mut done = check(unsafe { ffi::hv_vm_config_set_ipa_size(config, bits) });
-    if done.is_ok() {
-        // SAFETY: as above.
-        done = check(unsafe { ffi::hv_vm_create(config) });
-    }
-    // SAFETY: this function holds the only reference it took, and drops it once.
-    unsafe { ffi::os_release(config) };
-    done
 }
 
-pub fn vm_destroy() -> Result<(), HvError> {
-    // SAFETY: no arguments; the framework refuses if the process has no VM.
-    check(unsafe { ffi::hv_vm_destroy() })
+framework_fns! {
+    hv_vm_create: fn(*mut c_void) -> i32;
+    hv_vm_destroy: fn() -> i32;
+    hv_vm_map: fn(*mut c_void, u64, usize, u64) -> i32;
+    hv_vm_unmap: fn(u64, usize) -> i32;
+    hv_vm_get_max_vcpu_count: fn(*mut u32) -> i32;
+    hv_vm_config_create: fn() -> *mut c_void;
+    hv_vm_config_set_ipa_size: fn(*mut c_void, u32) -> i32;
+    hv_vm_config_get_max_ipa_size: fn(*mut u32) -> i32;
+    hv_vm_config_get_default_ipa_size: fn(*mut u32) -> i32;
+    hv_vcpu_config_create: fn() -> *mut c_void;
+    hv_vcpu_config_get_feature_reg: fn(*mut c_void, u32, *mut u64) -> i32;
+    hv_vcpu_create: fn(*mut u64, *mut *mut ExitRecord, *mut c_void) -> i32;
+    hv_vcpu_destroy: fn(u64) -> i32;
+    hv_vcpu_run: fn(u64) -> i32;
+    hv_vcpus_exit: fn(*const u64, u32) -> i32;
+    hv_vcpu_get_reg: fn(u64, u32, *mut u64) -> i32;
+    hv_vcpu_set_reg: fn(u64, u32, u64) -> i32;
+    hv_vcpu_get_sys_reg: fn(u64, u16, *mut u64) -> i32;
+    hv_vcpu_set_sys_reg: fn(u64, u16, u64) -> i32;
+    hv_vcpu_get_pending_interrupt: fn(u64, u32, *mut bool) -> i32;
+    hv_vcpu_set_pending_interrupt: fn(u64, u32, bool) -> i32;
+    hv_vcpu_get_vtimer_mask: fn(u64, *mut bool) -> i32;
+    hv_vcpu_set_vtimer_mask: fn(u64, bool) -> i32;
+    hv_vcpu_get_vtimer_offset: fn(u64, *mut u64) -> i32;
+    hv_vcpu_set_vtimer_offset: fn(u64, u64) -> i32;
+}
+
+/// Hypervisor.framework's functions, resolved once for the process.
+pub struct Hv {
+    f: Fns,
+}
+
+static HV: OnceLock<Result<Hv, Off>> = OnceLock::new();
+
+/// The framework, loaded on first use. A missing library or function is `Off::Failed` naming it.
+pub fn hv() -> Result<&'static Hv, Off> {
+    HV.get_or_init(|| {
+        Ok(Hv {
+            f: Fns::resolve(open(FRAMEWORK)?)?,
+        })
+    })
+    .as_ref()
+    .map_err(Off::clone)
 }
 
 fn read_u32(call: unsafe extern "C" fn(*mut u32) -> i32) -> Result<u32, HvError> {
@@ -241,90 +285,128 @@ fn read_u32(call: unsafe extern "C" fn(*mut u32) -> i32) -> Result<u32, HvError>
     Ok(v)
 }
 
-pub fn default_ipa_bits() -> Result<u32, HvError> {
-    read_u32(ffi::hv_vm_config_get_default_ipa_size)
-}
-
-pub fn max_ipa_bits() -> Result<u32, HvError> {
-    read_u32(ffi::hv_vm_config_get_max_ipa_size)
-}
-
-pub fn max_vcpu_count() -> Result<u32, HvError> {
-    read_u32(ffi::hv_vm_get_max_vcpu_count)
-}
-
-/// Maps host `[host, host + len)` at guest physical `[ipa, ipa + len)` with `MEMORY_*` flags.
-///
-/// # Safety
-/// The host range stays allocated until it is unmapped or the VM ends: the guest writes it.
-pub unsafe fn vm_map(host: *mut u8, ipa: u64, len: usize, flags: u64) -> Result<(), HvError> {
-    // SAFETY: the caller keeps the range alive while mapped; the framework checks the rest.
-    check(unsafe { ffi::hv_vm_map(host.cast::<c_void>(), ipa, len, flags) })
-}
-
-pub fn vm_unmap(ipa: u64, len: usize) -> Result<(), HvError> {
-    // SAFETY: plain values; unmapping never frees host memory.
-    check(unsafe { ffi::hv_vm_unmap(ipa, len) })
-}
-
-/// Forces the listed vCPUs out of their current run, or out of their next one if not running.
-pub fn vcpus_exit(ids: &[u64]) -> Result<(), HvError> {
-    let count = u32::try_from(ids.len()).map_err(|_| HvError::BAD_ARGUMENT)?;
-    // SAFETY: `ids` holds `count` vCPU ids; the framework checks each one.
-    check(unsafe { ffi::hv_vcpus_exit(ids.as_ptr(), count) })
-}
-
-/// A `feature::*` register as a new vCPU would see it.
-pub fn feature_reg(reg: u32) -> Result<u64, HvError> {
-    // SAFETY: no arguments; returns a retained object or null.
-    let config = unsafe { ffi::hv_vcpu_config_create() };
-    if config.is_null() {
-        return Err(HvError::NO_RESOURCES);
+impl Hv {
+    /// Creates the process's VM, with the default IPA size or `ipa_bits`.
+    pub fn vm_create(&self, ipa_bits: Option<u32>) -> Result<(), HvError> {
+        let Some(bits) = ipa_bits else {
+            // SAFETY: a null configuration asks for the defaults.
+            return check(unsafe { (self.f.hv_vm_create)(ptr::null_mut()) });
+        };
+        // SAFETY: no arguments; returns a retained object or null.
+        let config = unsafe { (self.f.hv_vm_config_create)() };
+        if config.is_null() {
+            return Err(HvError::NO_RESOURCES);
+        }
+        // SAFETY: `config` is the live object made above.
+        let mut done = check(unsafe { (self.f.hv_vm_config_set_ipa_size)(config, bits) });
+        if done.is_ok() {
+            // SAFETY: as above.
+            done = check(unsafe { (self.f.hv_vm_create)(config) });
+        }
+        // SAFETY: this function holds the only reference it took, and drops it once.
+        unsafe { os_release(config) };
+        done
     }
-    let mut v = 0;
-    // SAFETY: `config` is live and `v` is a valid out-pointer.
-    let done = check(unsafe { ffi::hv_vcpu_config_get_feature_reg(config, reg, &mut v) });
-    // SAFETY: this function holds the only reference it took, and drops it once.
-    unsafe { ffi::os_release(config) };
-    done.map(|()| v)
-}
 
-/// Runs vCPU `id` from the calling thread, which may not be the one that made it.
-///
-/// # Safety
-/// For probing only: the vCPU's own thread must not use it during the call.
-pub unsafe fn run_on_any_thread(id: u64) -> Result<(), HvError> {
-    // SAFETY: the caller keeps the owner thread away; the framework checks the id and thread.
-    check(unsafe { ffi::hv_vcpu_run(id) })
+    pub fn vm_destroy(&self) -> Result<(), HvError> {
+        // SAFETY: no arguments; the framework refuses if the process has no VM.
+        check(unsafe { (self.f.hv_vm_destroy)() })
+    }
+
+    pub fn default_ipa_bits(&self) -> Result<u32, HvError> {
+        read_u32(self.f.hv_vm_config_get_default_ipa_size)
+    }
+
+    pub fn max_ipa_bits(&self) -> Result<u32, HvError> {
+        read_u32(self.f.hv_vm_config_get_max_ipa_size)
+    }
+
+    pub fn max_vcpu_count(&self) -> Result<u32, HvError> {
+        read_u32(self.f.hv_vm_get_max_vcpu_count)
+    }
+
+    /// Maps host `[host, host + len)` at guest physical `[ipa, ipa + len)` with `MEMORY_*` flags.
+    ///
+    /// # Safety
+    /// The host range stays allocated until it is unmapped or the VM ends: the guest writes it.
+    pub unsafe fn vm_map(
+        &self,
+        host: *mut u8,
+        ipa: u64,
+        len: usize,
+        flags: u64,
+    ) -> Result<(), HvError> {
+        // SAFETY: the caller keeps the range alive while mapped; the framework checks the rest.
+        check(unsafe { (self.f.hv_vm_map)(host.cast::<c_void>(), ipa, len, flags) })
+    }
+
+    pub fn vm_unmap(&self, ipa: u64, len: usize) -> Result<(), HvError> {
+        // SAFETY: plain values; unmapping never frees host memory.
+        check(unsafe { (self.f.hv_vm_unmap)(ipa, len) })
+    }
+
+    /// Forces the listed vCPUs out of their current run, or out of their next one if not running.
+    pub fn vcpus_exit(&self, ids: &[u64]) -> Result<(), HvError> {
+        let count = u32::try_from(ids.len()).map_err(|_| HvError::BAD_ARGUMENT)?;
+        // SAFETY: `ids` holds `count` vCPU ids; the framework checks each one.
+        check(unsafe { (self.f.hv_vcpus_exit)(ids.as_ptr(), count) })
+    }
+
+    /// A `feature::*` register as a new vCPU would see it.
+    pub fn feature_reg(&self, reg: u32) -> Result<u64, HvError> {
+        // SAFETY: no arguments; returns a retained object or null.
+        let config = unsafe { (self.f.hv_vcpu_config_create)() };
+        if config.is_null() {
+            return Err(HvError::NO_RESOURCES);
+        }
+        let mut v = 0;
+        // SAFETY: `config` is live and `v` is a valid out-pointer.
+        let done = check(unsafe { (self.f.hv_vcpu_config_get_feature_reg)(config, reg, &mut v) });
+        // SAFETY: this function holds the only reference it took, and drops it once.
+        unsafe { os_release(config) };
+        done.map(|()| v)
+    }
+
+    /// Runs vCPU `id` from the calling thread, which may not be the one that made it.
+    ///
+    /// # Safety
+    /// For probing only: the vCPU's own thread must not use it during the call.
+    pub unsafe fn run_on_any_thread(&self, id: u64) -> Result<(), HvError> {
+        // SAFETY: the caller keeps the owner thread away; the framework checks the id and thread.
+        check(unsafe { (self.f.hv_vcpu_run)(id) })
+    }
+
+    /// A vCPU bound to the calling thread.
+    pub fn vcpu_create(&'static self) -> Result<Vcpu, HvError> {
+        let mut id = 0;
+        let mut exit = ptr::null_mut();
+        // SAFETY: both out-pointers are valid; a null configuration asks for the defaults.
+        check(unsafe { (self.f.hv_vcpu_create)(&mut id, &mut exit, ptr::null_mut()) })?;
+        Ok(Vcpu {
+            hv: self,
+            id,
+            exit,
+            _thread: PhantomData,
+        })
+    }
 }
 
 /// A vCPU. Hypervisor.framework binds it to the thread that made it (L1), so it is not `Send`.
 pub struct Vcpu {
+    hv: &'static Hv,
     id: u64,
     exit: *const ExitRecord,
     _thread: PhantomData<*const ()>,
 }
 
 impl Vcpu {
-    pub fn create() -> Result<Vcpu, HvError> {
-        let mut id = 0;
-        let mut exit = ptr::null_mut();
-        // SAFETY: both out-pointers are valid; a null configuration asks for the defaults.
-        check(unsafe { ffi::hv_vcpu_create(&mut id, &mut exit, ptr::null_mut()) })?;
-        Ok(Vcpu {
-            id,
-            exit,
-            _thread: PhantomData,
-        })
-    }
-
     pub fn id(&self) -> u64 {
         self.id
     }
 
     pub fn run(&mut self) -> Result<Exit, HvError> {
         // SAFETY: this thread made the vCPU; the guest writes only memory whose mapper keeps it alive.
-        check(unsafe { ffi::hv_vcpu_run(self.id) })?;
+        check(unsafe { (self.hv.f.hv_vcpu_run)(self.id) })?;
         Ok(self.exit())
     }
 
@@ -344,87 +426,90 @@ impl Vcpu {
     pub fn reg(&self, reg: u32) -> Result<u64, HvError> {
         let mut v = 0;
         // SAFETY: owner thread; valid out-pointer; the framework checks `reg`.
-        check(unsafe { ffi::hv_vcpu_get_reg(self.id, reg, &mut v) })?;
+        check(unsafe { (self.hv.f.hv_vcpu_get_reg)(self.id, reg, &mut v) })?;
         Ok(v)
     }
 
     pub fn set_reg(&mut self, reg: u32, v: u64) -> Result<(), HvError> {
         // SAFETY: owner thread; plain values.
-        check(unsafe { ffi::hv_vcpu_set_reg(self.id, reg, v) })
+        check(unsafe { (self.hv.f.hv_vcpu_set_reg)(self.id, reg, v) })
     }
 
     pub fn sys_reg(&self, reg: u16) -> Result<u64, HvError> {
         let mut v = 0;
         // SAFETY: owner thread; valid out-pointer; the framework checks `reg`.
-        check(unsafe { ffi::hv_vcpu_get_sys_reg(self.id, reg, &mut v) })?;
+        check(unsafe { (self.hv.f.hv_vcpu_get_sys_reg)(self.id, reg, &mut v) })?;
         Ok(v)
     }
 
     pub fn set_sys_reg(&mut self, reg: u16, v: u64) -> Result<(), HvError> {
         // SAFETY: owner thread; plain values.
-        check(unsafe { ffi::hv_vcpu_set_sys_reg(self.id, reg, v) })
+        check(unsafe { (self.hv.f.hv_vcpu_set_sys_reg)(self.id, reg, v) })
     }
 
     pub fn pending_irq(&self) -> Result<bool, HvError> {
         let mut on = false;
         // SAFETY: owner thread; valid out-pointer.
-        check(unsafe { ffi::hv_vcpu_get_pending_interrupt(self.id, INTERRUPT_IRQ, &mut on) })?;
+        check(unsafe {
+            (self.hv.f.hv_vcpu_get_pending_interrupt)(self.id, INTERRUPT_IRQ, &mut on)
+        })?;
         Ok(on)
     }
 
     pub fn set_pending_irq(&mut self, on: bool) -> Result<(), HvError> {
         // SAFETY: owner thread; plain values.
-        check(unsafe { ffi::hv_vcpu_set_pending_interrupt(self.id, INTERRUPT_IRQ, on) })
+        check(unsafe { (self.hv.f.hv_vcpu_set_pending_interrupt)(self.id, INTERRUPT_IRQ, on) })
     }
 
     pub fn vtimer_masked(&self) -> Result<bool, HvError> {
         let mut masked = false;
         // SAFETY: owner thread; valid out-pointer.
-        check(unsafe { ffi::hv_vcpu_get_vtimer_mask(self.id, &mut masked) })?;
+        check(unsafe { (self.hv.f.hv_vcpu_get_vtimer_mask)(self.id, &mut masked) })?;
         Ok(masked)
     }
 
     pub fn set_vtimer_mask(&mut self, masked: bool) -> Result<(), HvError> {
         // SAFETY: owner thread; plain values.
-        check(unsafe { ffi::hv_vcpu_set_vtimer_mask(self.id, masked) })
+        check(unsafe { (self.hv.f.hv_vcpu_set_vtimer_mask)(self.id, masked) })
     }
 
     pub fn vtimer_offset(&self) -> Result<u64, HvError> {
         let mut off = 0;
         // SAFETY: owner thread; valid out-pointer.
-        check(unsafe { ffi::hv_vcpu_get_vtimer_offset(self.id, &mut off) })?;
+        check(unsafe { (self.hv.f.hv_vcpu_get_vtimer_offset)(self.id, &mut off) })?;
         Ok(off)
     }
 
     pub fn set_vtimer_offset(&mut self, off: u64) -> Result<(), HvError> {
         // SAFETY: owner thread; plain values.
-        check(unsafe { ffi::hv_vcpu_set_vtimer_offset(self.id, off) })
+        check(unsafe { (self.hv.f.hv_vcpu_set_vtimer_offset)(self.id, off) })
     }
 }
 
 impl Drop for Vcpu {
     fn drop(&mut self) {
         // SAFETY: owner thread (the type is not Send); the id is not used after this.
-        let done = check(unsafe { ffi::hv_vcpu_destroy(self.id) });
+        let done = check(unsafe { (self.hv.f.hv_vcpu_destroy)(self.id) });
         debug_assert!(done.is_ok(), "hv_vcpu_destroy: {done:?}");
     }
 }
 
 /// The process's VM as the engine's `Backend`.
 pub(crate) struct Hvf {
-    _private: (),
+    hv: &'static Hv,
 }
 
 /// Kicks one vCPU through `hv_vcpus_exit`, which any thread may call.
 #[derive(Clone)]
 pub(crate) struct HvfExit {
+    hv: &'static Hv,
     id: u64,
 }
 
 impl ExitHandle for HvfExit {
     fn force_exit(&self) {
-        let done = vcpus_exit(&[self.id]);
-        debug_assert!(done.is_ok(), "hv_vcpus_exit: {done:?}");
+        // A kick may race the vCPU's destruction; the error for a stale id changes nothing.
+        let _ = self.hv.vcpus_exit(&[self.id]);
     }
 }
 
@@ -485,8 +570,9 @@ impl Backend for Hvf {
     type Exit = HvfExit;
 
     fn create_vm(ipa_bits: u32) -> Result<Self, Off> {
-        match vm_create(Some(ipa_bits)) {
-            Ok(()) => Ok(Hvf { _private: () }),
+        let hv = hv()?;
+        match hv.vm_create(Some(ipa_bits)) {
+            Ok(()) => Ok(Hvf { hv }),
             Err(HvError::DENIED) => Err(Off::NoEntitlement),
             Err(HvError::BUSY) => Err(Off::VmTaken),
             Err(e) => Err(Off::Failed(format!("hv_vm_create: {e}"))),
@@ -505,16 +591,19 @@ impl Backend for Hvf {
             }
         }
         // SAFETY: the caller keeps the range alive while mapped (this function's contract).
-        unsafe { vm_map(host, ipa, len, hv) }.map_err(|e| Off::Failed(format!("hv_vm_map: {e}")))
+        unsafe { self.hv.vm_map(host, ipa, len, hv) }
+            .map_err(|e| Off::Failed(format!("hv_vm_map: {e}")))
     }
 
     fn unmap(&self, ipa: u64, len: usize) {
-        let done = vm_unmap(ipa, len);
+        let done = self.hv.vm_unmap(ipa, len);
         debug_assert!(done.is_ok(), "hv_vm_unmap: {done:?}");
     }
 
     fn vcpu_create(&self) -> Result<Vcpu, Off> {
-        Vcpu::create().map_err(|e| Off::Failed(format!("hv_vcpu_create: {e}")))
+        self.hv
+            .vcpu_create()
+            .map_err(|e| Off::Failed(format!("hv_vcpu_create: {e}")))
     }
 
     fn run(&self, v: &mut Vcpu) -> RawExit {
@@ -555,13 +644,16 @@ impl Backend for Hvf {
     }
 
     fn exit_handle(&self, v: &Vcpu) -> HvfExit {
-        HvfExit { id: v.id() }
+        HvfExit {
+            hv: self.hv,
+            id: v.id(),
+        }
     }
 }
 
 impl Drop for Hvf {
     fn drop(&mut self) {
-        let done = vm_destroy();
+        let done = self.hv.vm_destroy();
         debug_assert!(done.is_ok(), "hv_vm_destroy: {done:?}");
     }
 }
@@ -569,10 +661,8 @@ impl Drop for Hvf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, PoisonError};
-
-    /// One VM per process: the tests that make one take this lock.
-    static VM_LOCK: Mutex<()> = Mutex::new(());
+    use crate::VM_LOCK;
+    use std::sync::PoisonError;
 
     unsafe extern "C" {
         fn sys_icache_invalidate(start: *mut c_void, len: usize);
@@ -614,6 +704,25 @@ mod tests {
             // SAFETY: the mapping made in `new`, unmapped once.
             unsafe { libc::munmap(self.0.cast(), PAGE) };
         }
+    }
+
+    #[test]
+    fn a_missing_library_or_function_is_failed_with_its_name() {
+        let lib = open(FRAMEWORK).expect("the framework opens");
+        assert_eq!(
+            symbol(lib, c"hv_no_such_call").err(),
+            Some(Off::Failed(
+                "hv_no_such_call missing: Hypervisor.framework of macOS 13 or later is needed"
+                    .into()
+            ))
+        );
+        assert!(symbol(lib, c"hv_vm_create").is_ok());
+        let missing = open(c"/nonexistent/Hypervisor.framework/Hypervisor").err();
+        assert!(
+            matches!(&missing, Some(Off::Failed(t)) if t.starts_with("cannot load Hypervisor.framework: ")),
+            "{missing:?}"
+        );
+        assert!(hv().is_ok(), "the whole table resolves on this Mac");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The `wasmkernel:cpu` contract: versions, event codes and the wasm32 struct offsets.
+//! The `wasmkernel:cpu` contract: versions, event codes and the struct offsets of kw_emu.h.
 
 /// The semantics of `wit/cpu.wit`; a changed signature or meaning bumps it.
 pub const WKCPU_VERSION: u32 = 1;
@@ -50,7 +50,8 @@ pub mod regs {
     pub const SIZE: usize = 800;
 }
 
-/// Byte offsets in `struct kw_cpu` on wasm32 (pointers are 4 bytes).
+/// Byte offsets in `struct kw_cpu`. The kernel is wasm64 code with memory lowered to 32 bits,
+/// so `irq_pending` is an 8-byte pointer.
 pub mod cpu {
     pub const PHYS_BASE: usize = 0;
     pub const PGD: usize = 8;
@@ -88,7 +89,7 @@ mod tests {
     }
 
     #[test]
-    fn kw_cpu_offsets_on_wasm32() {
+    fn kw_cpu_offsets_with_8_byte_pointers() {
         assert_eq!(cpu::PHYS_BASE, 0);
         assert_eq!(cpu::PGD, 8);
         assert_eq!(cpu::IRQ_PENDING, 16);

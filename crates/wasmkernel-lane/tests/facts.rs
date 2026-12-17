@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, ptr, thread};
 
 use common::a64::{self, sr};
-use wasmkernel_lane::hvf::{self, Exit, HvError, Vcpu, exit_reason, feature, reg, sys};
+use wasmkernel_lane::hvf::{self, Exit, Hv, HvError, Vcpu, exit_reason, feature, reg, sys};
 
 /// Hypervisor.framework allows one VM per process: every VM here is made and destroyed under it.
 static VM_LOCK: Mutex<()> = Mutex::new(());
@@ -36,6 +36,11 @@ unsafe extern "C" {
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut Timebase) -> i32;
     fn sys_icache_invalidate(start: *mut c_void, len: usize);
+}
+
+/// The framework; every probe needs it.
+fn hv() -> &'static Hv {
+    hvf::hv().expect("Hypervisor.framework loads")
 }
 
 fn mach_now() -> u64 {
@@ -110,10 +115,37 @@ struct Table {
     rows: Vec<(&'static str, String)>,
 }
 
+/// A row's verdict: the measurement matches the design, contradicts it, or could not show it.
+enum Verdict {
+    Same,
+    Differs,
+    NotShown,
+}
+
+impl From<bool> for Verdict {
+    fn from(same: bool) -> Verdict {
+        if same {
+            Verdict::Same
+        } else {
+            Verdict::Differs
+        }
+    }
+}
+
 impl Table {
-    fn row(&mut self, id: &'static str, cells: [&str; 3], measured: String, same: bool) {
+    fn row(
+        &mut self,
+        id: &'static str,
+        cells: [&str; 3],
+        measured: String,
+        verdict: impl Into<Verdict>,
+    ) {
         let [fact, design, expected] = cells;
-        let verdict = if same { "same" } else { "differs" };
+        let verdict = match verdict.into() {
+            Verdict::Same => "same",
+            Verdict::Differs => "differs",
+            Verdict::NotShown => "not shown",
+        };
         let line = format!("| ({id}) {fact} | {design} | {expected} | {measured} | {verdict} |");
         println!("{line}");
         self.rows.push((id, line));
@@ -183,7 +215,7 @@ fn run_for(v: &mut Vcpu, limit: Duration) -> Ran {
                 .unwrap_or_else(PoisonError::into_inner);
             if !*guard {
                 kicked.store(true, Ordering::SeqCst);
-                let _ = hvf::vcpus_exit(&[id]);
+                let _ = hv().vcpus_exit(&[id]);
             }
         })
     };
@@ -354,8 +386,8 @@ impl Lab {
         ram.build();
         let flags = hvf::MEMORY_READ | hvf::MEMORY_WRITE | hvf::MEMORY_EXEC;
         // SAFETY: the RAM outlives the mapping: Lab's Drop unmaps it before the field drops.
-        unsafe { hvf::vm_map(ram.host, RAM_IPA, RAM_LEN, flags) }.expect("hv_vm_map of the RAM");
-        let mut v = Vcpu::create().expect("hv_vcpu_create");
+        unsafe { hv().vm_map(ram.host, RAM_IPA, RAM_LEN, flags) }.expect("hv_vm_map of the RAM");
+        let mut v = hv().vcpu_create().expect("hv_vcpu_create");
         for (r, val) in [
             (sys::MAIR_EL1, 0xff),
             (sys::TCR_EL1, TCR),
@@ -421,15 +453,19 @@ impl Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
-        let _ = hvf::vm_unmap(RAM_IPA, RAM_LEN);
+        let _ = hv().vm_unmap(RAM_IPA, RAM_LEN);
     }
 }
 
 fn create_only() {
-    match hvf::vm_create(None) {
+    let hv = match hvf::hv() {
+        Ok(hv) => hv,
+        Err(off) => return println!("create-only: {off}"),
+    };
+    match hv.vm_create(None) {
         Ok(()) => {
             println!("create-only: ok");
-            let _ = hvf::vm_destroy();
+            let _ = hv.vm_destroy();
         }
         Err(e) => println!("create-only: {e}"),
     }
@@ -445,10 +481,10 @@ fn facts() {
     let mut t = Table::default();
     println!("| fact | design ref | expected | measured | verdict |");
     println!("|---|---|---|---|---|");
-    let ipa_bits = (hvf::default_ipa_bits(), hvf::max_ipa_bits());
-    let max_before_vm = hvf::max_vcpu_count();
+    let ipa_bits = (hv().default_ipa_bits(), hv().max_ipa_bits());
+    let max_before_vm = hv().max_vcpu_count();
 
-    hvf::vm_create(None)
+    hv().vm_create(None)
         .expect("the first hv_vm_create (is the binary signed with the entitlement?)");
     fact_a(&mut t);
     fact_g(&mut t);
@@ -469,7 +505,7 @@ fn facts() {
         fact_c(&mut lab, &mut t);
         fact_b(&mut lab, &mut t);
     }
-    hvf::vm_destroy().expect("hv_vm_destroy");
+    hv().vm_destroy().expect("hv_vm_destroy");
     fact_f(&mut t, ipa_bits);
     fact_q(&mut t);
     fact_h(&mut t);
@@ -490,7 +526,7 @@ fn facts() {
 }
 
 fn fact_a(t: &mut Table) {
-    let r = hvf::vm_create(None);
+    let r = hv().vm_create(None);
     let measured = match r {
         Ok(()) => "a second VM was created".to_string(),
         Err(e) => format!("second `hv_vm_create`: {e}"),
@@ -526,9 +562,9 @@ fn fact_g(t: &mut Table) {
     let try_map = |off: usize, ipa: u64, len: usize| {
         // SAFETY: inside `buf`, which outlives the mapping (unmapped at once below).
         let r =
-            unsafe { hvf::vm_map(buf.add(off), ipa, len, hvf::MEMORY_READ | hvf::MEMORY_WRITE) };
+            unsafe { hv().vm_map(buf.add(off), ipa, len, hvf::MEMORY_READ | hvf::MEMORY_WRITE) };
         if r.is_ok() {
-            let _ = hvf::vm_unmap(ipa, len);
+            let _ = hv().vm_unmap(ipa, len);
         }
         r
     };
@@ -561,7 +597,7 @@ fn fact_g(t: &mut Table) {
 }
 
 fn fact_o(t: &mut Table, before: Result<u32, HvError>) {
-    let with_vm = hvf::max_vcpu_count();
+    let with_vm = hv().max_vcpu_count();
     let show = |r: Result<u32, HvError>| match r {
         Ok(n) => n.to_string(),
         Err(e) => e.to_string(),
@@ -979,7 +1015,7 @@ fn field(v: u64, lsb: u32) -> u64 {
 }
 
 fn fact_l(lab: &mut Lab, t: &mut Table) {
-    let f = |r| hvf::feature_reg(r).unwrap_or(u64::MAX);
+    let f = |r| hv().feature_reg(r).unwrap_or(u64::MAX);
     let isar0 = f(feature::ID_AA64ISAR0_EL1);
     let mmfr0 = f(feature::ID_AA64MMFR0_EL1);
     let mmfr1 = f(feature::ID_AA64MMFR1_EL1);
@@ -1184,20 +1220,25 @@ fn fact_p(lab: &mut Lab, t: &mut Table) {
             w.describe()
         },
         if h1 == P1 {
-            " (the host kept the old value, so macOS did not drop the page: no replaced page was seen)"
+            " (the host kept the old value, so macOS did not drop the page: no replaced page was seen, and risk 9 stays open; plan Task 12's JIT-reset remap test covers it)"
         } else {
             ""
         },
     );
+    let agree = g0 == Ok(P1) && rc == 0 && g1 == Ok(h1) && g2 == Ok(P2) && h3 == P3;
     t.row(
         "p",
         [
             "`madvise(MADV_DONTNEED)` on a mapped host page: what the guest reads next",
             "risk 9",
-            "the guest sees what the host sees, both ways (HVF follows the host page)",
+            "the guest sees what the host sees, both ways, also after the host drops the page (HVF follows it)",
         ],
         measured,
-        g0 == Ok(P1) && rc == 0 && g1 == Ok(h1) && g2 == Ok(P2) && h3 == P3,
+        match (agree, h1 == P1) {
+            (false, _) => Verdict::Differs,
+            (true, true) => Verdict::NotShown,
+            (true, false) => Verdict::Same,
+        },
     );
 }
 
@@ -1324,7 +1365,7 @@ fn fact_c(lab: &mut Lab, t: &mut Table) {
     let (_, drain) = lab.el1(&[a64::hvc(6)], EL1H_MASKED, &[]);
     let clean = drain.hvc() == Some(6);
     let spin = lab.ram.el1(&[a64::b(0)]);
-    let pre = hvf::vcpus_exit(&[lab.v.id()]);
+    let pre = hv().vcpus_exit(&[lab.v.id()]);
     lab.enter(spin, EL1H_MASKED, &[]);
     let r1 = lab.run(Duration::from_millis(300));
     lab.enter(spin, EL1H_MASKED, &[]);
@@ -1357,7 +1398,7 @@ fn fact_b(lab: &mut Lab, t: &mut Table) {
     let id = lab.v.id();
     let foreign = thread::scope(|s| {
         // SAFETY: this thread waits in `join` and does not touch the vCPU meanwhile.
-        s.spawn(move || unsafe { hvf::run_on_any_thread(id) })
+        s.spawn(move || unsafe { hv().run_on_any_thread(id) })
             .join()
             .expect("foreign thread")
     });
@@ -1391,9 +1432,9 @@ fn fact_b(lab: &mut Lab, t: &mut Table) {
 }
 
 fn fact_f(t: &mut Table, before: (Result<u32, HvError>, Result<u32, HvError>)) {
-    let create36 = hvf::vm_create(Some(36));
+    let create36 = hv().vm_create(Some(36));
     if create36.is_ok() {
-        let _ = hvf::vm_destroy();
+        let _ = hv().vm_destroy();
     }
     let show = |r: Result<u32, HvError>| match r {
         Ok(n) => format!("{n} bits"),

@@ -13,3 +13,7 @@ pub mod hvf;
 mod off;
 
 pub use off::Off;
+
+/// Hypervisor.framework allows one VM per process: every unit test that makes one holds this.
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+pub(crate) static VM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
