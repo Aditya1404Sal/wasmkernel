@@ -43,7 +43,7 @@ const _: () = {
 };
 
 /// A vCPU that owes a PREEMPT exit is given this long per watchdog firing, and this many
-/// firings, before the machine ends: 100 ms, 500 slices (Task 5 review).
+/// firings, before the machine ends (100 ms, 500 slices), so a stub stuck at EL1 cannot hang it.
 const WATCHDOG_NS: u64 = 25_000_000;
 const WATCHDOG_FIRINGS: u32 = 4;
 
@@ -140,7 +140,7 @@ impl Runner {
         // SAFETY: the pool is this CPU's (claimed), lives with the VM, which outlives the Runner
         // (LaneCpu holds the Lane), and stage 2 maps it at `pool_ipa` for the walker only.
         let mut shadow = unsafe { Shadow::new(pool, pool_ipa, vm.pool_bytes()) };
-        // Check mode judges every fill against the PTE it was built from (R30).
+        // Check mode judges each fill against the PTE it was built from: a wrong one shows at once.
         if lane.check {
             shadow.record_fills();
         }
@@ -150,7 +150,7 @@ impl Runner {
             shadow,
             made: None,
             pgd: None,
-            // An earlier owner of this pool and ASID may have left walks behind (R26).
+            // An earlier owner of this pool and ASID may have left walks behind, of any level.
             pending: TlbOp::Vm,
             code: CodePages::new(codegen::cache_ops(vm.host().ctr)),
             check: lane.check.then(Check::default),
@@ -557,7 +557,8 @@ impl Runner {
         let mut owed: Option<(u64, u32)> = None;
         loop {
             if owed.is_some() {
-                // The IRQ lasts one run (R14, facts e): assert it before each until PREEMPT.
+                // The IRQ lasts one run (hv_vcpu_set_pending_interrupt's header says so): assert
+                // it before each until PREEMPT.
                 hv("hv_vcpu_set_pending_interrupt", v.set_pending_irq(true))?;
             }
             let exit = hvf.run(v);
@@ -587,12 +588,14 @@ impl Runner {
                         Some(_) => {}
                     }
                     let deadline = owed.map_or(wd, |(d, _)| d);
-                    // HVF masks the timer at each VTIMER exit (facts d): re-arm, then unmask.
+                    // HVF masks the timer at each VTIMER exit until the host unmasks it: re-arm,
+                    // then unmask.
                     hv("set CNTV_CVAL_EL0", v.set(SysReg::CntvCvalEl0, deadline))?;
                     hv("set CNTV_CTL_EL0", v.set(SysReg::CntvCtlEl0, 1))?;
                     hv("hv_vcpu_set_vtimer_mask", v.set_vtimer_mask(false))?;
                 }
-                // EL0 PMU access traps to the hypervisor here; the stub takes it to EMULATE (R28).
+                // EL0 PMU access traps to the hypervisor here; the stub takes it to EMULATE, so
+                // kwemu answers it as on any host.
                 RawExit::Exception(esr) if (esr >> 26) & 0x3f == EC_SYSREG => {
                     if !lane.vm.inject_el0_sync(v, esr)? {
                         return Ok(exit);

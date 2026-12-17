@@ -44,7 +44,7 @@ pub(crate) struct DataPage {
     pub ctr_el0: u64,
     pub ring_state: u64,
     pub ring_seq: u64,
-    /// TLBI VMALLE1IS before anything else (a re-levelled pool, R26).
+    /// TLBI VMALLE1IS before anything else: a re-levelled pool's pages changed table level.
     pub vm_flush: u64,
     /// `CACHE_*` bits, set with the vCPU from the host's CTR_EL0.
     pub cache_ops: u64,

@@ -902,7 +902,7 @@ fn fact_j2(lab: &mut Lab, t: &mut Table) {
         "j2",
         [
             "ESR values for the rest of 6.4's table and the stub's own cases",
-            "6.4 table and stub (WFI/WFE, CTR_EL0); plan Task 4",
+            "6.4 table and stub (WFI/WFE, CTR_EL0)",
             "BRK 0x3C imm; WFI/WFE 0x01; CTR 0x18; SME 0x1D/0x00; FP 0x07; MSR EL1 0x00/0x18; ERET, SMC 0x00; DA 0x24 (L3 translation 0x07, permission 0x0F, WnR on stores, CM on DC); IA 0x20; PC alignment 0x22",
         ],
         parts.join("; "),
@@ -974,7 +974,7 @@ fn fact_j3(lab: &mut Lab, t: &mut Table) {
         "j3",
         [
             "unaligned exclusive, acquire/release and LSE atomic accesses at EL0 (SCTLR_EL1.A = 0, nAA = 0)",
-            "F2 (MISALIGNED); 6.3 SCTLR nAA; 6.4 alignment row; 6.12; plan Task 5 `an_unaligned_ldxr_is_misaligned`",
+            "F2 (MISALIGNED); 6.3 SCTLR nAA; 6.4 alignment row; 6.12; tests/engine.rs `an_unaligned_ldxr_is_misaligned`",
             "exclusives fault when unaligned (alignment DFSC 0x21, as kwemu's MISALIGNED); acquire/release fault when crossing 16 B (nAA = 0); inside 16 B and LSE atomics may not fault (6.12)",
         ],
         parts.join("; "),
@@ -1225,7 +1225,7 @@ fn fact_p(lab: &mut Lab, t: &mut Table) {
             w.describe()
         },
         if h1 == P1 {
-            " (the host kept the old value, so macOS did not drop the page: no replaced page was seen, and risk 9 stays open; plan Task 12's JIT-reset remap test covers it)"
+            " (the host kept the old value, so macOS did not drop the page: no replaced page was seen, and risk 9 stays open until a JIT reset's remap is tested on the lane)"
         } else {
             ""
         },
@@ -1566,7 +1566,7 @@ fn fact_h(t: &mut Table) {
         "h",
         [
             "the create probe from an unsigned copy (`codesign --remove-signature`)",
-            "3 entitlement and signing; 6.11; plan Task 10 (unsigned copy)",
+            "3 entitlement and signing; 6.11; tests/cli.rs (a copy without the entitlement)",
             "create fails; the lane is off with `no hypervisor entitlement`",
         ],
         format!(

@@ -33,7 +33,10 @@ mod guestmem;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[doc(hidden)]
 pub mod hvf;
-#[allow(dead_code, reason = "the ring fields serve plan Task 14")]
+#[allow(
+    dead_code,
+    reason = "the ring fields serve the polled rings, not built yet"
+)]
 mod layout;
 mod off;
 #[cfg_attr(

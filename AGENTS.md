@@ -125,10 +125,10 @@ Files below are in `crates/wasmkernel/src/`.
 | --- | --- |
 | `tasks.rs` | One CPU's `Store` and every kernel task as a suspended call on it (Task stacks, below). The only code with `unsafe` that depends on wasmtime internals; its stress test is `tasks/tests.rs` with `tasks/switch.wat`. |
 | `machine.rs` | What all CPUs share: the console, the clock, the exit (first exit wins), the log lines; `run()`, the library's entry; the disks in order, the data disk; the boot's choice of kernel and CPU count, and the `--stats` lines. |
-| `cpu.rs` | What one CPU owns: its Store, the kernel instance, the JIT state, and its imports in three sets, every CPU (clocks, random, console output, `sched_yield`, `proc_exit`, the task switch, the JIT, the stack dump), SMP (`wasm_init_flag`, `wasm_cpu_count`, `wasm_cpu_start`, `wasm_stack_drop`) and CPU 0 only (console input, the idle wait, the disks, the network, every other device); the thread of a CPU other than 0 runs here too. |
+| `cpu.rs` | What one CPU owns: its Store, the kernel instance, the JIT state, and its imports in three sets, every CPU (clocks, random, console output, `sched_yield`, `proc_exit`, the task switch, the JIT, the stack dump), SMP (`wasm_init_flag`, `wasm_cpu_count`, `wasm_cpu_start`, `wasm_stack_drop`) and CPU 0 only (console input, the idle wait, the disks, the network, every other device); the native lane's probe (`wasm_driver_wkcpu_init`, which opens the lane on CPU 0) and its `wasmkernel:cpu` imports, which run on the CPU's own `LaneCpu` (Native lane, below); the thread of a CPU other than 0 runs here too. |
 | `smp.rs` | The CPUs other than 0 (Many CPUs, below): the CPU count and its lines, `Smp` (start, the interrupt words, the end), the `irq0` watcher thread. |
 | `kpatch.rs`, `kpatch/remap.rs` | Node's `js/core/kpatch.ts` and `kremap.ts`: the bundle's patch from the UP kernel to the SMP kernel (KWP1 and the code remap), both SHA-256 hashes checked. |
-| `load.rs` | The kernel file: the bundle sections (`unkernel.initrd`, `unkernel.cmdline`, `unkernel.datadisk`; `unkernel.kernel.smp.kwpatch` is `kpatch.rs`'s), the type of `env.memory`, whether the kernel is SMP and its memory shared (`kernel_kind`), the initrd fit check. |
+| `load.rs` | The kernel file: the bundle sections (`unkernel.initrd`, `unkernel.cmdline`, `unkernel.datadisk`; `unkernel.kernel.smp.kwpatch` is `kpatch.rs`'s), the type of `env.memory`, whether the kernel is SMP, its memory shared and whether it imports the lane's probe (`kernel_kind`'s `smp`, `shared` and `lane`), the initrd fit check. |
 | `engine.rs` | The wasmtime settings (no native unwind info: on macOS it cost every run about 150 ms at exit) and the compile cache of the kernel. |
 | `mem.rs` | The bounds-checked view of guest memory that every import uses: a raw base and length over a plain or a shared memory (`Ram`), with atomic access to interrupt words. Its `unsafe` is the raw view and `AtomicU32::from_ptr`, each with a `// SAFETY:` line. |
 | `wasi.rs` | The WASI preview 1 subset: fd 0 to 2, a preopened `/` holding `initrd`, clocks, random, `poll_oneoff`. |
@@ -184,6 +184,7 @@ Files below are in `crates/wasmkernel/src/`.
 | `nettest.rs`, `testwisp.rs` | For tests: guest frames, a fake backend and harnesses for the stack, a backend alone and a whole network loop; a Wisp server on 127.0.0.1, also over TLS, with a certificate that only test builds trust. |
 | `shmtest.rs`, `cmdtest.rs`, `wasitest.rs` | For tests: a kernel's kwshm driver on a thread with a test memory; kwcmd's side of one run; kwwasi's side of one program and small wat programs. |
 | `vsocktest.rs`, `ttytest.rs` | For tests: a guest end of vsock that keeps Linux's counters, and a rig for the channel loop; kwtty's frames built by hand, a fake kwtty, and a `Machine` whose guest is that fake. |
+| `lanetest.rs` | The native lane's machine tests: the off reasons and their lines, the refusals before the boot, the probe on another CPU, the stats line; on arm64 macOS (`hvf`) set R's kwtest on the lane, the counters of a real run and a second machine while one holds the VM. |
 
 The shape is per CPU: one Store, kernel instance, `Tasks` and thread per
 CPU, with a per-CPU task map, JIT and counters, over one guest memory, one
@@ -539,7 +540,10 @@ kernel and fails with "saved by another kernel build".
   does this for tests) or `codesign --entitlements
   scripts/hypervisor.entitlements -s - -f BIN`.
 - `lanetest.rs` holds the lane's machine tests; they take one process-wide
-  lock, since a process has one VM.
+  lock, since a process has one VM. Its `hvf` tests boot set R's
+  `smp.wasm` from `UNKERNEL_TEST_SMP_KERNEL`; with a set Q kernel there
+  they print `skipped: ... has no lane support`, the one skip the check
+  allows for them, since set Q is the pinned set and has no lane.
 
 ## JIT
 
@@ -2771,7 +2775,7 @@ On macOS, `cargo test` runs through `scripts/macos-sign-run.sh`, which signs tes
 
 The `rust` blocks of `README.md` and `crates/wasmkernel-sandbox/README.md` are doctests of `wasmkernel-sandbox` (`no_run`), so the test line above compiles them. Change a README's code and the crate's API together.
 
-The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set Q's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
+The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root) and the lane's tests on a kernel set without lane support (`has no lane support`: set Q on macOS; set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL` runs them). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set Q's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
 
 `--all-features` turns on `zstd` and `wash-runtime-features`, so the tests
 and clippy see the build that wash-runtime makes; the first clippy line checks the

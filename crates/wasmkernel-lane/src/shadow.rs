@@ -190,7 +190,7 @@ pub(crate) fn leaf_attr(w: &Walk) -> Option<u64> {
     Some(pa | ap | xn | desc::LEAF)
 }
 
-/// Check mode's judge (R30): true if leaf descriptor `d` grants nothing past `w`, that is it maps
+/// Check mode's judge: true if leaf descriptor `d` grants nothing past `w`, that is it maps
 /// `w`'s page with the shadow's attributes and no EL0 right `w` does not allow. It decodes `d`
 /// itself, apart from `leaf_attr`, so a wrong translation there cannot pass its own check.
 pub(crate) fn judge(d: u64, w: &Walk) -> bool {
@@ -269,7 +269,7 @@ struct Cleared {
 
 /// One vCPU's shadow tree over a pool of 4 KiB table pages; page 0 is the root.
 ///
-/// Pool invariant (R26): a page keeps its table level from its first use until a re-level. A drop
+/// Pool invariant: a page keeps its table level from its first use until a re-level. A drop
 /// returns each page to its level's free list, and an allocation takes from that list before any
 /// page with no level yet. So while a queued TLBI ASIDE1IS has not run, a stale descriptor in a
 /// walk cache at level k leads only to a page of level k - 1, zeroed or holding what the shadow
@@ -532,7 +532,7 @@ impl Shadow {
     }
 
     /// Each slot written since the last call whose leaf grants more than the kernel allows
-    /// (check mode, R30 (a)): judged against the PTE the fill read, or, for a slot the walk for
+    /// (check mode's fill check): judged against the PTE the fill read, or, for a slot the walk for
     /// the fill's page does not lead to, against the kernel's tables for the page the slot maps.
     pub(crate) fn check_fills(&mut self, m: &GuestView, pgd: u64) -> Vec<Mismatch> {
         let fills = self.fills.as_mut().map(std::mem::take).unwrap_or_default();
@@ -615,7 +615,7 @@ impl Shadow {
     }
 
     /// The leaf table for `va`, made as needed. Short of tables, a fill drops the tree (6.6) if no
-    /// level has a free page, and re-levels the pool (R26) if some other level has.
+    /// level has a free page, and re-levels the pool (the pool invariant) if another level has.
     fn leaf_table(&mut self, va: u64) -> Option<usize> {
         if !self.fits(self.missing(va)) {
             if self.free.iter().all(Vec::is_empty) {
@@ -2084,7 +2084,7 @@ mod tests {
         let mut s = pool.shadow();
         let mut used = 0;
         let (mut fills, mut mapped, mut drops, mut relevels) = (0u64, 0u64, 0u64, 0u64);
-        // Each pool page's table level, which only a re-level may change (R26).
+        // Each pool page's table level, which only a re-level may change (the pool invariant).
         let mut levels = [None; 7];
         for _ in 0..TREES {
             let mut t = random_tree(&mut rng, &mut mem, used);

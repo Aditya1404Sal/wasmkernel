@@ -263,7 +263,7 @@ core::arch::global_asm!(
     "ldp q30, q31, [x2, #480]",
     "ldp x2, x3, [sp, #{elr}]",
     "msr elr_el1, x2",
-    // Back to EL0t with interrupts unmasked, whatever the save area says (R28).
+    // Back to EL0t with interrupts unmasked, whatever the save area says: ERET never reaches EL1.
     "bic x3, x3, #0x1f",
     "bic x3, x3, #0x3c0",
     "msr spsr_el1, x3",

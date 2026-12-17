@@ -29,13 +29,13 @@ pub(crate) fn counter_now(offset: u64) -> u64 {
     host_ticks().wrapping_sub(offset)
 }
 
-/// The counter's frequency, CNTFRQ_EL0 (24 MHz here, facts k); the engine needs only conversions.
+/// The counter's frequency, CNTFRQ_EL0 (24 MHz on Apple Silicon); the engine only converts.
 #[cfg(test)]
 pub(crate) fn counter_hz() -> u64 {
     timebase().hz()
 }
 
-/// ns = ticks * numer / denom (125/3 on Apple Silicon, facts q).
+/// ns = ticks * numer / denom (125/3 on Apple Silicon, whose counter runs at 24 MHz).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Timebase {
     numer: u64,
@@ -154,7 +154,8 @@ struct State {
 }
 
 /// The machine's one vtimer offset (6.9). The first map after every vCPU is gone sets it so the
-/// counter reads the clock's ns * hz / 10^9 (plan call, G6); while vCPUs live, maps absorb shifts.
+/// counter reads the clock's ns * hz / 10^9, so it follows the machine clock across snapshots;
+/// while vCPUs live, maps absorb shifts.
 pub(crate) struct TimeBase {
     s: Mutex<State>,
 }
@@ -330,7 +331,8 @@ mod tests {
             let later = host_ticks();
             let now = clock();
             let at = ns + ((u128::from(later - counter) * u128::from(mult)) >> shift) as u64;
-            // The clock counts the same ticks (facts q): a still reading is exact, so no slack.
+            // The clock counts the same ticks (Instant is mach_absolute_time here): a still
+            // reading is exact, so no slack.
             let slack = if w == 0 {
                 0
             } else {

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Check mode (design 6.6, R30): the shadow is checked as a TLB against the kernel's tables.
+//! Check mode (design 6.6): the shadow is checked as a TLB against the kernel's tables, so a
+//! flush the kernel defers is not a mismatch.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;

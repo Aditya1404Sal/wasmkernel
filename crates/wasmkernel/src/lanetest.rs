@@ -299,7 +299,7 @@ mod hvf {
         }
     }
 
-    /// Review Focus 1: while one machine holds the process's VM another runs on kwemu with the
+    /// While one machine holds the process's VM another runs on kwemu with the
     /// line, and once the first has ended the next one gets the lane.
     #[test]
     fn a_second_machine_falls_back_and_the_next_one_gets_the_lane() {

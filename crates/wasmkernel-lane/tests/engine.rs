@@ -2,7 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The engine on MiniKernel: user code at EL0, events in kwemu's format, shadow fills between.
-//! One Lane at a time (one VM per process on macOS); a host without a usable hypervisor skips.
+//! Only on arm64 macOS, the lane's one backend; one Lane at a time, and no usable hypervisor skips.
+#![cfg(all(target_arch = "aarch64", target_os = "macos"))]
 
 mod common;
 
@@ -450,7 +451,7 @@ fn regs_survive_a_syscall_exactly() {
     same_regs(r.k.regs_mut(), &set, "set by the host, back out");
 }
 
-/// EL0 PMU access traps to the hypervisor on this host; the engine hands it to the stub (R28),
+/// EL0 PMU access traps to the hypervisor on this host; the engine hands it to the stub,
 /// so kwemu gets EMULATE and answers ILLEGAL, as without the lane.
 #[test]
 fn pmu_access_at_el0_returns_emulate() {
@@ -1119,7 +1120,7 @@ fn preemption_keeps_exact_registers() {
 fn the_counter_reads_with_no_trap_and_tracks_the_clock() {
     let Some(mut r) = rig() else { return };
     let clock = machine_clock(FAR_AHEAD_NS);
-    // The first map, before any vCPU, puts the counter on the machine clock (plan call).
+    // The first map, before any vCPU, puts the counter on the machine clock.
     assert_eq!(r.cpu.time_map(MAP_PA, &clock), 0);
     let mut code = vec![a64::movz(3, 10_000, 0)];
     code.extend([
@@ -1611,8 +1612,8 @@ fn a_host_without_lse_turns_the_lane_off() {
     drop(k);
 }
 
-/// kwemu advertises no DIT (R29): MSR DIT runs natively here, holds inside one run, and a kernel
-/// round trip drops it (PSTATE comes back from kw_regs' NZCV). A known difference, pinned.
+/// kwemu advertises no DIT (no HWCAP): MSR DIT runs natively here, holds inside one run, and a
+/// kernel round trip drops it (PSTATE comes back from kw_regs' NZCV). A known difference, pinned.
 #[test]
 fn pstate_dit_is_not_kept_across_a_kernel_round_trip() {
     let Some(mut r) = rig() else { return };
@@ -1643,7 +1644,7 @@ fn pstate_dit_is_not_kept_across_a_kernel_round_trip() {
     assert_eq!(r.k.regs_mut().x[2], 0, "gone after the round trip");
 }
 
-/// Check mode (R30): a fill wider than its PTE is confirmed at once, counted and logged once while
+/// Check mode: a fill wider than its PTE is confirmed at once, counted and logged once while
 /// it stays, and again if it comes back.
 #[test]
 fn a_too_wide_fill_is_confirmed_at_once() {
@@ -1772,7 +1773,7 @@ fn check_mode_keeps_the_event_of_a_broken_kernel() {
     }
 }
 
-/// R22: a permission fault that finds the PTE grown (D set by another CPU, no flush here) upgrades
+/// A permission fault that finds the PTE grown (D set by another CPU, no flush here) upgrades
 /// the leaf in place; when that leaf executes, the page is cleaned before the next entry.
 #[test]
 fn an_upgrade_fill_of_an_exec_page_queues_the_clean() {

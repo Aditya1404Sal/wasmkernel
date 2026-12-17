@@ -114,7 +114,8 @@ counters! {
     bad_tables,
     /// Mismatches check mode confirmed, each counted once (6.6).
     check_mismatches,
-    /// Check-mode suspects no flush covered for 1 s, each counted once (6.6, R30).
+    /// Check-mode suspects no flush covered for 1 s, each counted once (6.6): a flush the kernel
+    /// defers makes a suspect, not a mismatch.
     check_stale,
 }
 

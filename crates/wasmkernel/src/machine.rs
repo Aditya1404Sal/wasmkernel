@@ -463,7 +463,7 @@ pub(crate) fn run_machine(
         (fatal(&shared, why), None)
     });
     // Every CPU has dropped its lane: the VM goes before the exit is told, so the next machine
-    // of the process can take it (Review Focus 1).
+    // of the process can take it.
     drop(std::mem::replace(&mut *shared.lane(), LaneSlot::Unasked));
     end.told(&exit);
     // After the exit is told, as Node's `exited` settles before vsock and shm close.

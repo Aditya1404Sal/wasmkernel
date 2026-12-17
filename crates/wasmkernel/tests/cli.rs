@@ -1610,7 +1610,18 @@ fn without_the_entitlement(dir: &TempDir) -> PathBuf {
     copy
 }
 
-/// Review Focus 2: `--cpu-engine auto` without the entitlement runs kwtest on kwemu, with the line.
+/// Whether a kernel file imports the lane's probe: set R's do, set Q's have no such name.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn imports_the_probe(kernel: &std::ffi::OsStr) -> bool {
+    let name = b"\x16wasm_driver_wkcpu_init";
+    fs::read(kernel)
+        .unwrap()
+        .windows(name.len())
+        .any(|w| w == name)
+}
+
+/// `--cpu-engine auto` without the entitlement runs kwtest on kwemu, with the off line: on set R
+/// after the SMP kernel is derived for the lane, on set Q (no lane support) with the UP kernel.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn auto_without_the_entitlement_runs_kwemu() {
@@ -1639,15 +1650,23 @@ fn auto_without_the_entitlement_runs_kwemu() {
     .unwrap();
     let d = wait(child, Duration::from_secs(900));
     eprintln!("[test] {}", d.out);
-    let off = "[host] native lane: off (no hypervisor entitlement); kwemu runs user code";
-    assert!(host_lines(&d).contains(&off), "{d:?}");
-    // The lane asks for the SMP kernel, which the bundle's patch gives on one CPU too.
-    let derived = "[host] SMP kernel from the bundle's patch";
-    assert!(
-        host_lines(&d).iter().any(|l| l.starts_with(derived)),
-        "{d:?}"
-    );
-    assert!(d.out.contains("wkcpu: native lane off"), "{d:?}");
+    let lines = host_lines(&d);
+    let derived = lines
+        .iter()
+        .any(|l| l.starts_with("[host] SMP kernel from the bundle's patch"));
+    if imports_the_probe(&k) {
+        let off = "[host] native lane: off (no hypervisor entitlement); kwemu runs user code";
+        assert!(lines.contains(&off), "{d:?}");
+        // The lane asks for the SMP kernel, which the bundle's patch gives on one CPU too.
+        assert!(derived, "{d:?}");
+        assert!(d.out.contains("wkcpu: native lane off"), "{d:?}");
+    } else {
+        // Refused before any kernel is swapped for the lane: the UP kernel, which has no wkcpu.
+        let off = "[host] native lane: off (this kernel has no lane support); kwemu runs user code";
+        assert!(lines.contains(&off), "{d:?}");
+        assert!(!derived, "{d:?}");
+        assert!(!d.out.contains("wkcpu:"), "{d:?}");
+    }
     assert!(d.out.contains("kwtest: 0 failure(s)"), "{d:?}");
     assert_eq!(d.status.code(), Some(0), "{d:?}");
 }

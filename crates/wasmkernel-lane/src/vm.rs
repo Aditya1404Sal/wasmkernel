@@ -265,7 +265,7 @@ impl Vm {
         Ok(v)
     }
 
-    /// An EL0 exception the hypervisor took (EL0 PMU access on this host, R28) enters the stub's
+    /// An EL0 exception the hypervisor took (EL0 PMU access on this host) enters the stub's
     /// lower-EL synchronous vector, as a trap to EL1 would. False if the vCPU was not at EL0t.
     pub(crate) fn inject_el0_sync(&self, v: &mut Vcpu, esr: u64) -> Result<bool, String> {
         let get = |v: &Vcpu, r| v.get(r).map_err(|e| format!("get {r:?}: {e}"));
@@ -382,7 +382,7 @@ fn tcr(h: &HostCpu) -> u64 {
 const MAIR: u64 = 0xff;
 /// FP and AdvSIMD on; SVE (ZEN) and SME (SMEN) trap.
 const CPACR_FPEN: u64 = 3 << 20;
-/// EL0 reads CNTVCT_EL0 and CNTFRQ_EL0 (facts k); physical counter and timers trap.
+/// EL0 reads CNTVCT_EL0 and CNTFRQ_EL0 untrapped, for the vDSO; physical counter and timers trap.
 const CNTKCTL_EL0VCTEN: u64 = 1 << 1;
 /// EL0 debug-comms access traps.
 const MDSCR_TDCC: u64 = 1 << 12;

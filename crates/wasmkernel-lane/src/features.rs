@@ -72,7 +72,7 @@ impl HostCpu {
     }
 }
 
-/// Test knobs (R8).
+/// Test knobs, also behind the `test-hooks` feature so wasmkernel's tests can reach them.
 #[cfg(any(test, feature = "test-hooks"))]
 impl HostCpu {
     /// This host's probe, for a test to change one field of.

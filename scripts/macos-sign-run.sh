@@ -18,9 +18,11 @@ sign "$bin" || {
     echo "macos-sign-run: could not sign $bin" >&2
     exit 1
 }
-# A test binary sits in target/<profile>/deps; the CLI is target/<profile>/wasmkernel.
+# A test binary sits in target/<profile>/deps; its CLI is target/<profile>/wasmkernel. Only that
+# one: signing rewrites a file in place, and another profile's CLI may be running.
 profile_dir=$(cd "$(dirname "$bin")/.." 2>/dev/null && pwd)
-for cli in "$profile_dir/wasmkernel" "$profile_dir"/../*/wasmkernel; do
-    [ -f "$cli" ] && { sign "$cli" || echo "macos-sign-run: could not sign $cli" >&2; }
-done
+cli="$profile_dir/wasmkernel"
+if [ -n "$profile_dir" ] && [ -f "$cli" ]; then
+    sign "$cli" || echo "macos-sign-run: could not sign $cli" >&2
+fi
 exec "$@"
