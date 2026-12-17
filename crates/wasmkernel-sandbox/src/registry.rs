@@ -1005,7 +1005,7 @@ mod tests {
     use crate::maps;
     use crate::slot::{Op, Phase, Slot, lock};
     use crate::testing::{self, BEFORE_BOOT, DRAINED};
-    use crate::{Error, Opened, OwnerSpec, Sandboxes};
+    use crate::{Error, Idle, IdleAction, Opened, OwnerSpec, Sandboxes, StateView};
 
     fn spec(key: &str) -> OwnerSpec {
         OwnerSpec {
@@ -1121,6 +1121,72 @@ mod tests {
             "shutdown did not return within 10 s with the owner open"
         );
         drop(x);
+    }
+
+    /// A wake that panics in its restore frees the name and the slots; the saved state stays, so
+    /// the next open restores it, and `shutdown` ends while the owner is still open.
+    #[test]
+    fn a_wake_that_panicked_frees_its_name_and_slots() {
+        let Some(mut cfg) = testing::config() else {
+            return;
+        };
+        let _serial = testing::serial();
+        let dir = std::env::temp_dir().join(format!("wks-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.save_dir = Some(dir.clone());
+        cfg.idle = Idle {
+            timeout: Some(Duration::from_secs(2)),
+            action: IdleAction::Suspend,
+        };
+        let sbs = Sandboxes::new(cfg).unwrap();
+        let x = sbs.owner(spec("x")).unwrap();
+        let before = taken(&sbs.inner, &x.state);
+        x.open("a").unwrap();
+        let listed = || {
+            let infos = x.list().unwrap();
+            infos.into_iter().find(|i| i.name == "a").map(|i| i.state)
+        };
+        // Suspended, and the suspend has given its slots back.
+        let suspended =
+            || listed() == Some(StateView::Suspended) && taken(&sbs.inner, &x.state) == before;
+        let end = Instant::now() + Duration::from_secs(60);
+        while !suspended() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(suspended(), "a not suspended within 60 s");
+
+        testing::PANIC_BEFORE_BOOT.store(true, Ordering::SeqCst);
+        let woken = catch_unwind(AssertUnwindSafe(|| x.open("a")));
+        testing::PANIC_BEFORE_BOOT.store(false, Ordering::SeqCst);
+        assert!(woken.is_err(), "the wake did not panic");
+        assert_eq!(
+            taken(&sbs.inner, &x.state),
+            before,
+            "the panicked wake kept its slots"
+        );
+        assert_eq!(listed(), Some(StateView::SavedOnly));
+
+        let (tx, rx) = mpsc::channel();
+        let opening = x.clone();
+        thread::spawn(move || {
+            let _ = tx.send(opening.open("a").map(|a| a.opened()));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Ok(Some(Opened::Restored))),
+            "the name did not open again within 10 s"
+        );
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            sbs.shutdown();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "shutdown did not return within 10 s with the owner open"
+        );
+        drop(x);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A start that `keep_start` failed and that then unwinds gives its slots back once.
