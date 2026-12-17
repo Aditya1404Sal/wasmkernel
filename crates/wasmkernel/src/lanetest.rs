@@ -191,12 +191,8 @@ fn kwtest_passes_on_the_lane_on_one_cpu() {
     assert_eq!(r.exit.code, i32::from(!failed.is_empty()), "{r:?}");
 }
 
-/// The rows kwtest may fail on the lane: FPCR keeps the hardware's bits (design 6.12); the vDSO
-/// row fails on kwemu too when kwtest runs this soon after boot, and passes a second later.
-const LANE_FAILS: [&str; 2] = [
-    "fp: FPCR reads back",
-    "vdso: clock_gettime through the vdso equals the syscall",
-];
+/// The rows kwtest may fail on the lane: FPCR keeps the hardware's bits (design 6.12).
+const LANE_FAILS: [&str; 1] = ["fp: FPCR reads back"];
 
 /// Review Focus 1: while one machine holds the process's VM another runs on kwemu with the line,
 /// and once the first has ended the next one gets the lane.
