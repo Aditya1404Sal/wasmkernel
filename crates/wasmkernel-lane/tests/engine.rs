@@ -222,6 +222,39 @@ fn getppid_loop_returns_syscalls() {
     assert!(s.exits_syscall >= 1000, "{s:?}");
 }
 
+/// Every stub exit reaches the host, whatever EL0 left in its registers: HVF answers an
+/// `hvc #0` whose w0 reads as an SMCCC CPU-service call (0xC1xxxxxx) itself, with no exit.
+#[test]
+fn every_user_stack_reaches_the_host() {
+    let mut lost = Vec::new();
+    let mut r = rig();
+    for hi in [0, 0xffff_0000_0000u64] {
+        for top in 0..=255u64 {
+            let Some(rr) = &mut r else { return };
+            let sp = hi | top << 24 | 0xe10;
+            rr.start(CODE, &[a64::svc(0), a64::b(0)]);
+            let regs = rr.k.regs_mut();
+            (regs.sp, regs.x[0]) = (sp, sp);
+            // The SVC's SYNC exit, then the deadline's PREEMPT exit.
+            rr.k.cpu_mut().budget = 5_000_000;
+            let first = rr.run();
+            rr.k.cpu_mut().budget = 200_000;
+            let second = if first == SYSCALL { rr.run() } else { first };
+            if (first, second) != (SYSCALL, BUDGET) {
+                lost.push(format!("sp {sp:#x}: {first:#x} then {second:#x}"));
+                // A fatal ends the CPU: the next value gets a new one.
+                drop(r.take());
+                r = rig();
+            }
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "{} of 512 lost an exit: {lost:#?}",
+        lost.len()
+    );
+}
+
 #[test]
 fn first_touch_faults_then_fills() {
     let Some(mut r) = rig() else { return };

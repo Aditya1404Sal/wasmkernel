@@ -19,7 +19,7 @@ use crate::guestmem::GuestView;
 use crate::hvf::Vcpu;
 use crate::layout::{DataPage, MAX_TLBI_PAGES, OFF_SP_EL0, OFF_V, OFF_X};
 use crate::shadow::{self, Fill, Shadow, TlbOp};
-use crate::stub::{FATAL_HVC, REASON_PREEMPT, REASON_SYNC};
+use crate::stub::{EXIT_HVC, FATAL_HVC, REASON_PREEMPT, REASON_SYNC};
 use crate::time::{self, TimeBase};
 
 /// ESR's class for a trapped MSR, MRS or system instruction.
@@ -616,7 +616,7 @@ impl Runner {
         let c = &slot.c;
         let d = self.data;
         match exit {
-            RawExit::Hvc(0) => {}
+            RawExit::Hvc(EXIT_HVC) => {}
             RawExit::Hvc(FATAL_HVC) => {
                 let v = self.vcpu(lane)?;
                 let get = |r| v.get(r).unwrap_or(u64::MAX);

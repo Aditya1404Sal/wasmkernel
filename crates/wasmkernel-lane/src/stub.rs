@@ -6,12 +6,16 @@
 
 use crate::layout::*;
 
-/// `reason` values the stub writes before `hvc #0`.
+/// The stub's way out. Not 0: HVF answers an `hvc #0` whose w0 reads as an SMCCC CPU-service
+/// call (0xC1xxxxxx) itself, with no exit, and w0 holds EL0's SP there.
+pub(crate) const EXIT_HVC: u16 = 2;
+/// `reason` values the stub writes before `hvc #EXIT_HVC`.
 pub(crate) const REASON_SYNC: u64 = 1;
 pub(crate) const REASON_PREEMPT: u64 = 2;
 /// An EL1 exception (or an EL0 FIQ, SError, AArch32 one) exits with `hvc #FATAL_HVC` and touches
 /// no memory, so a broken stub mapping cannot loop.
 pub(crate) const FATAL_HVC: u16 = 1;
+const _: () = assert!(EXIT_HVC != 0 && EXIT_HVC != FATAL_HVC);
 /// The lower-EL AArch64 synchronous vector's offset from VBAR_EL1 (Arm ARM D1.10.2).
 pub(crate) const EL0_SYNC_VECTOR: u64 = 0x400;
 
@@ -151,7 +155,7 @@ core::arch::global_asm!(
     "str x1, [sp, #{reason}]",
     // A deadline left armed would end the next entry before the stub arms its own.
     "msr cntv_ctl_el0, xzr",
-    "hvc #0",
+    "hvc #{exit}",
     "b Lwk_resume",
     // The first run starts here, with SP_EL1 at the top of the stack.
     "Lwk_entry:",
@@ -315,6 +319,7 @@ core::arch::global_asm!(
     sync = const REASON_SYNC,
     preempt = const REASON_PREEMPT,
     fatal = const FATAL_HVC,
+    exit = const EXIT_HVC,
 );
 
 unsafe extern "C" {
@@ -366,6 +371,16 @@ mod tests {
         let end = c.len();
         assert_eq!(word(end - 8), 0xD400_0002 | u32::from(FATAL_HVC) << 5);
         assert_eq!(word(end - 4), 0x17ff_ffff);
+    }
+
+    #[test]
+    fn the_stub_exits_off_the_smccc_conduit() {
+        let imms: Vec<u16> = (0..code().len() / 4)
+            .map(|i| word(4 * i))
+            .filter(|&w| w & 0xFFE0_001F == 0xD400_0002)
+            .map(|w| (w >> 5) as u16)
+            .collect();
+        assert_eq!(imms, [EXIT_HVC, FATAL_HVC]);
     }
 
     #[test]
