@@ -557,7 +557,8 @@ impl Runner {
                             }
                             *deadline = wd;
                         }
-                        // Kicks never push the watchdog back.
+                        // Kicks never move it. A stub stopped before its CVAL write puts the slice
+                        // deadline over it once: the bound is the later one + 3 * WATCHDOG_NS.
                         Some(_) => {}
                     }
                     let deadline = owed.map_or(wd, |(d, _)| d);

@@ -121,22 +121,27 @@ impl TimeMap {
     }
 }
 
-/// A host counter reading and a clock reading taken between two counter reads (the midpoint),
-/// from the tightest of a few tries.
-fn reading(clock_ns: &dyn Fn() -> u64) -> (u64, u64) {
+/// A counter reading, a clock reading taken between two counter reads, and their window in
+/// ticks. A still counter (window 0) pins the clock read to its tick; else the tightest midpoint.
+fn reading(clock_ns: &dyn Fn() -> u64) -> (u64, u64, u64) {
+    reading_from(&mut host_ticks, clock_ns)
+}
+
+/// `reading` with any counter, so the stop rule can be tested with scripted ticks.
+fn reading_from(counter: &mut dyn FnMut() -> u64, clock_ns: &dyn Fn() -> u64) -> (u64, u64, u64) {
     let mut best = (u64::MAX, 0, 0);
-    for _ in 0..8 {
-        let c1 = host_ticks();
+    for _ in 0..32 {
+        let c1 = counter();
         let ns = clock_ns();
-        let w = host_ticks().wrapping_sub(c1);
+        let w = counter().wrapping_sub(c1);
         if w < best.0 {
             best = (w, c1.wrapping_add(w / 2), ns);
         }
-        if w <= 1 {
+        if w == 0 {
             break;
         }
     }
-    (best.1, best.2)
+    (best.1, best.2, best.0)
 }
 
 struct State {
@@ -188,7 +193,7 @@ impl TimeBase {
     /// The time map at this instant, in `clock_ns`'s units.
     pub(crate) fn map(&self, clock_ns: &dyn Fn() -> u64) -> TimeMap {
         let tb = timebase();
-        let (host, ns) = reading(clock_ns);
+        let (host, ns, _) = reading(clock_ns);
         let mut s = self.state();
         if s.live == 0 && s.stale {
             s.offset = host.wrapping_sub(tb.ns_to_ticks_floor(ns));
@@ -287,6 +292,60 @@ mod tests {
         let want = u128::from(again.ns) * hz / 1_000_000_000;
         assert!(u128::from(again.counter).abs_diff(want) <= 1, "{again:?}");
         assert_ne!(t.attach(), off);
+    }
+
+    /// A reading from a scripted counter: windows of `ticks` pairs, the clock counting tries.
+    fn scripted(ticks: &[(u64, u64)]) -> (u64, u64, u64) {
+        let mut seq = ticks.iter().flat_map(|&(a, b)| [a, b]);
+        let tries = std::cell::Cell::new(0u64);
+        let clock = || {
+            tries.set(tries.get() + 1);
+            1000 * tries.get()
+        };
+        reading_from(&mut || seq.next().unwrap_or(0), &clock)
+    }
+
+    #[test]
+    fn a_still_counter_wins_over_a_one_tick_window() {
+        // A one-tick window's midpoint can be a tick ahead: a later still reading replaces it.
+        assert_eq!(scripted(&[(100, 101), (200, 200)]), (200, 2000, 0));
+        assert_eq!(scripted(&[(100, 100), (200, 201)]), (100, 1000, 0));
+        // No still try in 32: the tightest window's midpoint.
+        let mut w = vec![(10, 13); 32];
+        w[5] = (50, 52);
+        assert_eq!(scripted(&w), (51, 6000, 2));
+    }
+
+    /// With the real counter: a still reading never converts a later counter ahead of the clock,
+    /// and a midpoint at most half its window (rounded up).
+    #[test]
+    fn a_map_is_never_ahead_of_the_clock() {
+        let t0 = Instant::now();
+        let clock = move || 5_000_000_000 + t0.elapsed().as_nanos() as u64;
+        let tb = timebase();
+        let (mult, shift) = tb.mult_shift();
+        let (n, mut fallback, mut ahead) = (10_000, 0, 0);
+        for i in 0..n {
+            let (counter, ns, w) = reading(&clock);
+            let later = host_ticks();
+            let now = clock();
+            let at = ns + ((u128::from(later - counter) * u128::from(mult)) >> shift) as u64;
+            // The clock counts the same ticks (facts q): a still reading is exact, so no slack.
+            let slack = if w == 0 {
+                0
+            } else {
+                tb.ticks_to_ns(w.div_ceil(2)) + 1
+            };
+            assert!(
+                at <= now + slack,
+                "read {i}: window {w}, map {at} ns, clock {now} ns"
+            );
+            fallback += u32::from(w > 0);
+            ahead += u32::from(at > now);
+        }
+        println!(
+            "{n} readings: {fallback} fell back to a midpoint, {ahead} ahead (all of them midpoints)"
+        );
     }
 
     #[test]

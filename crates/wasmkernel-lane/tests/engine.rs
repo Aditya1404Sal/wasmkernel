@@ -881,6 +881,9 @@ fn an_irq_word_set_before_run_returns_interrupt() {
 fn a_kick_from_another_thread_returns_interrupt() {
     let Some(mut r) = rig() else { return };
     r.start(CODE, &[a64::b(0)]);
+    // The vCPU is made and the code page mapped first: a process's first vCPU can take ms.
+    r.k.cpu_mut().budget = 1_000_000;
+    assert_eq!(r.run(), BUDGET);
     let kicker = r.lane.kicker();
     let addr = word_at(&r.k);
     let entered = AtomicU64::new(0);
@@ -1195,13 +1198,16 @@ fn a_kick_without_bits_only_runs_again() {
             }
         });
         let _stop = StopOnDrop(&stop);
-        for _ in 0..3000 {
-            r.syscall();
+        for i in 0..3000 {
+            // No slice ends here: every return must be the guest's own SVC.
+            r.k.cpu_mut().budget = 1_000_000_000;
+            let ev = r.run();
+            assert_eq!(ev, SYSCALL, "call {i}: {}", r.describe(ev));
             assert_eq!(r.k.serve(SYSCALL), Served::Continue);
         }
     });
     let s = r.lane.stats();
-    assert!(s.exits_kick > 0, "{s:?}");
+    assert!(s.exits_kick > 0 && s.exits_preempt > 0, "{s:?}");
 }
 
 /// EL0 must not reach the virtual timer that holds the slice deadline (CNTKCTL_EL1.EL0VTEN = 0).
