@@ -74,6 +74,57 @@ pub fn probe_answer(low: u32, high: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    /// A signature: parameter types and the result type (`void` for none).
+    type Sig<'a> = (Vec<&'a str>, &'a str);
+
+    /// The lines of `asm/wkcpu.h` in kernel patch 0002, without the two `+` of the nested diff.
+    fn wkcpu_header(patch: &str) -> Vec<&str> {
+        let mut lines = Vec::new();
+        let (mut in_file, mut in_hunk) = (false, false);
+        for line in patch.lines() {
+            if let Some(files) = line.strip_prefix("+diff --git ") {
+                in_file =
+                    files == "a/arch/wasm/include/asm/wkcpu.h b/arch/wasm/include/asm/wkcpu.h";
+                in_hunk = false;
+            } else if in_file && line.starts_with("+@@ ") {
+                in_hunk = true;
+            } else if in_hunk && let Some(text) = line.strip_prefix("++") {
+                lines.push(text);
+            }
+        }
+        lines
+    }
+
+    /// `ret name(type a, type b) __wkcpu_import(import);` -> (import, signature).
+    fn c_import(line: &str) -> Option<(&str, Sig<'_>)> {
+        let (decl, rest) = line.split_once(" __wkcpu_import(")?;
+        let import = rest.strip_suffix(");")?;
+        let (head, params) = decl.strip_suffix(')')?.split_once('(')?;
+        let result = head.split_whitespace().next()?;
+        let types = params
+            .split(", ")
+            .filter(|p| *p != "void")
+            .filter_map(|p| p.split_whitespace().next())
+            .collect();
+        Some((import, (types, result)))
+    }
+
+    /// `name: func(a: type, b: type) -> result;` -> (name, signature).
+    fn wit_func(line: &str) -> Option<(&str, Sig<'_>)> {
+        let (name, sig) = line.trim().split_once(": func(")?;
+        let (params, rest) = sig.split_once(')')?;
+        let result = rest
+            .strip_prefix(" -> ")
+            .map_or("void", |r| r.trim_end_matches(';'));
+        let types = params
+            .split(", ")
+            .filter(|p| !p.is_empty())
+            .map(|p| p.split_once(": ").map_or(p, |(_, t)| t))
+            .collect();
+        Some((name, (types, result)))
+    }
 
     #[test]
     fn kw_regs_offsets_match_f1() {
@@ -150,5 +201,38 @@ mod tests {
         ] {
             assert!(wit.contains(sig), "missing {sig}");
         }
+    }
+
+    #[test]
+    fn wkcpu_header_matches_the_wit() {
+        let patch = include_str!(
+            "../../../kernel/patches/0002-wasm-run-user-code-on-a-host-cpu-engine.patch"
+        );
+        let header = wkcpu_header(patch);
+        let has = |want: String| {
+            assert!(
+                header.contains(&want.as_str()),
+                "asm/wkcpu.h lacks {want:?}"
+            );
+        };
+        has(format!("#define WKCPU_VERSION {WKCPU_VERSION}"));
+        has(format!("#define WKCPU_EMULATE {EMULATE:#x}"));
+        has(format!(
+            "\t__attribute__((import_module(\"{IMPORT_MODULE}\"), import_name(#name)))"
+        ));
+        has(format!("int {PROBE}(void) __unkernel_import({PROBE});"));
+
+        let kernel: BTreeMap<_, _> = header
+            .iter()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| c_import(l))
+            .collect();
+        let mut wit: BTreeMap<_, _> = include_str!("../wit/cpu.wit")
+            .lines()
+            .filter_map(wit_func)
+            .collect();
+        // The probe is the kernel's `int` import of module "unkernel", checked above.
+        assert_eq!(wit.remove("probe"), Some((vec![], "s32")));
+        assert_eq!(kernel, wit);
     }
 }

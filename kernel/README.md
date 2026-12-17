@@ -1,6 +1,6 @@
 # The kernel fix and the kernel set
 
-`patches/0001-stop-secondary-cpus-on-their-own-word.patch` is GPL-2.0-only ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), because it changes unkernel's Linux patch (`kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch`). It applies to an unkernel checkout at d972500.
+`patches/0001-stop-secondary-cpus-on-their-own-word.patch` is GPL-2.0-only ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), because it changes unkernel's Linux patch (`kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch`). It applies to an unkernel checkout at d972500. `patches/0002-wasm-run-user-code-on-a-host-cpu-engine.patch` is GPL-2.0-only too: it adds a Linux patch to unkernel's series (`kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch`). It applies after 0001 and builds set R (below).
 
 ## What it does
 
@@ -14,7 +14,7 @@ It is not upstream yet.
 kernel/build.sh WORKDIR
 ```
 
-The script checks out unkernel at d972500 in `WORKDIR`, applies the patch with `git apply` (a second run finds it applied and goes on), and builds the UP kernel, the SMP kernel, the base initramfs (with `KW_SMP=1 KW_RELEASE=1`) and the Alpine image, then derives `smp.wasm` from the bundle. It prints the files and their SHA-256 sums, and fails unless the kernels and the two initramfs files match [SHA256SUMS](SHA256SUMS); `alpine.erofs` is not checked, because the Alpine image is not reproducible from run to run (its image id changes). The set in SHA256SUMS was built by this script on 2026-12-16 (aarch64 Linux in OrbStack, with a copy of the `vendor/` that built the earlier set (17d2448+d7.1), and the network only for busybox-static r32). The build was run three times (build-1, a retry and build-2); build-2's files are the set, and SHA256SUMS lists its `alpine.erofs`.
+The script checks out unkernel at d972500 in `WORKDIR`, applies the set's patches with `git apply` in order (a second run finds them applied and goes on), and builds the UP kernel, the SMP kernel, the base initramfs (with `KW_SMP=1 KW_RELEASE=1`) and the Alpine image, then derives `smp.wasm` from the bundle. It prints the files and their SHA-256 sums, and fails unless the kernels and the two initramfs files match [SHA256SUMS](SHA256SUMS); `alpine.erofs` is not checked, because the Alpine image is not reproducible from run to run (its image id changes). The set in SHA256SUMS was built by this script on 2026-12-16 (aarch64 Linux in OrbStack, with a copy of the `vendor/` that built the earlier set (17d2448+d7.1), and the network only for busybox-static r32). The build was run three times (build-1, a retry and build-2); build-2's files are the set, and SHA256SUMS lists its `alpine.erofs`.
 
 The script builds no toolchain: set `VENDOR_FROM` to a built checkout's `vendor/`, and the script copies it (a reflink where the file system has them), never links it. In a fresh copy it renames the kernel tree's `kw-arm64-user` branch to `kw-arm64-user-copied`, because that branch holds the series of the checkout the copy came from and unkernel's `kernel/build.sh` never applies the series to an existing branch. After the UP kernel it runs `kernel/tools/export-patches.sh --check` on HEAD of the kernel tree: the build fails unless the tree's commits export to this checkout's series, the patched architecture patch and its diffstat lines included. The check runs on HEAD of `${KSRC:-vendor/src/linux-wasm-kernel}`, the tree unkernel compiles, and fails first if that tree has any change, untracked files included.
 
@@ -29,6 +29,26 @@ a888c1f750960ab1ddeb08fee267fa848eefe505a98682b7c4647180d7895f95  alpine.erofs
 ```
 
 The tests find the set through `UNKERNEL_TEST_KERNEL` (the bundle) and the related `UNKERNEL_TEST_*` variables listed in [AGENTS.md](../AGENTS.md).
+
+### Set R
+
+```sh
+SET=R kernel/build.sh WORKDIR
+```
+
+Set R is set Q plus `patches/0002-wasm-run-user-code-on-a-host-cpu-engine.patch`: the script applies `0001-stop-secondary-cpus-on-their-own-word.patch`, then 0002, builds as for set Q and checks [SHA256SUMS.R](SHA256SUMS.R). Give it a `WORKDIR` of its own: a second run finds both patches applied, but a set Q workdir lacks 0002. `SET=Q` is the default; any other value stops the script before it does anything.
+
+0002 adds a Linux patch to unkernel's series, `wasm: run user code on a host cpu engine`: a shim in `arch/wasm` that forwards kwemu's `kw_run`, `kw_set_pgd`, TLB flushes and host reset to a host CPU engine, the import module `wasmkernel:cpu` of [wit/cpu.wit](../crates/wasmkernel-lane/wit/cpu.wit) (version 1). CPU 0 probes for the engine at boot and first after a restore, through `unkernel.wasm_driver_wkcpu_init`; the kernel logs `wkcpu: native lane on (version 1)` or `wkcpu: native lane off (WHY)`. A host without the engine answers the probe with -ENODEV, as Node does for any unknown `wasm_driver_*_init`: the kernel logs `wkcpu: native lane off (no host engine)` and runs user code on kwemu as set Q does. The test `wkcpu_header_matches_the_wit` of `wasmkernel-lane` checks the version and every import's name and types in the patch's `asm/wkcpu.h` against the WIT file.
+
+The set in SHA256SUMS.R was built by this script on 2026-12-17 (aarch64 Linux in OrbStack, with a copy of a built checkout's `vendor/`). The first run stopped at the sums check, as no SHA256SUMS.R existed; SHA256SUMS.R is that run's `SHA256SUMS.built`, so it lists that run's `alpine.erofs`, and the second run matched it. The initramfs files are set Q's:
+
+```
+4ceb11f7121a76b211f0ae20e05063088671e9e530161da636c4bf0889dc8d3f  bundle/unkernel.wasm
+f1a88e59fd1ada9549324e681bd81f5e9df9754e6837200af9fbf92b2fb89f98  initramfs/base.cpio
+1a38ed62322bd6edec52ba0b20de77391ac48e676ffc20b2e4e1f5ddeaba1d42  initramfs/base-test.cpio
+9c1acd3517403d36e4e885d6680994ff3e41487c75fa40fe85c35e1b6de339fb  smp.wasm
+7472f507f5399278dca50622c9fa167138d599cd352d395982cd044dac77dbf1  alpine.erofs
+```
 
 ## Downloading the set
 

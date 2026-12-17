@@ -1,18 +1,30 @@
 #!/usr/bin/env bash
-# Build the kernel set that wasmkernel's tests and the SHA256SUMS beside this file describe:
-# unkernel at d972500 plus 0001-stop-secondary-cpus-on-their-own-word.patch.
+# Build a kernel set that a sums file beside this file describes: unkernel at d972500 plus patches.
+#   SET=Q (default; wasmkernel's tests use it): 0001-stop-secondary-cpus-on-their-own-word.patch,
+#         checked against SHA256SUMS.
+#   SET=R: 0001, then 0002-wasm-run-user-code-on-a-host-cpu-engine.patch, checked against
+#         SHA256SUMS.R. Each set needs its own WORKDIR.
 #
-# It fails unless the kernels and initramfs files match SHA256SUMS; alpine.erofs needs Alpine's
+# It fails unless the kernels and initramfs files match the set's sums; alpine.erofs needs Alpine's
 # package index from the network and is not compared: it is not reproducible from run to run (its
 # image id changes). It builds no toolchain (see README.md).
 #
-# Usage: kernel/build.sh WORKDIR
+# Usage: [SET=Q|R] kernel/build.sh WORKDIR
 # Needs: git, node >= 24.20 (runs js/core/kpatch.ts), the toolchain unkernel's kernel/build.sh
 # expects (tools in $TOOLS_BIN, zig at $ZIG_DIR), and a vendor/ the toolchain was built in
 # (VENDOR_FROM: an existing checkout's vendor/ folder, which is copied, never linked).
 # UNKERNEL_REPO: where to clone unkernel from (default: upstream).
 set -euo pipefail
 
+case ${SET:=Q} in
+  Q) patches=(0001-stop-secondary-cpus-on-their-own-word.patch) sums=SHA256SUMS ;;
+  R)
+    patches=(0001-stop-secondary-cpus-on-their-own-word.patch
+      0002-wasm-run-user-code-on-a-host-cpu-engine.patch)
+    sums=SHA256SUMS.R
+    ;;
+  *) echo "unknown SET '$SET': Q or R" >&2; exit 2 ;;
+esac
 work=${1:?usage: kernel/build.sh WORKDIR}
 repo=${UNKERNEL_REPO:-https://github.com/pithings/unkernel}
 base=d972500
@@ -24,13 +36,14 @@ mkdir -p "$work"
 src=$work/unkernel
 [ -d "$src/.git" ] || git clone "$repo" "$src"
 git -C "$src" checkout --detach "$base"
-patch=$here/patches/0001-stop-secondary-cpus-on-their-own-word.patch
-# A second run finds the patch in the tree already.
-if git -C "$src" apply --check -R "$patch" 2>/dev/null; then
-  echo "the patch is already applied in $src"
-else
-  git -C "$src" apply "$patch"
-fi
+# In order; a second run finds each patch in the tree already.
+for patch in "${patches[@]}"; do
+  if git -C "$src" apply --check -R "$here/patches/$patch" 2>/dev/null; then
+    echo "the patch $patch is already applied in $src"
+  else
+    git -C "$src" apply "$here/patches/$patch"
+  fi
+done
 # A copy: a branch renamed in vendor/ must not move another checkout's.
 if [ -n "${VENDOR_FROM:-}" ] && [ ! -e "$src/vendor" ]; then
   cp -a --reflink=auto "$VENDOR_FROM" "$src/vendor"
@@ -74,7 +87,7 @@ writeFileSync(process.argv[3], smp);
 cd "$out"
 sha256sum bundle/unkernel.wasm initramfs/base.cpio initramfs/base-test.cpio smp.wasm alpine.erofs | tee SHA256SUMS.built
 echo "set: $out"
-if ! grep -v ' alpine.erofs$' "$here/SHA256SUMS" | sha256sum -c -; then
-  echo "the kernels differ from $here/SHA256SUMS: the sums file lists another set" >&2
+if ! grep -v ' alpine.erofs$' "$here/$sums" | sha256sum -c -; then
+  echo "the kernels differ from $here/$sums: the sums file lists another set" >&2
   exit 1
 fi

@@ -1,0 +1,563 @@
+From e17a2eee26838669d77a2cd8f7fb9196b832251c Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Thu, 17 Dec 2026 15:23:47 +0530
+Subject: [PATCH] kernel: run user code on a host cpu engine when the host
+ offers one
+
+A host may run arm64 user code on the real CPU in a hardware VM, through the import module wasmkernel:cpu. The new Linux patch adds a shim that forwards kwemu's kw_run, kw_set_pgd, TLB flushes and host reset to that engine once a probe on CPU 0 (at boot and first after a restore) finds it. A host without the engine answers the probe with -ENODEV, as Node does for any unknown wasm_driver_*_init, so the kernel keeps kwemu's code paths there and runs as before.
+---
+ kernel/patches/linux/series                   |   1 +
+ ...m-run-user-code-on-a-host-cpu-engine.patch | 535 ++++++++++++++++++
+ 2 files changed, 536 insertions(+)
+ create mode 100644 kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch
+
+diff --git a/kernel/patches/linux/series b/kernel/patches/linux/series
+index d7747f7..48d63d1 100644
+--- a/kernel/patches/linux/series
++++ b/kernel/patches/linux/series
+@@ -44,3 +44,4 @@ wasm-kwserial-serial-ports-of-the-JavaScript-host.patch
+ wasm-kwbt-a-Bluetooth-HCI-transport-to-the-JavaScrip.patch
+ wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
+ wasm-add-kw_defconfig.patch
++wasm-run-user-code-on-a-host-cpu-engine.patch
+diff --git a/kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch b/kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch
+new file mode 100644
+index 0000000..cfe1141
+--- /dev/null
++++ b/kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch
+@@ -0,0 +1,535 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
++Date: Thu, 17 Dec 2026 15:19:51 +0530
++Subject: [PATCH] wasm: run user code on a host cpu engine
++
++A host may offer an engine that runs arm64 user code on the real CPU in
++a hardware VM (import module "wasmkernel:cpu", version 1). asm/wkcpu.h
++declares its imports and wraps kwemu's kw_run(), kw_set_pgd(),
++kw_flush_tlb_all(), kw_flush_tlb_range() and kw_host_reset(): each
++wrapper calls kwemu's function and, while kw_lane is 1, the engine's.
++kwemu's TLB so stays exact for the instructions the engine hands back
++(EMULATE), which kwemu runs one at a time on the same page tables.
++
++CPU 0 probes at the end of kw_cpu_setup() and first in __kw_resume(), so
++a restored snapshot takes the engine of the host it lands on; the other
++CPUs only read kw_lane, so they never call an import their host may
++lack. The probe is named as a device probe, so a host without the
++engine answers -ENODEV and the kernel keeps today's code paths. kw_lane
++becomes 1 only if kw.isa= masks no feature (the hardware cannot hide
++one), the host offers version 1 and select() answers 0; one line is
++logged either way.
++
++User code on the engine polls no interrupt word, so kw_irq_raise()
++kicks the target's vCPU. kwemu's flush at the end of a JIT compile never
++reaches the engine, so on the lane a remote flush never skips a CPU that
++compiles, and a flush_all seen around an EMULATE step is forwarded to
++the engine as a full flush.
++---
++ arch/wasm/include/asm/wkcpu.h | 83 +++++++++++++++++++++++++++++++
++ arch/wasm/kernel/irq.c        |  4 ++
++ arch/wasm/kernel/park.c       |  8 ++-
++ arch/wasm/kernel/smp.c        |  3 +-
++ arch/wasm/kernel/traps.c      |  3 +-
++ arch/wasm/mm/Makefile         |  1 +
++ arch/wasm/mm/fault.c          |  9 ++--
++ arch/wasm/mm/tlb.c            | 49 ++++++++++---------
++ arch/wasm/mm/wkcpu.c          | 92 +++++++++++++++++++++++++++++++++++
++ 9 files changed, 221 insertions(+), 31 deletions(-)
++ create mode 100644 arch/wasm/include/asm/wkcpu.h
++ create mode 100644 arch/wasm/mm/wkcpu.c
++
++diff --git a/arch/wasm/include/asm/wkcpu.h b/arch/wasm/include/asm/wkcpu.h
++new file mode 100644
++--- /dev/null
+++++ b/arch/wasm/include/asm/wkcpu.h
++@@ -0,0 +1,83 @@
+++/* SPDX-License-Identifier: GPL-2.0-only */
+++/*
+++ * The native lane: user code on a host CPU engine (import module
+++ * "wasmkernel:cpu"; source of truth: wasmkernel's wit/cpu.wit). kwemu stays
+++ * the fallback: with kw_lane 0 each kwx_* wrapper is kwemu's call alone.
+++ */
+++
+++#ifndef _ASM_WASM_WKCPU_H
+++#define _ASM_WASM_WKCPU_H
+++
+++#include <linux/compiler.h>
+++#include <linux/types.h>
+++#include <asm/kw_emu.h>
+++#include <asm/wasm.h>
+++
+++#define WKCPU_VERSION 1
+++/* run(): run one instruction with kwemu, then call run() again. */
+++#define WKCPU_EMULATE 0x100
+++
+++/* The WIT names: # keeps the '-' of set-pgd and time-map in one name. */
+++#define __wkcpu_import(name) \
+++	__attribute__((import_module("wasmkernel:cpu"), import_name(#name)))
+++
+++/* Pointers are linear addresses; cpu is the caller's struct kw_cpu. */
+++s32 wkcpu_select(u32 version, u64 isa) __wkcpu_import(select);
+++u32 wkcpu_run(u64 cpu, u64 regs) __wkcpu_import(run);
+++void wkcpu_set_pgd(u64 cpu, u64 pgd) __wkcpu_import(set-pgd);
+++void wkcpu_flush(u64 cpu, u64 start, u64 end) __wkcpu_import(flush);
+++void wkcpu_kick(u32 target) __wkcpu_import(kick);
+++void wkcpu_reset(u64 cpu) __wkcpu_import(reset);
+++s32 wkcpu_time_map(u64 dst) __wkcpu_import(time-map);
+++/* CPU 0 only. < 0: -errno; else bits 0-7 highest, 8-15 lowest version. */
+++int wasm_driver_wkcpu_init(void) __unkernel_import(wasm_driver_wkcpu_init);
+++
+++/* 1 while the engine runs user code; set on CPU 0 before the others run. */
+++extern int kw_lane;
+++
+++void kw_lane_probe(void);
+++u32 kw_lane_run(struct kw_cpu *cpu, struct kw_regs *regs);
+++
+++static inline u64 kwx_addr(const void *p)
+++{
+++	return (unsigned long)p;
+++}
+++
+++static inline u32 kwx_run(struct kw_cpu *cpu, struct kw_regs *regs)
+++{
+++	/* A ptrace step (a budget of 1) runs on kwemu. */
+++	if (!kw_lane || cpu->budget == 1)
+++		return kw_run(cpu, regs);
+++	return kw_lane_run(cpu, regs);
+++}
+++
+++static inline void kwx_set_pgd(struct kw_cpu *cpu, u64 pgd)
+++{
+++	kw_set_pgd(cpu, pgd);
+++	if (kw_lane)
+++		wkcpu_set_pgd(kwx_addr(cpu), pgd);
+++}
+++
+++static inline void kwx_flush_tlb_all(struct kw_cpu *cpu)
+++{
+++	kw_flush_tlb_all(cpu);
+++	if (kw_lane)
+++		wkcpu_flush(kwx_addr(cpu), 0, 0);
+++}
+++
+++static inline void kwx_flush_tlb_range(struct kw_cpu *cpu, u64 start, u64 end)
+++{
+++	kw_flush_tlb_range(cpu, start, end);
+++	/* end 0 is a full flush to the engine; an empty range needs none. */
+++	if (kw_lane && end > start)
+++		wkcpu_flush(kwx_addr(cpu), start, end);
+++}
+++
+++static inline void kwx_host_reset(struct kw_cpu *cpu)
+++{
+++	kw_host_reset(cpu);
+++	if (kw_lane)
+++		wkcpu_reset(kwx_addr(cpu));
+++}
+++
+++#endif /* _ASM_WASM_WKCPU_H */
++diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
++--- a/arch/wasm/kernel/irq.c
+++++ b/arch/wasm/kernel/irq.c
++@@ -25,6 +25,7 @@
++ #include <asm/time.h>
++ #include <asm/tlbflush.h>
++ #include <asm/wasm.h>
+++#include <asm/wkcpu.h>
++ 
++ /*
++  * Written by the host (any time the kernel is suspended; on SMP with an
++@@ -57,6 +58,9 @@ void kw_irq_raise(int cpu, u32 bits)
++ 	atomic_or(bits, (atomic_t *)word);
++ 	/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */
++ 	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
+++	/* On the lane, user code polls no word: force its vCPU out. */
+++	if (kw_lane)
+++		wkcpu_kick(cpu);
++ }
++ 
++ /*
++diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
++--- a/arch/wasm/kernel/park.c
+++++ b/arch/wasm/kernel/park.c
++@@ -133,6 +133,7 @@
++ #include <asm/smp.h>
++ #include <asm/wasi.h>
++ #include <asm/wasm.h>
+++#include <asm/wkcpu.h>
++ 
++ #define KW_PARK_TIMEOUT	(2 * HZ)
++ 
++@@ -1021,7 +1022,9 @@ asmlinkage void __noreturn __kw_resume(void)
++ {
++ 	int cpu, err;
++ 
++-	kw_host_reset(wasm_kw_cpu);
+++	/* The host may be another: take its engine before the others start. */
+++	kw_lane_probe();
+++	kwx_host_reset(wasm_kw_cpu);
++ 	kw_irq_words_reset();
++ 	kw_stack_drops_reset();
++ 	memset(kw_park_slots, 0, sizeof(kw_park_slots));
++@@ -1064,7 +1067,8 @@ static void kw_park_wait_cpus(void)
++ /* kw_resume (entry.S): the idle task on a fresh stack, in a new instance. */
++ asmlinkage void __noreturn __kw_resume(void)
++ {
++-	kw_host_reset(wasm_kw_cpu);
+++	kw_lane_probe();
+++	kwx_host_reset(wasm_kw_cpu);
++ 	kw_park_mark_restored();
++ 	WRITE_ONCE(kw_park_restored, 1);
++ 	kw_unpark(kw_parkd);
++diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
++--- a/arch/wasm/kernel/smp.c
+++++ b/arch/wasm/kernel/smp.c
++@@ -31,6 +31,7 @@
++ #include <asm/park.h>
++ #include <asm/time.h>
++ #include <asm/wasm.h>
+++#include <asm/wkcpu.h>
++ 
++ static DECLARE_COMPLETION(cpu_running);
++ 
++@@ -229,7 +230,7 @@ asmlinkage void __noreturn kw_secondary_restart(void)
++ 	unsigned int cpu = smp_processor_id();
++ 
++ 	kw_irq_word_set(kw_irq_word_of(cpu));
++-	kw_host_reset(wasm_kw_cpu);
+++	kwx_host_reset(wasm_kw_cpu);
++ 	kw_park_cpu_resume(cpu);
++ }
++ #endif
++diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
++--- a/arch/wasm/kernel/traps.c
+++++ b/arch/wasm/kernel/traps.c
++@@ -23,6 +23,7 @@
++ #include <asm/syscall.h>
++ #include <asm/tlbflush.h>
++ #include <asm/wasm.h>
+++#include <asm/wkcpu.h>
++ 
++ /*
++  * Instructions per slice; timers, host IRQs and the host yield are checked
++@@ -187,7 +188,7 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
++ #else
++ 		local_irq_enable();
++ #endif
++-		ev = kw_run(cpu, &regs->user);
+++		ev = kwx_run(cpu, &regs->user);
++ 		local_irq_disable();
++ 
++ 		/*
++diff --git a/arch/wasm/mm/Makefile b/arch/wasm/mm/Makefile
++--- a/arch/wasm/mm/Makefile
+++++ b/arch/wasm/mm/Makefile
++@@ -4,3 +4,4 @@ obj-y += init.o
++ obj-y += fault.o
++ obj-y += sigpage.o
++ obj-y += tlb.o
+++obj-y += wkcpu.o
++diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
++--- a/arch/wasm/mm/fault.c
+++++ b/arch/wasm/mm/fault.c
++@@ -20,6 +20,7 @@
++ #include <asm/kwcpu.h>
++ #include <asm/pgtable.h>
++ #include <asm/tlbflush.h>
+++#include <asm/wkcpu.h>
++ 
++ /*
++  * Find the PTE for @addr in @mm, or NULL if no page table covers it. Runs
++@@ -98,8 +99,8 @@ static bool kw_fixup_ad(struct mm_struct *mm, unsigned long addr,
++ 	need = _PAGE_ACCESSED | (access == KW_ACCESS_WRITE ? _PAGE_DIRTY : 0);
++ 	if ((v & need) != need && !kw_set_ad(ptep, v, need))
++ 		return false;	/* changed under us: the full fault path decides */
++-	kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++-			   (addr & PAGE_MASK) + PAGE_SIZE);
+++	kwx_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+++			    (addr & PAGE_MASK) + PAGE_SIZE);
++ 	return true;
++ }
++ 
++@@ -272,8 +273,8 @@ void *kw_user_addr(const void __user *uaddr, size_t len, bool write)
++ 			if ((v & ad) != ad) {
++ 				if (!kw_set_ad(ptep, v, ad))
++ 					continue;	/* changed under us: walk again */
++-				kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++-						   (addr & PAGE_MASK) + PAGE_SIZE);
+++				kwx_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+++						    (addr & PAGE_MASK) + PAGE_SIZE);
++ 			}
++ 			return (void *)((__page_val_to_pfn(v) << PAGE_SHIFT) |
++ 					(addr & ~PAGE_MASK));
++diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
++--- a/arch/wasm/mm/tlb.c
+++++ b/arch/wasm/mm/tlb.c
++@@ -13,7 +13,7 @@
++  * its copy, so a CPU that is copying cannot answer before it is done.
++  * A PTE that only gains access needs no other CPU's flush
++  * (update_mmu_cache_range()). Nor is a CPU waited for while its kwemu
++- * compiles (kw_flush_later()).
+++ * compiles, except on the native lane (kw_flush_later()).
++  */
++ 
++ #include <linux/init.h>
++@@ -27,6 +27,7 @@
++ #include <asm/mmu_context.h>
++ #include <asm/tlbflush.h>
++ #include <asm/wasm.h>
+++#include <asm/wkcpu.h>
++ 
++ static u64 kw_cpu_storage[KW_CPU_SIZE / sizeof(u64)] __aligned(64);
++ 
++@@ -54,8 +55,9 @@ static int __init kw_cpu_setup(void)
++ 	kw_isa_init(cpu);
++ 	cpu->phys_base = 0;
++ 	cpu->irq_pending = &wasm_host_irqs;
++-	kw_set_pgd(cpu, __pa(swapper_pg_dir));
+++	kwx_set_pgd(cpu, __pa(swapper_pg_dir));
++ 	kw_loaded_mm = &init_mm;
+++	kw_lane_probe();
++ 	return 0;
++ }
++ early_initcall(kw_cpu_setup);
++@@ -70,7 +72,7 @@ void kw_cpu_start(void)
++ 	kw_set_isa(cpu, kw_isa_enabled());
++ 	cpu->phys_base = 0;
++ 	cpu->irq_pending = kw_irq_word_of(smp_processor_id());
++-	kw_set_pgd(cpu, __pa(swapper_pg_dir));
+++	kwx_set_pgd(cpu, __pa(swapper_pg_dir));
++ 	kw_loaded_mm = &init_mm;
++ }
++ #endif
++@@ -123,7 +125,7 @@ void kw_yield_to_host(void)
++ 		smp_mb();
++ 		if (this_cpu_read(kw_tlb_stale)) {
++ 			this_cpu_write(kw_tlb_stale, 0);
++-			kw_flush_tlb_all(wasm_kw_cpu);
+++			kwx_flush_tlb_all(wasm_kw_cpu);
++ 		}
++ 	}
++ }
++@@ -139,7 +141,7 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
++ 			smp_mb();
++ 			if (this_cpu_read(kw_tlb_stale)) {
++ 				this_cpu_write(kw_tlb_stale, 0);
++-				kw_flush_tlb_all(wasm_kw_cpu);
+++				kwx_flush_tlb_all(wasm_kw_cpu);
++ 			}
++ 		}
++ 		return;
++@@ -160,10 +162,10 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
++ 	 * it stays cached here.
++ 	 */
++ 	cpumask_set_cpu(smp_processor_id(), mm_cpumask(next));
++-	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
+++	kwx_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++ 	cpumask_clear_cpu(smp_processor_id(), mm_cpumask(kw_loaded_mm));
++ #else
++-	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
+++	kwx_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++ #endif
++ 	kw_loaded_mm = next;
++ }
++@@ -181,9 +183,9 @@ static void kw_flush_local(void *info)
++ 	if (f->mm && f->mm != kw_loaded_mm)
++ 		return;
++ 	if (f->end)
++-		kw_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
+++		kwx_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
++ 	else
++-		kw_flush_tlb_all(wasm_kw_cpu);
+++		kwx_flush_tlb_all(wasm_kw_cpu);
++ }
++ 
++ /*
++@@ -211,7 +213,8 @@ static bool kw_flush_later(int cpu)
++ 		if (smp_load_acquire(&per_cpu(kw_tlb_lazy, cpu)))
++ 			return true;
++ 	}
++-	if (READ_ONCE(k->jit_busy)) {
+++	/* Not on the lane: kwemu's end-of-compile flush misses the engine. */
+++	if (!kw_lane && READ_ONCE(k->jit_busy)) {
++ 		WRITE_ONCE(k->flush_all, 1);
++ 		smp_mb();
++ 		if (smp_load_acquire(&k->jit_busy))
++@@ -290,16 +293,16 @@ void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
++ 			    unsigned long addr, pte_t *ptep, unsigned int nr)
++ {
++ 	if (vma->vm_mm == kw_loaded_mm)
++-		kw_flush_tlb_range(wasm_kw_cpu, addr,
++-				   addr + (unsigned long)nr * PAGE_SIZE);
+++		kwx_flush_tlb_range(wasm_kw_cpu, addr,
+++				    addr + (unsigned long)nr * PAGE_SIZE);
++ }
++ 
++ void kw_flush_tlb_fix_spurious_fault(struct vm_area_struct *vma,
++ 				     unsigned long addr)
++ {
++ 	if (vma->vm_mm == kw_loaded_mm)
++-		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++-				   (addr & PAGE_MASK) + PAGE_SIZE);
+++		kwx_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+++				    (addr & PAGE_MASK) + PAGE_SIZE);
++ }
++ 
++ /*
++@@ -322,35 +325,35 @@ int ptep_set_access_flags(struct vm_area_struct *vma, unsigned long address,
++ #else
++ void flush_tlb_all(void)
++ {
++-	kw_flush_tlb_all(wasm_kw_cpu);
+++	kwx_flush_tlb_all(wasm_kw_cpu);
++ }
++ 
++ void flush_tlb_mm(struct mm_struct *mm)
++ {
++ 	if (mm == kw_loaded_mm)
++-		kw_flush_tlb_all(wasm_kw_cpu);
+++		kwx_flush_tlb_all(wasm_kw_cpu);
++ }
++ 
++ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
++ {
++ 	if (vma->vm_mm == kw_loaded_mm)
++-		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++-				   (addr & PAGE_MASK) + PAGE_SIZE);
+++		kwx_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+++				    (addr & PAGE_MASK) + PAGE_SIZE);
++ }
++ 
++ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
++ 		     unsigned long end)
++ {
++ 	if (vma->vm_mm == kw_loaded_mm)
++-		kw_flush_tlb_range(wasm_kw_cpu, start, end);
+++		kwx_flush_tlb_range(wasm_kw_cpu, start, end);
++ }
++ 
++ void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
++ 			    unsigned long addr, pte_t *ptep, unsigned int nr)
++ {
++ 	if (vma->vm_mm == kw_loaded_mm)
++-		kw_flush_tlb_range(wasm_kw_cpu, addr,
++-				   addr + (unsigned long)nr * PAGE_SIZE);
+++		kwx_flush_tlb_range(wasm_kw_cpu, addr,
+++				    addr + (unsigned long)nr * PAGE_SIZE);
++ }
++ #endif
++ 
++@@ -381,7 +384,7 @@ void kw_mm_release(struct mm_struct *mm)
++ 	int self = get_cpu();
++ 
++ 	if (mm == kw_loaded_mm) {
++-		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
+++		kwx_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++ 		cpumask_clear_cpu(self, mm_cpumask(mm));
++ 		kw_loaded_mm = &init_mm;
++ 	}
++@@ -390,7 +393,7 @@ void kw_mm_release(struct mm_struct *mm)
++ 	put_cpu();
++ #else
++ 	if (mm == kw_loaded_mm) {
++-		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
+++		kwx_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++ 		kw_loaded_mm = &init_mm;
++ 	}
++ #endif
++diff --git a/arch/wasm/mm/wkcpu.c b/arch/wasm/mm/wkcpu.c
++new file mode 100644
++--- /dev/null
+++++ b/arch/wasm/mm/wkcpu.c
++@@ -0,0 +1,92 @@
+++// SPDX-License-Identifier: GPL-2.0-only
+++/*
+++ * The native lane's shim (asm/wkcpu.h): the probe that turns it on, and
+++ * kw_run on the host's engine with kwemu for the instructions it hands back.
+++ */
+++
+++#include <linux/cache.h>
+++#include <linux/kernel.h>
+++#include <linux/printk.h>
+++#include <linux/stddef.h>
+++#include <asm/hwcap.h>
+++#include <asm/kw_emu.h>
+++#include <asm/wkcpu.h>
+++
+++/* The layouts the engine reads and writes (KW_ABI_VERSION 7). */
+++_Static_assert(offsetof(struct kw_regs, x) == 0, "kw_regs.x");
+++_Static_assert(offsetof(struct kw_regs, sp) == 248, "kw_regs.sp");
+++_Static_assert(offsetof(struct kw_regs, pc) == 256, "kw_regs.pc");
+++_Static_assert(offsetof(struct kw_regs, nzcv) == 264, "kw_regs.nzcv");
+++_Static_assert(offsetof(struct kw_regs, fpcr) == 268, "kw_regs.fpcr");
+++_Static_assert(offsetof(struct kw_regs, fpsr) == 272, "kw_regs.fpsr");
+++_Static_assert(offsetof(struct kw_regs, tpidr_el0) == 280, "kw_regs.tpidr_el0");
+++_Static_assert(offsetof(struct kw_regs, v) == 288, "kw_regs.v");
+++_Static_assert(sizeof(struct kw_regs) == 800, "sizeof kw_regs");
+++_Static_assert(offsetof(struct kw_cpu, phys_base) == 0, "kw_cpu.phys_base");
+++_Static_assert(offsetof(struct kw_cpu, pgd) == 8, "kw_cpu.pgd");
+++_Static_assert(offsetof(struct kw_cpu, irq_pending) == 16, "kw_cpu.irq_pending");
+++_Static_assert(offsetof(struct kw_cpu, budget) == 24, "kw_cpu.budget");
+++_Static_assert(offsetof(struct kw_cpu, icount) == 32, "kw_cpu.icount");
+++_Static_assert(offsetof(struct kw_cpu, ev.kind) == 40, "kw_cpu.ev.kind");
+++_Static_assert(offsetof(struct kw_cpu, ev.access) == 44, "kw_cpu.ev.access");
+++_Static_assert(offsetof(struct kw_cpu, ev.addr) == 48, "kw_cpu.ev.addr");
+++_Static_assert(offsetof(struct kw_cpu, ev.insn) == 56, "kw_cpu.ev.insn");
+++_Static_assert(offsetof(struct kw_cpu, jit_busy) == 64, "kw_cpu.jit_busy");
+++_Static_assert(offsetof(struct kw_cpu, flush_all) == 68, "kw_cpu.flush_all");
+++
+++int kw_lane __read_mostly;
+++
+++/* CPU 0, at boot and first after a restore: on only if all agree. */
+++void kw_lane_probe(void)
+++{
+++	int probe = wasm_driver_wkcpu_init();
+++	unsigned int high, low;
+++	s32 err;
+++
+++	kw_lane = 0;
+++	if (probe < 0) {
+++		pr_info("wkcpu: native lane off (no host engine)\n");
+++		return;
+++	}
+++	/* The hardware cannot hide a feature kwemu would refuse. */
+++	if (kw_isa_enabled() != kw_isa_supported()) {
+++		pr_info("wkcpu: native lane off (kw.isa= masks features)\n");
+++		return;
+++	}
+++	high = probe & 0xff;
+++	low = (probe >> 8) & 0xff;
+++	if ((probe >> 16) || low > WKCPU_VERSION || high < WKCPU_VERSION) {
+++		pr_info("wkcpu: native lane off (no common version)\n");
+++		return;
+++	}
+++	err = wkcpu_select(WKCPU_VERSION, kw_isa_enabled());
+++	if (err) {
+++		pr_info("wkcpu: native lane off (select failed %d)\n", err);
+++		return;
+++	}
+++	kw_lane = 1;
+++	pr_info("wkcpu: native lane on (version %d)\n", WKCPU_VERSION);
+++}
+++
+++u32 kw_lane_run(struct kw_cpu *cpu, struct kw_regs *regs)
+++{
+++	for (;;) {
+++		u32 ev = wkcpu_run(kwx_addr(cpu), kwx_addr(regs));
+++		u64 budget;
+++		bool flush;
+++
+++		if (ev != WKCPU_EMULATE)
+++			return ev;
+++		/* One instruction on kwemu, its cost not charged. */
+++		budget = cpu->budget;
+++		flush = READ_ONCE(cpu->flush_all);
+++		cpu->budget = 1;
+++		ev = kw_run(cpu, regs);
+++		cpu->budget = budget;
+++		/* A flush left to kwemu's compile end reaches the engine too. */
+++		if (flush || READ_ONCE(cpu->flush_all))
+++			wkcpu_flush(kwx_addr(cpu), 0, 0);
+++		if (ev != KW_EV_BUDGET)
+++			return ev;
+++	}
+++}
