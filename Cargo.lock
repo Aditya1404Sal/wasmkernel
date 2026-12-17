@@ -1681,6 +1681,7 @@ dependencies = [
  "sha2",
  "tungstenite",
  "ureq",
+ "wasmkernel-lane",
  "wasmtime",
  "wat",
  "webpki-roots",
@@ -1693,6 +1694,13 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "wit-bindgen",
+]
+
+[[package]]
+name = "wasmkernel-lane"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

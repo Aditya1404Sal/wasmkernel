@@ -3,8 +3,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/wasmkernel", "crates/wasmkernel-sandbox", "crates/wasmkernel-wit", "crates/wasmkernel-guest"]
-default-members = ["crates/wasmkernel", "crates/wasmkernel-sandbox", "crates/wasmkernel-wit"]
+members = ["crates/wasmkernel", "crates/wasmkernel-sandbox", "crates/wasmkernel-wit", "crates/wasmkernel-guest", "crates/wasmkernel-lane"]
+default-members = ["crates/wasmkernel", "crates/wasmkernel-sandbox", "crates/wasmkernel-wit", "crates/wasmkernel-lane"]
 
 [workspace.package]
 version = "0.1.0"

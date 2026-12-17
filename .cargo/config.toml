@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+# Sign test binaries with the hypervisor entitlement. A runner path with a slash is
+# relative to the folder that holds `.cargo`.
+[target.aarch64-apple-darwin]
+runner = "scripts/macos-sign-run.sh"

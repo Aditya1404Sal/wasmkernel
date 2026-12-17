@@ -57,10 +57,11 @@ examples/
 
 | Crate | Depends on | Never |
 |---|---|---|
-| `wasmkernel` | wasmtime, libc, sha2, flate2, serde_json, ureq (rustls), mio, tungstenite, rustls, webpki-roots, zstd (optional) | tokio, async-std, smol, futures-executor, any wash or wasmcloud crate |
+| `wasmkernel` | wasmtime, libc, wasmkernel-lane, sha2, flate2, serde_json, ureq (rustls), mio, tungstenite, rustls, webpki-roots, zstd (optional) | tokio, async-std, smol, futures-executor, any wash or wasmcloud crate |
 | `wasmkernel-sandbox` | `wasmkernel` (feature `zstd`), `tracing` (features `std`, `log`), serde_json, sha2 | the same |
 | `wasmkernel-wit` | `wasmkernel-sandbox`, wasmtime (`component-model`, `component-model-async`), tokio (`rt`, `sync`) | any wash or wasmcloud crate |
 | `wasmkernel-guest` | wit-bindgen 0.60 (`async-spawn`, `inter-task-wakeup`), futures | |
+| `wasmkernel-lane` | libc | any wasmtime type, any other crate, a non-MIT dependency |
 
 The check enforces the first two rows: for `wasmkernel` and `wasmkernel-sandbox`, `cargo tree -p <crate> -e normal,build --prefix none --format '{p}'` piped through `grep -E '^(tokio|async-std|smol|futures-executor|wash|wasmcloud)'` must print nothing. It also fails on any `async fn` in `crates/wasmkernel-sandbox/src`.
 
@@ -373,6 +374,7 @@ kernel's NR_CPUS).
 - **Thread rules** (the guest channel's six, for many CPUs):
   - T1. Each CPU's Store, instance, `Tasks` and linker are made, used and
     dropped on that CPU's thread.
+  - L1. Each vCPU is created, run and destroyed on one thread: a CPU's vCPU on its CPU thread, a ring vCPU on its ring thread.
   - T2. Only CPU threads read or write guest memory (and the bytes of an
     interrupt word), inside their imports or right after their run returns.
     The `irq0` thread and the end wait on and notify words through
@@ -2724,6 +2726,8 @@ cargo +stable test --workspace --exclude wasmkernel-guest --all-features -- --sh
 ```
 
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
+
+On macOS, `cargo test` runs through `scripts/macos-sign-run.sh`, which signs test binaries and the CLI with the hypervisor entitlement.
 
 The `rust` blocks of `README.md` and `crates/wasmkernel-sandbox/README.md` are doctests of `wasmkernel-sandbox` (`no_run`), so the test line above compiles them. Change a README's code and the crate's API together.
 

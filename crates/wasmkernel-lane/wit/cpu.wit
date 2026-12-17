@@ -1,0 +1,27 @@
+package wasmkernel:cpu@1.0.0;
+
+/// Core form: module "wasmkernel:cpu", except probe. Pointers are wasm linear addresses.
+/// cpu = the calling CPU's struct kw_cpu; regs = struct kw_regs (KW_ABI_VERSION 7 layouts).
+interface engine {
+  /// Core import unkernel.wasm_driver_wkcpu_init () -> i32. Named as a device probe so that a host
+  /// without the lane (Node, F19) answers -ENODEV and never traps. Called on CPU 0 only.
+  /// < 0: -errno, no lane. >= 0: bits 0-7 highest version, bits 8-15 lowest version, others 0.
+  probe: func() -> s32;
+  /// The kernel takes the lane at `version`; `isa` is the KW_ISA set kwemu enabled. 0 or -errno.
+  select: func(version: u32, isa: u64) -> s32;
+  /// kw_run on the hardware (F2), with budget in nanoseconds of guest time (6.5). Returns an
+  /// enum kw_event_kind, or 0x100 = EMULATE: run one instruction with kwemu, then call run again.
+  run: func(cpu: u64, regs: u64) -> u32;
+  /// kw_set_pgd: a new address space; drop every translation of this CPU.
+  set-pgd: func(cpu: u64, pgd: u64);
+  /// kw_flush_tlb_range (end > start) or kw_flush_tlb_all (end = 0), for this CPU.
+  flush: func(cpu: u64, start: u64, end: u64);
+  /// Bits were raised in CPU `target`'s interrupt word: force its vCPU out if it runs.
+  kick: func(target: u32);
+  /// kw_host_reset: memory now belongs to a new instance; drop this CPU's engine state.
+  reset: func(cpu: u64);
+  /// The time map for the vDSO (6.9), 24 bytes at `dst`: u64 counter, u64 ns, u32 mult, u32 shift. The
+  /// hardware counter read `counter` when the kernel's monotonic clock read `ns`; later
+  /// ns' = ns + ((CNTVCT_EL0 - counter) * mult >> shift). 0 or -errno.
+  time-map: func(dst: u64) -> s32;
+}
