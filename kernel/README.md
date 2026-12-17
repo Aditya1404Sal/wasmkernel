@@ -40,14 +40,14 @@ Set R is set Q plus `patches/0002-wasm-run-user-code-on-a-host-cpu-engine.patch`
 
 0002 adds a Linux patch to unkernel's series, `wasm: run user code on a host cpu engine`: a shim in `arch/wasm` that forwards kwemu's `kw_run`, `kw_set_pgd`, TLB flushes and host reset to a host CPU engine, the import module `wasmkernel:cpu` of [wit/cpu.wit](../crates/wasmkernel-lane/wit/cpu.wit) (version 1). CPU 0 probes for the engine at boot and first after a restore, through `unkernel.wasm_driver_wkcpu_init`; the kernel logs `wkcpu: native lane on (version 1)` or `wkcpu: native lane off (WHY)`. A host without the engine answers the probe with -ENODEV, as Node does for any unknown `wasm_driver_*_init`: the kernel logs `wkcpu: native lane off (no host engine)` and runs user code on kwemu as set Q does. The test `wkcpu_header_matches_the_wit` of `wasmkernel-lane` checks the version and every import's name and types in the patch's `asm/wkcpu.h` against the WIT file.
 
-The set in SHA256SUMS.R was built by this script on 2026-12-17 (aarch64 Linux in OrbStack, with a copy of a built checkout's `vendor/`). The first run stopped at the sums check, as no SHA256SUMS.R existed; SHA256SUMS.R is that run's `SHA256SUMS.built`, so it lists that run's `alpine.erofs`, and the second run matched it. The initramfs files are set Q's:
+The set in SHA256SUMS.R was built by this script on 2026-12-17 (aarch64 Linux in OrbStack, with a copy of a built checkout's `vendor/`). The first run stopped at the sums check, as SHA256SUMS.R listed an earlier build; SHA256SUMS.R is that run's `SHA256SUMS.built`, so it lists that run's `alpine.erofs`, and the second run matched it. The initramfs files are set Q's:
 
 ```
-4ceb11f7121a76b211f0ae20e05063088671e9e530161da636c4bf0889dc8d3f  bundle/unkernel.wasm
+8bde635a4bb1f89675a7025bbcf56d98f202dc5ea566807c9b65f86e6331e2f7  bundle/unkernel.wasm
 f1a88e59fd1ada9549324e681bd81f5e9df9754e6837200af9fbf92b2fb89f98  initramfs/base.cpio
 1a38ed62322bd6edec52ba0b20de77391ac48e676ffc20b2e4e1f5ddeaba1d42  initramfs/base-test.cpio
-9c1acd3517403d36e4e885d6680994ff3e41487c75fa40fe85c35e1b6de339fb  smp.wasm
-7472f507f5399278dca50622c9fa167138d599cd352d395982cd044dac77dbf1  alpine.erofs
+1d16bc1d71ec8ab56f584cd37e1452bffde1b293e54235d7cef897cd3adf0b93  smp.wasm
+8b3abb285d3fd1fbe5a33e56fb643cd19911e5b7d3d9aa71e19e0b9db84daf9d  alpine.erofs
 ```
 
 ## Downloading the set

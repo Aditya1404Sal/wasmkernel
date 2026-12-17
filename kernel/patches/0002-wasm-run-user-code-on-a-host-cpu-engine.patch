@@ -1,14 +1,14 @@
-From e17a2eee26838669d77a2cd8f7fb9196b832251c Mon Sep 17 00:00:00 2001
+From 1dcbe1b11e6a077daff31276c55e024ffea14b3b Mon Sep 17 00:00:00 2001
 From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
-Date: Thu, 17 Dec 2026 15:23:47 +0530
+Date: Thu, 17 Dec 2026 15:49:22 +0530
 Subject: [PATCH] kernel: run user code on a host cpu engine when the host
  offers one
 
 A host may run arm64 user code on the real CPU in a hardware VM, through the import module wasmkernel:cpu. The new Linux patch adds a shim that forwards kwemu's kw_run, kw_set_pgd, TLB flushes and host reset to that engine once a probe on CPU 0 (at boot and first after a restore) finds it. A host without the engine answers the probe with -ENODEV, as Node does for any unknown wasm_driver_*_init, so the kernel keeps kwemu's code paths there and runs as before.
 ---
  kernel/patches/linux/series                   |   1 +
- ...m-run-user-code-on-a-host-cpu-engine.patch | 535 ++++++++++++++++++
- 2 files changed, 536 insertions(+)
+ ...m-run-user-code-on-a-host-cpu-engine.patch | 546 ++++++++++++++++++
+ 2 files changed, 547 insertions(+)
  create mode 100644 kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch
 
 diff --git a/kernel/patches/linux/series b/kernel/patches/linux/series
@@ -22,10 +22,10 @@ index d7747f7..48d63d1 100644
 +wasm-run-user-code-on-a-host-cpu-engine.patch
 diff --git a/kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch b/kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch
 new file mode 100644
-index 0000000..cfe1141
+index 0000000..6132451
 --- /dev/null
 +++ b/kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,546 @@
 +From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 +From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
 +Date: Thu, 17 Dec 2026 15:19:51 +0530
@@ -38,6 +38,9 @@ index 0000000..cfe1141
 +wrapper calls kwemu's function and, while kw_lane is 1, the engine's.
 +kwemu's TLB so stays exact for the instructions the engine hands back
 +(EMULATE), which kwemu runs one at a time on the same page tables.
++Native stores and IC IVAU never reach kwemu's decoded-block cache, so
++before each such step kwemu alone flushes the page of the pc, and its
++blocks there are checked against memory again.
 +
 +CPU 0 probes at the end of kw_cpu_setup() and first in __kw_resume(), so
 +a restored snapshot takes the engine of the host it lands on; the other
@@ -54,16 +57,16 @@ index 0000000..cfe1141
 +compiles, and a flush_all seen around an EMULATE step is forwarded to
 +the engine as a full flush.
 +---
-+ arch/wasm/include/asm/wkcpu.h | 83 +++++++++++++++++++++++++++++++
-+ arch/wasm/kernel/irq.c        |  4 ++
-+ arch/wasm/kernel/park.c       |  8 ++-
-+ arch/wasm/kernel/smp.c        |  3 +-
-+ arch/wasm/kernel/traps.c      |  3 +-
-+ arch/wasm/mm/Makefile         |  1 +
-+ arch/wasm/mm/fault.c          |  9 ++--
-+ arch/wasm/mm/tlb.c            | 49 ++++++++++---------
-+ arch/wasm/mm/wkcpu.c          | 92 +++++++++++++++++++++++++++++++++++
-+ 9 files changed, 221 insertions(+), 31 deletions(-)
++ arch/wasm/include/asm/wkcpu.h |  83 ++++++++++++++++++++++++++++
++ arch/wasm/kernel/irq.c        |   4 ++
++ arch/wasm/kernel/park.c       |   8 ++-
++ arch/wasm/kernel/smp.c        |   3 +-
++ arch/wasm/kernel/traps.c      |   3 +-
++ arch/wasm/mm/Makefile         |   1 +
++ arch/wasm/mm/fault.c          |   9 +--
++ arch/wasm/mm/tlb.c            |  49 +++++++++--------
++ arch/wasm/mm/wkcpu.c          | 100 ++++++++++++++++++++++++++++++++++
++ 9 files changed, 229 insertions(+), 31 deletions(-)
 + create mode 100644 arch/wasm/include/asm/wkcpu.h
 + create mode 100644 arch/wasm/mm/wkcpu.c
 +
@@ -468,7 +471,7 @@ index 0000000..cfe1141
 +new file mode 100644
 +--- /dev/null
 ++++ b/arch/wasm/mm/wkcpu.c
-+@@ -0,0 +1,92 @@
++@@ -0,0 +1,100 @@
 ++// SPDX-License-Identifier: GPL-2.0-only
 ++/*
 ++ * The native lane's shim (asm/wkcpu.h): the probe that turns it on, and
@@ -496,6 +499,8 @@ index 0000000..cfe1141
 ++_Static_assert(offsetof(struct kw_cpu, phys_base) == 0, "kw_cpu.phys_base");
 ++_Static_assert(offsetof(struct kw_cpu, pgd) == 8, "kw_cpu.pgd");
 ++_Static_assert(offsetof(struct kw_cpu, irq_pending) == 16, "kw_cpu.irq_pending");
+++/* The kernel's code is wasm64: the pointer fills 16..24. */
+++_Static_assert(sizeof(((struct kw_cpu *)0)->irq_pending) == 8, "kw_cpu.irq_pending size");
 ++_Static_assert(offsetof(struct kw_cpu, budget) == 24, "kw_cpu.budget");
 ++_Static_assert(offsetof(struct kw_cpu, icount) == 32, "kw_cpu.icount");
 ++_Static_assert(offsetof(struct kw_cpu, ev.kind) == 40, "kw_cpu.ev.kind");
@@ -543,7 +548,7 @@ index 0000000..cfe1141
 ++{
 ++	for (;;) {
 ++		u32 ev = wkcpu_run(kwx_addr(cpu), kwx_addr(regs));
-++		u64 budget;
+++		u64 budget, page;
 ++		bool flush;
 ++
 ++		if (ev != WKCPU_EMULATE)
@@ -551,6 +556,12 @@ index 0000000..cfe1141
 ++		/* One instruction on kwemu, its cost not charged. */
 ++		budget = cpu->budget;
 ++		flush = READ_ONCE(cpu->flush_all);
+++		/*
+++		 * Native stores and IC IVAU never reach kwemu's decoded blocks:
+++		 * re-check pc's 4 KiB page in kwemu alone (not forwarded).
+++		 */
+++		page = regs->pc & ~0xfffULL;
+++		kw_flush_tlb_range(cpu, page, page + 0x1000);
 ++		cpu->budget = 1;
 ++		ev = kw_run(cpu, regs);
 ++		cpu->budget = budget;
