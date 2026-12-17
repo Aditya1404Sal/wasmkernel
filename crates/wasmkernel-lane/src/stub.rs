@@ -149,6 +149,8 @@ core::arch::global_asm!(
     "b Lwk_resume",
     "Lwk_exit:",
     "str x1, [sp, #{reason}]",
+    // A deadline left armed would end the next entry before the stub arms its own.
+    "msr cntv_ctl_el0, xzr",
     "hvc #0",
     "b Lwk_resume",
     // The first run starts here, with SP_EL1 at the top of the stack.

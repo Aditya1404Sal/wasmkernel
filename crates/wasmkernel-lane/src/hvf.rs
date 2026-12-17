@@ -529,7 +529,6 @@ static OWNER: AtomicBool = AtomicBool::new(false);
 
 /// Kicks one vCPU through `hv_vcpus_exit`, which any thread may call.
 #[derive(Clone)]
-#[allow(dead_code, reason = "kicks arrive with plan Task 6")]
 pub(crate) struct HvfExit {
     hv: &'static Hv,
     id: u64,

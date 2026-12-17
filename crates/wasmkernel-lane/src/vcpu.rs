@@ -4,6 +4,7 @@
 //! One CPU's engine (design 6.4): its vCPU, shadow and data page, and `run`'s steps (1)-(7).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 use std::{mem, ptr};
 
@@ -16,6 +17,7 @@ use crate::hvf::Vcpu;
 use crate::layout::{DataPage, MAX_ICACHE_RANGES, MAX_TLBI_PAGES, OFF_SP_EL0, OFF_V, OFF_X};
 use crate::shadow::{self, Fill, Shadow, TlbOp};
 use crate::stub::{FATAL_HVC, REASON_PREEMPT, REASON_SYNC};
+use crate::time::{self, TimeBase};
 
 /// ESR's class for a trapped MSR, MRS or system instruction.
 const EC_SYSREG: u64 = 0x18;
@@ -37,13 +39,43 @@ const _: () = {
     assert!(cfg!(target_endian = "little"));
 };
 
+/// A vCPU that owes a PREEMPT exit is given this long per watchdog firing, and this many
+/// firings, before the machine ends: 100 ms, 500 slices (Task 5 review).
+const WATCHDOG_NS: u64 = 25_000_000;
+const WATCHDOG_FIRINGS: u32 = 4;
+
 /// What `run` hands back: an event (kind, access, addr, insn) or a fatal reason.
 type Step = Result<Next, String>;
 
 enum Next {
-    /// Back to step (1): a fill, a skipped WFx, a preemption.
+    /// Back to step (1): a fill, a skipped WFx.
     Again,
+    /// A PREEMPT exit: 6.4's table decides.
+    Preempted,
     Event(u32, u32, u64, u64),
+}
+
+/// The machine's share of a live vCPU: the kicker's handle and the vtimer offset's use.
+struct Live {
+    cpus: Arc<[CpuSlot]>,
+    index: usize,
+    time: Arc<TimeBase>,
+    offset: u64,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(c) = self.cpus.get(self.index) {
+            *c.exit.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        self.time.detach();
+    }
+}
+
+/// A vCPU and its share. `live` drops first, so no kick reaches a destroyed vCPU through it.
+struct Made {
+    live: Live,
+    v: Vcpu,
 }
 
 fn event(e: Event) -> Next {
@@ -80,7 +112,7 @@ pub(crate) struct Runner {
     data: *mut DataPage,
     shadow: Shadow,
     /// Made at the first `run` on this thread (L1).
-    vcpu: Option<Vcpu>,
+    made: Option<Made>,
     /// The address space the shadow mirrors.
     pgd: Option<u64>,
     pending: TlbOp,
@@ -107,7 +139,7 @@ impl Runner {
             index,
             data,
             shadow,
-            vcpu: None,
+            made: None,
             pgd: None,
             // An earlier owner of this pool and ASID may have left walks behind (R26).
             pending: TlbOp::Vm,
@@ -146,7 +178,7 @@ impl Runner {
 
     /// kw_host_reset: drop this CPU's engine state; the vCPU is made again at the next run.
     pub(crate) fn reset(&mut self, lane: &Lane) {
-        self.vcpu = None;
+        self.made = None;
         if let Ok(fresh) = Runner::new(lane, self.index) {
             let fatal = self.fatal.take();
             *self = Runner { fatal, ..fresh };
@@ -205,9 +237,11 @@ impl Runner {
             self.switch(pgd);
         }
         let mut loaded = false;
+        let tb = time::timebase();
         let (kind, acc, addr, insn) = loop {
             // (1), (2)
-            if word(contract::cpu::BUDGET) == 0 {
+            let budget = word(contract::cpu::BUDGET);
+            if budget == 0 {
                 break (Event::Budget as u32, 0, 0, 0);
             }
             if self.irq_raised(&m, cpu)? {
@@ -223,20 +257,38 @@ impl Runner {
             }
             // (4): the runner's half of 6.5's Dekker pair with the kicker.
             slot.state.store(IN, Ordering::SeqCst);
-            if self.irq_raised(&m, cpu)? {
+            let raised = self.irq_raised(&m, cpu);
+            if raised != Ok(false) {
                 slot.state.store(OUT, Ordering::SeqCst);
+                raised?;
                 break (Event::Interrupt as u32, 0, 0, 0);
             }
-            self.prepare_entry(slot);
+            // The slice deadline and the charge share one start (6.5).
+            let start = time::host_ticks();
+            let cval = time::counter_now(self.offset())
+                .saturating_add(tb.ns_to_ticks_ceil(budget))
+                .max(1);
+            self.prepare_entry(slot, cval);
             // (5)
-            let (exit, ns) = self.enter(lane, slot)?;
+            let entered = self.enter(lane, slot);
             // (6)
             slot.state.store(OUT, Ordering::SeqCst);
+            let exit = entered?;
+            let ns = tb.ticks_to_ns(time::host_ticks().wrapping_sub(start));
             *guest += ns;
             self.charge(&m, cpu, ns);
             // (7)
             match self.decode(lane, slot, &m, exit, regs, pgd)? {
                 Next::Again => continue,
+                // INTERRUPT if the word is set, else BUDGET if 0, else continue (6.4).
+                Next::Preempted => {
+                    if self.irq_raised(&m, cpu)? {
+                        break (Event::Interrupt as u32, 0, 0, 0);
+                    }
+                    if word(contract::cpu::BUDGET) == 0 {
+                        break (Event::Budget as u32, 0, 0, 0);
+                    }
+                }
                 Next::Event(k, a, ad, i) => break (k, a, ad, i),
             }
         };
@@ -373,21 +425,42 @@ impl Runner {
         true
     }
 
-    /// Makes the vCPU on this thread at the first run (L1).
+    /// Makes the vCPU on this thread at the first run (L1), on the machine's vtimer offset,
+    /// and hands the kicker its handle.
     fn vcpu(&mut self, lane: &Lane) -> Result<&mut Vcpu, String> {
-        if self.vcpu.is_none() {
+        if self.made.is_none() {
             // SAFETY: this CPU's data page, while no vCPU uses it; zeroed for the new one.
             unsafe { self.data.write_bytes(0, 1) };
             let asid = u64::from(self.index) + 1;
             let ttbr0 = self.shadow.root_ipa() | asid << 48;
-            self.vcpu = Some(lane.vm.make_vcpu(self.index, ttbr0)?);
+            let time = lane.vm.time().clone();
+            let live = Live {
+                cpus: lane.cpus.clone(),
+                index: self.index as usize,
+                offset: time.attach(),
+                time,
+            };
+            let v = lane.vm.make_vcpu(self.index, ttbr0, live.offset)?;
+            if let Some(c) = lane.cpus.get(self.index as usize) {
+                *c.exit.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(lane.vm.hvf().exit_handle(&v));
+            }
+            self.made = Some(Made { live, v });
         }
-        self.vcpu.as_mut().ok_or_else(|| "no vCPU".to_string())
+        self.made
+            .as_mut()
+            .map(|m| &mut m.v)
+            .ok_or_else(|| "no vCPU".to_string())
     }
 
-    /// Writes the owed TLB operations and code ranges into the data page. Only here, with the
-    /// vCPU at a stub exit (or new), does the host write the page.
-    fn prepare_entry(&mut self, slot: &CpuSlot) {
+    /// The vtimer offset of the vCPU (made by `vcpu` before any entry).
+    fn offset(&self) -> u64 {
+        self.made.as_ref().map_or(0, |m| m.live.offset)
+    }
+
+    /// Writes the slice deadline, the owed TLB operations and code ranges into the data page.
+    /// Only here, with the vCPU at a stub exit (or new), does the host write the page.
+    fn prepare_entry(&mut self, slot: &CpuSlot, cval: u64) {
         let op = merge(
             mem::replace(&mut self.pending, TlbOp::None),
             self.shadow.take_pending(),
@@ -395,6 +468,8 @@ impl Runner {
         let d = self.data;
         // SAFETY: this CPU's data page, while its vCPU is stopped at a stub exit or not made yet.
         let n = unsafe {
+            // The stub arms CNTV_CVAL from it at every resume.
+            (*d).cval = cval;
             match op {
                 TlbOp::None => 0,
                 TlbOp::Vm => {
@@ -445,13 +520,21 @@ impl Runner {
         slot.c.icache_pages.fetch_add(n as u64, Ordering::Relaxed);
     }
 
-    /// Runs the vCPU until it leaves through the stub. A kick or the timer stops it anywhere, so
-    /// the virtual IRQ brings it into the stub before the host reads the save area (6.4).
-    fn enter(&mut self, lane: &Lane, slot: &CpuSlot) -> Result<(RawExit, u64), String> {
+    /// Runs the vCPU until it leaves through the stub. A deadline or a kick (maybe late: never an
+    /// error) stops it anywhere; the virtual IRQ then brings exact registers by PREEMPT (6.4).
+    fn enter(&mut self, lane: &Lane, slot: &CpuSlot) -> Result<RawExit, String> {
         let hvf = lane.vm.hvf();
+        let offset = self.offset();
         let v = self.vcpu(lane)?;
-        let t = Instant::now();
+        let hv =
+            |what: &str, r: Result<(), crate::hvf::HvError>| r.map_err(|e| format!("{what}: {e}"));
+        // Some while a PREEMPT exit is owed: the watchdog's deadline and how often it fired.
+        let mut owed: Option<(u64, u32)> = None;
         loop {
+            if owed.is_some() {
+                // The IRQ lasts one run (R14, facts e): assert it before each until PREEMPT.
+                hv("hv_vcpu_set_pending_interrupt", v.set_pending_irq(true))?;
+            }
             let exit = hvf.run(v);
             slot.c.exits.fetch_add(1, Ordering::Relaxed);
             match exit {
@@ -459,15 +542,37 @@ impl Runner {
                     if exit == RawExit::Canceled {
                         slot.c.exits_kick.fetch_add(1, Ordering::Relaxed);
                     }
-                    hvf.set_pending_irq(v, true);
+                    let now = time::counter_now(offset);
+                    let wd = now.saturating_add(time::timebase().ns_to_ticks_ceil(WATCHDOG_NS));
+                    match &mut owed {
+                        None => owed = Some((wd, 0)),
+                        // The watchdog fired: the vCPU did not take the IRQ (a broken stub).
+                        Some((deadline, fired)) if exit == RawExit::Vtimer => {
+                            *fired += 1;
+                            if *fired == WATCHDOG_FIRINGS {
+                                return Err(format!(
+                                    "the vCPU did not take the interrupt in {} ms after a deadline or kick (stub stuck at EL1?)",
+                                    u64::from(WATCHDOG_FIRINGS) * WATCHDOG_NS / 1_000_000
+                                ));
+                            }
+                            *deadline = wd;
+                        }
+                        // Kicks never push the watchdog back.
+                        Some(_) => {}
+                    }
+                    let deadline = owed.map_or(wd, |(d, _)| d);
+                    // HVF masks the timer at each VTIMER exit (facts d): re-arm, then unmask.
+                    hv("set CNTV_CVAL_EL0", v.set(SysReg::CntvCvalEl0, deadline))?;
+                    hv("set CNTV_CTL_EL0", v.set(SysReg::CntvCtlEl0, 1))?;
+                    hv("hv_vcpu_set_vtimer_mask", v.set_vtimer_mask(false))?;
                 }
                 // EL0 PMU access traps to the hypervisor here; the stub takes it to EMULATE (R28).
                 RawExit::Exception(esr) if (esr >> 26) & 0x3f == EC_SYSREG => {
                     if !lane.vm.inject_el0_sync(v, esr)? {
-                        return Ok((exit, t.elapsed().as_nanos() as u64));
+                        return Ok(exit);
                     }
                 }
-                _ => return Ok((exit, t.elapsed().as_nanos() as u64)),
+                _ => return Ok(exit),
             }
         }
     }
@@ -516,7 +621,7 @@ impl Runner {
             REASON_SYNC => {}
             REASON_PREEMPT => {
                 c.exits_preempt.fetch_add(1, Ordering::Relaxed);
-                return Ok(Next::Again);
+                return Ok(Next::Preempted);
             }
             r => return Err(format!("stub exit with reason {r}")),
         }
@@ -577,5 +682,104 @@ fn log_outside_once(logged: &AtomicBool, va: u64) {
         eprintln!(
             "[host] native lane: the kernel's page tables point outside its memory (va 0x{va:x}); refused, logged once"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
+    use std::sync::PoisonError;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::stub::EL0_SYNC_VECTOR;
+    use crate::{LaneCpu, LaneOptions, RUN_FATAL, VM_LOCK};
+
+    const MEM: usize = 1 << 20;
+    const CPU: u64 = 0x1000;
+    const REGS: u64 = 0x2000;
+    const ROOT: u64 = 0x4000;
+    const CODE_PA: u64 = 0x8000;
+    const CODE_VA: u64 = 0x40_0000;
+    /// Sv48 PTE bits (kw_emu.h): V, R, X, U, A.
+    const LEAF_RX: u64 = 1 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 6;
+    const B_SELF: u32 = 0x1400_0000;
+
+    /// Zeroed memory, 16 KiB aligned, freed on drop.
+    struct Memory(*mut u8);
+
+    impl Memory {
+        fn layout() -> Layout {
+            Layout::from_size_align(MEM, 16 << 10).expect("layout")
+        }
+
+        fn new() -> Memory {
+            // SAFETY: a non-zero size.
+            let p = unsafe { alloc_zeroed(Memory::layout()) };
+            assert!(!p.is_null());
+            Memory(p)
+        }
+
+        fn put(&self, pa: u64, v: u64) {
+            assert!(pa.is_multiple_of(8) && pa + 8 <= MEM as u64);
+            // SAFETY: an aligned word inside the allocation, written before any vCPU runs.
+            unsafe { self.0.add(pa as usize).cast::<u64>().write(v) }
+        }
+    }
+
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            // SAFETY: allocated in `new` with this layout.
+            unsafe { dealloc(self.0, Memory::layout()) }
+        }
+    }
+
+    /// `b .` at CODE_VA through four Sv48 tables at ROOT; kw_cpu with a 200 µs budget.
+    fn spinning_guest(m: &Memory) {
+        let pte = |pa: u64, flags: u64| (pa >> 12) << 10 | flags;
+        for level in 0..3 {
+            let table = ROOT + level * PAGE;
+            m.put(
+                table + ((CODE_VA >> (39 - 9 * level)) & 511) * 8,
+                pte(table + PAGE, 1),
+            );
+        }
+        m.put(
+            ROOT + 3 * PAGE + ((CODE_VA >> 12) & 511) * 8,
+            pte(CODE_PA, LEAF_RX),
+        );
+        m.put(CODE_PA, u64::from(B_SELF));
+        m.put(CPU + contract::cpu::PGD as u64, ROOT);
+        m.put(CPU + contract::cpu::BUDGET as u64, 200_000);
+        m.put(REGS + contract::regs::PC as u64, CODE_VA);
+    }
+
+    /// A broken stub that spins at EL1 with interrupts masked never brings the PREEMPT exit:
+    /// the re-run loop gives up and ends the machine instead of hanging `run`.
+    #[test]
+    fn a_vcpu_that_never_takes_the_interrupt_ends_the_machine() {
+        let _g = VM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let m = Memory::new();
+        spinning_guest(&m);
+        // SAFETY: `m` outlives the Lane, dropped first below.
+        let lane = unsafe { crate::Lane::open(m.0, MEM, 1, LaneOptions::default()) }
+            .expect("a VM (signed test binary)");
+        // The lower-EL IRQ vector follows the synchronous one.
+        lane.vm.patch_stub(EL0_SYNC_VECTOR as usize + 0x80, B_SELF);
+        let mut cpu = LaneCpu::new(lane.clone(), 0);
+        let t = Instant::now();
+        // SAFETY: the Lane maps `m`, which holds kw_cpu and kw_regs.
+        let ev = unsafe { cpu.run(CPU, REGS) };
+        let took = t.elapsed();
+        assert_eq!(ev, RUN_FATAL);
+        let why = cpu.fatal().unwrap_or_default().to_string();
+        assert!(why.contains("did not take the interrupt"), "{why}");
+        assert!(
+            (Duration::from_millis(90)..Duration::from_secs(2)).contains(&took),
+            "gave up after {took:?}"
+        );
+        drop(cpu);
+        drop(lane);
+        drop(m);
     }
 }

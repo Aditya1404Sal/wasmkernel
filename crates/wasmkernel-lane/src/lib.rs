@@ -6,7 +6,7 @@
 
 #[allow(
     dead_code,
-    reason = "kicks, the vtimer and feature registers serve plan Tasks 6 and 7"
+    reason = "the engine calls the vCPU's own setters, which report errors; Task 7 reads the ID registers"
 )]
 mod backend;
 pub mod contract;
@@ -31,6 +31,8 @@ mod off;
 mod shadow;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod stub;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+mod time;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod vcpu;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

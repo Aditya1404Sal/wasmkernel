@@ -8,11 +8,13 @@ mod common;
 
 use std::env;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use common::a64::{self, sr};
-use common::minikernel::{KwRegs, MiniKernel, PAGE, Served, pte};
+use common::minikernel::{KW_SLICE, KwRegs, MiniKernel, PAGE, Served, pte};
 use wasmkernel_lane::contract::{AccessKind, EMULATE, Event};
 use wasmkernel_lane::{Lane, LaneCpu, LaneOptions, Off, Stats};
 
@@ -719,4 +721,549 @@ fn the_spike_numbers_hold() {
         ns[ns.len() * 99 / 100]
     );
     assert!(median < 2000, "median {median} ns");
+}
+
+// Time, deadlines, kicks and the time map (design 6.5, 6.9).
+
+/// Free bytes between kw_regs and MiniKernel's first page: room for time maps.
+const MAP_PA: u64 = 0x3000;
+const EFAULT: i32 = -14;
+/// CNTFRQ_EL0 on Apple Silicon (facts row k).
+const HZ: u64 = 24_000_000;
+/// A machine clock far ahead of the host's uptime, so the vtimer offset wraps below zero.
+const FAR_AHEAD_NS: u64 = 10_000_000_000_000_000;
+
+/// A machine clock as wasmkernel's: the host's monotonic clock from now, plus `base`.
+fn machine_clock(base: u64) -> impl Fn() -> u64 + Sync {
+    let t0 = Instant::now();
+    move || base + t0.elapsed().as_nanos() as u64
+}
+
+/// The 24 bytes `time_map` writes.
+#[derive(Debug)]
+struct TimeMap {
+    counter: u64,
+    ns: u64,
+    mult: u32,
+    shift: u32,
+}
+
+impl TimeMap {
+    fn read(k: &MiniKernel, pa: u64) -> TimeMap {
+        let ms = k.load_pa(pa + 16);
+        TimeMap {
+            counter: k.load_pa(pa),
+            ns: k.load_pa(pa + 8),
+            mult: ms as u32,
+            shift: (ms >> 32) as u32,
+        }
+    }
+
+    /// The vDSO's conversion (kernel patch 0003): a counter behind the map counts as no time.
+    fn ns_at(&self, cnt: u64) -> u64 {
+        let delta = u128::from(cnt.saturating_sub(self.counter));
+        self.ns + ((delta * u128::from(self.mult)) >> self.shift) as u64
+    }
+}
+
+/// The interrupt word as another thread sees it: by address, so the Rig stays borrowable.
+fn word_at(k: &MiniKernel) -> usize {
+    k.irq_word().as_ptr() as usize
+}
+
+fn word(addr: usize) -> &'static AtomicU32 {
+    // SAFETY: the address of MiniKernel's interrupt word, whose memory outlives every scoped
+    // thread that uses it; it is only accessed atomically.
+    unsafe { AtomicU32::from_ptr(addr as *mut u32) }
+}
+
+/// Sets its flag when dropped, also while a failed assertion unwinds, so helper threads stop.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Spins until `ready()`; false if `stop` was set first.
+fn wait_for(stop: &AtomicBool, ready: impl Fn() -> bool) -> bool {
+    while !ready() {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::hint::spin_loop();
+    }
+    true
+}
+
+/// Median, 99th percentile and maximum of `v`, sorted in place.
+fn spread(v: &mut [u64]) -> (u64, u64, u64) {
+    v.sort_unstable();
+    (v[v.len() / 2], v[v.len() * 99 / 100], v[v.len() - 1])
+}
+
+#[test]
+fn a_spinning_guest_returns_budget_within_a_slice() {
+    let Some(mut r) = rig() else { return };
+    r.start(CODE, &[a64::b(0)]);
+    // The first slice also maps the code page.
+    assert_eq!(r.run(), BUDGET, "{}", r.describe(BUDGET));
+    let mut took = Vec::new();
+    for i in 0..100 {
+        let c = r.k.cpu_mut();
+        c.budget = 200_000;
+        let icount = c.icount;
+        let t = Instant::now();
+        let ev = r.run();
+        let ns = t.elapsed().as_nanos() as u64;
+        assert_eq!(ev, BUDGET, "slice {i}: {}", r.describe(ev));
+        let c = r.k.cpu_mut();
+        assert_eq!(c.budget, 0, "slice {i}");
+        let charged = c.icount - icount;
+        assert!(
+            (200_000..=ns).contains(&charged),
+            "slice {i}: icount raised by {charged} ns in {ns} ns"
+        );
+        assert!(
+            (100_000..=300_000).contains(&ns),
+            "slice {i}: BUDGET after {ns} ns"
+        );
+        assert_eq!(r.k.regs_mut().pc, CODE);
+        took.push(ns);
+    }
+    let (median, p99, max) = spread(&mut took);
+    println!(
+        "slice of 200,000 ns over 100 slices: BUDGET after median {median} ns, p99 {p99} ns, max {max} ns, min {} ns",
+        took[0]
+    );
+    assert!(r.lane.stats().exits_preempt >= 100);
+}
+
+#[test]
+fn budget_zero_on_entry_returns_at_once() {
+    let Some(mut r) = rig() else { return };
+    r.start(CODE, &[a64::b(0)]);
+    fill_regs(&mut r.k, 5);
+    r.k.regs_mut().pc = CODE;
+    let regs = *r.k.regs_mut();
+    let c = r.k.cpu_mut();
+    c.budget = 0;
+    c.icount = 77;
+    let before = r.lane.stats();
+    assert_eq!(r.run(), BUDGET);
+    assert_eq!(delta(&r.lane.stats(), &before).exits, 0, "no entry");
+    let c = r.k.cpu_mut();
+    assert_eq!((c.budget, c.icount, c.ev_kind), (0, 77, BUDGET));
+    same_regs(r.k.regs_mut(), &regs, "budget 0");
+    assert_eq!(r.k.regs_mut().pc, CODE);
+}
+
+#[test]
+fn an_irq_word_set_before_run_returns_interrupt() {
+    let Some(mut r) = rig() else { return };
+    r.start(CODE, &[a64::b(0)]);
+    r.k.irq_word().store(1 << 3, Ordering::SeqCst);
+    let before = r.lane.stats();
+    assert_eq!(r.run(), INTERRUPT);
+    assert_eq!(delta(&r.lane.stats(), &before).exits, 0, "no entry");
+    let c = r.k.cpu_mut();
+    assert_eq!((c.budget, c.ev_kind), (KW_SLICE, INTERRUPT));
+    assert_eq!(r.k.regs_mut().pc, CODE);
+    assert_eq!(
+        r.k.irq_word().load(Ordering::SeqCst),
+        1 << 3,
+        "the host never clears the word"
+    );
+}
+
+#[test]
+fn a_kick_from_another_thread_returns_interrupt() {
+    let Some(mut r) = rig() else { return };
+    r.start(CODE, &[a64::b(0)]);
+    let kicker = r.lane.kicker();
+    let addr = word_at(&r.k);
+    let entered = AtomicU64::new(0);
+    let kicked_at = Mutex::new(None);
+    let stop = AtomicBool::new(false);
+    let mut latency = Vec::new();
+    thread::scope(|s| {
+        s.spawn(|| {
+            for round in 1..=100 {
+                if !wait_for(&stop, || entered.load(Ordering::Acquire) == round) {
+                    return;
+                }
+                // The guest spins at EL0 by now.
+                thread::sleep(Duration::from_millis(2));
+                *kicked_at.lock().unwrap() = Some(Instant::now());
+                word(addr).fetch_or(1, Ordering::SeqCst);
+                kicker.kick(0);
+            }
+        });
+        let _stop = StopOnDrop(&stop);
+        for round in 1..=100 {
+            r.k.cpu_mut().budget = 1_000_000_000;
+            entered.store(round, Ordering::Release);
+            let ev = r.run();
+            let back = Instant::now();
+            assert_eq!(ev, INTERRUPT, "round {round}: {}", r.describe(ev));
+            let at = kicked_at
+                .lock()
+                .unwrap()
+                .take()
+                .expect("a kick before the return");
+            let ns = back.duration_since(at).as_nanos() as u64;
+            assert!(
+                ns < 1_000_000,
+                "round {round}: INTERRUPT {ns} ns after the kick"
+            );
+            assert_eq!(r.k.regs_mut().pc, CODE);
+            latency.push(ns);
+            word(addr).store(0, Ordering::SeqCst);
+        }
+    });
+    let (median, p99, max) = spread(&mut latency);
+    println!("kick to INTERRUPT over 100 kicks: median {median} ns, p99 {p99} ns, max {max} ns");
+    assert!(r.lane.stats().exits_kick >= 100);
+}
+
+/// 6.5's Dekker pair; a lost kick shows as a round that lasts its whole 20 ms slice. The kicker
+/// aims at the runner's way in, so rounds gather where the two halves meet.
+#[test]
+fn a_kick_never_loses_the_word() {
+    const ROUNDS: u64 = 100_000;
+    let Some(mut r) = rig() else { return };
+    r.start(CODE, &[a64::b(0)]);
+    // The code page is mapped before the rounds start.
+    r.k.cpu_mut().budget = 1_000_000;
+    assert_eq!(r.run(), BUDGET);
+    assert_eq!(r.lane.stats().exits_fill, 1);
+    let kicker = r.lane.kicker();
+    let addr = word_at(&r.k);
+    let (go, done, sooner) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
+    let stop = AtomicBool::new(false);
+    let (mut before_entry, mut by_kick) = (0u64, 0u64);
+    thread::scope(|s| {
+        s.spawn(|| {
+            let mut rng = 0x2545_f491_4f6c_dd1du64;
+            let mut wait = 0u64;
+            for round in 1..=ROUNDS {
+                if !wait_for(&stop, || go.load(Ordering::Acquire) == round) {
+                    return;
+                }
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                for _ in 0..wait + rng % 8 {
+                    std::hint::spin_loop();
+                }
+                word(addr).fetch_or(1, Ordering::SeqCst);
+                kicker.kick(0);
+                done.store(round, Ordering::Release);
+                if round == ROUNDS || !wait_for(&stop, || go.load(Ordering::Acquire) != round) {
+                    return;
+                }
+                wait = if sooner.load(Ordering::Acquire) {
+                    wait.saturating_sub(1)
+                } else {
+                    (wait + 1).min(4096)
+                };
+            }
+        });
+        let _stop = StopOnDrop(&stop);
+        for round in 1..=ROUNDS {
+            r.k.cpu_mut().budget = 20_000_000;
+            let before = r.lane.stats();
+            go.store(round, Ordering::Release);
+            let t = Instant::now();
+            let ev = r.run();
+            let took = t.elapsed();
+            let d = delta(&r.lane.stats(), &before);
+            assert!(
+                ev == INTERRUPT && took < Duration::from_millis(10),
+                "round {round}: the kick was lost: event {ev:#x} after {took:?}, {d:?}"
+            );
+            // Entered with the word clear, so the kicker saw IN: a kick exit must end it.
+            assert!(
+                d.exits == 0 || d.exits_kick > 0,
+                "round {round}: entered and left without a kick exit after {took:?}: {d:?}"
+            );
+            if d.exits == 0 {
+                before_entry += 1;
+            } else {
+                by_kick += 1;
+            }
+            assert!(wait_for(&stop, || done.load(Ordering::Acquire) == round));
+            word(addr).store(0, Ordering::SeqCst);
+            // A round the kick ended asks for an earlier word next time.
+            sooner.store(d.exits != 0, Ordering::Release);
+        }
+    });
+    println!(
+        "{ROUNDS} rounds: INTERRUPT before entering {before_entry}, through a kick exit {by_kick}"
+    );
+    assert!(
+        by_kick > ROUNDS / 10 && before_entry > ROUNDS / 10,
+        "the rounds gather where the runner enters"
+    );
+}
+
+/// x0 counts; every slice ends wherever the guest is, and only x0 and the pc may differ.
+#[test]
+fn preemption_keeps_exact_registers() {
+    let Some(mut r) = rig() else { return };
+    r.start(CODE, &[a64::add_imm(0, 0, 1), a64::b(-4)]);
+    fill_regs(&mut r.k, 11);
+    let regs = r.k.regs_mut();
+    regs.pc = CODE;
+    regs.x[0] = 0;
+    let want = *regs;
+    let mut last = 0;
+    for i in 0..100 {
+        let ev = r.run();
+        assert_eq!(ev, BUDGET, "slice {i}: {}", r.describe(ev));
+        let got = *r.k.regs_mut();
+        assert!(
+            got.pc == CODE || got.pc == CODE + 4,
+            "slice {i}: pc 0x{:x}",
+            got.pc
+        );
+        assert!(got.x[0] > last, "slice {i}: x0 {} after {last}", got.x[0]);
+        last = got.x[0];
+        let mut cmp = got;
+        cmp.x[0] = 0;
+        same_regs(&cmp, &want, &format!("slice {i}"));
+        assert_eq!(r.k.serve(BUDGET), Served::Continue);
+    }
+    assert!(r.lane.stats().exits_preempt >= 100);
+}
+
+#[test]
+fn the_counter_reads_with_no_trap_and_tracks_the_clock() {
+    let Some(mut r) = rig() else { return };
+    let clock = machine_clock(FAR_AHEAD_NS);
+    // The first map, before any vCPU, puts the counter on the machine clock (plan call).
+    assert_eq!(r.cpu.time_map(MAP_PA, &clock), 0);
+    let mut code = vec![a64::movz(3, 10_000, 0)];
+    code.extend([
+        a64::mrs(0, sr::CNTVCT_EL0),
+        a64::mrs(1, sr::CNTFRQ_EL0),
+        a64::sub_imm(3, 3, 1),
+        a64::cbnz(3, -12),
+        a64::svc(0),
+        a64::b(-24),
+    ]);
+    r.start(CODE, &code);
+    let mut gaps = Vec::new();
+    for round in 0..20 {
+        r.k.cpu_mut().budget = 50_000_000;
+        let before = r.lane.stats();
+        let t0 = clock();
+        let ev = r.run();
+        let now = clock();
+        assert_eq!(ev, SYSCALL, "round {round}: {}", r.describe(ev));
+        let d = delta(&r.lane.stats(), &before);
+        assert_eq!(
+            d.exits,
+            d.exits_fill + 1,
+            "round {round}: 10^4 counter reads, no exit: {d:?}"
+        );
+        let regs = r.k.regs_mut();
+        let (cnt, frq) = (regs.x[0], regs.x[1]);
+        assert_eq!(frq, HZ, "facts row k");
+        let ns = (u128::from(cnt) * 1_000_000_000 / u128::from(frq)) as u64;
+        // The last read lies inside the run, give or take one counter tick.
+        assert!(
+            t0 <= ns + 42 && ns <= now + 42,
+            "round {round}: {t0} <= {ns} <= {now}"
+        );
+        gaps.push(now - ns.min(now));
+        assert_eq!(r.k.serve(SYSCALL), Served::Continue);
+    }
+    // From the guest's last read to the host's clock read is the exit path, no more.
+    let first = gaps[0];
+    let (median, p99, max) = spread(&mut gaps);
+    println!(
+        "clock minus the guest's last counter read: first {first} ns, then median {median} ns, p99 {p99} ns, max {max} ns"
+    );
+    assert!(median <= 2_000, "median {median} ns");
+}
+
+/// The second map is a later reading of the counter and the clock at one instant.
+#[test]
+fn the_time_map_converts_a_later_counter() {
+    let Some(mut r) = rig() else { return };
+    let clock = machine_clock(5_000_000_000);
+    assert_eq!(r.cpu.time_map(MAP_PA, &clock), 0);
+    thread::sleep(Duration::from_millis(1));
+    assert_eq!(r.cpu.time_map(MAP_PA + 24, &clock), 0);
+    let (a, b) = (
+        TimeMap::read(&r.k, MAP_PA),
+        TimeMap::read(&r.k, MAP_PA + 24),
+    );
+    assert_eq!((a.mult, a.shift), (b.mult, b.shift));
+    // mult / 2^shift never overestimates 10^9 / HZ ns per tick, and is the closest below it.
+    let one_s = 1_000_000_000u128 << a.shift;
+    assert!(u128::from(a.mult) * u128::from(HZ) <= one_s, "{a:?}");
+    assert!((u128::from(a.mult) + 1) * u128::from(HZ) > one_s, "{a:?}");
+    assert!(b.counter - a.counter >= HZ / 1000, "{a:?} {b:?}");
+    let got = a.ns_at(b.counter);
+    println!("1 ms later: map {} ns, clock {} ns", got, b.ns);
+    assert!(got.abs_diff(b.ns) <= 100, "{a:?} {b:?}: {got} ns");
+}
+
+#[test]
+fn time_map_refuses_dst_outside_memory() {
+    let Some(mut r) = rig() else { return };
+    let clock = machine_clock(0);
+    let len = r.k.mem_len() as u64;
+    let tail = len - 24;
+    let before: Vec<u64> = (0..3).map(|i| r.k.load_pa(tail + 8 * i)).collect();
+    for dst in [len - 23, len - 8, len, len + 4096, u64::MAX - 23, u64::MAX] {
+        assert_eq!(r.cpu.time_map(dst, &clock), EFAULT, "dst 0x{dst:x}");
+    }
+    let after: Vec<u64> = (0..3).map(|i| r.k.load_pa(tail + 8 * i)).collect();
+    assert_eq!(before, after, "nothing written");
+    assert_eq!(r.cpu.time_map(tail, &clock), 0, "the last 24 bytes");
+    assert_ne!(r.k.load_pa(tail + 16), 0, "mult and shift written");
+}
+
+/// CPU 1's thread maps the time, before and after CPU 0's vCPU exists; its maps convert CPU 0's
+/// counter.
+#[test]
+fn the_time_map_works_on_every_cpu() {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut k = MiniKernel::new(MEM_MIB);
+    // SAFETY: the memory lives in `k`, dropped after the Lane below.
+    let lane = match unsafe { Lane::open(k.base(), k.mem_len(), 2, LaneOptions::default()) } {
+        Ok(lane) => lane,
+        Err(off) => {
+            println!("skipped: no usable hypervisor ({off})");
+            return;
+        }
+    };
+    let clock = machine_clock(7_000_000_000);
+    let map_on_cpu1 = |dst: u64| {
+        thread::scope(|s| {
+            s.spawn(|| LaneCpu::new(lane.clone(), 1).time_map(dst, &clock))
+                .join()
+                .expect("CPU 1's thread")
+        })
+    };
+    let mut cpu0 = LaneCpu::new(lane.clone(), 0);
+    assert_eq!(cpu0.time_map(MAP_PA, &clock), 0);
+    assert_eq!(map_on_cpu1(MAP_PA + 24), 0);
+    k.load_code(
+        CODE,
+        &[a64::isb(), a64::mrs(0, sr::CNTVCT_EL0), a64::svc(0)],
+    );
+    k.regs_mut().pc = CODE;
+    let t0 = clock();
+    // SAFETY: the Lane maps `k`'s memory, which holds both structs.
+    let ev = unsafe { cpu0.run(k.cpu_addr(), k.regs_addr()) };
+    let now = clock();
+    assert_eq!(ev, SYSCALL, "fatal {:?}", cpu0.fatal());
+    let cnt = k.regs_mut().x[0];
+    assert_eq!(map_on_cpu1(MAP_PA + 48), 0, "with CPU 0's vCPU alive");
+    let m = [0, 24, 48].map(|o| TimeMap::read(&k, MAP_PA + o));
+    for later in &m[1..] {
+        let got = m[0].ns_at(later.counter);
+        assert!(got.abs_diff(later.ns) <= 100, "{:?} {later:?}: {got}", m[0]);
+    }
+    // CPU 0's read, through CPU 1's map, lies inside the run (one tick of slack).
+    let at = m[1].ns_at(cnt);
+    assert!(t0 <= at + 42 && at <= now + 42, "{t0} <= {at} <= {now}");
+    drop(cpu0);
+    drop(lane);
+    drop(k);
+}
+
+/// A kick with no bits set (late, or a reused vCPU id) costs one more entry, never an event.
+#[test]
+fn a_kick_without_bits_only_runs_again() {
+    let Some(mut r) = rig() else { return };
+    r.start(CODE, &getppid_loop());
+    let kicker = r.lane.kicker();
+    let stop = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                kicker.kick(0);
+                for _ in 0..200 {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let _stop = StopOnDrop(&stop);
+        for _ in 0..3000 {
+            r.syscall();
+            assert_eq!(r.k.serve(SYSCALL), Served::Continue);
+        }
+    });
+    let s = r.lane.stats();
+    assert!(s.exits_kick > 0, "{s:?}");
+}
+
+/// EL0 must not reach the virtual timer that holds the slice deadline (CNTKCTL_EL1.EL0VTEN = 0).
+#[test]
+fn el0_cannot_touch_the_slice_timer() {
+    let Some(mut r) = rig() else { return };
+    let insns = [
+        a64::msr(sr::CNTV_CTL_EL0, 31),
+        a64::msr(sr::CNTV_CVAL_EL0, 0),
+        a64::mrs(0, sr::CNTV_CTL_EL0),
+    ];
+    let mut at = CODE;
+    for insn in insns {
+        r.start(at, &[a64::nop(), insn, a64::svc(0)]);
+        let ev = r.next();
+        assert_eq!(ev, EMULATE, "0x{insn:08x}: {}", r.describe(ev));
+        assert_eq!(r.k.regs_mut().pc, at + 4, "0x{insn:08x}");
+        at += PAGE;
+    }
+}
+
+/// After a system call longer than the slice's rest, the old deadline must not end the new entry.
+#[test]
+fn an_entry_after_a_long_syscall_costs_one_exit() {
+    let Some(mut r) = rig() else { return };
+    r.start(CODE, &[a64::svc(0), a64::b(-4)]);
+    r.syscall();
+    for i in 0..20 {
+        thread::sleep(Duration::from_micros(500));
+        r.k.cpu_mut().budget = KW_SLICE;
+        let before = r.lane.stats();
+        assert_eq!(r.run(), SYSCALL, "entry {i}");
+        let d = delta(&r.lane.stats(), &before);
+        assert_eq!((d.exits, d.exits_preempt), (1, 0), "entry {i}: {d:?}");
+    }
+}
+
+/// After every CPU's reset (a restore) the next map puts the counter on the restored clock.
+#[test]
+fn after_reset_the_counter_follows_the_clock_again() {
+    let Some(mut r) = rig() else { return };
+    r.start(
+        CODE,
+        &[
+            a64::isb(),
+            a64::mrs(0, sr::CNTVCT_EL0),
+            a64::svc(0),
+            a64::b(-12),
+        ],
+    );
+    for base in [1_000_000_000, 900_000_000_000_000] {
+        let clock = machine_clock(base);
+        assert_eq!(r.cpu.time_map(MAP_PA, &clock), 0);
+        let t0 = clock();
+        r.syscall();
+        let now = clock();
+        let ns = (u128::from(r.k.regs_mut().x[0]) * 1_000_000_000 / u128::from(HZ)) as u64;
+        assert!(
+            t0 <= ns + 42 && ns <= now + 42,
+            "base {base}: {t0} <= {ns} <= {now}"
+        );
+        r.cpu.reset(r.k.cpu_addr());
+        r.k.regs_mut().pc = CODE;
+    }
 }

@@ -20,6 +20,7 @@ pub mod sr {
     pub const TPIDR_EL0: u32 = sysreg(3, 3, 13, 0, 2);
     pub const CNTFRQ_EL0: u32 = sysreg(3, 3, 14, 0, 0);
     pub const CNTVCT_EL0: u32 = sysreg(3, 3, 14, 0, 2);
+    pub const CNTV_CTL_EL0: u32 = sysreg(3, 3, 14, 3, 1);
     pub const CNTV_CVAL_EL0: u32 = sysreg(3, 3, 14, 3, 2);
     pub const NZCV: u32 = sysreg(3, 3, 4, 2, 0);
     pub const FPCR: u32 = sysreg(3, 3, 4, 4, 0);
@@ -61,6 +62,11 @@ pub fn mov64(rd: u32, imm: u64) -> [u32; 4] {
 pub fn add_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
     assert!(imm12 < 4096);
     0x9100_0000 | imm12 << 10 | r(rn) << 5 | r(rd)
+}
+
+pub fn sub_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    assert!(imm12 < 4096);
+    0xD100_0000 | imm12 << 10 | r(rn) << 5 | r(rd)
 }
 
 /// LDR Xt, [Xn, #off] with an unsigned offset that is a multiple of 8.

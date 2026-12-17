@@ -6,6 +6,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::Off;
@@ -14,6 +15,7 @@ use crate::guestmem::GuestView;
 use crate::hvf::{Hv, Hvf, Vcpu, feature};
 use crate::layout::{DataPage, HOST_IPA, HostLayout, POOL_LEN, Rights, Slot, UNIT};
 use crate::stub;
+use crate::time::TimeBase;
 
 /// The VM's IPA size (facts row f: HVF's default).
 const IPA_BITS: u32 = 36;
@@ -160,6 +162,8 @@ pub(crate) struct Vm {
     /// The wasm memory as stage 2 maps it now.
     base: AtomicPtr<u8>,
     len: AtomicU64,
+    /// The vtimer offset every vCPU of the machine uses (6.9).
+    time: Arc<TimeBase>,
 }
 
 impl Vm {
@@ -213,6 +217,7 @@ impl Vm {
             pool_bytes,
             base: AtomicPtr::new(base),
             len: AtomicU64::new(len as u64),
+            time: Arc::new(TimeBase::new()),
         })
     }
 
@@ -253,6 +258,19 @@ impl Vm {
         unsafe { GuestView::new(base, len) }
     }
 
+    pub(crate) fn time(&self) -> &Arc<TimeBase> {
+        &self.time
+    }
+
+    /// Writes the time map at `dst`; false, with nothing written, unless all 24 bytes lie inside.
+    pub(crate) fn time_map(&self, dst: u64, clock_ns: &dyn Fn() -> u64) -> bool {
+        let m = self.view();
+        if dst.checked_add(24).is_none_or(|end| end > m.len()) {
+            return false;
+        }
+        m.store_bytes(dst, &self.time.map(clock_ns).to_bytes())
+    }
+
     pub(crate) fn pool_bytes(&self) -> usize {
         self.pool_bytes
     }
@@ -269,8 +287,9 @@ impl Vm {
         Some(self.region.at(s.ipa).cast())
     }
 
-    /// Makes CPU `index`'s vCPU on this thread with 6.3's registers; it starts in the stub.
-    pub(crate) fn make_vcpu(&self, index: u32, ttbr0: u64) -> Result<Vcpu, String> {
+    /// Makes CPU `index`'s vCPU on this thread with 6.3's registers and the machine's vtimer
+    /// `offset`; it starts in the stub.
+    pub(crate) fn make_vcpu(&self, index: u32, ttbr0: u64, offset: u64) -> Result<Vcpu, String> {
         let data = self
             .layout
             .data(index as usize)
@@ -279,6 +298,8 @@ impl Vm {
         for (r, val) in self.registers(data, ttbr0) {
             v.set(r, val).map_err(|e| format!("set {r:?}: {e}"))?;
         }
+        v.set_vtimer_offset(offset)
+            .map_err(|e| format!("hv_vcpu_set_vtimer_offset: {e}"))?;
         Ok(v)
     }
 
@@ -302,6 +323,18 @@ impl Vm {
             v.set(r, val).map_err(|e| format!("set {r:?}: {e}"))?;
         }
         Ok(true)
+    }
+
+    /// Overwrites one instruction of the stub, as a broken stub page would (tests only).
+    #[cfg(test)]
+    pub(crate) fn patch_stub(&self, off: usize, insn: u32) {
+        let at = self.region.at(self.layout.stub().ipa).wrapping_add(off);
+        assert!(off.is_multiple_of(4) && off + 4 <= stub::code().len());
+        // SAFETY: an aligned word inside the stub slot; then made coherent for instruction fetches.
+        unsafe {
+            at.cast::<u32>().write(insn);
+            sys_icache_invalidate(at.cast(), 4);
+        }
     }
 
     /// 6.3's register table for a vCPU whose data page is `data`, then its entry state.
@@ -528,7 +561,8 @@ mod tests {
         assert_eq!(h.ctr, 0x9_9444_c004, "facts row l");
         assert_eq!(h.dczid, 4, "facts row l");
         let data = vm.layout.data(1).unwrap();
-        let v = vm.make_vcpu(1, 0x1234_5000 | 2 << 48).expect("vCPU");
+        let v = vm.make_vcpu(1, 0x1234_5000 | 2 << 48, 77).expect("vCPU");
+        assert_eq!(v.vtimer_offset(), Ok(77));
         for (r, want) in vm.registers(data, 0x1234_5000 | 2 << 48) {
             assert_eq!(v.get(r), Ok(want), "{r:?}");
         }

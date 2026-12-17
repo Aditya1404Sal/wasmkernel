@@ -9,18 +9,19 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use crate::Off;
+use crate::backend::ExitHandle;
 use crate::contract::WKCPU_VERSION;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-use crate::{vcpu::Runner, vm::Vm};
+use crate::{hvf::HvfExit as CpuExit, vcpu::Runner, vm::Vm};
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-use unsupported::{Runner, Vm};
+use unsupported::{CpuExit, Runner, Vm};
 
 /// `run`'s answer when the machine must end (exit 255): `LaneCpu::fatal` says why.
 pub const RUN_FATAL: u32 = u32::MAX;
 
+const EFAULT: i32 = 14;
 const EINVAL: i32 = 22;
-const ENOSYS: i32 = 38;
 
 /// When a CPU polls a ring instead of exiting (design 6.14).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,10 +113,6 @@ counters! {
     allow(dead_code, reason = "no backend on this host yet")
 )]
 pub(crate) const IN: u32 = 1;
-#[cfg_attr(
-    not(all(target_arch = "aarch64", target_os = "macos")),
-    allow(dead_code, reason = "no backend on this host yet")
-)]
 pub(crate) const OUT: u32 = 0;
 
 /// What each CPU shares with other threads.
@@ -124,18 +121,16 @@ pub(crate) const OUT: u32 = 0;
 pub(crate) struct CpuSlot {
     claimed: AtomicBool,
     /// IN or OUT, the runner's half of the Dekker pair with kicks (6.4 step 4).
-    #[cfg_attr(
-        not(all(target_arch = "aarch64", target_os = "macos")),
-        allow(dead_code, reason = "no backend on this host yet")
-    )]
     pub(crate) state: AtomicU32,
+    /// Forces this CPU's vCPU out; set while the vCPU exists.
+    pub(crate) exit: Mutex<Option<CpuExit>>,
     pub(crate) c: Counters,
 }
 
 /// One machine's VM (6.3). Dropping the last `Arc<Lane>` destroys it and frees the process's slot.
 pub struct Lane {
     pub(crate) vm: Vm,
-    cpus: Box<[CpuSlot]>,
+    pub(crate) cpus: Arc<[CpuSlot]>,
     /// The out-of-memory table line was logged (6.6).
     #[cfg_attr(
         not(all(target_arch = "aarch64", target_os = "macos")),
@@ -193,7 +188,9 @@ impl Lane {
     }
 
     pub fn kicker(&self) -> Kicker {
-        Kicker { _p: () }
+        Kicker {
+            cpus: self.cpus.clone(),
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -218,12 +215,33 @@ impl Lane {
 /// Forces a CPU's vCPU out of its run, from any thread (6.5).
 #[derive(Clone)]
 pub struct Kicker {
-    _p: (),
+    cpus: Arc<[CpuSlot]>,
 }
 
+const _: () = {
+    const fn shared<T: Send + Sync + Clone>() {}
+    shared::<Kicker>();
+};
+
 impl Kicker {
-    /// Plan Task 6 makes this force the target out; until then it does nothing.
-    pub fn kick(&self, _target: u32) {}
+    /// Bits were raised in CPU `target`'s word: force its vCPU out unless OUT. After the caller's
+    /// SeqCst atomic_or, this SeqCst load is the kicker's half of 6.5's Dekker pair.
+    pub fn kick(&self, target: u32) {
+        let Some(c) = self.cpus.get(target as usize) else {
+            return;
+        };
+        if c.state.load(Ordering::SeqCst) == OUT {
+            return;
+        }
+        if let Some(e) = c
+            .exit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            e.force_exit();
+        }
+    }
 }
 
 /// One CPU of the machine, used only on that CPU's thread (L1): not `Send`.
@@ -300,9 +318,18 @@ impl LaneCpu {
         }
     }
 
-    /// Plan Task 6 writes the time map; until then -ENOSYS.
-    pub fn time_map(&mut self, _dst: u64, _clock_ns: &dyn Fn() -> u64) -> i32 {
-        -ENOSYS
+    /// The vDSO's time map (6.9): 24 bytes at `dst` relating the counter to `clock_ns` (wasm_clock).
+    /// 0, or -EFAULT when `dst..dst + 24` is outside the memory; any CPU's thread may call it.
+    pub fn time_map(&mut self, dst: u64, clock_ns: &dyn Fn() -> u64) -> i32 {
+        // A failed remap leaves no memory to write.
+        if self.lane.broken().is_some() {
+            return -EFAULT;
+        }
+        if self.lane.vm.time_map(dst, clock_ns) {
+            0
+        } else {
+            -EFAULT
+        }
     }
 
     /// Why `run` returned `RUN_FATAL`, for `[host] fatal: native lane: WHY`.
@@ -330,6 +357,15 @@ impl Drop for LaneCpu {
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 mod unsupported {
     use super::{CpuSlot, Lane, Off};
+    use crate::backend::ExitHandle;
+
+    pub(crate) enum CpuExit {}
+
+    impl ExitHandle for CpuExit {
+        fn force_exit(&self) {
+            match *self {}
+        }
+    }
 
     pub(crate) enum Vm {}
 
@@ -343,6 +379,10 @@ mod unsupported {
         }
 
         pub(crate) unsafe fn remap(&self, _: *mut u8, _: usize) -> Result<(), Off> {
+            match *self {}
+        }
+
+        pub(crate) fn time_map(&self, _: u64, _: &dyn Fn() -> u64) -> bool {
             match *self {}
         }
     }
