@@ -282,6 +282,12 @@ impl MiniKernel {
         pa
     }
 
+    /// Writes `e` as `va`'s last-level entry as is, making its tables as needed.
+    pub fn set_pte(&mut self, va: u64, e: u64) {
+        let slot = self.make_slot(va);
+        self.word(slot).store(e, Ordering::Release);
+    }
+
     /// Replaces the flags of `va`'s leaf, keeping its page (V is added).
     pub fn set_flags(&mut self, va: u64, flags: u64) {
         let slot = self.find_slot(va).expect("no table for the address");
@@ -389,7 +395,8 @@ impl MiniKernel {
         }
     }
 
-    /// The fault path: map the page or set A (and D for a write), as the kernel does (F10).
+    /// The fault path, as the kernel's (F10): map the page, or add A (D for a write) and the right
+    /// the region grants to the mapped page and flush it locally.
     fn fix_fault(&mut self, addr: u64, access: u32) -> bool {
         let page = addr & !(PAGE - 1);
         if page >= VA_LIMIT {
@@ -408,7 +415,8 @@ impl MiniKernel {
         }
         match self.find_slot(page) {
             Some(slot) if self.load_pa(slot) & pte::V != 0 => {
-                self.word(slot).fetch_or(ad, Ordering::AcqRel);
+                self.word(slot).fetch_or(need | ad, Ordering::AcqRel);
+                self.flushes.push((page, page + PAGE));
             }
             _ => {
                 self.map(page, flags | ad);

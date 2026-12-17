@@ -90,7 +90,8 @@ pub(crate) trait Backend: Sized {
     /// Maps host `[host, host + len)` at guest physical `[ipa, ipa + len)`.
     ///
     /// # Safety
-    /// The host range stays allocated until it is unmapped or the VM ends: the guest writes it.
+    /// The host range stays allocated until it is unmapped or the VM ends, and while mapped the
+    /// host holds no Rust reference into it: the guest reads and writes it at any time.
     unsafe fn map(&self, host: *mut u8, ipa: u64, len: usize, flags: MapFlags) -> Result<(), Off>;
 
     fn unmap(&self, ipa: u64, len: usize);

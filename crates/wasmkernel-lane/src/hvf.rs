@@ -9,6 +9,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Off;
 use crate::backend::{Backend, ExitHandle, MapFlags, RawExit, SysReg};
@@ -287,7 +288,11 @@ fn read_u32(call: unsafe extern "C" fn(*mut u32) -> i32) -> Result<u32, HvError>
 
 impl Hv {
     /// Creates the process's VM, with the default IPA size or `ipa_bits`.
-    pub fn vm_create(&self, ipa_bits: Option<u32>) -> Result<(), HvError> {
+    ///
+    /// # Safety
+    /// This bypasses the owner slot that `Hvf` holds: only a process that never makes an `Hvf`
+    /// (the facts probe) may call it, and it must destroy what it made.
+    pub unsafe fn vm_create(&self, ipa_bits: Option<u32>) -> Result<(), HvError> {
         let Some(bits) = ipa_bits else {
             // SAFETY: a null configuration asks for the defaults.
             return check(unsafe { (self.f.hv_vm_create)(ptr::null_mut()) });
@@ -308,7 +313,9 @@ impl Hv {
         done
     }
 
-    pub fn vm_destroy(&self) -> Result<(), HvError> {
+    /// # Safety
+    /// As `vm_create`: never while an `Hvf` owns the VM.
+    pub unsafe fn vm_destroy(&self) -> Result<(), HvError> {
         // SAFETY: no arguments; the framework refuses if the process has no VM.
         check(unsafe { (self.f.hv_vm_destroy)() })
     }
@@ -328,7 +335,8 @@ impl Hv {
     /// Maps host `[host, host + len)` at guest physical `[ipa, ipa + len)` with `MEMORY_*` flags.
     ///
     /// # Safety
-    /// The host range stays allocated until it is unmapped or the VM ends: the guest writes it.
+    /// The host range stays allocated until it is unmapped or the VM ends, and while mapped the
+    /// host holds no Rust reference into it: the guest reads and writes it at any time.
     pub unsafe fn vm_map(
         &self,
         host: *mut u8,
@@ -486,6 +494,23 @@ impl Vcpu {
     }
 }
 
+impl Vcpu {
+    /// Sets an engine register, with the framework's error.
+    pub(crate) fn set(&mut self, r: SysReg, v: u64) -> Result<(), HvError> {
+        match target(r) {
+            Target::Reg(n) => self.set_reg(n, v),
+            Target::Sys(n) => self.set_sys_reg(n, v),
+        }
+    }
+
+    pub(crate) fn get(&self, r: SysReg) -> Result<u64, HvError> {
+        match target(r) {
+            Target::Reg(n) => self.reg(n),
+            Target::Sys(n) => self.sys_reg(n),
+        }
+    }
+}
+
 impl Drop for Vcpu {
     fn drop(&mut self) {
         // SAFETY: owner thread (the type is not Send); the id is not used after this.
@@ -494,13 +519,17 @@ impl Drop for Vcpu {
     }
 }
 
-/// The process's VM as the engine's `Backend`.
+/// The process's VM as the engine's `Backend`. It holds the owner slot (6.3): one VM per
+/// process (facts row a), and making an `Hvf` is the crate's only way to one.
 pub(crate) struct Hvf {
     hv: &'static Hv,
 }
 
+static OWNER: AtomicBool = AtomicBool::new(false);
+
 /// Kicks one vCPU through `hv_vcpus_exit`, which any thread may call.
 #[derive(Clone)]
+#[allow(dead_code, reason = "kicks arrive with plan Task 6")]
 pub(crate) struct HvfExit {
     hv: &'static Hv,
     id: u64,
@@ -571,7 +600,18 @@ impl Backend for Hvf {
 
     fn create_vm(ipa_bits: u32) -> Result<Self, Off> {
         let hv = hv()?;
-        match hv.vm_create(Some(ipa_bits)) {
+        if OWNER
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Off::VmTaken);
+        }
+        // SAFETY: the owner slot taken above makes this the process's only VM maker.
+        let made = unsafe { hv.vm_create(Some(ipa_bits)) };
+        if made.is_err() {
+            OWNER.store(false, Ordering::Release);
+        }
+        match made {
             Ok(()) => Ok(Hvf { hv }),
             Err(HvError::DENIED) => Err(Off::NoEntitlement),
             Err(HvError::BUSY) => Err(Off::VmTaken),
@@ -653,8 +693,14 @@ impl Backend for Hvf {
 
 impl Drop for Hvf {
     fn drop(&mut self) {
-        let done = self.hv.vm_destroy();
+        // SAFETY: this Hvf owns the slot, so the VM is its own; its vCPUs are gone (their owners
+        // hold the Lane that holds this).
+        let done = unsafe { self.hv.vm_destroy() };
         debug_assert!(done.is_ok(), "hv_vm_destroy: {done:?}");
+        // A VM that would not go keeps the slot: a new one could not be made anyway.
+        if done.is_ok() {
+            OWNER.store(false, Ordering::Release);
+        }
     }
 }
 

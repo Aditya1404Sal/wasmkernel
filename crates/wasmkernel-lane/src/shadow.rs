@@ -114,6 +114,32 @@ fn leaf_entry(m: &GuestView, pgd: u64, va: u64) -> Option<(u64, u64)> {
     Some((table, e))
 }
 
+/// Whether the walk for `va` meets a table or a leaf page outside the memory: a broken kernel,
+/// which 6.6 refuses and logs, unlike an ordinary fault.
+pub(crate) fn outside_memory(m: &GuestView, pgd: u64, va: u64) -> bool {
+    if va >> VA_BITS != 0 {
+        return false;
+    }
+    let mut table = pgd;
+    for level in (0..=ROOT).rev() {
+        let Some(e) = table
+            .checked_add(index(va, level) as u64 * 8)
+            .and_then(|pa| m.load_u64(pa))
+        else {
+            return true;
+        };
+        let leaf = e & (pte::R | pte::W | pte::X) != 0;
+        if e & pte::V == 0 || (leaf && level > 0) {
+            return false;
+        }
+        if level == 0 {
+            return pte_pa(e).checked_add(PAGE).is_none_or(|end| end > m.len());
+        }
+        table = pte_pa(e);
+    }
+    false
+}
+
 /// F5's rules for a last-level entry, and 6.6's: the page lies wholly inside the memory.
 fn kernel_leaf(m: &GuestView, e: u64) -> Walk {
     let (r, w, x) = (e & pte::R != 0, e & pte::W != 0, e & pte::X != 0);
@@ -245,6 +271,8 @@ pub(crate) struct Shadow {
     dropped: bool,
     /// A fill re-levelled the pool: the stub owes a flush of the whole VM.
     relevelled: bool,
+    /// Neighbours batch fills mapped since the last `take_batched`.
+    batched: u64,
 }
 
 impl Shadow {
@@ -277,6 +305,7 @@ impl Shadow {
             used: Default::default(),
             dropped: false,
             relevelled: false,
+            batched: 0,
         };
         s.zero(0);
         s
@@ -301,7 +330,7 @@ impl Shadow {
         let i = index(va, 0);
         let old = self.load(page, i);
         self.store(page, i, want);
-        self.fill_group(m, table, page, i);
+        self.batched += self.fill_group(m, table, page, i);
         if old & desc::VALID != 0 {
             Fill::Upgraded {
                 va: va & !(PAGE - 1),
@@ -314,7 +343,9 @@ impl Shadow {
     }
 
     /// Batch fill: the data leaves of `i`'s aligned group of 64 that kwemu could fill now (6.6).
-    fn fill_group(&self, m: &GuestView, table: u64, page: usize, i: usize) {
+    /// Returns how many it mapped.
+    fn fill_group(&self, m: &GuestView, table: u64, page: usize, i: usize) -> u64 {
+        let mut n = 0;
         let first = i & !(BATCH - 1);
         for j in first..first + BATCH {
             if j == i || self.load(page, j) & desc::VALID != 0 {
@@ -334,8 +365,10 @@ impl Shadow {
                 && let Some(d) = leaf_attr(&w)
             {
                 self.store(page, j, d);
+                n += 1;
             }
         }
+        n
     }
 
     /// Clears the leaves of the pages `start..end` touches (kw_flush_tlb_range).
@@ -407,6 +440,11 @@ impl Shadow {
         };
         (self.dropped, self.relevelled) = (false, false);
         op
+    }
+
+    /// How many neighbours batch fills mapped since the last call (the stats line).
+    pub(crate) fn take_batched(&mut self) -> u64 {
+        std::mem::take(&mut self.batched)
     }
 
     /// The shadow's valid leaf descriptor for `va`, if any.
@@ -1061,6 +1099,7 @@ mod tests {
                 Fill::Fault(Read)
             };
             assert_eq!(s.fill(&m, pgd, va, Read), want, "pa 0x{pa:x}");
+            assert_eq!(outside_memory(&m, pgd, va), !ok, "pa 0x{pa:x}");
         }
         // A page that starts inside but ends past a memory that is not a whole number of pages.
         let m = mem.view(LEN - 8);
@@ -1103,6 +1142,7 @@ mod tests {
                 "table of level {out} outside"
             );
             assert_eq!(s.fill(&m, pgd, va, Read), Fill::Fault(Read));
+            assert!(outside_memory(&m, pgd, va), "table of level {out} outside");
             // The same tree with all of the memory in view maps.
             assert!(
                 walk(&mem.view(LEN), pgd, va).allows(Read),
@@ -1114,7 +1154,38 @@ mod tests {
         mem.set(pgd + idx(va, 3) * 8, pte(PPN44 << 12, 0));
         assert_eq!(walk(&m, pgd, va), Walk::Fault);
         assert_eq!(walk(&m, !(P - 1), va), Walk::Fault, "pgd far outside");
+        assert!(outside_memory(&m, pgd, va));
+        assert!(outside_memory(&m, !(P - 1), va));
         assert!(pool.leaves(s.root_ipa()).is_empty());
+    }
+
+    #[test]
+    fn ordinary_faults_are_not_outside_memory() {
+        let (mut mem, pgd, _pool) = setup();
+        let m = mem.view(LEN);
+        let va = GROUP;
+        assert!(!outside_memory(&m, pgd, va), "no tables yet");
+        for flags in [
+            R | U,
+            R | A,
+            W | U | A,
+            (R | U | A) & !V,
+            R | U | A,
+            X | U | A,
+        ] {
+            let e = if flags & V == 0 {
+                ((data(0) >> 12) << 10) | flags
+            } else {
+                pte(data(0), flags)
+            };
+            mem.map(pgd, va, e);
+            assert!(!outside_memory(&m, pgd, va), "flags 0x{flags:x}");
+        }
+        assert!(!outside_memory(&m, pgd, 1 << 48), "past the user range");
+        // A leaf above the last level is refused by its kind, not its address.
+        let top = pgd + idx(va, 3) * 8;
+        mem.set(top, pte(LEN, R | U | A));
+        assert!(!outside_memory(&m, pgd, va));
     }
 
     #[test]
@@ -1205,6 +1276,8 @@ mod tests {
             assert_eq!(rights(s.leaf(at(k))), want, "entry {k}, flags 0x{flags:x}");
         }
         assert_eq!(pool.leaves(s.root_ipa()).len(), 5);
+        assert_eq!(s.take_batched(), 4, "the neighbours, once");
+        assert_eq!(s.take_batched(), 0);
         assert!(s.compare(&m, pgd).is_empty());
         // The exec neighbours fill one at a time, each its own exec fill.
         assert_eq!(s.fill(&m, pgd, at(6), Read), Fill::Mapped { exec: true });

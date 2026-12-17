@@ -462,10 +462,12 @@ fn create_only() {
         Ok(hv) => hv,
         Err(off) => return println!("create-only: {off}"),
     };
-    match hv.vm_create(None) {
+    // SAFETY: the facts probe never makes an Hvf; the VM made here is destroyed here.
+    match unsafe { hv.vm_create(None) } {
         Ok(()) => {
             println!("create-only: ok");
-            let _ = hv.vm_destroy();
+            // SAFETY: as above.
+            let _ = unsafe { hv.vm_destroy() };
         }
         Err(e) => println!("create-only: {e}"),
     }
@@ -484,7 +486,8 @@ fn facts() {
     let ipa_bits = (hv().default_ipa_bits(), hv().max_ipa_bits());
     let max_before_vm = hv().max_vcpu_count();
 
-    hv().vm_create(None)
+    // SAFETY: the facts probe never makes an Hvf; this VM is destroyed below.
+    unsafe { hv().vm_create(None) }
         .expect("the first hv_vm_create (is the binary signed with the entitlement?)");
     fact_a(&mut t);
     fact_g(&mut t);
@@ -505,7 +508,8 @@ fn facts() {
         fact_c(&mut lab, &mut t);
         fact_b(&mut lab, &mut t);
     }
-    hv().vm_destroy().expect("hv_vm_destroy");
+    // SAFETY: the VM made above, with its vCPUs gone with the Lab.
+    unsafe { hv().vm_destroy() }.expect("hv_vm_destroy");
     fact_f(&mut t, ipa_bits);
     fact_q(&mut t);
     fact_h(&mut t);
@@ -526,7 +530,8 @@ fn facts() {
 }
 
 fn fact_a(t: &mut Table) {
-    let r = hv().vm_create(None);
+    // SAFETY: the facts probe never makes an Hvf; a second VM cannot exist (that is the fact).
+    let r = unsafe { hv().vm_create(None) };
     let measured = match r {
         Ok(()) => "a second VM was created".to_string(),
         Err(e) => format!("second `hv_vm_create`: {e}"),
@@ -1432,9 +1437,11 @@ fn fact_b(lab: &mut Lab, t: &mut Table) {
 }
 
 fn fact_f(t: &mut Table, before: (Result<u32, HvError>, Result<u32, HvError>)) {
-    let create36 = hv().vm_create(Some(36));
+    // SAFETY: the facts probe never makes an Hvf; the VM made here is destroyed here.
+    let create36 = unsafe { hv().vm_create(Some(36)) };
     if create36.is_ok() {
-        let _ = hv().vm_destroy();
+        // SAFETY: as above.
+        let _ = unsafe { hv().vm_destroy() };
     }
     let show = |r: Result<u32, HvError>| match r {
         Ok(n) => format!("{n} bits"),

@@ -173,8 +173,26 @@ fn serve_runs_the_syscalls_and_demand_maps() {
     assert_eq!(fault(&mut k, m + 8, AccessKind::Read), Served::Continue);
     let e = k.pte(m).unwrap();
     assert_eq!(e & (pte::A | pte::D), pte::A, "a read sets A only");
+    assert!(k.take_flushes().is_empty(), "a new page needs no flush");
     assert_eq!(fault(&mut k, m + 8, AccessKind::Write), Served::Continue);
     assert_eq!(k.pte(m).unwrap() & pte::D, pte::D, "a write sets D");
+    assert_eq!(
+        k.take_flushes(),
+        [(m, m + 4096)],
+        "A/D on a mapped page flushes it (F10)"
+    );
+
+    // A mapped page that lacks a right its region grants gets it on a fault.
+    let r = MMAP_BASE + (64 << 20);
+    k.region(r, 4096, pte::R | pte::W | pte::U);
+    k.map(r, pte::R | pte::U | pte::A);
+    assert_eq!(fault(&mut k, r, AccessKind::Write), Served::Continue);
+    assert_eq!(
+        k.pte(r).unwrap() & (pte::W | pte::D),
+        pte::W | pte::D,
+        "W added with D"
+    );
+    assert_eq!(k.take_flushes(), [(r, r + 4096)]);
     assert_eq!(
         fault(&mut k, m + 8, AccessKind::Exec),
         Served::Segv {

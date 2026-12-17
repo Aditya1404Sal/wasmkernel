@@ -41,7 +41,8 @@ pub(crate) struct DataPage {
     pub ctr_el0: u64,
     pub ring_state: u64,
     pub ring_seq: u64,
-    pub pad1: u64,
+    /// TLBI VMALLE1IS before anything else (a re-levelled pool, R26).
+    pub vm_flush: u64,
     pub stack: [u8; STACK_BYTES],
 }
 
@@ -66,6 +67,7 @@ pub(crate) const OFF_CVAL: usize = offset_of!(DataPage, cval);
 pub(crate) const OFF_CTR_EL0: usize = offset_of!(DataPage, ctr_el0);
 pub(crate) const OFF_RING_STATE: usize = offset_of!(DataPage, ring_state);
 pub(crate) const OFF_RING_SEQ: usize = offset_of!(DataPage, ring_seq);
+pub(crate) const OFF_VM_FLUSH: usize = offset_of!(DataPage, vm_flush);
 pub(crate) const OFF_STACK: usize = offset_of!(DataPage, stack);
 
 /// Stage 2 maps 16 KiB units only (facts row g).
@@ -182,6 +184,7 @@ mod tests {
         assert_eq!(OFF_CTR_EL0, 1264);
         assert_eq!(OFF_RING_STATE, 1272);
         assert_eq!(OFF_RING_SEQ, 1280);
+        assert_eq!(OFF_VM_FLUSH, 1288);
         assert_eq!(OFF_STACK, 1296);
         assert_eq!(OFF_STACK + STACK_BYTES, 4096);
         assert_eq!(align_of::<DataPage>(), 16);

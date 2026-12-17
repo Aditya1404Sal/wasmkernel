@@ -40,9 +40,11 @@ pub(crate) enum Decoded {
 const EC_SHIFT: u32 = 26;
 const ISS_WNR: u64 = 1 << 6;
 const ISS_CM: u64 = 1 << 8;
+/// FAR not valid: the abort carries no address.
+const ISS_FNV: u64 = 1 << 10;
 
 /// Clear the tag byte when bit 55 is clear (TBI0, design 6.12).
-fn untag(far: u64) -> u64 {
+pub(crate) fn untag(far: u64) -> u64 {
     if far & (1 << 55) == 0 {
         far & 0x00ff_ffff_ffff_ffff
     } else {
@@ -66,6 +68,7 @@ pub(crate) fn decode(esr: u64, far: u64) -> Decoded {
     let iss = esr & 0x01ff_ffff;
     match ec {
         0x15 => Decoded::Syscall,
+        0x24 | 0x20 if iss & ISS_FNV != 0 => Decoded::Fatal("abort with an invalid FAR"),
         0x24 => {
             let Some(kind) = fault_kind(iss & 0x3f, true) else {
                 return Decoded::Fatal("data abort with an unserved status");
@@ -247,6 +250,23 @@ mod tests {
         assert!(matches!(decode(0x9200_0009, 0), Decoded::Fatal(_)));
         assert!(matches!(decode(0x8200_0021, 0), Decoded::Fatal(_)));
         assert!(matches!(decode(0x9600_000f, 0), Decoded::Fatal(_)));
+    }
+
+    #[test]
+    fn an_abort_with_an_invalid_far_is_fatal() {
+        // FnV (ISS bit 10): FAR holds no address.
+        assert!(matches!(
+            decode(0x9200_0407, 0x4008_0000),
+            Decoded::Fatal(_)
+        ));
+        assert!(matches!(
+            decode(0x8200_0407, 0x4008_0000),
+            Decoded::Fatal(_)
+        ));
+        assert!(matches!(
+            decode(0x9200_0421, 0x4008_0000),
+            Decoded::Fatal(_)
+        ));
     }
 
     #[test]
