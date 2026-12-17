@@ -139,7 +139,11 @@ impl Runner {
         };
         // SAFETY: the pool is this CPU's (claimed), lives with the VM, which outlives the Runner
         // (LaneCpu holds the Lane), and stage 2 maps it at `pool_ipa` for the walker only.
-        let shadow = unsafe { Shadow::new(pool, pool_ipa, vm.pool_bytes()) };
+        let mut shadow = unsafe { Shadow::new(pool, pool_ipa, vm.pool_bytes()) };
+        // Check mode judges every fill against the PTE it was built from (R30).
+        if lane.check {
+            shadow.record_fills();
+        }
         Ok(Runner {
             index,
             data,
@@ -178,6 +182,9 @@ impl Runner {
         } else {
             self.shadow.clear_range(start, end)
         };
+        if let Some(c) = &mut self.check {
+            c.flushed(start, end);
+        }
         self.pending = merge(mem::replace(&mut self.pending, TlbOp::None), op);
         slot.c.flushes.fetch_add(1, Ordering::Relaxed);
     }
@@ -191,22 +198,27 @@ impl Runner {
         }
     }
 
-    /// Gives `va`'s shadow leaf EL0 write and queues its TLBI (check mode's test).
+    /// Test knobs for check mode: a too wide fill, a leaf a flush misses, the suspects.
     #[cfg(any(test, feature = "test-hooks"))]
-    pub(crate) fn corrupt_leaf(&mut self, va: u64) -> bool {
-        let page = va & !(PAGE - 1);
-        if !self.shadow.grant_write(page) {
-            return false;
-        }
-        self.pending = merge(
-            mem::replace(&mut self.pending, TlbOp::None),
-            TlbOp::Pages(vec![page]),
-        );
-        true
+    pub(crate) fn widen_next_fill(&mut self) {
+        self.shadow.widen_next = true;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn keep_through_flush(&mut self, va: u64) {
+        self.shadow.keep = Some(va & !(PAGE - 1));
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn check_suspects(&self) -> usize {
+        self.check.as_ref().map_or(0, Check::suspects)
     }
 
     fn switch(&mut self, pgd: u64) {
         let op = self.shadow.clear_all();
+        if let Some(c) = &mut self.check {
+            c.flushed(0, 0);
+        }
         self.pending = merge(mem::replace(&mut self.pending, TlbOp::None), op);
         self.pgd = Some(pgd);
         self.after_fault = None;
@@ -257,9 +269,7 @@ impl Runner {
             self.switch(pgd);
         }
         if let Some(check) = &mut self.check {
-            let word_empty = !irq_raised(&m, cpu)?;
-            let one_cpu = lane.cpus.len() == 1;
-            check.at_entry(&self.shadow, &m, pgd, word_empty, one_cpu, &slot.c);
+            check.at_entry(&self.shadow, &m, pgd, &slot.c);
         }
         let mut loaded = false;
         let tb = time::timebase();
@@ -416,6 +426,9 @@ impl Runner {
         slot.c
             .batch_filled
             .fetch_add(self.shadow.take_batched(), Ordering::Relaxed);
+        if let Some(c) = &mut self.check {
+            c.after_fill(&mut self.shadow, m, &slot.c);
+        }
         match got {
             Fill::Mapped { exec } => {
                 if exec {
@@ -479,6 +492,13 @@ impl Runner {
     /// Writes the slice deadline, the owed TLB operations and code ranges into the data page.
     /// Only here, with the vCPU at a stub exit (or new), does the host write the page.
     fn prepare_entry(&mut self, slot: &CpuSlot, cval: u64) {
+        let shadow = &self.shadow;
+        let (pages, rest) = self.code.take(|va| shadow.leaf(va).is_some());
+        // Code pages past what the stub cleans per entry lose their leaves: they fault and come back.
+        for va in rest {
+            let op = self.shadow.clear_range(va, va + PAGE);
+            self.pending = merge(mem::replace(&mut self.pending, TlbOp::None), op);
+        }
         let op = merge(
             mem::replace(&mut self.pending, TlbOp::None),
             self.shadow.take_pending(),
@@ -510,7 +530,6 @@ impl Runner {
             }
         };
         slot.c.tlbi.fetch_add(n, Ordering::Relaxed);
-        let pages = self.code.take(&self.shadow);
         if pages.is_empty() {
             return;
         }

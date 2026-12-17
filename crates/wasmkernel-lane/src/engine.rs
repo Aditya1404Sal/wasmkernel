@@ -114,6 +114,8 @@ counters! {
     bad_tables,
     /// Mismatches check mode confirmed, each counted once (6.6).
     check_mismatches,
+    /// Check-mode suspects no flush covered for 1 s, each counted once (6.6, R30).
+    check_stale,
 }
 
 /// The vCPU may run: a kicker must force it out (6.5).
@@ -352,10 +354,26 @@ impl LaneCpu {
         }
     }
 
-    /// Gives the shadow leaf of `va` EL0 write, whatever the kernel allows; false if unmapped.
+    /// The next shadow fill grants EL0 write, whatever the kernel's PTE allows.
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn test_corrupt_leaf(&mut self, va: u64) -> bool {
-        self.runner.as_mut().is_ok_and(|r| r.corrupt_leaf(va))
+    pub fn test_widen_next_fill(&mut self) {
+        if let Ok(r) = &mut self.runner {
+            r.widen_next_fill();
+        }
+    }
+
+    /// Every later range flush leaves `va`'s shadow leaf in place, as a broken flush would.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_keep_through_flush(&mut self, va: u64) {
+        if let Ok(r) = &mut self.runner {
+            r.keep_through_flush(va);
+        }
+    }
+
+    /// Check mode's suspects now: leaves allowing more than their PTE, with no flush yet.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_check_suspects(&self) -> usize {
+        self.runner.as_ref().map_or(0, |r| r.check_suspects())
     }
 
     /// Why `run` returned `RUN_FATAL`, for `[host] fatal: native lane: WHY`.
@@ -448,7 +466,17 @@ mod unsupported {
         }
 
         #[cfg(any(test, feature = "test-hooks"))]
-        pub(crate) fn corrupt_leaf(&mut self, _: u64) -> bool {
+        pub(crate) fn widen_next_fill(&mut self) {
+            match *self {}
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        pub(crate) fn keep_through_flush(&mut self, _: u64) {
+            match *self {}
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        pub(crate) fn check_suspects(&self) -> usize {
             match *self {}
         }
 

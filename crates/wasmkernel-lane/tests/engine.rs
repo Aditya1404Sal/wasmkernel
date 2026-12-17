@@ -190,6 +190,7 @@ fn delta(after: &Stats, before: &Stats) -> Stats {
         exit_ns: after.exit_ns - before.exit_ns,
         bad_tables: after.bad_tables - before.bad_tables,
         check_mismatches: after.check_mismatches - before.check_mismatches,
+        check_stale: after.check_stale - before.check_stale,
     }
 }
 
@@ -1479,8 +1480,6 @@ fn dc_zva_guest(r: &mut Rig) -> (u32, Vec<u8>) {
         &[a64::mrs(0, sr::DCZID_EL0), a64::dc_zva(1), a64::svc(0)],
     );
     r.k.regs_mut().x[1] = DATA + 64;
-    // Map the data page before, so the DC ZVA is the only thing left to judge.
-    assert_eq!(r.k.read_user(DATA, 1), Some(vec![0xa5]));
     let ev = r.run_alone();
     (ev, r.k.read_user(DATA, 192).expect("the data page"))
 }
@@ -1579,9 +1578,8 @@ fn a_host_without_lse_turns_the_lane_off() {
     drop(k);
 }
 
-/// kwemu advertises neither DIT nor SSBS (no HWCAP bit; their MSR is ILLEGAL there). This CPU runs
-/// MSR DIT natively, and PSTATE.DIT holds across exits inside one run, but a kernel round trip
-/// rebuilds PSTATE from kw_regs' NZCV: a known difference (R29), pinned here.
+/// kwemu advertises no DIT (R29): MSR DIT runs natively here, holds inside one run, and a kernel
+/// round trip drops it (PSTATE comes back from kw_regs' NZCV). A known difference, pinned.
 #[test]
 fn pstate_dit_is_not_kept_across_a_kernel_round_trip() {
     let Some(mut r) = rig() else { return };
@@ -1612,14 +1610,14 @@ fn pstate_dit_is_not_kept_across_a_kernel_round_trip() {
     assert_eq!(r.k.regs_mut().x[2], 0, "gone after the round trip");
 }
 
-/// One CPU: a shadow leaf that grants more than the kernel's is confirmed at the next entry,
-/// counted and logged once while it stays, and again if it comes back.
+/// Check mode (R30): a fill wider than its PTE is confirmed at once, counted and logged once while
+/// it stays, and again if it comes back.
 #[test]
-fn check_mode_confirms_a_planted_mismatch() {
+fn a_too_wide_fill_is_confirmed_at_once() {
     if env::var_os(CHILD).is_some() {
-        return planted_mismatch_child();
+        return too_wide_fill_child();
     }
-    let out = run_child("check_mode_confirms_a_planted_mismatch");
+    let out = run_child("a_too_wide_fill_is_confirmed_at_once");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");
@@ -1637,41 +1635,141 @@ fn check_mode_confirms_a_planted_mismatch() {
     }
 }
 
-fn planted_mismatch_child() {
-    let o = LaneOptions {
+fn check_on() -> LaneOptions {
+    LaneOptions {
         check: true,
         ..LaneOptions::default()
-    };
-    let Some(mut r) = rig_with(o) else { return };
-    r.k.map(DATA, pte::USER_R);
-    let mut code = a64::mov64(1, DATA).to_vec();
-    code.extend([a64::ldr_x(0, 1, 0), a64::svc(0), a64::b(-8)]);
-    r.start(CODE, &code);
-    r.syscall();
-    for (round, want) in [(0, 1), (1, 2)] {
-        assert_eq!(
-            r.lane.stats().check_mismatches,
-            round,
-            "round {round}: before the plant"
-        );
-        assert!(r.cpu.test_corrupt_leaf(DATA), "the load mapped DATA");
-        for i in 0..5 {
-            r.syscall();
-            assert_eq!(
-                r.lane.stats().check_mismatches,
-                want,
-                "round {round}, entry {i}"
-            );
-        }
-        // The kernel's flush drops the bad leaf; the next load maps it read-only again.
-        r.cpu.flush(r.k.cpu_addr(), DATA, DATA + PAGE);
-        r.syscall();
     }
 }
 
-/// Every single-CPU guest of the engine tests again, with check mode on: no run may confirm a
-/// mismatch. Left out: the_spike_numbers_hold (timing only), the_time_map_works_on_every_cpu
-/// (two CPUs), tests without a guest, and the planted mismatch.
+/// `x1 = DATA; ldr x0, [x1]; svc; b back to the load`.
+fn load_loop() -> Vec<u32> {
+    let mut code = a64::mov64(1, DATA).to_vec();
+    code.extend([a64::ldr_x(0, 1, 0), a64::svc(0), a64::b(-8)]);
+    code
+}
+
+fn too_wide_fill_child() {
+    let Some(mut r) = rig_with(check_on()) else {
+        return;
+    };
+    r.k.map(DATA, pte::USER_R);
+    r.start(CODE, &load_loop());
+    r.syscall();
+    assert_eq!(
+        r.lane.stats().check_mismatches,
+        0,
+        "the code and DATA fills"
+    );
+    for (round, want) in [(0, 1), (1, 2)] {
+        // The kernel's flush drops DATA's leaf; its next fill is too wide.
+        r.cpu.flush(r.k.cpu_addr(), DATA, DATA + PAGE);
+        r.cpu.test_widen_next_fill();
+        for entry in 0..5 {
+            let ev = r.run_alone();
+            assert_eq!(ev, SYSCALL, "{}", r.describe(ev));
+            assert_eq!(
+                r.lane.stats().check_mismatches,
+                want,
+                "round {round}, entry {entry}"
+            );
+        }
+    }
+}
+
+/// Linux clears PTEs first and flushes later (mmu_gather, fork): a leaf wider than its PTE until
+/// the covering flush is a suspect, as a TLB entry may be, not a mismatch.
+#[test]
+fn a_deferred_flush_is_not_a_mismatch() {
+    let Some(mut r) = rig_with(check_on()) else {
+        return;
+    };
+    r.k.map(DATA, pte::USER_RW);
+    r.start(CODE, &load_loop());
+    r.syscall();
+    // munmap's first half: the PTE goes, the flush comes later.
+    r.k.set_pte(DATA, 0);
+    for entry in 0..3 {
+        let ev = r.run_alone();
+        assert_eq!(ev, SYSCALL, "entry {entry}: the stale leaf still serves");
+        let s = r.lane.stats();
+        assert_eq!(s.check_mismatches, 0, "entry {entry}: {s:?}");
+        assert_eq!(r.cpu.test_check_suspects(), 1, "entry {entry}");
+    }
+    r.cpu.flush(r.k.cpu_addr(), DATA, DATA + PAGE);
+    r.expect_fault(AccessKind::Read, DATA);
+    assert_eq!(r.lane.stats().check_mismatches, 0);
+    assert_eq!(r.cpu.test_check_suspects(), 0, "the leaf is gone");
+}
+
+/// A leaf still there after this shadow applied a flush covering it is a lane bug: confirmed.
+#[test]
+fn a_leaf_that_survives_a_covering_flush_is_confirmed() {
+    let Some(mut r) = rig_with(check_on()) else {
+        return;
+    };
+    r.k.map(DATA, pte::USER_RW);
+    r.start(CODE, &load_loop());
+    r.syscall();
+    r.cpu.test_keep_through_flush(DATA);
+    r.k.set_pte(DATA, 0);
+    r.cpu.flush(r.k.cpu_addr(), DATA, DATA + PAGE);
+    for entry in 0..3 {
+        let ev = r.run_alone();
+        assert_eq!(ev, SYSCALL, "entry {entry}: the kept leaf still serves");
+        let s = r.lane.stats();
+        assert_eq!(s.check_mismatches, 1, "entry {entry}: {s:?}");
+        assert_eq!(s.check_stale, 0);
+    }
+}
+
+/// Check mode never changes what a run returns: a broken interrupt pointer with budget 0 is
+/// BUDGET with check mode on, as without.
+#[test]
+fn check_mode_keeps_the_event_of_a_broken_kernel() {
+    for o in [LaneOptions::default(), check_on()] {
+        let check = o.check;
+        let Some(mut r) = rig_with(o) else { return };
+        r.start(CODE, &[a64::svc(0)]);
+        let c = r.k.cpu_mut();
+        c.irq_pending = u64::MAX - 7;
+        c.budget = 0;
+        let ev = r.run();
+        assert_eq!(ev, BUDGET, "check {check}: {}", r.describe(ev));
+    }
+}
+
+/// R22: a permission fault that finds the PTE grown (D set by another CPU, no flush here) upgrades
+/// the leaf in place; when that leaf executes, the page is cleaned before the next entry.
+#[test]
+fn an_upgrade_fill_of_an_exec_page_queues_the_clean() {
+    let Some(mut r) = rig() else { return };
+    // The generated function returns; D clear, so the first fill maps it read-only.
+    r.k.load_code(JIT, &[a64::ret()]);
+    r.k.set_flags(JIT, pte::R | pte::W | pte::X | pte::U | pte::A);
+    let mut code = a64::mov64(1, JIT).to_vec();
+    code.extend([a64::blr(1), a64::svc(0), a64::str_x(0, 1, 8), a64::svc(0)]);
+    r.start(CODE, &code);
+    r.syscall();
+    r.k.set_flags(JIT, pte::USER_RW | pte::X);
+    r.k.regs_mut().x[0] = 0x77;
+    let before = r.lane.stats();
+    let ev = r.run_alone();
+    assert_eq!(ev, SYSCALL, "{}", r.describe(ev));
+    let d = delta(&r.lane.stats(), &before);
+    assert_eq!((d.exits_fill, d.fills), (1, 1), "one upgrade: {d:?}");
+    assert_eq!(
+        d.icache_pages, 1,
+        "the upgraded exec page is cleaned: {d:?}"
+    );
+    assert_eq!(
+        r.k.read_user(JIT + 8, 8),
+        Some(0x77u64.to_le_bytes().to_vec())
+    );
+}
+
+/// The single-CPU guests again with check mode on: no run may confirm a mismatch. Left out: timing
+/// only, two CPUs, no guest, and the planted mismatches (task report).
 #[test]
 fn check_mode_is_clean_over_the_engine_tests() {
     macro_rules! named {
@@ -1713,6 +1811,8 @@ fn check_mode_is_clean_over_the_engine_tests() {
         mrs_midr_returns_emulate,
         sve_returns_emulate,
         pstate_dit_is_not_kept_across_a_kernel_round_trip,
+        a_deferred_flush_is_not_a_mismatch,
+        an_upgrade_fill_of_an_exec_page_queues_the_clean,
     ];
     /// Turns the sweep off again, also when a guest's assertion unwinds.
     struct SweepOff;

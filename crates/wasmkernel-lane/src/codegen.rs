@@ -5,7 +5,6 @@
 //! the stub's cache maintenance over every page an exec fill maps, before the next ERET.
 
 use crate::layout::{CACHE_DC_CVAU, CACHE_IC_IVAU, MAX_ICACHE_RANGES};
-use crate::shadow::Shadow;
 
 const PAGE: u64 = 4096;
 /// CTR_EL0.IDC: no DC CVAU is needed for instruction-to-data coherence.
@@ -47,17 +46,16 @@ impl CodePages {
         }
     }
 
-    /// The pages to clean at this entry, still mapped (the stub may touch only those), at most
-    /// `MAX_ICACHE_RANGES`; the rest wait for the next entry.
-    pub(crate) fn take(&mut self, shadow: &Shadow) -> Vec<u64> {
-        self.pages.sort_unstable();
-        self.pages.dedup();
+    /// The queued pages still `mapped` (the stub may touch only those): up to `MAX_ICACHE_RANGES`
+    /// to clean at this entry, then the rest, whose leaves the caller must clear.
+    pub(crate) fn take(&mut self, mapped: impl Fn(u64) -> bool) -> (Vec<u64>, Vec<u64>) {
+        let mut clean = std::mem::take(&mut self.pages);
+        clean.sort_unstable();
+        clean.dedup();
         // A page flushed since its fill needs nothing.
-        self.pages.retain(|&va| shadow.leaf(va).is_some());
-        let later = self
-            .pages
-            .split_off(self.pages.len().min(MAX_ICACHE_RANGES));
-        std::mem::replace(&mut self.pages, later)
+        clean.retain(|&va| mapped(va));
+        let rest = clean.split_off(clean.len().min(MAX_ICACHE_RANGES));
+        (clean, rest)
     }
 }
 
@@ -82,5 +80,18 @@ mod tests {
         let mut c = CodePages::new(CACHE_IC_IVAU);
         c.push(0x40_0123);
         assert_eq!(c.pages, [0x40_0000]);
+    }
+
+    #[test]
+    fn take_keeps_mapped_pages_and_hands_back_the_overflow() {
+        let mut c = CodePages::new(CACHE_IC_IVAU);
+        for n in (0..12).rev() {
+            c.push(n * PAGE);
+        }
+        c.push(3 * PAGE);
+        let (clean, rest) = c.take(|va| va != 5 * PAGE);
+        assert_eq!(clean, [0, 1, 2, 3, 4, 6, 7, 8].map(|n| n * PAGE));
+        assert_eq!(rest, [9, 10, 11].map(|n| n * PAGE));
+        assert_eq!(c.take(|_| true), (vec![], vec![]), "nothing waits");
     }
 }

@@ -273,6 +273,13 @@ pub(crate) struct Shadow {
     relevelled: bool,
     /// Neighbours batch fills mapped since the last `take_batched`.
     batched: u64,
+    /// Leaves written since the last `check_fills` and their PTEs, when check mode is on.
+    fills: Option<Vec<(u64, u64)>>,
+    /// Test knobs: the next fill grants EL0 write; range clears keep this page's leaf.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) widen_next: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) keep: Option<u64>,
 }
 
 impl Shadow {
@@ -306,6 +313,11 @@ impl Shadow {
             dropped: false,
             relevelled: false,
             batched: 0,
+            fills: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            widen_next: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            keep: None,
         };
         s.zero(0);
         s
@@ -324,13 +336,20 @@ impl Shadow {
         let Some(want) = leaf_attr(&w).filter(|_| w.allows(a)) else {
             return Fill::Fault(a);
         };
+        #[cfg(any(test, feature = "test-hooks"))]
+        let want = if std::mem::take(&mut self.widen_next) {
+            want & !desc::AP_MASK | desc::AP_EL0_RW
+        } else {
+            want
+        };
         let Some(page) = self.leaf_table(va) else {
             return Fill::Fault(a);
         };
         let i = index(va, 0);
         let old = self.load(page, i);
         self.store(page, i, want);
-        self.batched += self.fill_group(m, table, page, i);
+        self.note_fill(va, e);
+        self.batched += self.fill_group(m, va, table, page, i);
         if old & desc::VALID != 0 {
             Fill::Upgraded {
                 va: va & !(PAGE - 1),
@@ -344,7 +363,7 @@ impl Shadow {
 
     /// Batch fill: the data leaves of `i`'s aligned group of 64 that kwemu could fill now (6.6).
     /// Returns how many it mapped.
-    fn fill_group(&self, m: &GuestView, table: u64, page: usize, i: usize) -> u64 {
+    fn fill_group(&mut self, m: &GuestView, va: u64, table: u64, page: usize, i: usize) -> u64 {
         let mut n = 0;
         let first = i & !(BATCH - 1);
         for j in first..first + BATCH {
@@ -365,6 +384,7 @@ impl Shadow {
                 && let Some(d) = leaf_attr(&w)
             {
                 self.store(page, j, d);
+                self.note_fill(va >> 21 << 21 | (j as u64) << PAGE_SHIFT, e);
                 n += 1;
             }
         }
@@ -403,6 +423,10 @@ impl Shadow {
                 continue;
             }
             let v = vpn + ((i as u64) << shift);
+            #[cfg(any(test, feature = "test-hooks"))]
+            if level == 0 && self.keep == Some(v << PAGE_SHIFT) {
+                continue;
+            }
             if level == 0 {
                 self.store(page, i, 0);
                 c.n += 1;
@@ -449,11 +473,6 @@ impl Shadow {
 
     /// The shadow's valid leaf descriptor for `va`, if any.
     pub(crate) fn leaf(&self, va: u64) -> Option<u64> {
-        self.leaf_slot(va).map(|(page, i)| self.load(page, i))
-    }
-
-    /// The table page and index of `va`'s valid leaf.
-    fn leaf_slot(&self, va: u64) -> Option<(usize, usize)> {
         if va >> VA_BITS != 0 {
             return None;
         }
@@ -461,19 +480,37 @@ impl Shadow {
         for level in (1..=ROOT).rev() {
             page = self.child(self.load(page, index(va, level)))?;
         }
-        let i = index(va, 0);
-        (self.load(page, i) & desc::VALID != 0).then_some((page, i))
+        Some(self.load(page, index(va, 0))).filter(|d| d & desc::VALID != 0)
     }
 
-    /// Gives `va`'s leaf EL0 write, as a broken fill would (check mode's test); false if unmapped.
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub(crate) fn grant_write(&mut self, va: u64) -> bool {
-        let Some((page, i)) = self.leaf_slot(va) else {
-            return false;
-        };
-        let d = self.load(page, i);
-        self.store(page, i, d & !desc::AP_MASK | desc::AP_EL0_RW);
-        true
+    /// Starts keeping, for `check_fills`, each leaf a fill writes with the PTE it was built from.
+    pub(crate) fn record_fills(&mut self) {
+        self.fills = Some(Vec::new());
+    }
+
+    /// Each leaf written since the last call that allows more than the PTE it was built from
+    /// (check mode, R30 (a)).
+    pub(crate) fn check_fills(&mut self, m: &GuestView) -> Vec<Mismatch> {
+        let fills = self.fills.as_mut().map(std::mem::take).unwrap_or_default();
+        fills
+            .into_iter()
+            .filter_map(|(va, e)| {
+                // A leaf dropped since (a full pool) needs no judging.
+                let d = self.leaf(va)?;
+                let kernel = leaf_attr(&kernel_leaf(m, e));
+                (!kernel.is_some_and(|k| within(d, k))).then_some(Mismatch {
+                    va,
+                    shadow: d,
+                    kernel,
+                })
+            })
+            .collect()
+    }
+
+    fn note_fill(&mut self, va: u64, e: u64) {
+        if let Some(f) = &mut self.fills {
+            f.push((va & !(PAGE - 1), e));
+        }
     }
 
     /// Every shadow leaf that grants more than the kernel's tables allow now (check mode).
