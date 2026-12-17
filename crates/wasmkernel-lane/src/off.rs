@@ -90,6 +90,20 @@ mod tests {
         );
     }
 
+    /// Only arm64 macOS has a backend; elsewhere `open` fails with the reason known before it.
+    #[test]
+    fn a_host_without_a_backend_is_known_before_open() {
+        use crate::{Lane, LaneOptions};
+        let mac = cfg!(all(target_arch = "aarch64", target_os = "macos"));
+        assert_eq!(Lane::no_backend().is_none(), mac);
+        if let Some(off) = Lane::no_backend() {
+            let mut mem = vec![0u8; 64 << 10];
+            // SAFETY: `mem` outlives the call; no backend maps it.
+            let r = unsafe { Lane::open(mem.as_mut_ptr(), mem.len(), 1, LaneOptions::default()) };
+            assert_eq!(r.err(), Some(off));
+        }
+    }
+
     #[test]
     fn errno_is_a_negative_linux_errno() {
         assert_eq!(Off::NotAarch64.errno(), -19);

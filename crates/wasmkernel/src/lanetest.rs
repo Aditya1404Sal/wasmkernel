@@ -4,7 +4,7 @@
 //! The native lane in the machine (design 6.11): selection, fallback and kernel set R on the
 //! lane. The checks that need no VM run on every host; `hvf` opens the lane on an arm64 Mac.
 
-use wasmkernel_lane::{Off, Stats};
+use wasmkernel_lane::{Lane, Off, Stats};
 
 use crate::machine::tests::{EXIT_PROBE, PROBE, START_1, run_wasm, smp_kernel, tiny, wat};
 use crate::machine::{self, CpuEngine};
@@ -58,7 +58,7 @@ fn off_reasons_read_as_the_design() {
 }
 
 /// A kernel without the probe, one whose memory is not shared, and a `kw.isa=` that masks
-/// features are known before the kernel runs.
+/// features are known before the kernel runs; a host with no backend says so first.
 #[test]
 fn a_kernel_the_lane_cannot_run_is_known_before_the_boot() {
     let cases = [
@@ -75,6 +75,7 @@ fn a_kernel_the_lane_cannot_run_is_known_before_the_boot() {
         ),
     ];
     for (k, append, off) in cases {
+        let off = Lane::no_backend().unwrap_or(off);
         let tune = |o: &mut machine::Options, engine| {
             o.cpu_engine = engine;
             if !append.is_empty() {
@@ -89,11 +90,7 @@ fn a_kernel_the_lane_cannot_run_is_known_before_the_boot() {
         assert!(r.log.contains(&machine::lane_off_line(&off)), "{r:?}");
         assert!(!r.log.contains("native lane: on"), "{r:?}");
         // The kernel runs on kwemu: a probe there is told why.
-        let want = if off == Off::NoLaneKernel {
-            7
-        } else {
-            -off.errno()
-        };
+        let want = if k.contains(PROBE) { -off.errno() } else { 7 };
         assert_eq!(r.exit.code, want, "{r:?}");
     }
 }
@@ -127,9 +124,10 @@ fn a_kw_isa_that_only_adds_leaves_the_lane_on() {
 fn the_probe_is_enosys_on_another_cpu() {
     let k = smp_kernel(&format!("{START_1} (call $idle0)"), EXIT_PROBE)
         .replace("(table (export", &format!("{PROBE}\n(table (export"));
+    // `Auto`, so a host with no backend runs the kernel too.
     let r = run_wasm(&wat(&k), |o| {
         o.cpus = 2;
-        o.cpu_engine = CpuEngine::Native;
+        o.cpu_engine = CpuEngine::Auto;
     });
     assert_eq!(r.exit.code, 38, "{r:?}");
 }

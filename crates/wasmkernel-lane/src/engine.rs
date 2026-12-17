@@ -160,6 +160,19 @@ pub struct Lane {
 }
 
 impl Lane {
+    /// Why this host can never run the lane (no backend for its OS or arch), or None. Known
+    /// without a VM, so a machine can refuse the lane before it picks a kernel for it.
+    pub fn no_backend() -> Option<Off> {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            None
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            Some(unsupported::why())
+        }
+    }
+
     /// Makes the process's VM for a machine of `cpus` CPUs over the wasm memory `base..base + len`
     /// (16 KiB aligned, whole 16 KiB units, at most 4 GiB).
     ///
@@ -412,6 +425,15 @@ mod unsupported {
         }
     }
 
+    /// `Lane::no_backend`'s reason on this host.
+    pub(super) fn why() -> Off {
+        if cfg!(target_arch = "aarch64") {
+            Off::Failed("the native lane has no backend for this OS yet".into())
+        } else {
+            Off::NotAarch64
+        }
+    }
+
     pub(crate) enum Vm {}
 
     impl Vm {
@@ -422,11 +444,7 @@ mod unsupported {
             _: usize,
             _: Option<HostCpu>,
         ) -> Result<Vm, Off> {
-            Err(if cfg!(target_arch = "aarch64") {
-                Off::Failed("the native lane has no backend for this OS yet".into())
-            } else {
-                Off::NotAarch64
-            })
+            Err(why())
         }
 
         pub(crate) unsafe fn remap(&self, _: *mut u8, _: usize) -> Result<(), Off> {

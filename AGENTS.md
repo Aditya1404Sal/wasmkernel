@@ -510,14 +510,18 @@ kernel keeps every decision. `kwemu` is the default and never touches the
 hypervisor. `auto` and `native` need a set R kernel (it imports
 `unkernel.wasm_driver_wkcpu_init` and `wasmkernel:cpu`) with a shared
 memory, so a 1-CPU machine boots the SMP kernel (from the bundle's patch);
-a restore keeps today's rule.
+a restore keeps today's rule. So on arm64 macOS a snapshot of a 1-CPU
+`auto` or `native` machine does not restore yet: the restore picks the UP
+kernel and fails with "saved by another kernel build".
 
 - The probe on CPU 0 opens the process's one VM (`Lane::open`). `auto`
   logs `[host] native lane: off (WHY); kwemu runs user code` and goes on;
   `native` ends the machine with `native lane: WHY`, exit 1. Refused
-  before the boot: a kernel file without the probe (then no SMP kernel is
-  derived for the lane), a memory that is not shared, and a `kw.isa=` with
-  `armv8` or `-feat` (the kernel would keep user code on kwemu).
+  before the boot, in this order: a host with no lane backend (all but
+  arm64 macOS, `Lane::no_backend`) and a kernel file without the probe
+  (both before any SMP kernel is derived for the lane), a memory that is
+  not shared, and a `kw.isa=` with `armv8` or `-feat` (the kernel would
+  keep user code on kwemu).
   On: `[host] native lane: on (Hypervisor.framework, N CPU[s])`.
 - One machine at a time holds the VM; a second one is off with "another
   machine in this process holds the macOS VM". A machine lets the VM go

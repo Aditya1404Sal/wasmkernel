@@ -703,14 +703,17 @@ pub(crate) fn lane_off(shared: &Shared, slot: &mut LaneSlot, off: Off) -> Result
     Ok(())
 }
 
-/// The selection's checks that need no VM, before the kernel runs (6.11): a kernel that imports
-/// the probe, over a shared memory, with no `kw.isa=` mask. The rest is known at CPU 0's probe.
+/// The selection's checks that need no VM, before the kernel runs (6.11): a host with a backend,
+/// a kernel that imports the probe, over a shared memory, with no `kw.isa=` mask. The rest is
+/// known at CPU 0's probe.
 fn check_lane_kernel(kind: load::KernelKind, cmdline: &str, shared: &Shared) -> Result<(), String> {
     let mut slot = shared.lane();
     if shared.cpu_engine == CpuEngine::Kwemu || !matches!(*slot, LaneSlot::Unasked) {
         return Ok(());
     }
-    let off = if !kind.lane {
+    let off = if let Some(off) = Lane::no_backend() {
+        off
+    } else if !kind.lane {
         Off::NoLaneKernel
     } else if !kind.shared {
         Off::NotShared
@@ -1180,10 +1183,14 @@ fn boot(
     // So it does for the lane, which runs a shared memory, also on one CPU (6.11); a restore
     // keeps the kernel of the snapshot's CPU count.
     let mut lane = opts.cpu_engine != CpuEngine::Kwemu && restore.is_none();
-    // A file without the probe is refused before any kernel is swapped for the lane.
-    if lane && load::kernel_kind(&bytes).is_ok_and(|k| !k.lane) {
-        lane_off(shared, &mut shared.lane(), Off::NoLaneKernel)?;
-        lane = false;
+    // A host with no backend, then a file without the probe, is refused before any kernel is
+    // swapped for the lane.
+    if lane {
+        let no_probe = load::kernel_kind(&bytes).is_ok_and(|k| !k.lane);
+        if let Some(off) = Lane::no_backend().or(no_probe.then_some(Off::NoLaneKernel)) {
+            lane_off(shared, &mut shared.lane(), off)?;
+            lane = false;
+        }
     }
     let bytes = derive_smp(bytes, asked > 1 || lane, &log)?;
     let load::KernelFile {
@@ -2489,7 +2496,8 @@ pub(crate) mod tests {
     #[test]
     fn the_lane_on_a_bundle_without_the_probe_keeps_the_up_kernel() {
         let bundle = tiny_bundle(include_bytes!("kpatch/fixtures/boot-up-smp.kwpatch"));
-        let off = Off::NoLaneKernel;
+        // A host with no backend says so first.
+        let off = Lane::no_backend().unwrap_or(Off::NoLaneKernel);
         let r = run_wasm(&bundle, |o| {
             o.initrd = Initrd::Bundled;
             o.cpu_engine = CpuEngine::Auto;
@@ -2500,6 +2508,61 @@ pub(crate) mod tests {
             o.initrd = Initrd::Bundled;
             o.cpu_engine = CpuEngine::Native;
         });
+        assert_eq!(
+            (r.exit.code, &r.exit.reason),
+            (1, &lane_refused(&off)),
+            "{r:?}"
+        );
+        assert!(!r.log.contains(SMP_LINE), "{r:?}");
+    }
+
+    /// A KWP1 patch that carries the whole target in its extra bytes: one control, no differences.
+    fn whole_patch(base: &[u8], target: &[u8]) -> Vec<u8> {
+        let mut p = b"KWP1\0".to_vec();
+        p.extend(uleb(base.len()));
+        p.extend(uleb(target.len()));
+        p.extend(sha2::Sha256::digest(base));
+        p.extend(sha2::Sha256::digest(target));
+        p.extend([uleb(1), uleb(0), uleb(target.len()), uleb(0)].concat());
+        p.extend_from_slice(target);
+        p
+    }
+
+    /// `tiny_bundle` with the lane's probe imported by both kernels, as set R's bundle.
+    fn probe_bundle() -> Vec<u8> {
+        let at = r#"(import "unkernel" "wasm_switch_to""#;
+        let probe = |w: &str| wat(&w.replacen(at, &format!("{PROBE}\n  {at}"), 1));
+        let up = probe(include_str!("kpatch/fixtures/boot-up.wat"));
+        let smp = probe(include_str!("kpatch/fixtures/boot-smp.wat"));
+        let patch = whole_patch(&up, &smp);
+        [
+            up,
+            custom("unkernel.initrd", b"x"),
+            custom(crate::kpatch::SMP_PATCH_SECTION, &patch),
+        ]
+        .concat()
+    }
+
+    /// A host with no lane backend refuses the lane before a kernel is picked, so `auto` keeps the
+    /// UP kernel of a bundle that imports the probe; an arm64 Mac derives the SMP one for the lane.
+    #[test]
+    fn a_host_without_a_lane_backend_keeps_the_up_kernel() {
+        let bundle = probe_bundle();
+        let run = |engine| {
+            run_wasm(&bundle, |o| {
+                o.initrd = Initrd::Bundled;
+                o.cpu_engine = engine;
+            })
+        };
+        let r = run(CpuEngine::Auto);
+        let Some(off) = Lane::no_backend() else {
+            assert_eq!((r.exit.code, r.out.as_str()), (0, "smp 1\n"), "{r:?}");
+            assert_eq!(r.log.matches(SMP_LINE).count(), 1, "{r:?}");
+            return;
+        };
+        assert_eq!((r.exit.code, r.out.as_str()), (0, "up\n"), "{r:?}");
+        assert_eq!(r.log, format!("{}\n", lane_off_line(&off)), "{r:?}");
+        let r = run(CpuEngine::Native);
         assert_eq!(
             (r.exit.code, &r.exit.reason),
             (1, &lane_refused(&off)),

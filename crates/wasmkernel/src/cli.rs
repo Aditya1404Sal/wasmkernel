@@ -134,12 +134,13 @@ needs arm64 macOS with LSE, a kernel built for it (set R: it probes
 wasm_driver_wkcpu_init) over a shared memory, a free VM (one machine per
 process has it), and this program signed with the hypervisor entitlement
 (scripts/macos-sign-run.sh signs it; a plain cargo build does not). A
-bundle gives the SMP kernel from its patch, also on one CPU. When the lane
-cannot run, native ends the start with exit 1 and "native lane: WHY"; auto
-runs kwemu instead, with "[host] native lane: off (WHY); kwemu runs user
-code". --lane-check compares the lane's shadow tables with the kernel's
-page tables at every entry (slow; for tests). --stats adds a "[host] lane:"
-line.
+bundle gives the SMP kernel from its patch, also on one CPU; a snapshot of
+such a one-CPU machine does not restore yet (the restore picks the UP
+kernel). When the lane cannot run, native ends the start with exit 1 and
+"native lane: WHY"; auto runs kwemu instead, with "[host] native lane: off
+(WHY); kwemu runs user code". --lane-check compares the lane's shadow tables
+with the kernel's page tables at every entry (slow; for tests). --stats adds
+a "[host] lane:" line.
 
 Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
 the text is typed into the console (\n = Enter, ^C = Ctrl-C, {N} = pause N
