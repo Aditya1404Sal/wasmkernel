@@ -2777,6 +2777,8 @@ The `rust` blocks of `README.md` and `crates/wasmkernel-sandbox/README.md` are d
 
 The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root) and the lane's tests on a kernel set without lane support (`has no lane support`: set Q on macOS; set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL` runs them). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set Q's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
 
+On an arm64 Mac the lane's tests (`lanetest.rs`) need set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL`, and two folders, or they print `skipped: set NAME`: `WASMKERNEL_TEST_LANE_GUESTS` (the lane's test guests, built as below) and `WASMKERNEL_TEST_SET_Q` (set Q's folder, which the run of set R with the lane off is compared against). `WASMKERNEL_TEST_STRESS_SECS` shortens `shootdown_stress_for_five_minutes` (300 s) while iterating; the check runs it whole.
+
 `--all-features` turns on `zstd` and `wash-runtime-features`, so the tests
 and clippy see the build that wash-runtime makes; the first clippy line checks the
 build without them. `cargo test` also runs the two test binaries of the
@@ -2891,6 +2893,22 @@ export UNKERNEL_TEST_NODE_PROFILE=$UNKERNEL_TEST_NODE_SNAPSHOTS
 export UNKERNEL_TEST_IMAGES=<a folder with alpine.erofs, debian.erofs, ro.ext4>
 export UNKERNEL_TEST_GUEST_BIN=<a folder with ws-echo>
 cargo +stable test --release --all-features -- --test-threads=2
+```
+
+The lane's test guests are small static aarch64 Linux programs in
+`crates/wasmkernel/tests/lane-guests` (`guest.h` and one C file each).
+`sh crates/wasmkernel/tests/lane-guests/build.sh OUT [UNKERNEL]` builds
+them into OUT with `CC`, any aarch64-linux-musl C compiler (default
+`zig cc -target aarch64-linux-musl -mcpu=generic`); given an unkernel tree
+at the set's revision it also builds kwemu's A64 guests into `OUT/a64`
+with unkernel's flags, which are clang's, and with `clearcache.c` (Zig
+0.16's `__clear_cache` has no DSB after IC IVAU, so a rewritten
+instruction can run stale on a real CPU). Then:
+
+```sh
+export WASMKERNEL_TEST_LANE_GUESTS=OUT
+export WASMKERNEL_TEST_SET_Q=<set Q's folder>
+export WASMKERNEL_TEST_STRESS_SECS=30    # optional, while iterating
 ```
 
 Two tests are load-sensitive (kwtest's timing checks under load, a JIT rewrite
