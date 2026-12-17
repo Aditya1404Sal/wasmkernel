@@ -1,17 +1,17 @@
-From c3bb9a08ef47f94f8de8dac38542fef2419b1e19 Mon Sep 17 00:00:00 2001
+From 5c0e2f4fd9e549a37ca7ef02db03656fd619318c Mon Sep 17 00:00:00 2001
 From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
 Date: Thu, 17 Dec 2026 16:17:38 +0530
 Subject: [PATCH] kernel: add a vdso whose clocks read the hardware counter on
  a host cpu engine
 
-On a host cpu engine every system call leaves the hardware VM, so clock_gettime should not be one. The new Linux patch gives user mode arm64's vDSO, built with Zig: on the engine its clock calls read CNTVCT_EL0 through a time map the host writes, and on kwemu, whose counter counts instructions, the clock mode is NONE, so clock_gettime makes the system call as before. kwtest gets a row that calls the vDSO's clock calls between two system calls on each CPU and checks that [vvar] (r--p), [vdso] (r-xp) and [sigpage] follow one another, kwtest's and abitest's auxv rows now expect AT_SYSINFO_EHDR, and kernel/build.sh hands its Zig to make for the vDSO.
+On a host cpu engine every system call leaves the hardware VM, so clock_gettime should not be one. The new Linux patch gives user mode arm64's vDSO, built with Zig: on the engine its clock calls read CNTVCT_EL0 through a time map the host writes, and on kwemu, whose counter counts instructions, the clock mode is NONE, so clock_gettime makes the system call as before. kwtest gets a row that calls the vDSO's clock calls between two system calls on each CPU and checks that [vvar] (r--p), [vdso] (r-xp) and [sigpage] follow one another; it counts each kind of failure with the first one's values, and gives clock_getres up to 100 ms to agree right after boot, because upstream copies hrtimer_resolution to the data page only at the first timekeeping update after the switch to high-resolution timers; kwtest's and abitest's auxv rows now expect AT_SYSINFO_EHDR, and kernel/build.sh hands its Zig to make for the vDSO.
 ---
  guest/src/test/abitest.c                   |  10 +-
- guest/src/test/kwtest.c                    | 122 ++-
+ guest/src/test/kwtest.c                    | 166 +++-
  kernel/build.sh                            |   4 +-
  kernel/patches/linux/series                |   1 +
  kernel/patches/linux/wasm-add-a-vdso.patch | 848 +++++++++++++++++++++
- 5 files changed, 970 insertions(+), 15 deletions(-)
+ 5 files changed, 1014 insertions(+), 15 deletions(-)
  create mode 100644 kernel/patches/linux/wasm-add-a-vdso.patch
 
 diff --git a/guest/src/test/abitest.c b/guest/src/test/abitest.c
@@ -50,10 +50,10 @@ index 6a6ce5f..350498b 100644
  	      "personality(PER_LINUX32) = -EINVAL");
  	check(sys(NR_mmap, 0, 4096, 3, 0x22, -1, 1) == -22, "mmap with an unaligned offset: -EINVAL");
 diff --git a/guest/src/test/kwtest.c b/guest/src/test/kwtest.c
-index 357e629..039a433 100644
+index 357e629..ddd7779 100644
 --- a/guest/src/test/kwtest.c
 +++ b/guest/src/test/kwtest.c
-@@ -332,22 +332,124 @@ static void on_sigpage(int sig, siginfo_t *si, void *uc)
+@@ -332,22 +332,168 @@ static void on_sigpage(int sig, siginfo_t *si, void *uc)
  	fr_lr = (unsigned long)__builtin_return_address(0);
  }
  
@@ -130,16 +130,21 @@ index 357e629..039a433 100644
 +{
 +	static const clockid_t clocks[] = { CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME,
 +					    CLOCK_MONOTONIC_RAW, CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC_COARSE };
++	enum { NCLK = sizeof(clocks) / sizeof(clocks[0]) };
 +	int (*vgettime)(clockid_t, struct timespec *) = vdso_sym("__kernel_clock_gettime");
 +	int (*vgettod)(struct timeval *, void *) = vdso_sym("__kernel_gettimeofday");
 +	int (*vgetres)(clockid_t, struct timespec *) = vdso_sym("__kernel_clock_getres");
 +	unsigned long ehdr = getauxval(AT_SYSINFO_EHDR), vs = 0, ve = 0, ds = 0, de = 0, ss = 0, se = 0;
 +	unsigned long all = 0, cpus = 0;
-+	char vp[5] = "", dp[5] = "";
++	char vp[5] = "", dp[5] = "", fo[128] = "", ft[128] = "", fr[128] = "", fe[64] = "";
 +	int maps = find_map("[vdso]", &vs, &ve, vp) && find_map("[vvar]", &ds, &de, dp) &&
 +		   find_map("[sigpage]", &ss, &se, NULL);
-+	long rounds = 0, bad = 0;
++	long rounds = 0, bad = 0, order[NCLK] = { 0 }, tod = 0, res = 0, err = 0;
++	/* As upstream, hrtimer_switch_to_hres() reaches the data page at the next update_vsyscall(). */
++	int waits = 0;
++	struct timespec boot, end;
 +
++	syscall(SYS_clock_gettime, CLOCK_BOOTTIME, &boot);
 +	syscall(SYS_sched_getaffinity, 0, sizeof(all), &all);
 +	for (int cpu = 0; vgettime && vgettod && vgetres && cpu < 64; cpu++) {
 +		unsigned long one = 1UL << cpu;
@@ -150,39 +155,78 @@ index 357e629..039a433 100644
 +		for (int r = 0; r < 100; r++) {
 +			struct timespec a, b, d, ra, rb;
 +			struct timeval tv;
-+			int rc;
++			long long us;
++			long e;
 +
-+			for (unsigned int c = 0; c < sizeof(clocks) / sizeof(clocks[0]); c++) {
-+				syscall(SYS_clock_gettime, clocks[c], &a);
-+				rc = vgettime(clocks[c], &b);
-+				syscall(SYS_clock_gettime, clocks[c], &d);
-+				rc |= vgetres(clocks[c], &rb) | (int)syscall(SYS_clock_getres, clocks[c], &ra);
-+				bad += rc || ts_ns(&b) < ts_ns(&a) || ts_ns(&d) < ts_ns(&b) ||
-+				       ra.tv_sec != rb.tv_sec || ra.tv_nsec != rb.tv_nsec;
++			for (int c = 0; c < NCLK; c++) {
++				int o, g;
++
++				e = syscall(SYS_clock_gettime, clocks[c], &a);
++				e |= vgettime(clocks[c], &b);
++				e |= syscall(SYS_clock_gettime, clocks[c], &d);
++				e |= vgetres(clocks[c], &rb) | syscall(SYS_clock_getres, clocks[c], &ra);
 +				rounds++;
++				if (e) {
++					if (!err++)
++						snprintf(fe, sizeof(fe), "clock %d round %d", (int)clocks[c], r);
++					bad++;
++					continue;
++				}
++				o = ts_ns(&b) < ts_ns(&a) || ts_ns(&d) < ts_ns(&b);
++				g = ra.tv_sec != rb.tv_sec || ra.tv_nsec != rb.tv_nsec;
++				/* Two ticks at HZ=100, at most 100 ms in all. */
++				for (; g && waits < 5; waits++) {
++					usleep(20000);
++					vgetres(clocks[c], &rb);
++					syscall(SYS_clock_getres, clocks[c], &ra);
++					g = ra.tv_sec != rb.tv_sec || ra.tv_nsec != rb.tv_nsec;
++				}
++				if (o && !order[c]++ && !*fo)
++					snprintf(fo, sizeof(fo), "clock %d round %d CPU %d: a %lld b %lld d %lld",
++						 (int)clocks[c], r, cpu, ts_ns(&a), ts_ns(&b), ts_ns(&d));
++				if (g && !res++)
++					snprintf(fr, sizeof(fr), "clock %d round %d: syscall %ld.%09ld vdso %ld.%09ld",
++						 (int)clocks[c], r, (long)ra.tv_sec, ra.tv_nsec, (long)rb.tv_sec,
++						 rb.tv_nsec);
++				bad += o || g;
 +			}
-+			syscall(SYS_clock_gettime, CLOCK_REALTIME, &a);
-+			rc = vgettod(&tv, NULL);
-+			syscall(SYS_clock_gettime, CLOCK_REALTIME, &d);
-+			bad += rc || tv.tv_sec * 1000000LL + tv.tv_usec < ts_ns(&a) / 1000 ||
-+			       tv.tv_sec * 1000000LL + tv.tv_usec > ts_ns(&d) / 1000;
++			e = syscall(SYS_clock_gettime, CLOCK_REALTIME, &a);
++			e |= vgettod(&tv, NULL);
++			e |= syscall(SYS_clock_gettime, CLOCK_REALTIME, &d);
 +			rounds++;
++			us = tv.tv_sec * 1000000LL + tv.tv_usec;
++			if (e) {
++				if (!err++)
++					snprintf(fe, sizeof(fe), "gettimeofday round %d", r);
++				bad++;
++			} else if (us < ts_ns(&a) / 1000 || us > ts_ns(&d) / 1000) {
++				if (!tod++)
++					snprintf(ft, sizeof(ft), "round %d CPU %d: tv %lld us, a %lld d %lld ns",
++						 r, cpu, us, ts_ns(&a), ts_ns(&d));
++				bad++;
++			}
 +		}
 +	}
 +	if (all)
 +		syscall(SYS_sched_setaffinity, 0, sizeof(all), &all);
++	syscall(SYS_clock_gettime, CLOCK_BOOTTIME, &end);
 +	CHECK(vgettime && vgettod && vgetres && maps && rounds && !bad && ehdr == vs && de == vs &&
 +	      ss == ve && !strcmp(dp, "r--p") && !strcmp(vp, "r-xp"),
 +	      "vdso: clock_gettime through the vdso equals the syscall: %ld rounds on CPUs %#lx, %ld bad "
-+	      "(6 clocks, gettimeofday, clock_getres); AT_SYSINFO_EHDR %#lx, [vvar] %#lx-%#lx %s, "
-+	      "[vdso] %#lx-%#lx %s, [sigpage] at %#lx",
-+	      rounds, cpus, bad, ehdr, ds, de, dp, vs, ve, vp, ss);
++	      "(6 clocks, gettimeofday, clock_getres) from %lld us after boot, in %lld us; "
++	      "order %ld/%ld/%ld/%ld/%ld/%ld (clocks 0 1 7 4 5 6)%s%s, gettimeofday %ld%s%s, "
++	      "getres %ld after %d waits of 20 ms%s%s, errors %ld%s%s; "
++	      "AT_SYSINFO_EHDR %#lx, [vvar] %#lx-%#lx %s, [vdso] %#lx-%#lx %s, [sigpage] at %#lx",
++	      rounds, cpus, bad, ts_ns(&boot) / 1000, (ts_ns(&end) - ts_ns(&boot)) / 1000, order[0],
++	      order[1], order[2], order[3], order[4], order[5], *fo ? ", first " : "", fo, tod,
++	      *ft ? ", first " : "", ft, res, waits, *fr ? ", first " : "", fr, err,
++	      *fe ? ", first " : "", fe, ehdr, ds, de, dp, vs, ve, vp, ss);
 +}
 +
  static void isa_checks(void)
  {
  	char feats[512] = "", cmdline[1024] = "", mask[256] = "-", line[256];
-@@ -437,10 +539,10 @@ static void isa_checks(void)
+@@ -437,10 +583,10 @@ static void isa_checks(void)
  		CHECK(isar0 == want_isar0 && (!(hwcap & (1UL << 21)) || (hwcap & (1UL << 6))),
  		      "ID_AA64ISAR0_EL1 %#lx matches AT_HWCAP (want %#lx); SHA512 only with SHA2", isar0, want_isar0);
  	}
@@ -195,7 +239,7 @@ index 357e629..039a433 100644
  	      getauxval(AT_HWCAP2), getauxval(29), getauxval(AT_SYSINFO_EHDR),
  	      getauxval(AT_PLATFORM) ? (char *)getauxval(AT_PLATFORM) : "-", getauxval(51));
  
-@@ -574,7 +676,7 @@ static void isa_checks(void)
+@@ -574,7 +720,7 @@ static void isa_checks(void)
  	 */
  	unsigned long sp_start = 0, sp_end = 0;
  	struct k_sigaction_ ksa = { on_sigpage, SA_SIGINFO, NULL, 0 }, kold;
@@ -204,7 +248,7 @@ index 357e629..039a433 100644
  	fr_ran = 0;
  	fr_lr = 0;
  	syscall(SYS_rt_sigaction, SIGUSR2, &ksa, &kold, 8);
-@@ -589,13 +691,14 @@ static void isa_checks(void)
+@@ -589,13 +735,14 @@ static void isa_checks(void)
  	      "signal return: without SA_RESTORER to [sigpage] %#lx (lr %#lx), with it (musl) to %#lx",
  	      sp_start, lr_sigpage, fr_lr);
  
@@ -221,7 +265,7 @@ index 357e629..039a433 100644
  }
  
  /*
-@@ -5626,6 +5729,7 @@ int main(int argc, char **argv)
+@@ -5626,6 +5773,7 @@ int main(int argc, char **argv)
  		mkdir("/proc", 0555);
  		mount("proc", "/proc", "proc", 0, NULL);
  		wait_cpus();
