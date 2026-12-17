@@ -9,7 +9,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{config, slack, stdout, test_set};
+use common::{config, live_drops_to, slack, stdout, test_set};
 use wasmkernel_sandbox::{
     Cmd, Config, Error, Info, Limit, Limits, Opened, OwnerSpec, Sandboxes, StateView, Who,
 };
@@ -176,7 +176,7 @@ fn a_powered_off_sandbox_answers_sandbox_ended_then_reopens() {
         panic!("not ended");
     };
     assert!(text.contains("exit"), "{text}");
-    assert_eq!(sbs.stats().live, 0);
+    live_drops_to(&sbs, 0);
     assert_eq!(
         sbs.list().unwrap(),
         [Info {
