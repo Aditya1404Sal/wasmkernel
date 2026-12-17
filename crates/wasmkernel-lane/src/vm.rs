@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::Off;
 use crate::backend::{Backend, MapFlags, SysReg};
+use crate::features::HostCpu;
 use crate::guestmem::GuestView;
-use crate::hvf::{Hv, Hvf, Vcpu, feature};
+use crate::hvf::{Hvf, Vcpu};
 use crate::layout::{DataPage, HOST_IPA, HostLayout, POOL_LEN, Rights, Slot, UNIT};
 use crate::stub;
 use crate::time::TimeBase;
@@ -27,53 +28,6 @@ const MIN_POOL: usize = 4 * PAGE as usize;
 
 unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut c_void, len: usize);
-}
-
-/// What the host CPU offers the lane, read at VM creation (6.7's probe; facts row l).
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code, reason = "plan Task 7 reads lse, lse2 and ctr")]
-pub(crate) struct HostCpu {
-    pub(crate) lse: bool,
-    pub(crate) lse2: bool,
-    pub(crate) asid16: bool,
-    pub(crate) pan: bool,
-    pub(crate) e0pd: bool,
-    pub(crate) gran4: bool,
-    pub(crate) ctr: u64,
-    pub(crate) dczid: u64,
-}
-
-impl HostCpu {
-    fn probe(hv: &Hv) -> Result<HostCpu, Off> {
-        let reg = |r| {
-            hv.feature_reg(r)
-                .map_err(|e| Off::Failed(format!("hv_vcpu_config_get_feature_reg({r}): {e}")))
-        };
-        let field = |v: u64, shift: u32| (v >> shift) & 0xf;
-        let (isar0, mmfr0) = (
-            reg(feature::ID_AA64ISAR0_EL1)?,
-            reg(feature::ID_AA64MMFR0_EL1)?,
-        );
-        let (mmfr1, mmfr2) = (
-            reg(feature::ID_AA64MMFR1_EL1)?,
-            reg(feature::ID_AA64MMFR2_EL1)?,
-        );
-        Ok(HostCpu {
-            lse: field(isar0, 20) >= 2,
-            lse2: field(mmfr2, 32) >= 1,
-            asid16: field(mmfr0, 4) == 2,
-            pan: field(mmfr1, 20) >= 1,
-            e0pd: field(mmfr2, 60) >= 1,
-            gran4: field(mmfr0, 28) != 0xf,
-            ctr: reg(feature::CTR_EL0)?,
-            dczid: reg(feature::DCZID_EL0)?,
-        })
-    }
-
-    /// DC ZVA runs natively only with kwemu's 64-byte block (6.7).
-    fn dze(&self) -> bool {
-        self.dczid & 0x1f == 4
-    }
 }
 
 /// The host-only region: one anonymous mapping, touched as used.
@@ -167,6 +121,8 @@ pub(crate) struct Vm {
 }
 
 impl Vm {
+    /// `host` stands in for the probe (tests).
+    ///
     /// # Safety
     /// `base..base + len` stays mapped and is accessed through raw pointers only until the Vm
     /// is dropped or remapped.
@@ -175,6 +131,7 @@ impl Vm {
         len: usize,
         cpus: u32,
         pool_bytes: usize,
+        host: Option<HostCpu>,
     ) -> Result<Vm, Off> {
         let layout = HostLayout::new(cpus as usize)
             .ok_or_else(|| Off::Failed(format!("{cpus} CPUs: the lane takes 1 to 64")))?;
@@ -187,10 +144,11 @@ impl Vm {
             )));
         }
         let hv = crate::hvf::hv()?;
-        let host = HostCpu::probe(hv)?;
-        if !host.gran4 {
-            return Err(Off::Failed("host CPU lacks the 4 KiB granule".into()));
-        }
+        let host = match host {
+            Some(h) => h,
+            None => HostCpu::probe(hv)?,
+        };
+        host.usable()?;
         let region = Region::new(layout.total_len() as usize)?;
         write_stub(&region, &layout)?;
         write_el1_tables(&region, &layout)?;
@@ -244,6 +202,10 @@ impl Vm {
 
     pub(crate) fn hvf(&self) -> &Hvf {
         &self.hvf
+    }
+
+    pub(crate) fn host(&self) -> &HostCpu {
+        &self.host
     }
 
     /// The wasm memory as stage 2 maps it now.
@@ -528,7 +490,7 @@ mod tests {
         let m = Memory::new();
         let open = |base: *mut u8, len: usize, cpus: u32, pool: usize| {
             // SAFETY: each call fails its checks before it maps anything.
-            unsafe { Vm::open(base, len, cpus, pool) }.err()
+            unsafe { Vm::open(base, len, cpus, pool, None) }.err()
         };
         let failed = |e: Option<Off>| matches!(e, Some(Off::Failed(_)));
         assert!(failed(open(
@@ -552,7 +514,8 @@ mod tests {
         let _g = VM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let m = Memory::new();
         // SAFETY: `m` outlives the VM, dropped first.
-        let vm = unsafe { Vm::open(m.0, MEM, 2, MIN_POOL) }.expect("a VM (signed test binary)");
+        let vm =
+            unsafe { Vm::open(m.0, MEM, 2, MIN_POOL, None) }.expect("a VM (signed test binary)");
         let h = vm.host;
         assert!(
             h.lse && h.lse2 && h.asid16 && h.pan && h.e0pd && h.gran4,

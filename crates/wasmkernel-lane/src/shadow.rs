@@ -449,6 +449,11 @@ impl Shadow {
 
     /// The shadow's valid leaf descriptor for `va`, if any.
     pub(crate) fn leaf(&self, va: u64) -> Option<u64> {
+        self.leaf_slot(va).map(|(page, i)| self.load(page, i))
+    }
+
+    /// The table page and index of `va`'s valid leaf.
+    fn leaf_slot(&self, va: u64) -> Option<(usize, usize)> {
         if va >> VA_BITS != 0 {
             return None;
         }
@@ -456,7 +461,19 @@ impl Shadow {
         for level in (1..=ROOT).rev() {
             page = self.child(self.load(page, index(va, level)))?;
         }
-        Some(self.load(page, index(va, 0))).filter(|d| d & desc::VALID != 0)
+        let i = index(va, 0);
+        (self.load(page, i) & desc::VALID != 0).then_some((page, i))
+    }
+
+    /// Gives `va`'s leaf EL0 write, as a broken fill would (check mode's test); false if unmapped.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn grant_write(&mut self, va: u64) -> bool {
+        let Some((page, i)) = self.leaf_slot(va) else {
+            return false;
+        };
+        let d = self.load(page, i);
+        self.store(page, i, d & !desc::AP_MASK | desc::AP_EL0_RW);
+        true
     }
 
     /// Every shadow leaf that grants more than the kernel's tables allow now (check mode).

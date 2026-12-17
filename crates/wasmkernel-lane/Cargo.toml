@@ -13,3 +13,11 @@ publish.workspace = true
 
 [dependencies]
 libc = "0.2.191"
+
+[features]
+# Test knobs (HostCpu override, shadow corruption) for this crate's and wasmkernel's tests.
+test-hooks = []
+
+[dev-dependencies]
+# The integration tests reach the test knobs through this crate with `test-hooks` on.
+wasmkernel-lane = { path = ".", features = ["test-hooks"] }

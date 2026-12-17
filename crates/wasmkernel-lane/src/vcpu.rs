@@ -9,12 +9,15 @@ use std::time::Instant;
 use std::{mem, ptr};
 
 use crate::backend::{Backend, RawExit, SysReg};
+use crate::check::Check;
+use crate::codegen::{self, CodePages};
 use crate::contract::{self, AccessKind, EMULATE, Event};
 use crate::engine::{CpuSlot, IN, Lane, OUT};
 use crate::exits::{self, AbortKind, Decoded};
+use crate::features;
 use crate::guestmem::GuestView;
 use crate::hvf::Vcpu;
-use crate::layout::{DataPage, MAX_ICACHE_RANGES, MAX_TLBI_PAGES, OFF_SP_EL0, OFF_V, OFF_X};
+use crate::layout::{DataPage, MAX_TLBI_PAGES, OFF_SP_EL0, OFF_V, OFF_X};
 use crate::shadow::{self, Fill, Shadow, TlbOp};
 use crate::stub::{FATAL_HVC, REASON_PREEMPT, REASON_SYNC};
 use crate::time::{self, TimeBase};
@@ -117,7 +120,9 @@ pub(crate) struct Runner {
     pgd: Option<u64>,
     pending: TlbOp,
     /// Pages whose new exec leaves need cache maintenance before the next entry (6.7).
-    code: Vec<u64>,
+    code: CodePages,
+    /// Check mode's state, when it is on (6.6).
+    check: Option<Check>,
     /// The last FAULT: its regs, address and access, for the fill after a fault (6.6).
     after_fault: Option<(u64, u64, AccessKind)>,
     /// kw_regs as last read, so its padding goes back unchanged.
@@ -143,7 +148,8 @@ impl Runner {
             pgd: None,
             // An earlier owner of this pool and ASID may have left walks behind (R26).
             pending: TlbOp::Vm,
-            code: Vec::new(),
+            code: CodePages::new(codegen::cache_ops(vm.host().ctr)),
+            check: lane.check.then(Check::default),
             after_fault: None,
             regs: [0; REGS_LEN],
             fatal: None,
@@ -183,6 +189,20 @@ impl Runner {
             let fatal = self.fatal.take();
             *self = Runner { fatal, ..fresh };
         }
+    }
+
+    /// Gives `va`'s shadow leaf EL0 write and queues its TLBI (check mode's test).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn corrupt_leaf(&mut self, va: u64) -> bool {
+        let page = va & !(PAGE - 1);
+        if !self.shadow.grant_write(page) {
+            return false;
+        }
+        self.pending = merge(
+            mem::replace(&mut self.pending, TlbOp::None),
+            TlbOp::Pages(vec![page]),
+        );
+        true
     }
 
     fn switch(&mut self, pgd: u64) {
@@ -236,6 +256,11 @@ impl Runner {
         if self.pgd != Some(pgd) {
             self.switch(pgd);
         }
+        if let Some(check) = &mut self.check {
+            let word_empty = !irq_raised(&m, cpu)?;
+            let one_cpu = lane.cpus.len() == 1;
+            check.at_entry(&self.shadow, &m, pgd, word_empty, one_cpu, &slot.c);
+        }
         let mut loaded = false;
         let tb = time::timebase();
         let (kind, acc, addr, insn) = loop {
@@ -244,7 +269,7 @@ impl Runner {
             if budget == 0 {
                 break (Event::Budget as u32, 0, 0, 0);
             }
-            if self.irq_raised(&m, cpu)? {
+            if irq_raised(&m, cpu)? {
                 break (Event::Interrupt as u32, 0, 0, 0);
             }
             // (3)
@@ -257,7 +282,7 @@ impl Runner {
             }
             // (4): the runner's half of 6.5's Dekker pair with the kicker.
             slot.state.store(IN, Ordering::SeqCst);
-            let raised = self.irq_raised(&m, cpu);
+            let raised = irq_raised(&m, cpu);
             if raised != Ok(false) {
                 slot.state.store(OUT, Ordering::SeqCst);
                 raised?;
@@ -282,7 +307,7 @@ impl Runner {
                 Next::Again => continue,
                 // INTERRUPT if the word is set, else BUDGET if 0, else continue (6.4).
                 Next::Preempted => {
-                    if self.irq_raised(&m, cpu)? {
+                    if irq_raised(&m, cpu)? {
                         break (Event::Interrupt as u32, 0, 0, 0);
                     }
                     if word(contract::cpu::BUDGET) == 0 {
@@ -302,19 +327,6 @@ impl Runner {
         ev[16..24].copy_from_slice(&insn.to_le_bytes());
         m.store_bytes(cpu + contract::cpu::EV_KIND as u64, &ev);
         Ok(kind)
-    }
-
-    /// `*cpu->irq_pending != 0`; a null pointer means no word (kw_emu.h).
-    fn irq_raised(&self, m: &GuestView, cpu: u64) -> Result<bool, String> {
-        let p = m
-            .load_u64(cpu + contract::cpu::IRQ_PENDING as u64)
-            .unwrap_or(0);
-        if p == 0 {
-            return Ok(false);
-        }
-        m.load_u32(p)
-            .map(|w| w != 0)
-            .ok_or_else(|| format!("irq_pending 0x{p:x} outside the memory"))
     }
 
     /// Budget and icount count nanoseconds on the lane (6.5).
@@ -407,7 +419,7 @@ impl Runner {
         match got {
             Fill::Mapped { exec } => {
                 if exec {
-                    self.code.push(va & !(PAGE - 1));
+                    self.code.push(va);
                 }
             }
             Fill::Upgraded { va } => {
@@ -429,8 +441,14 @@ impl Runner {
     /// and hands the kicker its handle.
     fn vcpu(&mut self, lane: &Lane) -> Result<&mut Vcpu, String> {
         if self.made.is_none() {
-            // SAFETY: this CPU's data page, while no vCPU uses it; zeroed for the new one.
-            unsafe { self.data.write_bytes(0, 1) };
+            let host = lane.vm.host();
+            // SAFETY: this CPU's data page, while no vCPU uses it; zeroed for the new one, then
+            // the stub's answer to EL0's MRS CTR_EL0 (6.8) and its cache maintenance (6.7).
+            unsafe {
+                self.data.write_bytes(0, 1);
+                (*self.data).ctr_el0 = features::ctr_for_guest(host.ctr);
+                (*self.data).cache_ops = codegen::cache_ops(host.ctr);
+            }
             let asid = u64::from(self.index) + 1;
             let ttbr0 = self.shadow.root_ipa() | asid << 48;
             let time = lane.vm.time().clone();
@@ -492,32 +510,20 @@ impl Runner {
             }
         };
         slot.c.tlbi.fetch_add(n, Ordering::Relaxed);
-        if self.code.is_empty() {
+        let pages = self.code.take(&self.shadow);
+        if pages.is_empty() {
             return;
         }
-        self.code.sort_unstable();
-        self.code.dedup();
-        // At most two pages wait here: one fill per exit, plus the fill after a fault.
-        debug_assert!(self.code.len() <= MAX_ICACHE_RANGES);
-        let mut n = 0;
-        let mut later = Vec::new();
-        for va in mem::take(&mut self.code) {
-            // A page flushed since its fill needs nothing, and the stub may touch only mapped pages.
-            if self.shadow.leaf(va).is_none() {
-                continue;
+        // SAFETY: as above; `take` returns at most MAX_ICACHE_RANGES pages.
+        unsafe {
+            for (i, &va) in pages.iter().enumerate() {
+                (*d).icache_ranges[i] = [va, PAGE];
             }
-            if n == MAX_ICACHE_RANGES {
-                later.push(va);
-                continue;
-            }
-            // SAFETY: as above.
-            unsafe { (*d).icache_ranges[n] = [va, PAGE] };
-            n += 1;
+            (*d).icache_count = pages.len() as u64;
         }
-        self.code = later;
-        // SAFETY: as above.
-        unsafe { (*d).icache_count = n as u64 };
-        slot.c.icache_pages.fetch_add(n as u64, Ordering::Relaxed);
+        slot.c
+            .icache_pages
+            .fetch_add(pages.len() as u64, Ordering::Relaxed);
     }
 
     /// Runs the vCPU until it leaves through the stub. A deadline or a kick (maybe late: never an
@@ -675,6 +681,19 @@ impl Runner {
             Decoded::Fatal(why) => return Err(format!("{why}: ESR 0x{esr:x}")),
         })
     }
+}
+
+/// `*cpu->irq_pending != 0`; a null pointer means no word (kw_emu.h).
+fn irq_raised(m: &GuestView, cpu: u64) -> Result<bool, String> {
+    let p = m
+        .load_u64(cpu + contract::cpu::IRQ_PENDING as u64)
+        .unwrap_or(0);
+    if p == 0 {
+        return Ok(false);
+    }
+    m.load_u32(p)
+        .map(|w| w != 0)
+        .ok_or_else(|| format!("irq_pending 0x{p:x} outside the memory"))
 }
 
 /// A broken kernel's tables point outside its memory: said once per Lane (6.6).

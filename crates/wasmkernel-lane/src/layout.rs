@@ -10,7 +10,10 @@ pub(crate) const MAX_TLBI_PAGES: usize = 32;
 /// Pending icache-clean ranges per entry.
 pub(crate) const MAX_ICACHE_RANGES: usize = 8;
 /// The stub's stack inside the data page.
-pub(crate) const STACK_BYTES: usize = 2800;
+pub(crate) const STACK_BYTES: usize = 2792;
+/// `cache_ops` bits: the maintenance the stub runs over each icache range (6.7).
+pub(crate) const CACHE_DC_CVAU: u64 = 1 << 0;
+pub(crate) const CACHE_IC_IVAU: u64 = 1 << 1;
 
 /// One vCPU's data page: the save area, the host's orders to the stub, and the stub's stack.
 #[repr(C, align(16))]
@@ -43,6 +46,8 @@ pub(crate) struct DataPage {
     pub ring_seq: u64,
     /// TLBI VMALLE1IS before anything else (a re-levelled pool, R26).
     pub vm_flush: u64,
+    /// `CACHE_*` bits, set with the vCPU from the host's CTR_EL0.
+    pub cache_ops: u64,
     pub stack: [u8; STACK_BYTES],
 }
 
@@ -68,6 +73,7 @@ pub(crate) const OFF_CTR_EL0: usize = offset_of!(DataPage, ctr_el0);
 pub(crate) const OFF_RING_STATE: usize = offset_of!(DataPage, ring_state);
 pub(crate) const OFF_RING_SEQ: usize = offset_of!(DataPage, ring_seq);
 pub(crate) const OFF_VM_FLUSH: usize = offset_of!(DataPage, vm_flush);
+pub(crate) const OFF_CACHE_OPS: usize = offset_of!(DataPage, cache_ops);
 pub(crate) const OFF_STACK: usize = offset_of!(DataPage, stack);
 
 /// Stage 2 maps 16 KiB units only (facts row g).
@@ -185,7 +191,8 @@ mod tests {
         assert_eq!(OFF_RING_STATE, 1272);
         assert_eq!(OFF_RING_SEQ, 1280);
         assert_eq!(OFF_VM_FLUSH, 1288);
-        assert_eq!(OFF_STACK, 1296);
+        assert_eq!(OFF_CACHE_OPS, 1296);
+        assert_eq!(OFF_STACK, 1304);
         assert_eq!(OFF_STACK + STACK_BYTES, 4096);
         assert_eq!(align_of::<DataPage>(), 16);
     }

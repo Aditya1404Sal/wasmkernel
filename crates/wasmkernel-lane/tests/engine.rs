@@ -6,8 +6,9 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::env;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -16,9 +17,16 @@ use std::time::{Duration, Instant};
 use common::a64::{self, sr};
 use common::minikernel::{KW_SLICE, KwRegs, MiniKernel, PAGE, Served, pte};
 use wasmkernel_lane::contract::{AccessKind, EMULATE, Event};
-use wasmkernel_lane::{Lane, LaneCpu, LaneOptions, Off, Stats};
+use wasmkernel_lane::{HostCpu, Lane, LaneCpu, LaneOptions, Off, Stats};
 
 static LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// On while `check_mode_is_clean_over_the_engine_tests` reruns guests on this thread.
+    static SWEEP: Cell<bool> = const { Cell::new(false) };
+    /// Runs the sweep checked.
+    static SWEEP_RUNS: Cell<u64> = const { Cell::new(0) };
+}
 
 const BUDGET: u32 = Event::Budget as u32;
 const SYSCALL: u32 = Event::Syscall as u32;
@@ -37,7 +45,7 @@ const DATA_PAGE_VA: u64 = 0xffff_0001_0000_8000;
 const DAIF: u32 = a64::sysreg(3, 3, 4, 2, 1);
 /// Every loop that waits for an event gives up after this many runs.
 const RUNS: usize = 10_000;
-/// The child of `a_ppn_outside_memory_faults_and_logs_once` runs the scenario.
+/// Set in a child of this binary (`run_child`): the test runs its scenario.
 const CHILD: &str = "WK_LANE_ENGINE_CHILD";
 
 /// A MiniKernel, its Lane and CPU 0. Fields drop in order: the vCPU, the VM, then the memory.
@@ -45,18 +53,28 @@ struct Rig {
     cpu: LaneCpu,
     lane: Arc<Lane>,
     k: MiniKernel,
+    /// In the check-mode sweep: every run must leave no confirmed mismatch.
+    strict: bool,
     _g: MutexGuard<'static, ()>,
 }
 
 fn rig() -> Option<Rig> {
+    rig_with(LaneOptions::default())
+}
+
+/// A Rig with options; the check-mode sweep turns check mode on.
+fn rig_with(mut o: LaneOptions) -> Option<Rig> {
     let g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let strict = SWEEP.get();
+    o.check |= strict;
     let k = MiniKernel::new(MEM_MIB);
     // SAFETY: the memory lives in `k`, which the Rig drops after the Lane.
-    match unsafe { Lane::open(k.base(), k.mem_len(), 1, LaneOptions::default()) } {
+    match unsafe { Lane::open(k.base(), k.mem_len(), 1, o) } {
         Ok(lane) => Some(Rig {
             cpu: LaneCpu::new(lane.clone(), 0),
             lane,
             k,
+            strict,
             _g: g,
         }),
         Err(off) => {
@@ -79,7 +97,24 @@ impl Rig {
 
     fn run(&mut self) -> u32 {
         // SAFETY: the Lane maps `k`'s memory, which holds both structs and outlives the call.
-        unsafe { self.cpu.run(self.k.cpu_addr(), self.k.regs_addr()) }
+        let ev = unsafe { self.cpu.run(self.k.cpu_addr(), self.k.regs_addr()) };
+        if self.strict {
+            SWEEP_RUNS.set(SWEEP_RUNS.get() + 1);
+            let n = self.lane.stats().check_mismatches;
+            assert_eq!(
+                n,
+                0,
+                "check mode confirmed a mismatch: {}",
+                self.describe(ev)
+            );
+        }
+        ev
+    }
+
+    /// One run with a slice long enough that only the guest's own event ends it.
+    fn run_alone(&mut self) -> u32 {
+        self.k.cpu_mut().budget = 1_000_000_000;
+        self.run()
     }
 
     /// The kernel's flushes go to the engine, as the shim forwards them.
@@ -154,6 +189,7 @@ fn delta(after: &Stats, before: &Stats) -> Stats {
         guest_ns: after.guest_ns - before.guest_ns,
         exit_ns: after.exit_ns - before.exit_ns,
         bad_tables: after.bad_tables - before.bad_tables,
+        check_mismatches: after.check_mismatches - before.check_mismatches,
     }
 }
 
@@ -537,23 +573,22 @@ fn hvc_smc_msr_el1_eret_at_el0_return_emulate() {
     }
 }
 
+/// Runs test `name` alone in a child of this binary with `CHILD` set, to read its stderr.
+fn run_child(name: &str) -> Output {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    Command::new(env::current_exe().expect("test binary"))
+        .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+        .env(CHILD, "1")
+        .output()
+        .expect("run the child")
+}
+
 #[test]
 fn a_ppn_outside_memory_faults_and_logs_once() {
     if env::var_os(CHILD).is_some() {
         return ppn_outside_memory_child();
     }
-    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let out = Command::new(env::current_exe().expect("test binary"))
-        .args([
-            "--exact",
-            "a_ppn_outside_memory_faults_and_logs_once",
-            "--nocapture",
-            "--test-threads",
-            "1",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .expect("run the child");
+    let out = run_child("a_ppn_outside_memory_faults_and_logs_once");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");
@@ -615,7 +650,9 @@ fn a_second_open_in_the_process_is_vm_taken() {
     // SAFETY: `other` outlives both calls; the second never maps it.
     let second = unsafe { Lane::open(other.base(), other.mem_len(), 1, LaneOptions::default()) };
     assert_eq!(second.err(), Some(Off::VmTaken));
-    let Rig { cpu, lane, k, _g } = r;
+    let Rig {
+        cpu, lane, k, _g, ..
+    } = r;
     drop(cpu);
     drop(lane);
     drop(k);
@@ -667,7 +704,9 @@ fn set_pgd_drops_every_translation() {
 #[test]
 fn remap_maps_new_memory_in_place_of_the_old() {
     let Some(r) = rig() else { return };
-    let Rig { cpu, lane, k, _g } = r;
+    let Rig {
+        cpu, lane, k, _g, ..
+    } = r;
     drop(cpu);
     let mut k2 = MiniKernel::new(8);
     k2.load_code(CODE, &[a64::movz(0, 42, 0), a64::svc(0)]);
@@ -679,6 +718,7 @@ fn remap_maps_new_memory_in_place_of_the_old() {
     let ev = unsafe { cpu.run(k2.cpu_addr(), k2.regs_addr()) };
     assert_eq!(ev, SYSCALL, "fatal {:?}", cpu.fatal());
     assert_eq!(k2.regs_mut().x[0], 42);
+    assert_eq!(lane.stats().check_mismatches, 0);
     drop(cpu);
     drop(lane);
     drop((k, k2));
@@ -1272,4 +1312,421 @@ fn after_reset_the_counter_follows_the_clock_again() {
         r.cpu.reset(r.k.cpu_addr());
         r.k.regs_mut().pc = CODE;
     }
+}
+
+// Code-generating guests, the CPU user code sees, and check mode (design 6.6-6.8).
+
+/// A page of generated code, apart from CODE's pages.
+const JIT: u64 = 0x60_0000;
+/// CTR_EL0's IDC and DIC bits.
+const CTR_IDC: u64 = 1 << 28;
+const CTR_DIC: u64 = 1 << 29;
+/// kwemu's CTR_EL0 (F13).
+const KWEMU_CTR: u64 = 0x8444_c004;
+/// DCZID_EL0.DZP: DC ZVA prohibited.
+const DZP: u64 = 1 << 4;
+
+/// `movz x0, #n; ret`: the generated function.
+fn returns(n: u16) -> [u32; 2] {
+    [a64::movz(0, n, 0), a64::ret()]
+}
+
+/// This host's CPU, or None with a `skipped:` line.
+fn host_cpu() -> Option<HostCpu> {
+    HostCpu::of_this_host()
+        .inspect_err(|off| println!("skipped: no usable hypervisor ({off})"))
+        .ok()
+}
+
+fn with_host(h: HostCpu) -> LaneOptions {
+    LaneOptions {
+        test_host_cpu: Some(h),
+        ..LaneOptions::default()
+    }
+}
+
+/// The kernel writes code, maps it X, the guest runs it; then 300 times the kernel rewrites it in
+/// place and flushes the page, and the guest must run the new code (6.7).
+#[test]
+fn an_exec_fill_cleans_the_icache() {
+    let Some(real) = host_cpu() else { return };
+    // This host, then kwemu's IDC = 0: the stub also cleans the data side, which this Mac skips.
+    for h in [
+        real,
+        HostCpu {
+            ctr: real.ctr & !CTR_IDC,
+            ..real
+        },
+    ] {
+        let Some(mut r) = rig_with(with_host(h)) else {
+            return;
+        };
+        let mut code = a64::mov64(1, JIT).to_vec();
+        code.extend([a64::blr(1), a64::svc(0), a64::b(-8)]);
+        r.start(CODE, &code);
+        r.k.load_code(JIT, &returns(0));
+        r.syscall();
+        let before = r.lane.stats();
+        for i in 1..=300 {
+            // The kernel's store, through the data side, as file data, COW copies or ptrace's.
+            r.k.load_code(JIT, &returns(i));
+            r.cpu.flush(r.k.cpu_addr(), JIT, JIT + PAGE);
+            let ev = r.run_alone();
+            assert_eq!(ev, SYSCALL, "rewrite {i}: {}", r.describe(ev));
+            assert_eq!(
+                r.k.regs_mut().x[0],
+                u64::from(i),
+                "rewrite {i} (ctr {:#x})",
+                h.ctr
+            );
+        }
+        let d = delta(&r.lane.stats(), &before);
+        if h.ctr & (CTR_IDC | CTR_DIC) != CTR_IDC | CTR_DIC {
+            assert!(d.icache_pages >= 300, "ctr {:#x}: {d:?}", h.ctr);
+        }
+    }
+}
+
+/// A JIT's own DC CVAU, IC IVAU, DSB and ISB run at EL0 without leaving the guest (SCTLR.UCI).
+#[test]
+fn el0_cache_maintenance_runs_without_exits() {
+    let Some(mut r) = rig() else { return };
+    r.k.map(JIT, pte::USER_RW | pte::X);
+    // Store the new function, make it visible to fetches, call it, SVC; again.
+    let mut code = a64::mov64(1, JIT).to_vec();
+    code.extend([
+        a64::str_x(2, 1, 0),
+        a64::dc_cvau(1),
+        a64::dsb_ish(),
+        a64::ic_ivau(1),
+        a64::dsb_ish(),
+        a64::isb(),
+        a64::blr(1),
+        a64::svc(0),
+        a64::b(-32),
+    ]);
+    r.start(CODE, &code);
+    let pair = |n: u16| {
+        let [lo, hi] = returns(n);
+        u64::from(lo) | u64::from(hi) << 32
+    };
+    r.k.regs_mut().x[2] = pair(0);
+    r.syscall();
+    for n in 1..=100 {
+        r.k.regs_mut().x[2] = pair(n);
+        let before = r.lane.stats();
+        let ev = r.run_alone();
+        assert_eq!(ev, SYSCALL, "round {n}: {}", r.describe(ev));
+        let d = delta(&r.lane.stats(), &before);
+        assert_eq!(d.exits, 1, "round {n}: only the SVC exits: {d:?}");
+        assert_eq!(
+            r.k.regs_mut().x[0],
+            u64::from(n),
+            "round {n}: the new code ran"
+        );
+    }
+}
+
+/// x0, x17, x30 and xzr read CTR_EL0, then SVC: the stub answers each with no exit, and no other
+/// register changes. Returns the three values.
+fn ctr_reads(r: &mut Rig) -> [u64; 3] {
+    let dst = [0, 17, 30, 31];
+    let mut code: Vec<u32> = dst.iter().map(|&d| a64::mrs(d, sr::CTR_EL0)).collect();
+    code.push(a64::svc(0));
+    r.start(CODE, &code);
+    fill_regs(&mut r.k, 9);
+    r.k.regs_mut().pc = CODE;
+    let want = *r.k.regs_mut();
+    let before = r.lane.stats();
+    let ev = r.run_alone();
+    assert_eq!(ev, SYSCALL, "{}", r.describe(ev));
+    let d = delta(&r.lane.stats(), &before);
+    assert_eq!(d.exits, d.exits_fill + 1, "the stub answers: {d:?}");
+    let got = *r.k.regs_mut();
+    let mut rest = got;
+    for d in [0, 17, 30] {
+        rest.x[d] = want.x[d];
+    }
+    same_regs(&rest, &want, "only the destinations change");
+    [got.x[0], got.x[17], got.x[30]]
+}
+
+#[test]
+fn ctr_el0_reads_kwemu_value_with_lowered_lines() {
+    let Some(real) = host_cpu() else { return };
+    if let Some(mut r) = rig() {
+        assert_eq!(
+            ctr_reads(&mut r),
+            [KWEMU_CTR; 3],
+            "this Mac's lines are kwemu's"
+        );
+    }
+    // Smaller lines on the host (IminLine 32 bytes, DminLine 16): user code sees them, else its
+    // maintenance loops would skip lines.
+    let small = real.ctr & !0xf_000f | 2 << 16 | 3;
+    let Some(mut r) = rig_with(with_host(HostCpu { ctr: small, ..real })) else {
+        return;
+    };
+    assert_eq!(ctr_reads(&mut r), [0x8442_c003; 3]);
+}
+
+/// `mrs x0, dczid_el0; dc zva, x1; svc` over 192 bytes of 0xa5 with x1 at the second 64.
+fn dc_zva_guest(r: &mut Rig) -> (u32, Vec<u8>) {
+    r.k.map(DATA, pte::USER_RW);
+    assert!(r.k.write_user(DATA, &[0xa5; 192]));
+    r.start(
+        CODE,
+        &[a64::mrs(0, sr::DCZID_EL0), a64::dc_zva(1), a64::svc(0)],
+    );
+    r.k.regs_mut().x[1] = DATA + 64;
+    // Map the data page before, so the DC ZVA is the only thing left to judge.
+    assert_eq!(r.k.read_user(DATA, 1), Some(vec![0xa5]));
+    let ev = r.run_alone();
+    (ev, r.k.read_user(DATA, 192).expect("the data page"))
+}
+
+#[test]
+fn dczid_follows_the_real_block() {
+    let Some(real) = host_cpu() else { return };
+    assert_eq!(real.dczid, 4, "facts row l: 64-byte blocks here");
+    if let Some(mut r) = rig() {
+        let before = r.lane.stats();
+        let (ev, mem) = dc_zva_guest(&mut r);
+        assert_eq!(ev, SYSCALL, "{}", r.describe(ev));
+        let d = delta(&r.lane.stats(), &before);
+        assert_eq!(d.exits_emulate, 0, "DC ZVA ran natively: {d:?}");
+        assert_eq!(r.k.regs_mut().x[0], 4, "DCZID_EL0 as kwemu's");
+        assert_eq!(mem[..64], [0xa5; 64]);
+        assert_eq!(mem[64..128], [0; 64], "one 64-byte block zeroed");
+        assert_eq!(mem[128..], [0xa5; 64]);
+    }
+    // A 128-byte block: DZE = 0, so DCZID_EL0 reads the real value with DZP set and DC ZVA traps.
+    let Some(mut r) = rig_with(with_host(HostCpu { dczid: 5, ..real })) else {
+        return;
+    };
+    let (ev, mem) = dc_zva_guest(&mut r);
+    assert_eq!(ev, EMULATE, "{}", r.describe(ev));
+    assert_eq!(r.k.regs_mut().pc, CODE + 4, "pc at the DC ZVA");
+    assert_eq!(r.k.regs_mut().x[0], real.dczid | DZP);
+    assert_eq!(mem, [0xa5; 192], "nothing zeroed");
+}
+
+/// Each instruction at `at + 4` (after a NOP), then SVC: EMULATE with the pc at it and every
+/// register as before.
+fn expect_emulate(r: &mut Rig, insns: &[u32]) {
+    let mut at = CODE;
+    for (n, &insn) in insns.iter().enumerate() {
+        r.start(at, &[a64::nop(), insn, a64::svc(0)]);
+        fill_regs(&mut r.k, n as u64 + 21);
+        r.k.regs_mut().pc = at;
+        let mut want = *r.k.regs_mut();
+        let ev = r.run_alone();
+        assert_eq!(ev, EMULATE, "{insn:#010x}: {}", r.describe(ev));
+        assert_eq!(r.k.regs_mut().pc, at + 4, "{insn:#010x}: pc at it");
+        assert_eq!(r.k.cpu_mut().ev_addr, at + 4);
+        want.pc = at + 4;
+        same_regs(r.k.regs_mut(), &want, &format!("{insn:#010x}"));
+        at += PAGE;
+    }
+}
+
+/// kwemu answers the ID registers (F13): EL0's MRS of them traps, as 6.8's table says.
+#[test]
+fn mrs_midr_returns_emulate() {
+    let Some(mut r) = rig() else { return };
+    let regs = [
+        sr::MIDR_EL1,
+        sr::MPIDR_EL1,
+        sr::REVIDR_EL1,
+        sr::ID_AA64PFR0_EL1,
+        sr::ID_AA64ISAR0_EL1,
+        sr::ID_AA64MMFR0_EL1,
+    ];
+    let insns: Vec<u32> = regs.iter().map(|&s| a64::mrs(3, s)).collect();
+    expect_emulate(&mut r, &insns);
+}
+
+/// SVE and SME stay off (CPACR_EL1.ZEN = SMEN = 0): kwemu raises SIGILL for them (6.8).
+#[test]
+fn sve_returns_emulate() {
+    let Some(mut r) = rig() else { return };
+    expect_emulate(
+        &mut r,
+        &[
+            a64::rdvl(0, 1),
+            a64::ptrue_b(0),
+            a64::rdsvl(0, 1),
+            a64::smstart(),
+        ],
+    );
+}
+
+#[test]
+fn a_host_without_lse_turns_the_lane_off() {
+    let Some(real) = host_cpu() else { return };
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let k = MiniKernel::new(4);
+    let o = with_host(HostCpu { lse: false, ..real });
+    // SAFETY: `k` outlives both Lanes.
+    let off = unsafe { Lane::open(k.base(), k.mem_len(), 1, o) }.err();
+    assert_eq!(off, Some(Off::NoLse));
+    assert_eq!(Off::NoLse.to_string(), "host CPU lacks LSE");
+    // Refused before any VM was made: the process's slot is free.
+    // SAFETY: as above.
+    let lane = unsafe { Lane::open(k.base(), k.mem_len(), 1, LaneOptions::default()) };
+    assert!(lane.is_ok(), "{:?}", lane.err());
+    drop(lane);
+    drop(k);
+}
+
+/// kwemu advertises neither DIT nor SSBS (no HWCAP bit; their MSR is ILLEGAL there). This CPU runs
+/// MSR DIT natively, and PSTATE.DIT holds across exits inside one run, but a kernel round trip
+/// rebuilds PSTATE from kw_regs' NZCV: a known difference (R29), pinned here.
+#[test]
+fn pstate_dit_is_not_kept_across_a_kernel_round_trip() {
+    let Some(mut r) = rig() else { return };
+    r.k.map(DATA, pte::USER_RW);
+    // Set DIT, touch DATA (a fill exit inside the run), read DIT; SVC; read DIT; SVC.
+    let mut code = a64::mov64(0, 1 << 24).to_vec();
+    code.extend(a64::mov64(4, DATA));
+    code.extend([
+        a64::msr(sr::DIT, 0),
+        a64::ldr_x(3, 4, 0),
+        a64::mrs(1, sr::DIT),
+        a64::svc(0),
+        a64::mrs(2, sr::DIT),
+        a64::svc(0),
+    ]);
+    r.start(CODE, &code);
+    let before = r.lane.stats();
+    let ev = r.run_alone();
+    assert_eq!(ev, SYSCALL, "{}", r.describe(ev));
+    assert!(delta(&r.lane.stats(), &before).exits_fill >= 1);
+    assert_eq!(
+        r.k.regs_mut().x[1],
+        1 << 24,
+        "set natively, kept across the fill"
+    );
+    let ev = r.run_alone();
+    assert_eq!(ev, SYSCALL, "{}", r.describe(ev));
+    assert_eq!(r.k.regs_mut().x[2], 0, "gone after the round trip");
+}
+
+/// One CPU: a shadow leaf that grants more than the kernel's is confirmed at the next entry,
+/// counted and logged once while it stays, and again if it comes back.
+#[test]
+fn check_mode_confirms_a_planted_mismatch() {
+    if env::var_os(CHILD).is_some() {
+        return planted_mismatch_child();
+    }
+    let out = run_child("check_mode_confirms_a_planted_mismatch");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");
+    if let Some(line) = stdout.lines().find(|l| l.starts_with("skipped:")) {
+        println!("{line}");
+        return;
+    }
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[host] native lane: check: "))
+        .collect();
+    assert_eq!(lines.len(), 2, "one line per mismatch:\n{stderr}");
+    for l in lines {
+        assert!(l.contains(&format!("va 0x{DATA:x}")), "{l}");
+    }
+}
+
+fn planted_mismatch_child() {
+    let o = LaneOptions {
+        check: true,
+        ..LaneOptions::default()
+    };
+    let Some(mut r) = rig_with(o) else { return };
+    r.k.map(DATA, pte::USER_R);
+    let mut code = a64::mov64(1, DATA).to_vec();
+    code.extend([a64::ldr_x(0, 1, 0), a64::svc(0), a64::b(-8)]);
+    r.start(CODE, &code);
+    r.syscall();
+    for (round, want) in [(0, 1), (1, 2)] {
+        assert_eq!(
+            r.lane.stats().check_mismatches,
+            round,
+            "round {round}: before the plant"
+        );
+        assert!(r.cpu.test_corrupt_leaf(DATA), "the load mapped DATA");
+        for i in 0..5 {
+            r.syscall();
+            assert_eq!(
+                r.lane.stats().check_mismatches,
+                want,
+                "round {round}, entry {i}"
+            );
+        }
+        // The kernel's flush drops the bad leaf; the next load maps it read-only again.
+        r.cpu.flush(r.k.cpu_addr(), DATA, DATA + PAGE);
+        r.syscall();
+    }
+}
+
+/// Every single-CPU guest of the engine tests again, with check mode on: no run may confirm a
+/// mismatch. Left out: the_spike_numbers_hold (timing only), the_time_map_works_on_every_cpu
+/// (two CPUs), tests without a guest, and the planted mismatch.
+#[test]
+fn check_mode_is_clean_over_the_engine_tests() {
+    macro_rules! named {
+        ($($f:ident),* $(,)?) => { [$((stringify!($f), $f as fn())),*] };
+    }
+    let guests = named![
+        getppid_loop_returns_syscalls,
+        first_touch_faults_then_fills,
+        a_store_to_a_clean_page_faults_write,
+        regs_survive_a_syscall_exactly,
+        pmu_access_at_el0_returns_emulate,
+        udf_returns_emulate_with_pc_at_it,
+        brk_is_breakpoint_with_its_insn,
+        an_unaligned_ldxr_is_misaligned,
+        pc_top_byte_is_cleared_and_pc_at_2_pow_48_faults_exec,
+        the_upper_half_and_unmapped_addresses_fault,
+        hvc_smc_msr_el1_eret_at_el0_return_emulate,
+        // The guest of a_ppn_outside_memory_faults_and_logs_once.
+        ppn_outside_memory_child,
+        wfi_and_wfe_do_not_exit,
+        a_flushed_page_faults_again,
+        set_pgd_drops_every_translation,
+        remap_maps_new_memory_in_place_of_the_old,
+        a_spinning_guest_returns_budget_within_a_slice,
+        budget_zero_on_entry_returns_at_once,
+        an_irq_word_set_before_run_returns_interrupt,
+        a_kick_from_another_thread_returns_interrupt,
+        a_kick_never_loses_the_word,
+        preemption_keeps_exact_registers,
+        the_counter_reads_with_no_trap_and_tracks_the_clock,
+        a_kick_without_bits_only_runs_again,
+        el0_cannot_touch_the_slice_timer,
+        an_entry_after_a_long_syscall_costs_one_exit,
+        after_reset_the_counter_follows_the_clock_again,
+        an_exec_fill_cleans_the_icache,
+        el0_cache_maintenance_runs_without_exits,
+        ctr_el0_reads_kwemu_value_with_lowered_lines,
+        dczid_follows_the_real_block,
+        mrs_midr_returns_emulate,
+        sve_returns_emulate,
+        pstate_dit_is_not_kept_across_a_kernel_round_trip,
+    ];
+    /// Turns the sweep off again, also when a guest's assertion unwinds.
+    struct SweepOff;
+    impl Drop for SweepOff {
+        fn drop(&mut self) {
+            SWEEP.set(false);
+        }
+    }
+    SWEEP.set(true);
+    let _off = SweepOff;
+    for (name, guest) in guests {
+        let before = SWEEP_RUNS.get();
+        guest();
+        println!("check mode: {name}: {} runs", SWEEP_RUNS.get() - before);
+    }
+    println!("check mode: {} runs in all, no mismatch", SWEEP_RUNS.get());
 }

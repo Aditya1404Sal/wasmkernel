@@ -13,7 +13,11 @@ pub mod sr {
     use super::sysreg;
 
     pub const MIDR_EL1: u32 = sysreg(3, 0, 0, 0, 0);
+    pub const MPIDR_EL1: u32 = sysreg(3, 0, 0, 0, 5);
+    pub const REVIDR_EL1: u32 = sysreg(3, 0, 0, 0, 6);
+    pub const ID_AA64PFR0_EL1: u32 = sysreg(3, 0, 0, 4, 0);
     pub const ID_AA64ISAR0_EL1: u32 = sysreg(3, 0, 0, 6, 0);
+    pub const ID_AA64MMFR0_EL1: u32 = sysreg(3, 0, 0, 7, 0);
     pub const TPIDR_EL1: u32 = sysreg(3, 0, 13, 0, 4);
     pub const CTR_EL0: u32 = sysreg(3, 3, 0, 0, 1);
     pub const DCZID_EL0: u32 = sysreg(3, 3, 0, 0, 7);
@@ -23,6 +27,8 @@ pub mod sr {
     pub const CNTV_CTL_EL0: u32 = sysreg(3, 3, 14, 3, 1);
     pub const CNTV_CVAL_EL0: u32 = sysreg(3, 3, 14, 3, 2);
     pub const NZCV: u32 = sysreg(3, 3, 4, 2, 0);
+    pub const DIT: u32 = sysreg(3, 3, 4, 2, 5);
+    pub const SSBS: u32 = sysreg(3, 3, 4, 2, 6);
     pub const FPCR: u32 = sysreg(3, 3, 4, 4, 0);
     pub const FPSR: u32 = sysreg(3, 3, 4, 4, 1);
     pub const PMCR_EL0: u32 = sysreg(3, 3, 9, 12, 0);
@@ -133,6 +139,10 @@ pub fn br(rn: u32) -> u32 {
     0xD61F_0000 | r(rn) << 5
 }
 
+pub fn blr(rn: u32) -> u32 {
+    0xD63F_0000 | r(rn) << 5
+}
+
 pub fn cbnz(rt: u32, off: i32) -> u32 {
     assert!(off % 4 == 0 && (-(1 << 20)..(1 << 20)).contains(&off));
     0xB500_0000 | ((off >> 2) as u32 & 0x7FFFF) << 5 | r(rt)
@@ -178,6 +188,29 @@ pub fn ic_ivau(rt: u32) -> u32 {
 
 pub fn dc_zva(rt: u32) -> u32 {
     0xD50B_7420 | r(rt)
+}
+
+/// RDVL Xd, #imm (SVE).
+pub fn rdvl(rd: u32, imm6: i32) -> u32 {
+    assert!((-32..32).contains(&imm6));
+    0x04BF_5000 | (imm6 as u32 & 0x3f) << 5 | r(rd)
+}
+
+/// RDSVL Xd, #imm (SME).
+pub fn rdsvl(rd: u32, imm6: i32) -> u32 {
+    assert!((-32..32).contains(&imm6));
+    0x04BF_5800 | (imm6 as u32 & 0x3f) << 5 | r(rd)
+}
+
+/// PTRUE Pd.B (SVE), all elements.
+pub fn ptrue_b(pd: u32) -> u32 {
+    assert!(pd < 16);
+    0x2518_E3E0 | pd
+}
+
+/// SMSTART (SME): MSR SVCRSMZA, #1.
+pub fn smstart() -> u32 {
+    0xD503_477F
 }
 
 pub fn dsb_ish() -> u32 {

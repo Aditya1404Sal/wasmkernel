@@ -6,9 +6,13 @@
 
 #[allow(
     dead_code,
-    reason = "the engine calls the vCPU's own setters, which report errors; Task 7 reads the ID registers"
+    reason = "the engine calls the vCPU's own setters, which report errors; the probe reads ID registers through the feature-register API"
 )]
 mod backend;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+mod check;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+mod codegen;
 pub mod contract;
 mod engine;
 #[cfg_attr(
@@ -20,6 +24,11 @@ mod exits;
     not(all(target_arch = "aarch64", target_os = "macos")),
     allow(dead_code, reason = "no backend on this host yet")
 )]
+mod features;
+#[cfg_attr(
+    not(all(target_arch = "aarch64", target_os = "macos")),
+    allow(dead_code, reason = "no backend on this host yet")
+)]
 mod guestmem;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[doc(hidden)]
@@ -27,7 +36,10 @@ pub mod hvf;
 #[allow(dead_code, reason = "the ring fields serve plan Task 14")]
 mod layout;
 mod off;
-#[allow(dead_code, reason = "check mode (plan Task 7) compares the whole tree")]
+#[cfg_attr(
+    not(all(target_arch = "aarch64", target_os = "macos")),
+    allow(dead_code, reason = "no backend on this host yet")
+)]
 mod shadow;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod stub;
@@ -39,6 +51,8 @@ mod vcpu;
 mod vm;
 
 pub use engine::{Kicker, Lane, LaneCpu, LaneOptions, RUN_FATAL, RingMode, Stats};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use features::HostCpu;
 pub use off::Off;
 
 /// Hypervisor.framework allows one VM per process: every unit test that makes one holds this.

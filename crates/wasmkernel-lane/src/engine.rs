@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub use crate::Off;
 use crate::backend::ExitHandle;
 use crate::contract::WKCPU_VERSION;
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::features::HostCpu;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use crate::{hvf::HvfExit as CpuExit, vcpu::Runner, vm::Vm};
@@ -39,6 +41,9 @@ pub struct LaneOptions {
     pub rings: RingMode,
     /// Shadow-table pool per vCPU: whole 4 KiB pages, 16 KiB to 32 MiB.
     pub pool_bytes: usize,
+    /// Stands in for the host CPU's probe (tests only).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub test_host_cpu: Option<HostCpu>,
 }
 
 impl Default for LaneOptions {
@@ -47,6 +52,8 @@ impl Default for LaneOptions {
             check: false,
             rings: RingMode::Auto,
             pool_bytes: 32 << 20,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_host_cpu: None,
         }
     }
 }
@@ -105,6 +112,8 @@ counters! {
     exit_ns,
     /// Aborts on kernel tables that point outside the memory (6.6).
     bad_tables,
+    /// Mismatches check mode confirmed, each counted once (6.6).
+    check_mismatches,
 }
 
 /// The vCPU may run: a kicker must force it out (6.5).
@@ -137,6 +146,12 @@ pub struct Lane {
         allow(dead_code, reason = "no backend on this host yet")
     )]
     pub(crate) bad_logged: AtomicBool,
+    /// Check mode (6.6) on every CPU.
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code, reason = "no backend on this host yet")
+    )]
+    pub(crate) check: bool,
     /// Why a `remap` failed: every later run ends the machine.
     broken: Mutex<Option<String>>,
     is_broken: AtomicBool,
@@ -155,12 +170,17 @@ impl Lane {
         cpus: u32,
         o: LaneOptions,
     ) -> Result<Arc<Lane>, Off> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let host = o.test_host_cpu;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let host = None;
         // SAFETY: the caller's contract is `Vm::open`'s.
-        let vm = unsafe { Vm::open(base, len, cpus, o.pool_bytes) }?;
+        let vm = unsafe { Vm::open(base, len, cpus, o.pool_bytes, host) }?;
         Ok(Arc::new(Lane {
             vm,
             cpus: (0..cpus).map(|_| CpuSlot::default()).collect(),
             bad_logged: AtomicBool::new(false),
+            check: o.check,
             broken: Mutex::new(None),
             is_broken: AtomicBool::new(false),
         }))
@@ -332,6 +352,12 @@ impl LaneCpu {
         }
     }
 
+    /// Gives the shadow leaf of `va` EL0 write, whatever the kernel allows; false if unmapped.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_corrupt_leaf(&mut self, va: u64) -> bool {
+        self.runner.as_mut().is_ok_and(|r| r.corrupt_leaf(va))
+    }
+
     /// Why `run` returned `RUN_FATAL`, for `[host] fatal: native lane: WHY`.
     pub fn fatal(&self) -> Option<&str> {
         match &self.runner {
@@ -358,6 +384,7 @@ impl Drop for LaneCpu {
 mod unsupported {
     use super::{CpuSlot, Lane, Off};
     use crate::backend::ExitHandle;
+    use crate::features::HostCpu;
 
     pub(crate) enum CpuExit {}
 
@@ -370,7 +397,13 @@ mod unsupported {
     pub(crate) enum Vm {}
 
     impl Vm {
-        pub(crate) unsafe fn open(_: *mut u8, _: usize, _: u32, _: usize) -> Result<Vm, Off> {
+        pub(crate) unsafe fn open(
+            _: *mut u8,
+            _: usize,
+            _: u32,
+            _: usize,
+            _: Option<HostCpu>,
+        ) -> Result<Vm, Off> {
             Err(if cfg!(target_arch = "aarch64") {
                 Off::Failed("the native lane has no backend for this OS yet".into())
             } else {
@@ -411,6 +444,11 @@ mod unsupported {
         }
 
         pub(crate) fn set_fatal(&mut self, _: String) {
+            match *self {}
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        pub(crate) fn corrupt_leaf(&mut self, _: u64) -> bool {
             match *self {}
         }
 
