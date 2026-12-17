@@ -1,17 +1,17 @@
-From 76a3cc4286c68424a6b258210397a30a2c7a410d Mon Sep 17 00:00:00 2001
+From c3bb9a08ef47f94f8de8dac38542fef2419b1e19 Mon Sep 17 00:00:00 2001
 From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
 Date: Thu, 17 Dec 2026 16:17:38 +0530
 Subject: [PATCH] kernel: add a vdso whose clocks read the hardware counter on
  a host cpu engine
 
-On a host cpu engine every system call leaves the hardware VM, so clock_gettime should not be one. The new Linux patch gives user mode arm64's vDSO, built with Zig: on the engine its clock calls read CNTVCT_EL0 through a time map the host writes, and on kwemu, whose counter counts instructions, the clock mode is NONE, so clock_gettime makes the system call as before. kwtest gets a row that calls the vDSO's clock calls between two system calls on each CPU, kwtest's and abitest's auxv rows now expect AT_SYSINFO_EHDR, and kernel/build.sh hands its Zig to make for the vDSO.
+On a host cpu engine every system call leaves the hardware VM, so clock_gettime should not be one. The new Linux patch gives user mode arm64's vDSO, built with Zig: on the engine its clock calls read CNTVCT_EL0 through a time map the host writes, and on kwemu, whose counter counts instructions, the clock mode is NONE, so clock_gettime makes the system call as before. kwtest gets a row that calls the vDSO's clock calls between two system calls on each CPU and checks that [vvar] (r--p), [vdso] (r-xp) and [sigpage] follow one another, kwtest's and abitest's auxv rows now expect AT_SYSINFO_EHDR, and kernel/build.sh hands its Zig to make for the vDSO.
 ---
  guest/src/test/abitest.c                   |  10 +-
- guest/src/test/kwtest.c                    | 105 ++-
+ guest/src/test/kwtest.c                    | 122 ++-
  kernel/build.sh                            |   4 +-
  kernel/patches/linux/series                |   1 +
- kernel/patches/linux/wasm-add-a-vdso.patch | 823 +++++++++++++++++++++
- 5 files changed, 933 insertions(+), 10 deletions(-)
+ kernel/patches/linux/wasm-add-a-vdso.patch | 848 +++++++++++++++++++++
+ 5 files changed, 970 insertions(+), 15 deletions(-)
  create mode 100644 kernel/patches/linux/wasm-add-a-vdso.patch
 
 diff --git a/guest/src/test/abitest.c b/guest/src/test/abitest.c
@@ -50,10 +50,32 @@ index 6a6ce5f..350498b 100644
  	      "personality(PER_LINUX32) = -EINVAL");
  	check(sys(NR_mmap, 0, 4096, 3, 0x22, -1, 1) == -22, "mmap with an unaligned offset: -EINVAL");
 diff --git a/guest/src/test/kwtest.c b/guest/src/test/kwtest.c
-index 357e629..b3a72bf 100644
+index 357e629..039a433 100644
 --- a/guest/src/test/kwtest.c
 +++ b/guest/src/test/kwtest.c
-@@ -348,6 +348,101 @@ static int find_map(const char *name, unsigned long *start, unsigned long *end)
+@@ -332,22 +332,124 @@ static void on_sigpage(int sig, siginfo_t *si, void *uc)
+ 	fr_lr = (unsigned long)__builtin_return_address(0);
+ }
+ 
+-/* The start and end of the mapping named `name` in /proc/self/maps. */
+-static int find_map(const char *name, unsigned long *start, unsigned long *end)
++/* The start, end and rights (perms, or NULL) of the mapping named `name` in /proc/self/maps. */
++static int find_map(const char *name, unsigned long *start, unsigned long *end, char perms[5])
+ {
+-	char line[512];
++	char line[512], p[5] = "";
+ 	FILE *f = fopen("/proc/self/maps", "r");
+ 	int found = 0;
+ 
+ 	if (!f)
+ 		return 0;
+ 	while (!found && fgets(line, sizeof(line), f))
+-		if (strstr(line, name) && sscanf(line, "%lx-%lx", start, end) == 2)
++		if (strstr(line, name) && sscanf(line, "%lx-%lx %4s", start, end, p) == 3)
+ 			found = 1;
++	if (perms)
++		memcpy(perms, p, sizeof(p));
+ 	fclose(f);
  	return found;
  }
  
@@ -102,7 +124,7 @@ index 357e629..b3a72bf 100644
 +
 +/*
 + * The vDSO's clock calls between two system calls on each CPU, in order (on kwemu, mode NONE,
-+ * clock_gettime makes the system call); clock_getres equal; [vvar] ends where [vdso] starts.
++ * clock_gettime makes the system call); clock_getres equal; [vvar] r--p, [vdso] r-xp, [sigpage].
 + */
 +static void vdso_checks(void)
 +{
@@ -111,8 +133,11 @@ index 357e629..b3a72bf 100644
 +	int (*vgettime)(clockid_t, struct timespec *) = vdso_sym("__kernel_clock_gettime");
 +	int (*vgettod)(struct timeval *, void *) = vdso_sym("__kernel_gettimeofday");
 +	int (*vgetres)(clockid_t, struct timespec *) = vdso_sym("__kernel_clock_getres");
-+	unsigned long ehdr = getauxval(AT_SYSINFO_EHDR), vs = 0, ve = 0, ds = 0, de = 0, all = 0, cpus = 0;
-+	int maps = find_map("[vdso]", &vs, &ve) && find_map("[vvar]", &ds, &de);
++	unsigned long ehdr = getauxval(AT_SYSINFO_EHDR), vs = 0, ve = 0, ds = 0, de = 0, ss = 0, se = 0;
++	unsigned long all = 0, cpus = 0;
++	char vp[5] = "", dp[5] = "";
++	int maps = find_map("[vdso]", &vs, &ve, vp) && find_map("[vvar]", &ds, &de, dp) &&
++		   find_map("[sigpage]", &ss, &se, NULL);
 +	long rounds = 0, bad = 0;
 +
 +	syscall(SYS_sched_getaffinity, 0, sizeof(all), &all);
@@ -146,16 +171,18 @@ index 357e629..b3a72bf 100644
 +	}
 +	if (all)
 +		syscall(SYS_sched_setaffinity, 0, sizeof(all), &all);
-+	CHECK(vgettime && vgettod && vgetres && maps && rounds && !bad && ehdr == vs && de == vs,
++	CHECK(vgettime && vgettod && vgetres && maps && rounds && !bad && ehdr == vs && de == vs &&
++	      ss == ve && !strcmp(dp, "r--p") && !strcmp(vp, "r-xp"),
 +	      "vdso: clock_gettime through the vdso equals the syscall: %ld rounds on CPUs %#lx, %ld bad "
-+	      "(6 clocks, gettimeofday, clock_getres); AT_SYSINFO_EHDR %#lx, [vvar] %#lx-%#lx, [vdso] %#lx-%#lx",
-+	      rounds, cpus, bad, ehdr, ds, de, vs, ve);
++	      "(6 clocks, gettimeofday, clock_getres); AT_SYSINFO_EHDR %#lx, [vvar] %#lx-%#lx %s, "
++	      "[vdso] %#lx-%#lx %s, [sigpage] at %#lx",
++	      rounds, cpus, bad, ehdr, ds, de, dp, vs, ve, vp, ss);
 +}
 +
  static void isa_checks(void)
  {
  	char feats[512] = "", cmdline[1024] = "", mask[256] = "-", line[256];
-@@ -437,10 +532,10 @@ static void isa_checks(void)
+@@ -437,10 +539,10 @@ static void isa_checks(void)
  		CHECK(isar0 == want_isar0 && (!(hwcap & (1UL << 21)) || (hwcap & (1UL << 6))),
  		      "ID_AA64ISAR0_EL1 %#lx matches AT_HWCAP (want %#lx); SHA512 only with SHA2", isar0, want_isar0);
  	}
@@ -168,7 +195,16 @@ index 357e629..b3a72bf 100644
  	      getauxval(AT_HWCAP2), getauxval(29), getauxval(AT_SYSINFO_EHDR),
  	      getauxval(AT_PLATFORM) ? (char *)getauxval(AT_PLATFORM) : "-", getauxval(51));
  
-@@ -589,13 +684,14 @@ static void isa_checks(void)
+@@ -574,7 +676,7 @@ static void isa_checks(void)
+ 	 */
+ 	unsigned long sp_start = 0, sp_end = 0;
+ 	struct k_sigaction_ ksa = { on_sigpage, SA_SIGINFO, NULL, 0 }, kold;
+-	int have_map = find_map("[sigpage]", &sp_start, &sp_end);
++	int have_map = find_map("[sigpage]", &sp_start, &sp_end, NULL);
+ 	fr_ran = 0;
+ 	fr_lr = 0;
+ 	syscall(SYS_rt_sigaction, SIGUSR2, &ksa, &kold, 8);
+@@ -589,13 +691,14 @@ static void isa_checks(void)
  	      "signal return: without SA_RESTORER to [sigpage] %#lx (lr %#lx), with it (musl) to %#lx",
  	      sp_start, lr_sigpage, fr_lr);
  
@@ -185,7 +221,7 @@ index 357e629..b3a72bf 100644
  }
  
  /*
-@@ -5626,6 +5722,7 @@ int main(int argc, char **argv)
+@@ -5626,6 +5729,7 @@ int main(int argc, char **argv)
  		mkdir("/proc", 0555);
  		mount("proc", "/proc", "proc", 0, NULL);
  		wait_cpus();
@@ -221,10 +257,10 @@ index 48d63d1..2f31c1a 100644
 +wasm-add-a-vdso.patch
 diff --git a/kernel/patches/linux/wasm-add-a-vdso.patch b/kernel/patches/linux/wasm-add-a-vdso.patch
 new file mode 100644
-index 0000000..c006e1f
+index 0000000..cba207b
 --- /dev/null
 +++ b/kernel/patches/linux/wasm-add-a-vdso.patch
-@@ -0,0 +1,823 @@
+@@ -0,0 +1,848 @@
 +From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 +From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
 +Date: Thu, 17 Dec 2026 16:17:14 +0530
@@ -251,6 +287,14 @@ index 0000000..c006e1f
 +and after a restore writes the mode under the data page's sequence
 +count too, so a process restored on the other engine never reads a
 +counter its engine does not keep.
++
++The counter read is ordered before the sequence re-check by a load
++that depends on it, as arm64's arch_counter_enforce_ordering() does:
++DMB does not order system-register reads. The image is built with x18
++reserved, as arm64's is, for userlands that keep x18 (Android's shadow
++call stack); zig cc drops -ffixed-x18, so the CPU feature reserve_x18
++does it, and the build fails if the image uses x18. The probe sets the
++mode of the base clocks only, so POSIX_AUX_CLOCKS must stay off.
 +---
 + arch/wasm/Kconfig                         |   4 +
 + arch/wasm/include/asm/clocksource.h       |   7 ++
@@ -258,21 +302,21 @@ index 0000000..c006e1f
 + arch/wasm/include/asm/mmu.h               |   1 +
 + arch/wasm/include/asm/vdso.h              |  22 ++++
 + arch/wasm/include/asm/vdso/clocksource.h  |   9 ++
-+ arch/wasm/include/asm/vdso/gettimeofday.h |  91 +++++++++++++++
-+ arch/wasm/include/asm/vdso/processor.h    |  19 ++++
++ arch/wasm/include/asm/vdso/gettimeofday.h |  97 +++++++++++++++
++ arch/wasm/include/asm/vdso/processor.h    |  19 +++
 + arch/wasm/include/asm/vdso/time_data.h    |  18 +++
 + arch/wasm/include/asm/vdso/vsyscall.h     |  23 ++++
 + arch/wasm/kernel/Makefile                 |   1 +
 + arch/wasm/kernel/time.c                   |   2 +
-+ arch/wasm/kernel/vdso.c                   | 132 ++++++++++++++++++++++
-+ arch/wasm/kernel/vdso/Makefile            |  55 +++++++++
++ arch/wasm/kernel/vdso.c                   | 137 ++++++++++++++++++++++
++ arch/wasm/kernel/vdso/Makefile            |  61 ++++++++++
 + arch/wasm/kernel/vdso/sigreturn.S         |  16 +++
 + arch/wasm/kernel/vdso/vdso.lds.S          |  80 +++++++++++++
-+ arch/wasm/kernel/vdso/vdsoc.c             |  44 ++++++++
++ arch/wasm/kernel/vdso/vdsoc.c             |  44 +++++++
 + arch/wasm/kernel/vdso/vgettimeofday.c     |  24 ++++
-+ arch/wasm/mm/sigpage.c                    |  13 ++-
++ arch/wasm/mm/sigpage.c                    |  13 +-
 + arch/wasm/mm/wkcpu.c                      |  12 +-
-+ 20 files changed, 571 insertions(+), 8 deletions(-)
++ 20 files changed, 588 insertions(+), 8 deletions(-)
 + create mode 100644 arch/wasm/include/asm/clocksource.h
 + create mode 100644 arch/wasm/include/asm/vdso.h
 + create mode 100644 arch/wasm/include/asm/vdso/clocksource.h
@@ -394,7 +438,7 @@ index 0000000..c006e1f
 +new file mode 100644
 +--- /dev/null
 ++++ b/arch/wasm/include/asm/vdso/gettimeofday.h
-+@@ -0,0 +1,91 @@
++@@ -0,0 +1,97 @@
 ++/* SPDX-License-Identifier: GPL-2.0-only */
 ++#ifndef __ASM_VDSO_GETTIMEOFDAY_H
 ++#define __ASM_VDSO_GETTIMEOFDAY_H
@@ -460,12 +504,18 @@ index 0000000..c006e1f
 ++{
 ++	const struct arch_vdso_time_data *map = &vd->arch_data;
 ++	s64 delta;
-++	u64 cnt;
+++	u64 cnt, tmp;
 ++
 ++	/* Raced with a switch to NONE: the core reads again and falls back. */
 ++	if (clock_mode == VDSO_CLOCKMODE_NONE)
 ++		return 0;
 ++	asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r" (cnt) :: "memory");
+++	/*
+++	 * As arm64's arch_counter_enforce_ordering(): a load that depends on cnt keeps the
+++	 * read before the seq re-check, which DMB does not order.
+++	 */
+++	asm volatile("eor %0, %1, %1\n\tadd %0, sp, %0\n\tldr xzr, [%0]"
+++		     : "=r" (tmp) : "r" (cnt));
 ++	delta = cnt - map->counter;
 ++	if (delta < 0)
 ++		delta = 0;
@@ -594,7 +644,7 @@ index 0000000..c006e1f
 +new file mode 100644
 +--- /dev/null
 ++++ b/arch/wasm/kernel/vdso.c
-+@@ -0,0 +1,132 @@
++@@ -0,0 +1,137 @@
 ++// SPDX-License-Identifier: GPL-2.0-only
 ++/*
 ++ * The vDSO (vdso/) and its data pages, beside [sigpage]. Clock mode per engine: NONE on kwemu
@@ -616,7 +666,12 @@ index 0000000..c006e1f
 ++#include <asm/vdso.h>
 ++#include <asm/wkcpu.h>
 ++
-++/* The layout of the time map (6.2's time-map: 24 bytes). */
+++/* kw_vdso_probed() sets the mode of the CS_BASES clocks only, not of auxiliary clocks. */
+++#ifdef CONFIG_POSIX_AUX_CLOCKS
+++#error "the vDSO's clock mode is not kept on the auxiliary clocks"
+++#endif
+++
+++/* The map that the host's wasmkernel:cpu time-map import writes: 24 bytes. */
 ++static_assert(sizeof(struct arch_vdso_time_data) == 24);
 ++static_assert(offsetof(struct arch_vdso_time_data, ns) == 8);
 ++static_assert(offsetof(struct arch_vdso_time_data, mult) == 16);
@@ -731,7 +786,7 @@ index 0000000..c006e1f
 +new file mode 100644
 +--- /dev/null
 ++++ b/arch/wasm/kernel/vdso/Makefile
-+@@ -0,0 +1,55 @@
++@@ -0,0 +1,61 @@
 ++# SPDX-License-Identifier: GPL-2.0-only
 ++#
 ++# The vDSO is arm64 user code: Zig's clang builds it as an aarch64 shared
@@ -742,17 +797,19 @@ index 0000000..c006e1f
 ++ZIG ?= zig
 ++VDSO_CC = $(ZIG) cc -target aarch64-linux-none
 ++VDSO_LD = $(ZIG) ld.lld
+++# zig cc drops -ffixed-x18 (its CPU model's -reserve-x18 comes later): reserve x18 in the CPU.
+++VDSO_MCPU := -mcpu=generic+reserve_x18
 ++
 ++# The kernel's include paths and defines only: its compiler flags are wasm64's.
 ++VDSO_CPPFLAGS := -nostdinc -D__KERNEL__ -DBUILD_VDSO -DDISABLE_BRANCH_PROFILING \
 ++		 $(LINUXINCLUDE)
 ++VDSO_CFLAGS := $(VDSO_CPPFLAGS) -include $(srctree)/include/linux/compiler_types.h \
-++	       -std=gnu11 -O2 -mcpu=generic -fPIC -fno-common -fno-builtin \
-++	       -fno-stack-protector -fno-sanitize=all -ffixed-x18 \
+++	       -std=gnu11 -O2 $(VDSO_MCPU) -fPIC -fno-common -fno-builtin \
+++	       -fno-stack-protector -fno-sanitize=all \
 ++	       -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-strict-aliasing \
 ++	       -Wall -Wundef -Wstrict-prototypes -Wno-trigraphs -Wno-pointer-sign \
 ++	       -Werror=implicit-function-declaration
-++VDSO_AFLAGS := $(VDSO_CPPFLAGS) -D__ASSEMBLY__ -mcpu=generic
+++VDSO_AFLAGS := $(VDSO_CPPFLAGS) -D__ASSEMBLY__ $(VDSO_MCPU)
 ++VDSO_LDFLAGS := -shared -soname=linux-vdso.so.1 -Bsymbolic --hash-style=both \
 ++		--build-id=sha1 -n -z noexecstack --strip-all
 ++
@@ -770,7 +827,11 @@ index 0000000..c006e1f
 ++
 ++quiet_cmd_vdsold = VDSOLD  $@
 ++      cmd_vdsold = $(VDSO_LD) $(VDSO_LDFLAGS) -T $(filter-out FORCE,$^) -o $@ && \
-++		   $(cmd_vdso_check)
+++		   $(cmd_vdso_check) && $(cmd_vdso_x18)
+++
+++# arm64 userlands may keep x18 (Android's shadow call stack): the vDSO must not touch it.
+++cmd_vdso_x18 = if $(OBJDUMP) -d --no-show-raw-insn $@ | grep -E '^ +[0-9a-f]+:' | \
+++	       grep -qwE '[xw]18'; then (echo >&2 "$@: the vDSO uses x18"; rm -f $@; /bin/false); fi
 ++
 ++quiet_cmd_vdsoc = VDSOC   $@
 ++      cmd_vdsoc = $(obj)/vdsoc $< $@
