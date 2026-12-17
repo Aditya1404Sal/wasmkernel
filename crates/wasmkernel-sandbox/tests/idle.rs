@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{TempDir, TestSet, config, eventually, slack, stdout, test_set};
+use common::{TempDir, TestSet, config, eventually, live_drops_to, slack, stdout, test_set};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
@@ -143,7 +143,7 @@ fn an_idle_sandbox_is_suspended_and_comes_back_on_the_next_call() {
         "suspended {:?} after the call",
         at - after
     );
-    assert_eq!(sbs.stats().live, 0);
+    live_drops_to(&sbs, 0);
     assert!(info(&sbs, "a").unwrap().saved_bytes.is_some());
     assert_eq!(a.state().unwrap(), State::Suspended);
 
@@ -160,7 +160,7 @@ fn idle_action_stop_ends_the_sandbox() {
     let sbs = sandboxes(&set, Some(&dir.0), |c| c.idle.action = IdleAction::Stop);
     let a = sbs.open("a").unwrap();
     listed_as(&sbs, "a", StateView::Ended);
-    assert_eq!(sbs.stats().live, 0);
+    live_drops_to(&sbs, 0);
     assert_eq!(info(&sbs, "a").unwrap().saved_bytes, None);
     assert_eq!(
         a.run("true", Limits::default()),
@@ -177,7 +177,7 @@ fn without_a_save_dir_idle_stops() {
     let sbs = sandboxes(&set, None, |_| {});
     let a = sbs.open("a").unwrap();
     listed_as(&sbs, "a", StateView::Ended);
-    assert_eq!(sbs.stats().live, 0);
+    live_drops_to(&sbs, 0);
     assert_eq!(
         a.read_file("f", Who::User),
         Err(Error::SandboxEnded("idle".into()))
@@ -296,7 +296,7 @@ fn save_close_and_delete_saved_of_a_suspended_sandbox() {
     let size = info(&sbs, "a").unwrap().saved_bytes;
     assert_eq!(a.save().ok(), size);
     assert_eq!(a.state().unwrap(), State::Suspended);
-    assert_eq!(sbs.stats().live, 0);
+    live_drops_to(&sbs, 0);
 
     // A close keeps its saved state.
     b.close().unwrap();
@@ -330,7 +330,7 @@ fn a_named_handle_restores_a_suspended_sandbox() {
         eventually(limit, || a.state() == Ok(State::Suspended)),
         "a not suspended within {limit:?}"
     );
-    assert_eq!(sbs.stats().live, 0);
+    live_drops_to(&sbs, 0);
     assert_eq!(stdout(&a, "cat f"), "kept\n");
     assert_eq!(a.state(), Ok(State::Running));
     assert_eq!(sbs.stats().live, 1);

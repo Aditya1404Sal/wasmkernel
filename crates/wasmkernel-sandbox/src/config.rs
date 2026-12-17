@@ -142,6 +142,7 @@ pub enum MapShare {
 /// What `Sandboxes::stats` counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
+    /// Sandboxes that hold a machine; it can trail `list()` for a moment after a stop or a suspend.
     pub live: usize,
     pub bases_built: usize,
     pub max_sandboxes: usize,

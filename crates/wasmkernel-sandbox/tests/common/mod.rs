@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use wasmkernel_sandbox::{Cmd, Config, Exit, KernelSet, Kernels, Limits, Sandbox};
+use wasmkernel_sandbox::{Cmd, Config, Exit, KernelSet, Kernels, Limits, Sandbox, Sandboxes};
 
 pub struct TestSet {
     pub dir: PathBuf,
@@ -107,6 +107,19 @@ pub fn eventually(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Waits up to `slack(5 s)` for `stats().live` to be `want`: after a stop or a suspend it can
+/// trail what `list` and `state` show.
+#[track_caller]
+pub fn live_drops_to(sbs: &Sandboxes, want: usize) {
+    let limit = slack(Duration::from_secs(5));
+    let mut last = sbs.stats().live;
+    let dropped = eventually(limit, || {
+        last = sbs.stats().live;
+        last == want
+    });
+    assert!(dropped, "live is {last}, not {want}, after {limit:?}");
 }
 
 struct Unpark(Thread);

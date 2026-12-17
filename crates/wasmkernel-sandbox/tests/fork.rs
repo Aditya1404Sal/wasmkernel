@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{TempDir, TestSet, config, eventually, slack, stdout, test_set};
+use common::{TempDir, TestSet, config, eventually, live_drops_to, slack, stdout, test_set};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use wasmkernel_sandbox::{
@@ -198,7 +198,7 @@ fn a_suspended_parents_fork_starts_from_the_saved_state() {
             .any(|i| i.name == "a" && i.state == StateView::Suspended)
     };
     assert!(eventually(limit, suspended), "a not suspended in {limit:?}");
-    assert_eq!(sbs.stats().live, 0);
+    live_drops_to(&sbs, 0);
 
     let b = a.fork("b").unwrap();
     assert_eq!(b.opened(), Some(Opened::Forked));
