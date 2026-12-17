@@ -2,8 +2,8 @@
 # Build a kernel set that a sums file beside this file describes: unkernel at d972500 plus patches.
 #   SET=Q (default; wasmkernel's tests use it): 0001-stop-secondary-cpus-on-their-own-word.patch,
 #         checked against SHA256SUMS.
-#   SET=R: 0001, then 0002-wasm-run-user-code-on-a-host-cpu-engine.patch, checked against
-#         SHA256SUMS.R. Each set needs its own WORKDIR.
+#   SET=R: 0001, then 0002-wasm-run-user-code-on-a-host-cpu-engine.patch and
+#         0003-wasm-add-a-vdso.patch, checked against SHA256SUMS.R. Each set needs its own WORKDIR.
 #
 # It fails unless the kernels and initramfs files match the set's sums; alpine.erofs needs Alpine's
 # package index from the network and is not compared: it is not reproducible from run to run (its
@@ -20,7 +20,8 @@ case ${SET:=Q} in
   Q) patches=(0001-stop-secondary-cpus-on-their-own-word.patch) sums=SHA256SUMS ;;
   R)
     patches=(0001-stop-secondary-cpus-on-their-own-word.patch
-      0002-wasm-run-user-code-on-a-host-cpu-engine.patch)
+      0002-wasm-run-user-code-on-a-host-cpu-engine.patch
+      0003-wasm-add-a-vdso.patch)
     sums=SHA256SUMS.R
     ;;
   *) echo "unknown SET '$SET': Q or R" >&2; exit 2 ;;
@@ -36,12 +37,20 @@ mkdir -p "$work"
 src=$work/unkernel
 [ -d "$src/.git" ] || git clone "$repo" "$src"
 git -C "$src" checkout --detach "$base"
-# In order; a second run finds each patch in the tree already.
-for patch in "${patches[@]}"; do
-  if git -C "$src" apply --check -R "$here/patches/$patch" 2>/dev/null; then
-    echo "the patch $patch is already applied in $src"
+# In order. A second run finds the patches applied: each builds on the one before, so the last
+# that reverses cleanly ends what is applied.
+applied=0
+for ((i = ${#patches[@]}; i > 0; i--)); do
+  if git -C "$src" apply --check -R "$here/patches/${patches[i - 1]}" 2>/dev/null; then
+    applied=$i
+    break
+  fi
+done
+for ((i = 0; i < ${#patches[@]}; i++)); do
+  if [ "$i" -lt "$applied" ]; then
+    echo "the patch ${patches[i]} is already applied in $src"
   else
-    git -C "$src" apply "$here/patches/$patch"
+    git -C "$src" apply "$here/patches/${patches[i]}"
   fi
 done
 # A copy: a branch renamed in vendor/ must not move another checkout's.

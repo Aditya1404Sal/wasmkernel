@@ -1,6 +1,6 @@
 # The kernel fix and the kernel set
 
-`patches/0001-stop-secondary-cpus-on-their-own-word.patch` is GPL-2.0-only ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), because it changes unkernel's Linux patch (`kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch`). It applies to an unkernel checkout at d972500. `patches/0002-wasm-run-user-code-on-a-host-cpu-engine.patch` is GPL-2.0-only too: it adds a Linux patch to unkernel's series (`kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch`). It applies after 0001 and builds set R (below).
+`patches/0001-stop-secondary-cpus-on-their-own-word.patch` is GPL-2.0-only ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), because it changes unkernel's Linux patch (`kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch`). It applies to an unkernel checkout at d972500. `patches/0002-wasm-run-user-code-on-a-host-cpu-engine.patch` is GPL-2.0-only too: it adds a Linux patch to unkernel's series (`kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch`). It applies after 0001. `patches/0003-wasm-add-a-vdso.patch` is GPL-2.0-only as well: it adds the Linux patch `kernel/patches/linux/wasm-add-a-vdso.patch` to the series, changes kwtest's and abitest's rows for the vDSO (`guest/src/test/`), and makes unkernel's `kernel/build.sh` hand its Zig to the kernel build. It applies after 0002; the three build set R (below).
 
 ## What it does
 
@@ -36,18 +36,20 @@ The tests find the set through `UNKERNEL_TEST_KERNEL` (the bundle) and the relat
 SET=R kernel/build.sh WORKDIR
 ```
 
-Set R is set Q plus `patches/0002-wasm-run-user-code-on-a-host-cpu-engine.patch`: the script applies `0001-stop-secondary-cpus-on-their-own-word.patch`, then 0002, builds as for set Q and checks [SHA256SUMS.R](SHA256SUMS.R). Give it a `WORKDIR` of its own: a second run finds both patches applied, but a set Q workdir lacks 0002. `SET=Q` is the default; any other value stops the script before it does anything.
+Set R (version `d972500+d7.1+wkcpu.1+vdso.1`) is set Q plus `patches/0002-wasm-run-user-code-on-a-host-cpu-engine.patch` and `patches/0003-wasm-add-a-vdso.patch`: the script applies `0001-stop-secondary-cpus-on-their-own-word.patch`, 0002 and 0003 in order, builds as for set Q and checks [SHA256SUMS.R](SHA256SUMS.R). Give it a `WORKDIR` of its own: a second run finds the patches applied (each builds on the one before, so it looks for the last one that reverses cleanly), but a set Q workdir lacks 0002 and 0003. `SET=Q` is the default; any other value stops the script before it does anything.
 
 0002 adds a Linux patch to unkernel's series, `wasm: run user code on a host cpu engine`: a shim in `arch/wasm` that forwards kwemu's `kw_run`, `kw_set_pgd`, TLB flushes and host reset to a host CPU engine, the import module `wasmkernel:cpu` of [wit/cpu.wit](../crates/wasmkernel-lane/wit/cpu.wit) (version 1). CPU 0 probes for the engine at boot and first after a restore, through `unkernel.wasm_driver_wkcpu_init`; the kernel logs `wkcpu: native lane on (version 1)` or `wkcpu: native lane off (WHY)`. A host without the engine answers the probe with -ENODEV, as Node does for any unknown `wasm_driver_*_init`: the kernel logs `wkcpu: native lane off (no host engine)` and runs user code on kwemu as set Q does. The test `wkcpu_header_matches_the_wit` of `wasmkernel-lane` checks the version and every import's name and types in the patch's `asm/wkcpu.h` against the WIT file.
 
-The set in SHA256SUMS.R was built by this script on 2026-12-17 (aarch64 Linux in OrbStack, with a copy of a built checkout's `vendor/`). The first run stopped at the sums check, as SHA256SUMS.R listed an earlier build; SHA256SUMS.R is that run's `SHA256SUMS.built`, so it lists that run's `alpine.erofs`, and the second run matched it. The initramfs files are set Q's:
+0003 adds `wasm: add a vdso`: arm64's vDSO (`__kernel_clock_gettime`, `__kernel_gettimeofday`, `__kernel_clock_getres`, `__kernel_rt_sigreturn`, version `LINUX_2.6.39`), Linux's generic vDSO built by Zig as an aarch64 shared object and embedded in the kernel. Each process gets `[vvar]` (the data pages) and `[vdso]` right before `[sigpage]`, and `AT_SYSINFO_EHDR`. On kwemu the clock mode is NONE: every high-resolution clock call makes the system call, as before (the coarse clocks and `clock_getres` read the data page). On the native lane the vDSO reads `CNTVCT_EL0` and turns it into kernel clock time through the time map the host writes (`time-map` in the WIT file), refreshed at each timekeeping update; the probe sets the mode at boot and after each restore. kwtest's row `vdso: clock_gettime through the vdso equals the syscall` calls the vDSO's clock calls between two system calls on each CPU.
+
+The set in SHA256SUMS.R was built by this script on 2026-12-17 (aarch64 Linux in OrbStack, with a copy of a built checkout's `vendor/`) in a fresh `WORKDIR`. The first run stopped at the sums check, as SHA256SUMS.R listed an earlier build; SHA256SUMS.R took that run's sums, and a second run matched them. The second run's files are the set, so the `alpine.erofs` line is its own. `base.cpio` is set Q's:
 
 ```
-8bde635a4bb1f89675a7025bbcf56d98f202dc5ea566807c9b65f86e6331e2f7  bundle/unkernel.wasm
+b35aeb666e3f76ec81661578c3fbe2f86f351bd881e9ac16c57861fcacc0e8a9  bundle/unkernel.wasm
 f1a88e59fd1ada9549324e681bd81f5e9df9754e6837200af9fbf92b2fb89f98  initramfs/base.cpio
-1a38ed62322bd6edec52ba0b20de77391ac48e676ffc20b2e4e1f5ddeaba1d42  initramfs/base-test.cpio
-1d16bc1d71ec8ab56f584cd37e1452bffde1b293e54235d7cef897cd3adf0b93  smp.wasm
-8b3abb285d3fd1fbe5a33e56fb643cd19911e5b7d3d9aa71e19e0b9db84daf9d  alpine.erofs
+e824d118537e6ab7ab42274139787b3923394c79f8d726121c986cfda19e4b4e  initramfs/base-test.cpio
+83bc811e7057d2aa4d4f8cae4f3e993c03501fda357baad2dda0aedf2074ae88  smp.wasm
+3c808174c2e8aa254464777e11eaa16c47c19cda0c24fe4729a2beb85493f9c6  alpine.erofs
 ```
 
 ## Downloading the set
