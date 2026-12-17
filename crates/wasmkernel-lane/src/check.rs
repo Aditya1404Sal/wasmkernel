@@ -7,9 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::contract::AccessKind;
 use crate::engine::Counters;
 use crate::guestmem::GuestView;
-use crate::shadow::{Mismatch, Shadow};
+use crate::shadow::{Mismatch, Shadow, Walk};
 
 /// A suspect no flush covered for this long, over this many entries, is reported stale.
 const STALE_AFTER: Duration = Duration::from_secs(1);
@@ -51,9 +52,15 @@ impl Check {
         }
     }
 
-    /// (a): each leaf the last fill wrote, against the PTE it was built from; confirmed at once.
-    pub(crate) fn after_fill(&mut self, shadow: &mut Shadow, m: &GuestView, c: &Counters) {
-        for x in shadow.check_fills(m) {
+    /// (a): each leaf the last fill wrote, against the kernel's tables; confirmed at once.
+    pub(crate) fn after_fill(
+        &mut self,
+        shadow: &mut Shadow,
+        m: &GuestView,
+        pgd: u64,
+        c: &Counters,
+    ) {
+        for x in shadow.check_fills(m, pgd) {
             if let Some(line) = self.confirm(&x, c) {
                 eprintln!("{line}");
             }
@@ -127,11 +134,20 @@ impl Check {
     }
 }
 
-/// The log line's detail: the address, the shadow's leaf, the leaf the kernel's tables allow.
+/// The log line's detail: the address, the shadow's leaf, and the EL0 rights and page the
+/// kernel's tables allow.
 fn detail(x: &Mismatch) -> String {
     let kernel = match x.kernel {
-        Some(k) => format!("0x{k:x}"),
-        None => "nothing".to_string(),
+        w @ Walk::Leaf { pa, .. } => {
+            let right = |a, c| if w.allows(a) { c } else { '-' };
+            format!(
+                "{}{}{} on 0x{pa:x}",
+                right(AccessKind::Read, 'r'),
+                right(AccessKind::Write, 'w'),
+                right(AccessKind::Exec, 'x')
+            )
+        }
+        Walk::Fault => "nothing".to_string(),
     };
     format!(
         "va 0x{:x}: the shadow maps 0x{:x}, the kernel's tables allow {kernel}",
@@ -147,7 +163,7 @@ mod tests {
         Mismatch {
             va,
             shadow,
-            kernel: None,
+            kernel: Walk::Fault,
         }
     }
 
@@ -244,14 +260,21 @@ mod tests {
 
     #[test]
     fn the_detail_names_the_address_and_both_sides() {
+        // EL0 read-write where the kernel's leaf has W but not D.
         let x = Mismatch {
             va: 0x80_0000,
             shadow: 0x0060_0000_0040_0743,
-            kernel: Some(0x0060_0000_0040_07c3),
+            kernel: Walk::Leaf {
+                pa: 0x40_0000,
+                r: true,
+                w: true,
+                x: false,
+                d: false,
+            },
         };
         assert_eq!(
             detail(&x),
-            "va 0x800000: the shadow maps 0x60000000400743, the kernel's tables allow 0x600000004007c3"
+            "va 0x800000: the shadow maps 0x60000000400743, the kernel's tables allow r-- on 0x400000"
         );
         assert!(detail(&mm(0x1000, 0x4c3)).ends_with("allow nothing"));
     }

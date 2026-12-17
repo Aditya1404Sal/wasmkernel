@@ -427,7 +427,7 @@ impl Runner {
             .batch_filled
             .fetch_add(self.shadow.take_batched(), Ordering::Relaxed);
         if let Some(c) = &mut self.check {
-            c.after_fill(&mut self.shadow, m, &slot.c);
+            c.after_fill(&mut self.shadow, m, pgd, &slot.c);
         }
         match got {
             Fill::Mapped { exec } => {

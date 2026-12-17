@@ -46,6 +46,7 @@ mod desc {
     pub(super) const AP_EL1_ONLY: u64 = 0;
     pub(super) const AP_EL0_RW: u64 = 0b01 << 6;
     pub(super) const AP_EL0_RO: u64 = 0b11 << 6;
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) const AP_MASK: u64 = 0b11 << 6;
     pub(super) const SH_INNER: u64 = 0b11 << 8;
     pub(super) const AF: u64 = 1 << 10;
@@ -189,22 +190,30 @@ pub(crate) fn leaf_attr(w: &Walk) -> Option<u64> {
     Some(pa | ap | xn | desc::LEAF)
 }
 
-/// EL0 read, write and exec of a leaf descriptor.
-fn el0_rights(d: u64) -> (bool, bool, bool) {
-    let ap = d & desc::AP_MASK;
-    (
-        ap == desc::AP_EL0_RO || ap == desc::AP_EL0_RW,
-        ap == desc::AP_EL0_RW,
-        d & desc::UXN == 0,
-    )
-}
-
-/// True if shadow leaf `s` maps `k`'s page with `k`'s attributes and no EL0 right `k` lacks.
-fn within(s: u64, k: u64) -> bool {
-    const RIGHTS: u64 = desc::AP_MASK | desc::UXN;
-    let (sr, sw, sx) = el0_rights(s);
-    let (kr, kw, kx) = el0_rights(k);
-    s & !RIGHTS == k & !RIGHTS && (kr || !sr) && (kw || !sw) && (kx || !sx)
+/// Check mode's judge (R30): true if leaf descriptor `d` grants nothing past `w`, that is it maps
+/// `w`'s page with the shadow's attributes and no EL0 right `w` does not allow. It decodes `d`
+/// itself, apart from `leaf_attr`, so a wrong translation there cannot pass its own check.
+pub(crate) fn judge(d: u64, w: &Walk) -> bool {
+    // Stage-1 page descriptor bits: AP[1] gives EL0 access, AP[2] makes it read-only, UXN
+    // forbids EL0 exec.
+    const VALID: u64 = 1;
+    const AP1: u64 = 1 << 6;
+    const AP2: u64 = 1 << 7;
+    const UXN: u64 = 1 << 54;
+    if d & VALID == 0 {
+        return true;
+    }
+    let Walk::Leaf { pa, .. } = *w else {
+        return false;
+    };
+    let read = d & AP1 != 0;
+    let write = read && d & AP2 == 0;
+    let exec = d & UXN == 0;
+    d & desc::OA == pa
+        && d & !(desc::OA | AP1 | AP2 | UXN) == desc::LEAF
+        && (!read || w.allows(AccessKind::Read))
+        && (!write || w.allows(AccessKind::Write))
+        && (!exec || w.allows(AccessKind::Exec))
 }
 
 /// The result of a fill.
@@ -237,8 +246,17 @@ pub(crate) struct Mismatch {
     pub(crate) va: u64,
     /// The shadow's descriptor.
     pub(crate) shadow: u64,
-    /// The descriptor the kernel's entry allows, if any.
-    pub(crate) kernel: Option<u64>,
+    /// What the kernel's tables give `va`.
+    pub(crate) kernel: Walk,
+}
+
+/// A leaf a fill wrote (check mode): the page it fills for, its slot, and the PTE it read.
+#[derive(Clone, Copy)]
+struct Written {
+    va: u64,
+    page: usize,
+    i: usize,
+    e: u64,
 }
 
 /// What `clear_range` gathers: its pages and the leaves it cleared.
@@ -273,8 +291,8 @@ pub(crate) struct Shadow {
     relevelled: bool,
     /// Neighbours batch fills mapped since the last `take_batched`.
     batched: u64,
-    /// Leaves written since the last `check_fills` and their PTEs, when check mode is on.
-    fills: Option<Vec<(u64, u64)>>,
+    /// Leaves written since the last `check_fills`, when check mode is on.
+    fills: Option<Vec<Written>>,
     /// Test knobs: the next fill grants EL0 write; range clears keep this page's leaf.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) widen_next: bool,
@@ -348,7 +366,7 @@ impl Shadow {
         let i = index(va, 0);
         let old = self.load(page, i);
         self.store(page, i, want);
-        self.note_fill(va, e);
+        self.note_fill(va, page, i, e);
         self.batched += self.fill_group(m, va, table, page, i);
         if old & desc::VALID != 0 {
             Fill::Upgraded {
@@ -384,7 +402,7 @@ impl Shadow {
                 && let Some(d) = leaf_attr(&w)
             {
                 self.store(page, j, d);
-                self.note_fill(va >> 21 << 21 | (j as u64) << PAGE_SHIFT, e);
+                self.note_fill(va >> 21 << 21 | (j as u64) << PAGE_SHIFT, page, j, e);
                 n += 1;
             }
         }
@@ -473,6 +491,12 @@ impl Shadow {
 
     /// The shadow's valid leaf descriptor for `va`, if any.
     pub(crate) fn leaf(&self, va: u64) -> Option<u64> {
+        let (page, i) = self.slot_of(va)?;
+        Some(self.load(page, i)).filter(|d| d & desc::VALID != 0)
+    }
+
+    /// The leaf table and the entry the walk for `va` leads to, if its tables are there.
+    fn slot_of(&self, va: u64) -> Option<(usize, usize)> {
         if va >> VA_BITS != 0 {
             return None;
         }
@@ -480,7 +504,26 @@ impl Shadow {
         for level in (1..=ROOT).rev() {
             page = self.child(self.load(page, index(va, level)))?;
         }
-        Some(self.load(page, index(va, 0))).filter(|d| d & desc::VALID != 0)
+        Some((page, index(va, 0)))
+    }
+
+    /// The address whose walk leads to entry `i` of leaf table `page`, if the tree links it.
+    fn slot_va(&self, page: usize, i: usize) -> Option<u64> {
+        self.table_vpn(0, ROOT, 0, page)
+            .map(|vpn| (vpn | i as u64) << PAGE_SHIFT)
+    }
+
+    /// The first page of leaf table `target` below table `page` of `level`, whose first is `vpn`.
+    fn table_vpn(&self, page: usize, level: u32, vpn: u64, target: usize) -> Option<u64> {
+        self.table(page).into_iter().enumerate().find_map(|(j, d)| {
+            let vpn = vpn | (j as u64) << (9 * level);
+            let child = self.child(d)?;
+            if level == 1 {
+                (child == target).then_some(vpn)
+            } else {
+                self.table_vpn(child, level - 1, vpn, target)
+            }
+        })
     }
 
     /// Starts keeping, for `check_fills`, each leaf a fill writes with the PTE it was built from.
@@ -488,17 +531,23 @@ impl Shadow {
         self.fills = Some(Vec::new());
     }
 
-    /// Each leaf written since the last call that allows more than the PTE it was built from
-    /// (check mode, R30 (a)).
-    pub(crate) fn check_fills(&mut self, m: &GuestView) -> Vec<Mismatch> {
+    /// Each slot written since the last call whose leaf grants more than the kernel allows
+    /// (check mode, R30 (a)): judged against the PTE the fill read, or, for a slot the walk for
+    /// the fill's page does not lead to, against the kernel's tables for the page the slot maps.
+    pub(crate) fn check_fills(&mut self, m: &GuestView, pgd: u64) -> Vec<Mismatch> {
         let fills = self.fills.as_mut().map(std::mem::take).unwrap_or_default();
         fills
             .into_iter()
-            .filter_map(|(va, e)| {
-                // A leaf dropped since (a full pool) needs no judging.
-                let d = self.leaf(va)?;
-                let kernel = leaf_attr(&kernel_leaf(m, e));
-                (!kernel.is_some_and(|k| within(d, k))).then_some(Mismatch {
+            .filter_map(|f| {
+                let d = self.load(f.page, f.i);
+                let (va, kernel) = if self.slot_of(f.va) == Some((f.page, f.i)) {
+                    (f.va, kernel_leaf(m, f.e))
+                } else {
+                    // A slot no table links grants nothing: the hardware walks from the root.
+                    let va = self.slot_va(f.page, f.i)?;
+                    (va, walk(m, pgd, va))
+                };
+                (!judge(d, &kernel)).then_some(Mismatch {
                     va,
                     shadow: d,
                     kernel,
@@ -507,9 +556,14 @@ impl Shadow {
             .collect()
     }
 
-    fn note_fill(&mut self, va: u64, e: u64) {
+    fn note_fill(&mut self, va: u64, page: usize, i: usize, e: u64) {
         if let Some(f) = &mut self.fills {
-            f.push((va & !(PAGE - 1), e));
+            f.push(Written {
+                va: va & !(PAGE - 1),
+                page,
+                i,
+                e,
+            });
         }
     }
 
@@ -536,8 +590,8 @@ impl Shadow {
             let vpn = vpn | ((i as u64) << (9 * level));
             let va = vpn << PAGE_SHIFT;
             if level == 0 {
-                let kernel = leaf_attr(&walk(m, pgd, va));
-                if !kernel.is_some_and(|k| within(d, k)) {
+                let kernel = walk(m, pgd, va);
+                if !judge(d, &kernel) {
                     out.push(Mismatch {
                         va,
                         shadow: d,
@@ -554,7 +608,7 @@ impl Shadow {
                 _ => out.push(Mismatch {
                     va,
                     shadow: d,
-                    kernel: None,
+                    kernel: walk(m, pgd, va),
                 }),
             }
         }
@@ -985,6 +1039,11 @@ mod tests {
     /// AP and "executes" of a leaf.
     fn rights(d: Option<u64>) -> Option<(u64, bool)> {
         d.map(|d| (d & AP, d & UXN == 0))
+    }
+
+    /// The kernel's leaf for page `pa` with R, W, X and D.
+    fn kleaf(pa: u64, r: bool, w: bool, x: bool, d: bool) -> Walk {
+        Walk::Leaf { pa, r, w, x, d }
     }
 
     #[test]
@@ -1528,8 +1587,8 @@ mod tests {
         flags: u64,
         access: AccessKind,
         change: fn(u64) -> u64,
-        /// AP and exec of the kernel's leaf after it, if it still maps.
-        kernel: Option<(u64, bool)>,
+        /// What the kernel's tables give after it.
+        kernel: Walk,
     }
 
     #[test]
@@ -1541,49 +1600,49 @@ mod tests {
                 flags: rw,
                 access: Write,
                 change: |e| e & !W,
-                kernel: Some((AP_EL0_RO, false)),
+                kernel: kleaf(data(0), true, false, false, true),
             },
             Change {
                 what: "D cleared",
                 flags: rw,
                 access: Write,
                 change: |e| e & !D,
-                kernel: Some((AP_EL0_RO, false)),
+                kernel: kleaf(data(0), true, true, false, false),
             },
             Change {
                 what: "U cleared",
                 flags: R | U | A,
                 access: Read,
                 change: |e| e & !U,
-                kernel: None,
+                kernel: Walk::Fault,
             },
             Change {
                 what: "A cleared",
                 flags: R | U | A,
                 access: Read,
                 change: |e| e & !A,
-                kernel: None,
+                kernel: Walk::Fault,
             },
             Change {
                 what: "invalidated",
                 flags: R | U | A,
                 access: Read,
                 change: |_| 0,
-                kernel: None,
+                kernel: Walk::Fault,
             },
             Change {
                 what: "OA changed",
                 flags: R | U | A,
                 access: Read,
                 change: |e| e + (1 << 10),
-                kernel: Some((AP_EL0_RO, false)),
+                kernel: kleaf(data(1), true, false, false, false),
             },
             Change {
                 what: "X removed",
                 flags: R | X | U | A,
                 access: Exec,
                 change: |e| e & !X,
-                kernel: Some((AP_EL0_RO, false)),
+                kernel: kleaf(data(0), true, false, false, false),
             },
         ];
         for c in changes {
@@ -1608,15 +1667,7 @@ mod tests {
             let found = s.compare(&m, pgd);
             assert_eq!(found.len(), 1, "{}: {found:x?}", c.what);
             assert_eq!((found[0].va, found[0].shadow), (va, shadow), "{}", c.what);
-            assert_eq!(rights(found[0].kernel), c.kernel, "{}", c.what);
-            if let Some(k) = found[0].kernel {
-                let pa = if c.what == "OA changed" {
-                    data(1)
-                } else {
-                    data(0)
-                };
-                assert_eq!(k & OA, pa, "{}", c.what);
-            }
+            assert_eq!(found[0].kernel, c.kernel, "{}", c.what);
         }
     }
 
@@ -1634,25 +1685,26 @@ mod tests {
         let l0 = pool.entry(l1, idx(va, 1)).unwrap() & OA;
         let block = data(0) | 0b01 | AP_EL0_RW | (0b11 << 8) | (1 << 10) | NG;
         let leaf = s.leaf(va).unwrap();
-        // (table, index, what goes there, the va compare names, the kernel's descriptor)
+        let kernel = kleaf(data(0), true, true, false, true);
+        // (table, index, what goes there, the va compare names, what the kernel gives it)
         let wrong = [
             (
                 root,
                 idx(va, 3),
                 pool.entry(root, idx(va, 3)).unwrap() | 1 << 61,
                 va & !((1 << 39) - 1),
-                None,
+                Walk::Fault,
             ),
             (
                 l2,
                 idx(va, 2),
                 pool.entry(l2, idx(va, 2)).unwrap() | 1 << 63,
                 va & !((1 << 30) - 1),
-                None,
+                Walk::Fault,
             ),
-            (l1, idx(va, 1), block, va & !((1 << 21) - 1), None),
-            (l0, idx(va, 0), leaf & !NG, va, Some(leaf)),
-            (l0, idx(va, 0), leaf & !(1 << 53), va, Some(leaf)),
+            (l1, idx(va, 1), block, va & !((1 << 21) - 1), Walk::Fault),
+            (l0, idx(va, 0), leaf & !NG, va, kernel),
+            (l0, idx(va, 0), leaf & !(1 << 53), va, kernel),
         ];
         for (table, i, d, at, kernel) in wrong {
             let good = pool.entry(table, i).unwrap();
@@ -1666,6 +1718,95 @@ mod tests {
             pool.set_entry(table, i, good);
             assert!(s.compare(&m, pgd).is_empty());
         }
+    }
+
+    #[test]
+    fn the_judge_reads_rights_and_page_from_the_descriptor() {
+        let pa = data(3);
+        let page = |r, w, x, d| kleaf(pa, r, w, x, d);
+        let ro = pa | LEAF_BITS | AP_EL0_RO | UXN;
+        let rw = pa | LEAF_BITS | AP_EL0_RW | UXN;
+        let rx = pa | LEAF_BITS | AP_EL0_RO;
+        let xonly = pa | LEAF_BITS | AP_EL1_ONLY;
+        // As much as the walk allows, or less.
+        assert!(judge(ro, &page(true, false, false, false)));
+        assert!(judge(rw, &page(true, true, false, true)));
+        assert!(judge(rx, &page(true, false, true, false)));
+        assert!(judge(xonly, &page(false, false, true, false)));
+        assert!(judge(ro, &page(true, true, true, true)), "less");
+        assert!(judge(0, &Walk::Fault), "no entry grants nothing");
+        // An EL0 right the walk lacks.
+        let more = [
+            (
+                rw,
+                page(true, false, false, true),
+                "write on a read-only page",
+            ),
+            (rw, page(true, true, false, false), "write with D clear"),
+            (
+                rx,
+                page(true, false, false, false),
+                "exec on an exec-never page",
+            ),
+            (xonly, page(true, true, false, true), "exec on a data page"),
+            (
+                ro,
+                page(false, false, true, false),
+                "read on an exec-only page",
+            ),
+            (ro, Walk::Fault, "a leaf where the kernel has none"),
+        ];
+        for (d, w, what) in more {
+            assert!(!judge(d, &w), "{what}");
+        }
+        // Another page, or attributes other than the shadow's.
+        assert!(
+            !judge(ro + P, &page(true, true, true, true)),
+            "output address"
+        );
+        for bit in [
+            1 << 1,
+            1 << 2,
+            1 << 8,
+            1 << 10,
+            NG,
+            1 << 52,
+            1 << 53,
+            1 << 55,
+        ] {
+            assert!(
+                !judge(ro ^ bit, &page(true, true, true, true)),
+                "bit 0x{bit:x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fill_into_another_slot_is_judged_for_that_slots_page() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        s.record_fills();
+        let (va, next) = (GROUP + 5 * P, GROUP + 6 * P);
+        let e = pte(data(0), R | W | U | A | D);
+        mem.map(pgd, va, e);
+        assert_eq!(s.fill(&m, pgd, va, Write), Fill::Mapped { exec: false });
+        assert!(s.check_fills(&m, pgd).is_empty());
+        // A leaf for va stored one slot on, as a buggy fill would: next's page is not mapped.
+        let (page, i) = s.slot_of(va).unwrap();
+        let d = s.leaf(va).unwrap();
+        s.store(page, i + 1, d);
+        s.note_fill(va, page, i + 1, e);
+        let want = Mismatch {
+            va: next,
+            shadow: d,
+            kernel: Walk::Fault,
+        };
+        assert_eq!(s.check_fills(&m, pgd), vec![want]);
+        // Once the kernel maps next to the same page with the same rights, the leaf is allowed.
+        mem.map(pgd, next, e);
+        s.note_fill(va, page, i + 1, e);
+        assert!(s.check_fills(&m, pgd).is_empty());
     }
 
     #[test]
