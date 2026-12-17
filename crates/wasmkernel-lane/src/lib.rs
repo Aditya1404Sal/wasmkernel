@@ -4,4 +4,12 @@
 //! The native lane: guest user code on the real CPU in a hardware VM.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[allow(dead_code, reason = "only tests call the backend until an engine does")]
+mod backend;
 pub mod contract;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[doc(hidden)]
+pub mod hvf;
+mod off;
+
+pub use off::Off;
