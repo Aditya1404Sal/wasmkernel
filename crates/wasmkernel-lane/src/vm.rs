@@ -282,6 +282,28 @@ impl Vm {
         Ok(v)
     }
 
+    /// An EL0 exception the hypervisor took (EL0 PMU access on this host, R28) enters the stub's
+    /// lower-EL synchronous vector, as a trap to EL1 would. False if the vCPU was not at EL0t.
+    pub(crate) fn inject_el0_sync(&self, v: &mut Vcpu, esr: u64) -> Result<bool, String> {
+        let get = |v: &Vcpu, r| v.get(r).map_err(|e| format!("get {r:?}: {e}"));
+        let cpsr = get(v, SysReg::Pstate)?;
+        if cpsr & PSTATE_M != PSTATE_EL0T {
+            return Ok(false);
+        }
+        let pc = get(v, SysReg::Pc)?;
+        let vector = UPPER | (self.layout.stub().ipa + stub::EL0_SYNC_VECTOR);
+        for (r, val) in [
+            (SysReg::ElrEl1, pc),
+            (SysReg::SpsrEl1, cpsr),
+            (SysReg::EsrEl1, esr),
+            (SysReg::Pc, vector),
+            (SysReg::Pstate, PSTATE_EL1H_MASKED_PAN),
+        ] {
+            v.set(r, val).map_err(|e| format!("set {r:?}: {e}"))?;
+        }
+        Ok(true)
+    }
+
     /// 6.3's register table for a vCPU whose data page is `data`, then its entry state.
     fn registers(&self, data: Slot, ttbr0: u64) -> Vec<(SysReg, u64)> {
         let h = &self.host;
@@ -371,6 +393,9 @@ const CNTKCTL_EL0VCTEN: u64 = 1 << 1;
 const MDSCR_TDCC: u64 = 1 << 12;
 /// EL1h, DAIF masked, PAN set.
 const PSTATE_EL1H_MASKED_PAN: u64 = 0x3c5 | 1 << 22;
+/// PSTATE.M[4:0], and its value at EL0 in AArch64 (EL0t).
+const PSTATE_M: u64 = 0x1f;
+const PSTATE_EL0T: u64 = 0;
 
 // Stage-1 descriptors, 4 KiB granule.
 const DESC: u64 = 0b11;

@@ -70,6 +70,8 @@ pub(crate) enum RawExit {
     Vtimer,
     /// An `ExitHandle` stopped the run.
     Canceled,
+    /// The guest took an exception to the hypervisor other than HVC, with its syndrome.
+    Exception(u64),
     /// Anything else, raw, for the fatal line. A failed run call puts its error code in `reason`.
     Other { reason: u32, syndrome: u64 },
 }

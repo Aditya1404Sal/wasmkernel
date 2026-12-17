@@ -12,6 +12,8 @@ pub(crate) const REASON_PREEMPT: u64 = 2;
 /// An EL1 exception (or an EL0 FIQ, SError, AArch32 one) exits with `hvc #FATAL_HVC` and touches
 /// no memory, so a broken stub mapping cannot loop.
 pub(crate) const FATAL_HVC: u16 = 1;
+/// The lower-EL AArch64 synchronous vector's offset from VBAR_EL1 (Arm ARM D1.10.2).
+pub(crate) const EL0_SYNC_VECTOR: u64 = 0x400;
 
 /// The save area's pairs are stored with STP: each pair's second field follows its first.
 const _: () = {
@@ -249,6 +251,9 @@ core::arch::global_asm!(
     "ldp q30, q31, [x2, #480]",
     "ldp x2, x3, [sp, #{elr}]",
     "msr elr_el1, x2",
+    // Back to EL0t with interrupts unmasked, whatever the save area says (R28).
+    "bic x3, x3, #0x1f",
+    "bic x3, x3, #0x3c0",
     "msr spsr_el1, x3",
     "ldp x2, x3, [sp, #{fpcr}]",
     "msr fpcr, x2",
@@ -350,5 +355,16 @@ mod tests {
         let end = c.len();
         assert_eq!(word(end - 8), 0xD400_0002 | u32::from(FATAL_HVC) << 5);
         assert_eq!(word(end - 4), 0x17ff_ffff);
+    }
+
+    #[test]
+    fn the_stub_clears_spsr_mode_and_daif_before_eret() {
+        // msr spsr_el1, x3, after bic x3, x3, #0x1f and bic x3, x3, #0x3c0.
+        let words: Vec<u32> = (0..code().len() / 4).map(|i| word(4 * i)).collect();
+        let at = words
+            .iter()
+            .position(|&w| w == 0xD518_4003)
+            .expect("msr spsr_el1, x3");
+        assert_eq!(words[at - 2..at], [0x927b_e863, 0x9276_ec63]);
     }
 }

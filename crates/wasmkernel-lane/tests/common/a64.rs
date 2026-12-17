@@ -21,6 +21,16 @@ pub mod sr {
     pub const CNTFRQ_EL0: u32 = sysreg(3, 3, 14, 0, 0);
     pub const CNTVCT_EL0: u32 = sysreg(3, 3, 14, 0, 2);
     pub const CNTV_CVAL_EL0: u32 = sysreg(3, 3, 14, 3, 2);
+    pub const NZCV: u32 = sysreg(3, 3, 4, 2, 0);
+    pub const FPCR: u32 = sysreg(3, 3, 4, 4, 0);
+    pub const FPSR: u32 = sysreg(3, 3, 4, 4, 1);
+    pub const PMCR_EL0: u32 = sysreg(3, 3, 9, 12, 0);
+    pub const PMSWINC_EL0: u32 = sysreg(3, 3, 9, 12, 4);
+    pub const PMSELR_EL0: u32 = sysreg(3, 3, 9, 12, 5);
+    pub const PMCEID0_EL0: u32 = sysreg(3, 3, 9, 12, 6);
+    pub const PMCCNTR_EL0: u32 = sysreg(3, 3, 9, 13, 0);
+    pub const PMUSERENR_EL0: u32 = sysreg(3, 3, 9, 14, 0);
+    pub const PMEVCNTR0_EL0: u32 = sysreg(3, 3, 14, 8, 0);
 }
 
 fn r(n: u32) -> u32 {
@@ -63,6 +73,45 @@ pub fn ldr_x(rt: u32, rn: u32, off: u32) -> u32 {
 pub fn str_x(rt: u32, rn: u32, off: u32) -> u32 {
     assert!(off.is_multiple_of(8) && off / 8 < 4096);
     0xF900_0000 | (off / 8) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// A signed pair offset in bytes, as the 7-bit field scaled by `size`.
+fn imm7(off: i32, size: i32) -> u32 {
+    assert!(
+        off % size == 0 && (-64..64).contains(&(off / size)),
+        "pair offset {off}"
+    );
+    (off / size) as u32 & 0x7f
+}
+
+/// STP Xt, Xt2, [Xn, #off]!
+pub fn stp_x_pre(rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+    0xA980_0000 | imm7(off, 8) << 15 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// LDP Xt, Xt2, [Xn], #off
+pub fn ldp_x_post(rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+    0xA8C0_0000 | imm7(off, 8) << 15 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// STP Xt, Xt2, [Xn, #off]
+pub fn stp_x(rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+    0xA900_0000 | imm7(off, 8) << 15 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// STP Qt, Qt2, [Xn, #off]
+pub fn stp_q(rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+    0xAD00_0000 | imm7(off, 16) << 15 | r(rt2) << 10 | r(rn) << 5 | r(rt)
+}
+
+/// EOR Xd, Xn, Xm
+pub fn eor(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCA00_0000 | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
+/// NOT Vd.16B, Vn.16B
+pub fn not_v(vd: u32, vn: u32) -> u32 {
+    0x6E20_5800 | r(vn) << 5 | r(vd)
 }
 
 pub fn ldxr(rt: u32, rn: u32) -> u32 {

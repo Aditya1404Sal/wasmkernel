@@ -6,13 +6,13 @@
 
 mod common;
 
+use std::env;
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
-use std::{env, ptr};
 
 use common::a64::{self, sr};
-use common::minikernel::{MiniKernel, PAGE, Served, pte};
+use common::minikernel::{KwRegs, MiniKernel, PAGE, Served, pte};
 use wasmkernel_lane::contract::{AccessKind, EMULATE, Event};
 use wasmkernel_lane::{Lane, LaneCpu, LaneOptions, Off, Stats};
 
@@ -264,38 +264,153 @@ fn fill_regs(k: &mut MiniKernel, seed: u64) {
     }
 }
 
-fn snapshot(k: &mut MiniKernel) -> Vec<u8> {
-    let p = k.regs_addr();
-    let mut b = vec![0u8; wasmkernel_lane::contract::regs::SIZE];
-    // SAFETY: kw_regs lies inside the kernel's memory, which lives as long as `k`.
-    unsafe { ptr::copy_nonoverlapping(k.base().add(p as usize), b.as_mut_ptr(), b.len()) };
-    // pc moves; compare everything else
-    b[256..264].fill(0);
-    b
+/// Compares every field but the pc.
+fn same_regs(got: &KwRegs, want: &KwRegs, what: &str) {
+    for i in 0..31 {
+        assert_eq!(got.x[i], want.x[i], "{what}: x{i}");
+    }
+    assert_eq!(got.sp, want.sp, "{what}: sp");
+    assert_eq!(got.nzcv, want.nzcv, "{what}: nzcv");
+    assert_eq!(got.fpcr, want.fpcr, "{what}: fpcr");
+    assert_eq!(got.fpsr, want.fpsr, "{what}: fpsr");
+    assert_eq!(got.tpidr_el0, want.tpidr_el0, "{what}: tpidr_el0");
+    for i in 0..32 {
+        assert_eq!(got.v[i], want.v[i], "{what}: v{i}");
+    }
+}
+
+// What the guest does to each field before its first SVC.
+const X_ADD: u32 = 0x101;
+const SP_ADD: u32 = 0x40;
+const TPIDR_EOR: u64 = 0x5a5a_0000_ffff_1234;
+const NZCV_EOR: u64 = 0xf000_0000;
+// DN, FZ, RMode; QC and three cumulative flags.
+const FPCR_EOR: u64 = 0x03c0_0000;
+const FPSR_EOR: u64 = 0x0800_0015;
+const SYSREGS: [u32; 4] = [sr::TPIDR_EL0, sr::NZCV, sr::FPCR, sr::FPSR];
+
+/// Changes every field, SVC; then stores every field at sp (x, sp, v, the four SYSREGS), SVC.
+fn every_field_code() -> (Vec<u32>, u64) {
+    let mut c = vec![a64::stp_x_pre(0, 1, 31, -16)];
+    for (s, k) in SYSREGS
+        .into_iter()
+        .zip([TPIDR_EOR, NZCV_EOR, FPCR_EOR, FPSR_EOR])
+    {
+        c.push(a64::mrs(0, s));
+        c.extend(a64::mov64(1, k));
+        c.extend([a64::eor(0, 0, 1), a64::msr(s, 0)]);
+    }
+    c.push(a64::ldp_x_post(0, 1, 31, 16));
+    for i in 0..31 {
+        c.push(a64::add_imm(i, i, X_ADD + i));
+    }
+    c.push(a64::add_imm(31, 31, SP_ADD));
+    for i in 0..32 {
+        c.push(a64::not_v(i, i));
+    }
+    c.push(a64::svc(0));
+    let first = 4 * c.len() as u64;
+    for i in (0..30).step_by(2) {
+        c.push(a64::stp_x(i, i + 1, 31, 8 * i as i32));
+    }
+    c.extend([
+        a64::str_x(30, 31, 240),
+        a64::add_imm(0, 31, 0),
+        a64::str_x(0, 31, 248),
+    ]);
+    for i in (0..32).step_by(2) {
+        c.push(a64::stp_q(i, i + 1, 31, 256 + 16 * i as i32));
+    }
+    for (n, s) in SYSREGS.into_iter().enumerate() {
+        c.extend([a64::mrs(0, s), a64::str_x(0, 31, 768 + 8 * n as u32)]);
+    }
+    c.extend([a64::ldr_x(0, 31, 0), a64::svc(0)]);
+    (c, first)
 }
 
 #[test]
 fn regs_survive_a_syscall_exactly() {
     let Some(mut r) = rig() else { return };
-    r.start(CODE, &[a64::svc(0), a64::svc(0), a64::svc(0)]);
-    for (round, seed) in [2u64, 7].into_iter().enumerate() {
-        let pc = r.k.regs_mut().pc;
-        fill_regs(&mut r.k, seed);
-        r.k.regs_mut().pc = pc;
-        let want = snapshot(&mut r.k);
-        r.syscall();
-        assert_eq!(r.k.regs_mut().pc, CODE + 4 * (round as u64 + 1));
-        let got = snapshot(&mut r.k);
-        for (i, (g, w)) in got.chunks(8).zip(want.chunks(8)).enumerate() {
-            assert_eq!(
-                g,
-                w,
-                "round {round}: kw_regs bytes {}..{}",
-                i * 8,
-                i * 8 + 8
-            );
-        }
+    let (code, first) = every_field_code();
+    r.start(CODE, &code);
+
+    // The guest changes every field: the host must see exactly the new values.
+    fill_regs(&mut r.k, 2);
+    r.k.regs_mut().sp = STACK - 0x100;
+    let before = *r.k.regs_mut();
+    r.syscall();
+    let mut want = before;
+    for (i, x) in want.x.iter_mut().enumerate() {
+        *x = x.wrapping_add(u64::from(X_ADD) + i as u64);
     }
+    want.sp += u64::from(SP_ADD);
+    want.tpidr_el0 ^= TPIDR_EOR;
+    want.nzcv ^= NZCV_EOR as u32;
+    want.fpcr ^= FPCR_EOR as u32;
+    want.fpsr ^= FPSR_EOR as u32;
+    for v in &mut want.v {
+        *v = v.map(|w| !w);
+    }
+    let got = *r.k.regs_mut();
+    assert_eq!(got.pc, CODE + first);
+    same_regs(&got, &want, "changed by the guest");
+
+    // The host changes every field: the guest must see exactly the new values.
+    fill_regs(&mut r.k, 7);
+    let dump = STACK - 0x2000;
+    r.k.regs_mut().sp = dump;
+    let set = *r.k.regs_mut();
+    r.syscall();
+    assert_eq!(r.k.regs_mut().pc, CODE + 4 * code.len() as u64);
+    let b = r.k.read_user(dump, 800).expect("the guest's dump");
+    let at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().expect("8 bytes"));
+    let mut seen = set;
+    for (i, x) in seen.x.iter_mut().enumerate() {
+        *x = at(8 * i);
+    }
+    seen.sp = at(248);
+    for (i, v) in seen.v.iter_mut().enumerate() {
+        *v = [at(256 + 16 * i), at(264 + 16 * i)];
+    }
+    seen.tpidr_el0 = at(768);
+    (seen.nzcv, seen.fpcr, seen.fpsr) = (at(776) as u32, at(784) as u32, at(792) as u32);
+    same_regs(&seen, &set, "set by the host, as the guest saw it");
+    same_regs(r.k.regs_mut(), &set, "set by the host, back out");
+}
+
+/// EL0 PMU access traps to the hypervisor on this host; the engine hands it to the stub (R28),
+/// so kwemu gets EMULATE and answers ILLEGAL, as without the lane.
+#[test]
+fn pmu_access_at_el0_returns_emulate() {
+    let Some(mut r) = rig() else { return };
+    let insns = [
+        a64::mrs(3, sr::PMCCNTR_EL0),
+        a64::mrs(3, sr::PMCR_EL0),
+        a64::mrs(3, sr::PMUSERENR_EL0),
+        a64::mrs(3, sr::PMCEID0_EL0),
+        a64::mrs(3, sr::PMEVCNTR0_EL0),
+        a64::mrs(3, sr::PMSELR_EL0),
+        a64::msr(sr::PMCR_EL0, 3),
+        a64::msr(sr::PMSWINC_EL0, 3),
+    ];
+    let code: Vec<u32> = insns.iter().flat_map(|&i| [i, a64::svc(0)]).collect();
+    r.start(CODE, &code);
+    for (n, insn) in insns.into_iter().enumerate() {
+        let at = CODE + 8 * n as u64;
+        fill_regs(&mut r.k, n as u64 + 3);
+        r.k.regs_mut().pc = at;
+        let before = *r.k.regs_mut();
+        let ev = r.next();
+        assert_eq!(ev, EMULATE, "{insn:#010x}: {}", r.describe(ev));
+        assert_eq!(r.k.regs_mut().pc, at, "{insn:#010x}: pc at it");
+        assert_eq!(r.k.cpu_mut().ev_addr, at);
+        same_regs(r.k.regs_mut(), &before, &format!("{insn:#010x}"));
+        // kwemu would raise SIGILL; past the instruction, the machine runs on.
+        r.k.regs_mut().pc = at + 4;
+        r.syscall();
+        assert_eq!(r.k.regs_mut().pc, at + 8);
+    }
+    assert!(r.lane.stats().exits_emulate >= insns.len() as u64);
 }
 
 #[test]

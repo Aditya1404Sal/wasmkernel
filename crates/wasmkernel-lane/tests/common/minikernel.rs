@@ -69,6 +69,7 @@ pub struct KwCpu {
 }
 
 /// `struct kw_regs` (kw_emu.h:86-105, F1).
+#[derive(Clone, Copy)]
 #[repr(C, align(16))]
 pub struct KwRegs {
     pub x: [u64; 31],

@@ -585,6 +585,7 @@ fn raw_exit(x: Exit) -> RawExit {
         exit_reason::EXCEPTION if (x.syndrome >> 26) & 0x3f == EC_HVC64 => {
             RawExit::Hvc(x.syndrome as u16)
         }
+        exit_reason::EXCEPTION => RawExit::Exception(x.syndrome),
         exit_reason::VTIMER_ACTIVATED => RawExit::Vtimer,
         exit_reason::CANCELED => RawExit::Canceled,
         reason => RawExit::Other {

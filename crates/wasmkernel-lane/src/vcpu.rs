@@ -17,6 +17,9 @@ use crate::layout::{DataPage, MAX_ICACHE_RANGES, MAX_TLBI_PAGES, OFF_SP_EL0, OFF
 use crate::shadow::{self, Fill, Shadow, TlbOp};
 use crate::stub::{FATAL_HVC, REASON_PREEMPT, REASON_SYNC};
 
+/// ESR's class for a trapped MSR, MRS or system instruction.
+const EC_SYSREG: u64 = 0x18;
+
 const PAGE: u64 = 4096;
 /// The public part of `struct kw_cpu` the engine reads and writes.
 const KW_CPU_LEN: u64 = contract::cpu::FLUSH_ALL as u64 + 4;
@@ -458,6 +461,12 @@ impl Runner {
                     }
                     hvf.set_pending_irq(v, true);
                 }
+                // EL0 PMU access traps to the hypervisor here; the stub takes it to EMULATE (R28).
+                RawExit::Exception(esr) if (esr >> 26) & 0x3f == EC_SYSREG => {
+                    if !lane.vm.inject_el0_sync(v, esr)? {
+                        return Ok((exit, t.elapsed().as_nanos() as u64));
+                    }
+                }
                 _ => return Ok((exit, t.elapsed().as_nanos() as u64)),
             }
         }
@@ -486,6 +495,9 @@ impl Runner {
                     get(SysReg::ElrEl1),
                     get(SysReg::FarEl1)
                 ));
+            }
+            RawExit::Exception(syndrome) => {
+                return Err(format!("vCPU exception exit, syndrome 0x{syndrome:x}"));
             }
             RawExit::Other { reason, syndrome } => {
                 return Err(format!(
