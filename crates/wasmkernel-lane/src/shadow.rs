@@ -1,0 +1,1546 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Shadow tables (design 6.6): arm64 stage-1 tables built leaf by leaf from the kernel's Sv48.
+
+use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::contract::AccessKind;
+use crate::guestmem::GuestView;
+
+const PAGE: u64 = 4096;
+const PAGE_SHIFT: u32 = 12;
+const ENTRIES: usize = 512;
+/// kwemu numbers the root level 3 and the leaf table 0 (arm64 calls them 0 and 3).
+const ROOT: u32 = 3;
+/// User addresses lie below 2^48 (kw_emu.h:27-28).
+const VA_BITS: u32 = 48;
+/// One fill also maps the eligible data leaves of its aligned group of 64 (256 KiB, 6.6).
+const BATCH: usize = 64;
+/// Pages flushed one by one; more become one flush by ASID (6.6).
+const TLBI_PAGES: usize = 32;
+
+/// Sv48 PTE bits (kw_emu.h:24-33).
+mod pte {
+    pub(super) const V: u64 = 1 << 0;
+    pub(super) const R: u64 = 1 << 1;
+    pub(super) const W: u64 = 1 << 2;
+    pub(super) const X: u64 = 1 << 3;
+    pub(super) const U: u64 = 1 << 4;
+    pub(super) const A: u64 = 1 << 6;
+    pub(super) const D: u64 = 1 << 7;
+    pub(super) const PPN_SHIFT: u32 = 10;
+    pub(super) const PPN_MASK: u64 = (1 << 44) - 1;
+}
+
+/// arm64 stage-1 descriptor bits, 4 KiB granule.
+mod desc {
+    pub(super) const VALID: u64 = 1;
+    /// The type bits of a table descriptor above the last level and of a page descriptor at it.
+    pub(super) const TYPE: u64 = 0b11;
+    /// AttrIndx 0: MAIR_EL1's one attribute, normal write-back (6.3).
+    pub(super) const ATTR_NORMAL: u64 = 0;
+    pub(super) const AP_EL1_ONLY: u64 = 0;
+    pub(super) const AP_EL0_RW: u64 = 0b01 << 6;
+    pub(super) const AP_EL0_RO: u64 = 0b11 << 6;
+    pub(super) const AP_MASK: u64 = 0b11 << 6;
+    pub(super) const SH_INNER: u64 = 0b11 << 8;
+    pub(super) const AF: u64 = 1 << 10;
+    pub(super) const NG: u64 = 1 << 11;
+    pub(super) const PXN: u64 = 1 << 53;
+    pub(super) const UXN: u64 = 1 << 54;
+    /// Output address, bits 12-47.
+    pub(super) const OA: u64 = ((1 << 48) - 1) & !0xfff;
+    /// What every shadow leaf carries besides its address, AP and UXN (6.6).
+    pub(super) const LEAF: u64 = TYPE | ATTR_NORMAL | SH_INNER | AF | NG | PXN;
+}
+
+fn index(va: u64, level: u32) -> usize {
+    ((va >> (PAGE_SHIFT + 9 * level)) & 511) as usize
+}
+
+fn pte_pa(e: u64) -> u64 {
+    ((e >> pte::PPN_SHIFT) & pte::PPN_MASK) << PAGE_SHIFT
+}
+
+/// What the kernel's tables give a virtual address (F5): a leaf the shadow may map, or nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Walk {
+    Leaf {
+        pa: u64,
+        r: bool,
+        w: bool,
+        x: bool,
+        d: bool,
+    },
+    Fault,
+}
+
+impl Walk {
+    /// Whether kwemu lets `a` through this leaf (F5: a write needs D).
+    pub(crate) fn allows(&self, a: AccessKind) -> bool {
+        match (*self, a) {
+            (Walk::Leaf { r, .. }, AccessKind::Read) => r,
+            (Walk::Leaf { w, d, .. }, AccessKind::Write) => w && d,
+            (Walk::Leaf { x, .. }, AccessKind::Exec) => x,
+            (Walk::Fault, _) => false,
+        }
+    }
+}
+
+/// Walks the kernel's tables at `pgd` for `va`, reading each level once (F5).
+pub(crate) fn walk(m: &GuestView, pgd: u64, va: u64) -> Walk {
+    leaf_entry(m, pgd, va).map_or(Walk::Fault, |(_, e)| kernel_leaf(m, e))
+}
+
+/// The leaf table and the last-level entry for `va`, or None if the walk stops above them.
+fn leaf_entry(m: &GuestView, pgd: u64, va: u64) -> Option<(u64, u64)> {
+    if va >> VA_BITS != 0 {
+        return None;
+    }
+    let mut table = pgd;
+    for level in (1..=ROOT).rev() {
+        let e = m.load_u64(table.checked_add(index(va, level) as u64 * 8)?)?;
+        // Invalid, or a leaf above the last level (no huge pages).
+        if e & pte::V == 0 || e & (pte::R | pte::W | pte::X) != 0 {
+            return None;
+        }
+        table = pte_pa(e);
+    }
+    let e = m.load_u64(table.checked_add(index(va, 0) as u64 * 8)?)?;
+    Some((table, e))
+}
+
+/// F5's rules for a last-level entry, and 6.6's: the page lies wholly inside the memory.
+fn kernel_leaf(m: &GuestView, e: u64) -> Walk {
+    let (r, w, x) = (e & pte::R != 0, e & pte::W != 0, e & pte::X != 0);
+    let pa = pte_pa(e);
+    let vua = pte::V | pte::U | pte::A;
+    // R = W = X = 0 would point below the last level; W without R is reserved.
+    let ok = e & vua == vua
+        && (r || x)
+        && !(w && !r)
+        && pa.checked_add(PAGE).is_some_and(|end| end <= m.len());
+    if ok {
+        Walk::Leaf {
+            pa,
+            r,
+            w,
+            x,
+            d: e & pte::D != 0,
+        }
+    } else {
+        Walk::Fault
+    }
+}
+
+/// The shadow leaf descriptor for `w`: its output address with 6.6's rights and attributes.
+pub(crate) fn leaf_attr(w: &Walk) -> Option<u64> {
+    let Walk::Leaf {
+        pa,
+        r,
+        w: write,
+        x,
+        d,
+    } = *w
+    else {
+        return None;
+    };
+    if pa & !desc::OA != 0 || (write && !r) || !(r || x) {
+        return None;
+    }
+    let ap = if write && d {
+        desc::AP_EL0_RW
+    } else if r {
+        desc::AP_EL0_RO
+    } else {
+        desc::AP_EL1_ONLY
+    };
+    let xn = if x { 0 } else { desc::UXN };
+    Some(pa | ap | xn | desc::LEAF)
+}
+
+/// EL0 read, write and exec of a leaf descriptor.
+fn el0_rights(d: u64) -> (bool, bool, bool) {
+    let ap = d & desc::AP_MASK;
+    (
+        ap == desc::AP_EL0_RO || ap == desc::AP_EL0_RW,
+        ap == desc::AP_EL0_RW,
+        d & desc::UXN == 0,
+    )
+}
+
+/// True if shadow leaf `s` maps `k`'s page with `k`'s attributes and no EL0 right `k` lacks.
+fn within(s: u64, k: u64) -> bool {
+    const RIGHTS: u64 = desc::AP_MASK | desc::UXN;
+    let (sr, sw, sx) = el0_rights(s);
+    let (kr, kw, kx) = el0_rights(k);
+    s & !RIGHTS == k & !RIGHTS && (kr || !sr) && (kw || !sw) && (kx || !sx)
+}
+
+/// The result of a fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fill {
+    /// A new entry: it needs only the DSB before ERET; `exec` asks for 6.7's cache maintenance.
+    Mapped { exec: bool },
+    /// An existing entry changed: TLBI VAE1IS for `va`'s page, and 6.7's cache maintenance if
+    /// `Shadow::leaf` now executes.
+    Upgraded { va: u64 },
+    /// The kernel's tables refuse the access: a FAULT event for the kernel.
+    Fault(AccessKind),
+}
+
+/// The TLB operation a change of the shadow needs before the next ERET.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TlbOp {
+    None,
+    /// TLBI VAE1IS for each page (by virtual address).
+    Pages(Vec<u64>),
+    /// TLBI ASIDE1IS.
+    Asid,
+}
+
+/// A shadow leaf that grants more than the kernel's leaf allows now, or maps another page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mismatch {
+    pub(crate) va: u64,
+    /// The shadow's descriptor.
+    pub(crate) shadow: u64,
+    /// The descriptor the kernel's entry allows, if any.
+    pub(crate) kernel: Option<u64>,
+}
+
+/// What `clear_range` gathers: its pages and the leaves it cleared.
+struct Cleared {
+    first: u64,
+    last: u64,
+    pages: Vec<u64>,
+    n: usize,
+}
+
+/// One vCPU's shadow tree over a pool of 4 KiB table pages; page 0 is the root.
+pub(crate) struct Shadow {
+    pool: *mut u8,
+    pool_ipa: u64,
+    pages: usize,
+    /// The first page no table uses.
+    next: usize,
+    /// A fill dropped the tree for room: the stub owes a flush by ASID.
+    dropped: bool,
+}
+
+impl Shadow {
+    /// # Safety
+    /// `pool..pool + pool_len` must stay valid for reads and writes for the Shadow's life, be
+    /// written by nothing else, and be what the hardware sees at IPA `pool_ipa`.
+    pub(crate) unsafe fn new(pool: *mut u8, pool_ipa: u64, pool_len: usize) -> Self {
+        let pages = pool_len / PAGE as usize;
+        assert!(
+            pages > ROOT as usize,
+            "a shadow pool needs room for one path of tables"
+        );
+        assert!(
+            pool.addr().is_multiple_of(PAGE as usize),
+            "the shadow pool must be 4 KiB-aligned"
+        );
+        assert!(
+            pool_ipa.is_multiple_of(PAGE)
+                && pool_ipa
+                    .checked_add(pool_len as u64)
+                    .is_some_and(|end| end <= 1 << VA_BITS),
+            "the shadow pool's IPA must be 4 KiB-aligned and below 2^48"
+        );
+        let s = Shadow {
+            pool,
+            pool_ipa,
+            pages,
+            next: 1,
+            dropped: false,
+        };
+        s.zero(0);
+        s
+    }
+
+    pub(crate) fn root_ipa(&self) -> u64 {
+        self.pool_ipa
+    }
+
+    /// Maps `va` for `a` if the kernel's tables allow it, with the eligible data leaves around it.
+    pub(crate) fn fill(&mut self, m: &GuestView, pgd: u64, va: u64, a: AccessKind) -> Fill {
+        let Some((table, e)) = leaf_entry(m, pgd, va) else {
+            return Fill::Fault(a);
+        };
+        let w = kernel_leaf(m, e);
+        let Some(want) = leaf_attr(&w).filter(|_| w.allows(a)) else {
+            return Fill::Fault(a);
+        };
+        let Some(page) = self.leaf_table(va) else {
+            return Fill::Fault(a);
+        };
+        let i = index(va, 0);
+        let old = self.load(page, i);
+        self.store(page, i, want);
+        self.fill_group(m, table, page, i);
+        if old & desc::VALID != 0 {
+            Fill::Upgraded {
+                va: va & !(PAGE - 1),
+            }
+        } else {
+            Fill::Mapped {
+                exec: want & desc::UXN == 0,
+            }
+        }
+    }
+
+    /// Batch fill: the data leaves of `i`'s aligned group of 64 that kwemu could fill now (6.6).
+    fn fill_group(&self, m: &GuestView, table: u64, page: usize, i: usize) {
+        let first = i & !(BATCH - 1);
+        for j in first..first + BATCH {
+            if j == i || self.load(page, j) & desc::VALID != 0 {
+                continue;
+            }
+            let Some(e) = table
+                .checked_add(j as u64 * 8)
+                .and_then(|pa| m.load_u64(pa))
+            else {
+                continue;
+            };
+            let w = kernel_leaf(m, e);
+            // Exec leaves fill one at a time, each with its cache maintenance (6.7).
+            if let Walk::Leaf {
+                r: true, x: false, ..
+            } = w
+                && let Some(d) = leaf_attr(&w)
+            {
+                self.store(page, j, d);
+            }
+        }
+    }
+
+    /// Clears the leaves of the pages `start..end` touches (kw_flush_tlb_range).
+    pub(crate) fn clear_range(&mut self, start: u64, end: u64) -> TlbOp {
+        if end <= start || start >> VA_BITS != 0 {
+            return TlbOp::None;
+        }
+        let last = (end - 1).min((1 << VA_BITS) - 1);
+        let mut c = Cleared {
+            first: start >> PAGE_SHIFT,
+            last: last >> PAGE_SHIFT,
+            pages: Vec::new(),
+            n: 0,
+        };
+        self.clear_in(0, ROOT, 0, &mut c);
+        match c.n {
+            0 => TlbOp::None,
+            n if n > TLBI_PAGES => TlbOp::Asid,
+            _ => TlbOp::Pages(c.pages),
+        }
+    }
+
+    /// Clears `c`'s leaves under table `page` of `level`, whose first page is `vpn`.
+    fn clear_in(&self, page: usize, level: u32, vpn: u64, c: &mut Cleared) {
+        let shift = 9 * level;
+        // The entries that overlap `c.first..=c.last`; the caller passes only an overlapping table.
+        let lo = (c.first.max(vpn) - vpn) >> shift;
+        let hi = ((c.last - vpn) >> shift).min(ENTRIES as u64 - 1);
+        for i in lo as usize..=hi as usize {
+            let d = self.load(page, i);
+            if d & desc::VALID == 0 {
+                continue;
+            }
+            let v = vpn + ((i as u64) << shift);
+            if level == 0 {
+                self.store(page, i, 0);
+                c.n += 1;
+                if c.pages.len() < TLBI_PAGES {
+                    c.pages.push(v << PAGE_SHIFT);
+                }
+            } else if let Some(child) = self.child(d) {
+                self.clear_in(child, level - 1, v, c);
+            }
+        }
+    }
+
+    /// Drops the whole tree; its table pages go back to the pool.
+    pub(crate) fn clear_all(&mut self) -> TlbOp {
+        if self.next == 1 {
+            return TlbOp::None;
+        }
+        self.zero(0);
+        self.next = 1;
+        // Walk caches may hold the old table descriptors, whose pages will be reused.
+        TlbOp::Asid
+    }
+
+    /// The TLB operation a fill that found the pool full left behind, once.
+    pub(crate) fn take_pending(&mut self) -> TlbOp {
+        if std::mem::take(&mut self.dropped) {
+            TlbOp::Asid
+        } else {
+            TlbOp::None
+        }
+    }
+
+    /// The shadow's valid leaf descriptor for `va`, if any.
+    pub(crate) fn leaf(&self, va: u64) -> Option<u64> {
+        if va >> VA_BITS != 0 {
+            return None;
+        }
+        let mut page = 0;
+        for level in (1..=ROOT).rev() {
+            page = self.child(self.load(page, index(va, level)))?;
+        }
+        Some(self.load(page, index(va, 0))).filter(|d| d & desc::VALID != 0)
+    }
+
+    /// Every shadow leaf that grants more than the kernel's tables allow now (check mode).
+    pub(crate) fn compare(&self, m: &GuestView, pgd: u64) -> Vec<Mismatch> {
+        let mut out = Vec::new();
+        self.compare_in(m, pgd, 0, ROOT, 0, &mut out);
+        out
+    }
+
+    fn compare_in(
+        &self,
+        m: &GuestView,
+        pgd: u64,
+        page: usize,
+        level: u32,
+        vpn: u64,
+        out: &mut Vec<Mismatch>,
+    ) {
+        for (i, d) in self.table(page).into_iter().enumerate() {
+            if d & desc::VALID == 0 {
+                continue;
+            }
+            let vpn = vpn | ((i as u64) << (9 * level));
+            let va = vpn << PAGE_SHIFT;
+            if level == 0 {
+                let kernel = leaf_attr(&walk(m, pgd, va));
+                if !kernel.is_some_and(|k| within(d, k)) {
+                    out.push(Mismatch {
+                        va,
+                        shadow: d,
+                        kernel,
+                    });
+                }
+                continue;
+            }
+            match self.child(d) {
+                Some(child) if d & !desc::OA == desc::TYPE => {
+                    self.compare_in(m, pgd, child, level - 1, vpn, out)
+                }
+                // Anything else above the last level (a block, stray bits) is not ours.
+                _ => out.push(Mismatch {
+                    va,
+                    shadow: d,
+                    kernel: None,
+                }),
+            }
+        }
+    }
+
+    /// The leaf table for `va`, made as needed; a full pool drops the tree first (6.6).
+    fn leaf_table(&mut self, va: u64) -> Option<usize> {
+        if self.missing(va) > self.pages - self.next {
+            self.clear_all();
+            self.dropped = true;
+        }
+        let mut page = 0;
+        for level in (1..=ROOT).rev() {
+            let i = index(va, level);
+            page = match self.child(self.load(page, i)) {
+                Some(child) => child,
+                None => {
+                    let child = self.alloc()?;
+                    self.store(page, i, self.table_desc(child));
+                    child
+                }
+            };
+        }
+        Some(page)
+    }
+
+    /// How many tables `va` lacks on its way to a leaf table.
+    fn missing(&self, va: u64) -> usize {
+        let mut page = 0;
+        for level in (1..=ROOT).rev() {
+            match self.child(self.load(page, index(va, level))) {
+                Some(child) => page = child,
+                None => return level as usize,
+            }
+        }
+        0
+    }
+
+    /// A zeroed table page, if the pool has one left.
+    fn alloc(&mut self) -> Option<usize> {
+        let page = self.next;
+        if page >= self.pages {
+            return None;
+        }
+        self.next += 1;
+        self.zero(page);
+        Some(page)
+    }
+
+    /// The table page a descriptor links, if it is a table descriptor into this pool.
+    fn child(&self, d: u64) -> Option<usize> {
+        if d & desc::TYPE != desc::TYPE {
+            return None;
+        }
+        let off = (d & desc::OA).checked_sub(self.pool_ipa)?;
+        let page = usize::try_from(off / PAGE).ok()?;
+        (page != 0 && page < self.pages).then_some(page)
+    }
+
+    fn table_desc(&self, page: usize) -> u64 {
+        (self.pool_ipa + page as u64 * PAGE) | desc::TYPE
+    }
+
+    /// Entry `i` of table page `page`.
+    fn slot(&self, page: usize, i: usize) -> &AtomicU64 {
+        assert!(
+            page < self.pages && i < ENTRIES,
+            "a shadow slot outside the pool"
+        );
+        let p = self
+            .pool
+            .wrapping_add(page * PAGE as usize + i * 8)
+            .cast::<u64>();
+        // SAFETY: an aligned word inside the pool (asserted), which `new`'s caller keeps valid;
+        // only this Shadow writes it, and the hardware walker only reads it.
+        unsafe { AtomicU64::from_ptr(p) }
+    }
+
+    fn load(&self, page: usize, i: usize) -> u64 {
+        self.slot(page, i).load(Ordering::Relaxed)
+    }
+
+    /// One 64-bit store; release keeps a new table's zeroes before the descriptor that links it.
+    fn store(&self, page: usize, i: usize, v: u64) {
+        self.slot(page, i).store(v, Ordering::Release);
+    }
+
+    fn zero(&self, page: usize) {
+        for i in 0..ENTRIES {
+            self.store(page, i, 0);
+        }
+    }
+
+    /// A copy of table page `page`, for a scan of the whole tree.
+    fn table(&self, page: usize) -> [u64; ENTRIES] {
+        assert!(page < self.pages, "a shadow table outside the pool");
+        let mut t = [0; ENTRIES];
+        let p = self.pool.wrapping_add(page * PAGE as usize).cast::<u64>();
+        // SAFETY: a whole page inside the pool (asserted); the Shadow is !Sync, so no other thread
+        // writes it meanwhile, and the hardware only reads it.
+        unsafe { ptr::copy_nonoverlapping(p, t.as_mut_ptr(), ENTRIES) };
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::AccessKind::{Exec, Read, Write};
+
+    // Sv48 PTE bits as kw_emu.h:24-33 lists them.
+    const V: u64 = 1 << 0;
+    const R: u64 = 1 << 1;
+    const W: u64 = 1 << 2;
+    const X: u64 = 1 << 3;
+    const U: u64 = 1 << 4;
+    const G: u64 = 1 << 5;
+    const A: u64 = 1 << 6;
+    const D: u64 = 1 << 7;
+    const PPN44: u64 = (1 << 44) - 1;
+
+    // arm64 stage-1 descriptor fields, written out here rather than taken from the module.
+    const AP: u64 = 0b11 << 6;
+    const AP_EL0_RO: u64 = 0b11 << 6;
+    const AP_EL0_RW: u64 = 0b01 << 6;
+    const AP_EL1_ONLY: u64 = 0;
+    const UXN: u64 = 1 << 54;
+    const OA: u64 = 0x0000_ffff_ffff_f000;
+    /// Page type, inner shareable, AF, nG, PXN, AttrIndx 0.
+    const LEAF_BITS: u64 = 0b11 | (0b11 << 8) | (1 << 10) | (1 << 11) | (1 << 53);
+
+    const P: u64 = 4096;
+    const MEM_PAGES: u64 = 64;
+    const LEN: u64 = MEM_PAGES * P;
+    const POOL_IPA: u64 = 0x1_0010_0000;
+    const POOL_LEN: usize = 1 << 20;
+    /// A 2 MiB-aligned region plus one group of 64, so the group before it shares its leaf table.
+    const GROUP: u64 = 0x7f12_3440_0000 + 64 * P;
+
+    /// Guest memory in a `Vec<u8>`: a 4 KiB-aligned window of `cap` bytes, tables from page 1 up.
+    struct Mem {
+        _buf: Vec<u8>,
+        base: *mut u8,
+        cap: u64,
+        next: u64,
+    }
+
+    impl Mem {
+        fn new(cap: u64) -> Mem {
+            let mut buf = vec![0u8; (cap + P) as usize];
+            let p = buf.as_mut_ptr();
+            let base = p.wrapping_add(p.align_offset(P as usize));
+            Mem {
+                _buf: buf,
+                base,
+                cap,
+                next: P,
+            }
+        }
+
+        /// A view of the first `len` bytes; the rest of the window is host memory past its end.
+        fn view(&self, len: u64) -> GuestView {
+            assert!(len <= self.cap);
+            // SAFETY: the window lives in `_buf` for as long as the test keeps `self`.
+            unsafe { GuestView::new(self.base, len) }
+        }
+
+        fn get(&self, pa: u64) -> u64 {
+            assert!(pa.is_multiple_of(8) && pa + 8 <= self.cap);
+            // SAFETY: an aligned word inside the window.
+            u64::from_le(unsafe { self.base.add(pa as usize).cast::<u64>().read() })
+        }
+
+        fn set(&mut self, pa: u64, v: u64) {
+            assert!(pa.is_multiple_of(8) && pa + 8 <= self.cap);
+            // SAFETY: an aligned word inside the window.
+            unsafe { self.base.add(pa as usize).cast::<u64>().write(v.to_le()) }
+        }
+
+        fn zero_page(&mut self, pa: u64) {
+            assert!(pa.is_multiple_of(P) && pa + P <= self.cap);
+            // SAFETY: a whole page inside the window.
+            unsafe { self.base.add(pa as usize).write_bytes(0, P as usize) }
+        }
+
+        fn table(&mut self) -> u64 {
+            let t = self.next;
+            self.next += P;
+            assert!(
+                self.next <= self.cap / 2,
+                "test tables run into the data pages"
+            );
+            t
+        }
+
+        /// The address of `va`'s leaf entry below `pgd`, making the missing tables.
+        fn slot(&mut self, pgd: u64, va: u64) -> u64 {
+            let mut t = pgd;
+            for level in (1..=3).rev() {
+                let a = t + idx(va, level) * 8;
+                let e = self.get(a);
+                t = if e & V != 0 {
+                    ((e >> 10) & PPN44) << 12
+                } else {
+                    let n = self.table();
+                    self.set(a, pte(n, 0));
+                    n
+                };
+            }
+            t + idx(va, 0) * 8
+        }
+
+        fn map(&mut self, pgd: u64, va: u64, e: u64) {
+            let s = self.slot(pgd, va);
+            self.set(s, e);
+        }
+    }
+
+    fn idx(va: u64, level: u32) -> u64 {
+        (va >> (12 + 9 * level)) & 511
+    }
+
+    /// A valid PTE for `pa` with `flags`.
+    fn pte(pa: u64, flags: u64) -> u64 {
+        ((pa >> 12) << 10) | flags | V
+    }
+
+    /// Data page `k`, in the upper half of the test memory.
+    fn data(k: u64) -> u64 {
+        (MEM_PAGES / 2 + k) * P
+    }
+
+    /// A table pool in a `Vec<u8>`, 4 KiB-aligned.
+    struct Pool {
+        _buf: Vec<u8>,
+        base: *mut u8,
+        len: usize,
+    }
+
+    impl Pool {
+        fn new(len: usize) -> Pool {
+            let mut buf = vec![0u8; len + P as usize];
+            let p = buf.as_mut_ptr();
+            let base = p.wrapping_add(p.align_offset(P as usize));
+            Pool {
+                _buf: buf,
+                base,
+                len,
+            }
+        }
+
+        fn shadow(&self) -> Shadow {
+            // SAFETY: the pool lives in `_buf` for as long as the test keeps `self`, and only this
+            // Shadow writes it.
+            unsafe { Shadow::new(self.base, POOL_IPA, self.len) }
+        }
+
+        /// Every valid leaf as (va, descriptor), read from the pool by IPA without `Shadow`'s code.
+        fn leaves(&self, root_ipa: u64) -> Vec<(u64, u64)> {
+            let mut out = Vec::new();
+            let mut todo = vec![(root_ipa, 3u32, 0u64)];
+            while let Some((ipa, level, va)) = todo.pop() {
+                let off = ipa.checked_sub(POOL_IPA).expect("a table below the pool");
+                assert!(
+                    off.is_multiple_of(P) && off + P <= self.len as u64,
+                    "table 0x{ipa:x} outside the pool"
+                );
+                for i in 0..512u64 {
+                    // SAFETY: inside the pool (asserted above); the Shadow is idle meanwhile.
+                    let d = unsafe { self.base.add((off + i * 8) as usize).cast::<u64>().read() };
+                    if d & 1 == 0 {
+                        continue;
+                    }
+                    let va = va | (i << (12 + 9 * level));
+                    if level == 0 {
+                        out.push((va, d));
+                    } else {
+                        assert_eq!(d & !OA, 0b11, "not a table descriptor at level {level}");
+                        todo.push((d & OA, level - 1, va));
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    /// A walker written from kw_emu.h:20-35 and design F5 alone, over the memory's bytes: the
+    /// physical page `va` reaches for `a`, or None.
+    fn reference(mem: &Mem, len: u64, pgd: u64, va: u64, a: AccessKind) -> Option<u64> {
+        // "user virtual addresses below 2^48".
+        if va >= 1 << 48 {
+            return None;
+        }
+        let word = |pa: u64| -> Option<u64> {
+            if !pa.is_multiple_of(8) || pa.checked_add(8)? > len {
+                return None;
+            }
+            Some(mem.get(pa))
+        };
+        let mut table = pgd;
+        for shift in [39u32, 30, 21, 12] {
+            let e = word(table.checked_add(((va >> shift) & 0x1ff) * 8)?)?;
+            if e & V == 0 {
+                return None;
+            }
+            // "bits 10..53 PPN (physical address >> 12)".
+            let pa = ((e >> 10) & ((1u64 << 44) - 1)) << 12;
+            if e & (R | W | X) == 0 {
+                // "A valid PTE with R=W=X=0 points to the next level."
+                if shift == 12 {
+                    return None;
+                }
+                table = pa;
+                continue;
+            }
+            // "Leaves are only honoured at the last level (no huge pages)."
+            if shift != 12 {
+                return None;
+            }
+            let need = match a {
+                Read => R | U | A,
+                Write => W | U | A | D,
+                Exec => X | U | A,
+            };
+            // F5: the access's bits, and W without R is reserved.
+            if e & need != need || e & (R | W) == W {
+                return None;
+            }
+            // 6.6: a page not wholly inside the memory is never mapped.
+            return (pa + P <= len).then_some(pa);
+        }
+        None
+    }
+
+    fn setup() -> (Mem, u64, Pool) {
+        let mut mem = Mem::new(LEN);
+        let pgd = mem.table();
+        (mem, pgd, Pool::new(POOL_LEN))
+    }
+
+    /// AP and "executes" of a leaf.
+    fn rights(d: Option<u64>) -> Option<(u64, bool)> {
+        d.map(|d| (d & AP, d & UXN == 0))
+    }
+
+    #[test]
+    fn read_needs_r_u_a() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        let cases = [
+            (R | U | A, true),
+            (X | U | A, false),
+            (R | A, false),
+            (R | U, false),
+        ];
+        for (k, (flags, ok)) in cases.into_iter().enumerate() {
+            let va = GROUP + k as u64 * 64 * P;
+            mem.map(pgd, va, pte(data(k as u64), flags));
+            let want = if ok {
+                Fill::Mapped { exec: false }
+            } else {
+                Fill::Fault(Read)
+            };
+            assert_eq!(s.fill(&m, pgd, va, Read), want, "flags 0x{flags:x}");
+            assert_eq!(walk(&m, pgd, va).allows(Read), ok);
+            assert_eq!(s.leaf(va).is_some(), ok);
+        }
+        assert!(s.compare(&m, pgd).is_empty());
+    }
+
+    #[test]
+    fn write_needs_d() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        let (rw, clean, ro) = (GROUP, GROUP + 64 * P, GROUP + 128 * P);
+        mem.map(pgd, rw, pte(data(0), R | W | U | A | D));
+        mem.map(pgd, clean, pte(data(1), R | W | U | A));
+        mem.map(pgd, ro, pte(data(2), R | U | A | D));
+        assert_eq!(s.fill(&m, pgd, rw, Write), Fill::Mapped { exec: false });
+        assert_eq!(rights(s.leaf(rw)), Some((AP_EL0_RW, false)));
+        assert_eq!(s.fill(&m, pgd, clean, Write), Fill::Fault(Write));
+        assert_eq!(s.leaf(clean), None);
+        assert_eq!(s.fill(&m, pgd, clean, Read), Fill::Mapped { exec: false });
+        assert_eq!(
+            rights(s.leaf(clean)),
+            Some((AP_EL0_RO, false)),
+            "D clear maps read-only"
+        );
+        assert_eq!(s.fill(&m, pgd, ro, Write), Fill::Fault(Write));
+        assert!(s.compare(&m, pgd).is_empty());
+    }
+
+    #[test]
+    fn exec_needs_x_u_a() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        let cases = [
+            (X | U | A, true),
+            (R | X | U | A, true),
+            (R | U | A, false),
+            (X | A, false),
+            (X | U, false),
+        ];
+        for (k, (flags, ok)) in cases.into_iter().enumerate() {
+            let va = GROUP + k as u64 * 64 * P;
+            mem.map(pgd, va, pte(data(k as u64), flags));
+            let want = if ok {
+                Fill::Mapped { exec: true }
+            } else {
+                Fill::Fault(Exec)
+            };
+            assert_eq!(s.fill(&m, pgd, va, Exec), want, "flags 0x{flags:x}");
+            assert_eq!(walk(&m, pgd, va).allows(Exec), ok);
+        }
+        assert!(s.compare(&m, pgd).is_empty());
+    }
+
+    #[test]
+    fn w_without_r_is_reserved() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        for (k, flags) in [W | U | A | D, W | X | U | A | D].into_iter().enumerate() {
+            let va = GROUP + k as u64 * 64 * P;
+            mem.map(pgd, va, pte(data(k as u64), flags));
+            assert_eq!(walk(&m, pgd, va), Walk::Fault, "flags 0x{flags:x}");
+            for a in [Read, Write, Exec] {
+                assert_eq!(s.fill(&m, pgd, va, a), Fill::Fault(a), "flags 0x{flags:x}");
+            }
+            assert_eq!(s.leaf(va), None);
+        }
+    }
+
+    #[test]
+    fn leaf_above_the_last_level_faults() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        let all = R | W | X | U | A | D;
+        for level in 1..=3u32 {
+            let va = u64::from(level) << 39;
+            let slot = mem.slot(pgd, va);
+            mem.set(slot, pte(data(u64::from(level)), all));
+            assert!(walk(&m, pgd, va).allows(Read), "the whole path maps");
+            // Mark level `level`'s entry a leaf; its PPN still points to the next table.
+            let mut t = pgd;
+            for l in (level + 1..=3).rev() {
+                t = ((mem.get(t + idx(va, l) * 8) >> 10) & PPN44) << 12;
+            }
+            let at = t + idx(va, level) * 8;
+            mem.set(at, mem.get(at) | all);
+            assert_eq!(walk(&m, pgd, va), Walk::Fault, "a leaf at level {level}");
+            for a in [Read, Write, Exec] {
+                assert_eq!(
+                    s.fill(&m, pgd, va, a),
+                    Fill::Fault(a),
+                    "a leaf at level {level}"
+                );
+            }
+        }
+        // A pointer (R = W = X = 0) at the last level.
+        let va = 4 << 39;
+        mem.map(pgd, va, pte(data(4), U | A | D));
+        assert_eq!(walk(&m, pgd, va), Walk::Fault);
+        assert_eq!(s.fill(&m, pgd, va, Read), Fill::Fault(Read));
+        assert!(pool.leaves(s.root_ipa()).is_empty());
+    }
+
+    #[test]
+    fn va_at_2_pow_48_faults() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        let top = (1 << 48) - P;
+        mem.map(pgd, 0, pte(data(0), R | U | A));
+        mem.map(pgd, top, pte(data(1), R | U | A));
+        assert_eq!(s.fill(&m, pgd, top, Read), Fill::Mapped { exec: false });
+        // 2^48 has the index bits of va 0, which is mapped: only the range check refuses it.
+        for va in [1 << 48, (1 << 48) + P, top | 1 << 63, u64::MAX] {
+            assert_eq!(walk(&m, pgd, va), Walk::Fault, "va 0x{va:x}");
+            assert_eq!(s.fill(&m, pgd, va, Read), Fill::Fault(Read), "va 0x{va:x}");
+            assert_eq!(s.leaf(va), None);
+        }
+        assert_eq!(s.leaf(0), None);
+        assert_eq!(s.clear_range(1 << 48, u64::MAX), TlbOp::None);
+    }
+
+    #[test]
+    fn ppn_outside_memory_is_refused() {
+        let (mut mem, pgd, pool) = setup();
+        let mut s = pool.shadow();
+        let last = LEN - P;
+        let cases = [
+            (last, true),
+            (LEN, false),
+            (LEN + P, false),
+            (PPN44 << 12, false),
+        ];
+        for (k, (pa, ok)) in cases.into_iter().enumerate() {
+            let va = GROUP + k as u64 * 64 * P;
+            mem.map(pgd, va, pte(pa, R | W | U | A | D));
+            let m = mem.view(LEN);
+            let want = if ok {
+                Fill::Mapped { exec: false }
+            } else {
+                Fill::Fault(Read)
+            };
+            assert_eq!(s.fill(&m, pgd, va, Read), want, "pa 0x{pa:x}");
+        }
+        // A page that starts inside but ends past a memory that is not a whole number of pages.
+        let m = mem.view(LEN - 8);
+        s.clear_all();
+        assert_eq!(walk(&m, pgd, GROUP), Walk::Fault);
+        assert_eq!(s.fill(&m, pgd, GROUP, Read), Fill::Fault(Read));
+        for (va, d) in pool.leaves(s.root_ipa()) {
+            assert!((d & OA) + P <= LEN - 8, "va 0x{va:x} maps 0x{d:x}");
+        }
+    }
+
+    #[test]
+    fn table_outside_memory_is_refused() {
+        let mut mem = Mem::new(LEN);
+        let pool = Pool::new(POOL_LEN);
+        let mut s = pool.shadow();
+        let len = LEN / 2;
+        let m = mem.view(len);
+        let va = GROUP;
+        // Valid trees with one table past `len`, in host memory the view must not read: each tree
+        // has four pages, inside from page 4 up or outside from `len` up.
+        for (k, out) in [3u32, 2, 1, 0].into_iter().enumerate() {
+            let k = k as u64;
+            let page = |l: u32| {
+                let n = 4 * k + u64::from(l);
+                if l == out { len + n * P } else { 4 * P + n * P }
+            };
+            for l in (0..=3u32).rev() {
+                let e = if l == 0 {
+                    pte(P, R | U | A)
+                } else {
+                    pte(page(l - 1), 0)
+                };
+                mem.set(page(l) + idx(va, l) * 8, e);
+            }
+            let pgd = page(3);
+            assert_eq!(
+                walk(&m, pgd, va),
+                Walk::Fault,
+                "table of level {out} outside"
+            );
+            assert_eq!(s.fill(&m, pgd, va, Read), Fill::Fault(Read));
+            // The same tree with all of the memory in view maps.
+            assert!(
+                walk(&mem.view(LEN), pgd, va).allows(Read),
+                "level {out} inside"
+            );
+        }
+        // A table pointer far past the memory.
+        let pgd = 20 * P;
+        mem.set(pgd + idx(va, 3) * 8, pte(PPN44 << 12, 0));
+        assert_eq!(walk(&m, pgd, va), Walk::Fault);
+        assert_eq!(walk(&m, !(P - 1), va), Walk::Fault, "pgd far outside");
+        assert!(pool.leaves(s.root_ipa()).is_empty());
+    }
+
+    #[test]
+    fn rights_match_the_6_6_table() {
+        let pa = 0x5000;
+        let leaf = |r, w, x, d| leaf_attr(&Walk::Leaf { pa, r, w, x, d });
+        // R: EL0 read-only, no exec.
+        assert_eq!(
+            rights(leaf(true, false, false, false)),
+            Some((AP_EL0_RO, false))
+        );
+        // R W, D = 1: EL0 read-write, no exec.
+        assert_eq!(
+            rights(leaf(true, true, false, true)),
+            Some((AP_EL0_RW, false))
+        );
+        // R W, D = 0: EL0 read-only, no exec.
+        assert_eq!(
+            rights(leaf(true, true, false, false)),
+            Some((AP_EL0_RO, false))
+        );
+        // X only: no EL0 data access, exec.
+        assert_eq!(
+            rights(leaf(false, false, true, false)),
+            Some((AP_EL1_ONLY, true))
+        );
+        // R X: as R, exec.
+        assert_eq!(
+            rights(leaf(true, false, true, false)),
+            Some((AP_EL0_RO, true))
+        );
+        // R W X: as R W, exec.
+        assert_eq!(
+            rights(leaf(true, true, true, true)),
+            Some((AP_EL0_RW, true))
+        );
+        assert_eq!(
+            rights(leaf(true, true, true, false)),
+            Some((AP_EL0_RO, true))
+        );
+        // V, U or A clear; W without R; a leaf above the last level; va >= 2^48: no entry.
+        assert_eq!(leaf_attr(&Walk::Fault), None);
+        assert_eq!(leaf(false, true, false, true), None, "W without R");
+        // Every leaf: the page, AF, nG, PXN, inner shareable, normal memory (AttrIndx 0).
+        for (r, w, x, d) in [
+            (true, false, false, false),
+            (true, true, true, true),
+            (false, false, true, false),
+        ] {
+            let desc = leaf(r, w, x, d).unwrap();
+            assert_eq!(desc & !(AP | UXN), pa | LEAF_BITS, "0x{desc:x}");
+        }
+    }
+
+    #[test]
+    fn batch_fill_maps_only_eligible_neighbours() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        let at = |k: i64| GROUP.wrapping_add_signed(k * P as i64);
+        let cases = [
+            (0, data(0), R | U | A, Some((AP_EL0_RO, false))),
+            (1, data(1), R | W | U | A | D, Some((AP_EL0_RW, false))),
+            (2, data(2), R | W | U | A, Some((AP_EL0_RO, false))),
+            (3, data(3), R | U, None),
+            (4, data(4), R | A, None),
+            (5, data(5), R | W | U | A | D, Some((AP_EL0_RW, false))),
+            (6, data(6), R | X | U | A, None),
+            (7, data(7), X | U | A, None),
+            (8, data(8), W | U | A | D, None),
+            (9, LEN, R | U | A, None),
+            (10, data(10), (R | U | A) & !V, None),
+            (63, data(11), R | U | A | G, Some((AP_EL0_RO, false))),
+            (64, data(12), R | U | A, None),
+            (-1, data(13), R | U | A, None),
+        ];
+        for (k, pa, flags, _) in cases {
+            // Entry 10 has V clear.
+            let e = if k == 10 {
+                ((pa >> 12) << 10) | flags
+            } else {
+                pte(pa, flags)
+            };
+            mem.map(pgd, at(k), e);
+        }
+        assert_eq!(s.fill(&m, pgd, at(5), Read), Fill::Mapped { exec: false });
+        for (k, _, flags, want) in cases {
+            assert_eq!(rights(s.leaf(at(k))), want, "entry {k}, flags 0x{flags:x}");
+        }
+        assert_eq!(pool.leaves(s.root_ipa()).len(), 5);
+        assert!(s.compare(&m, pgd).is_empty());
+        // The exec neighbours fill one at a time, each its own exec fill.
+        assert_eq!(s.fill(&m, pgd, at(6), Read), Fill::Mapped { exec: true });
+        assert_eq!(s.fill(&m, pgd, at(7), Exec), Fill::Mapped { exec: true });
+        assert_eq!(pool.leaves(s.root_ipa()).len(), 7);
+    }
+
+    #[test]
+    fn a_permission_fault_after_d_set_upgrades() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        let va = GROUP + 3 * P;
+        let slot = mem.slot(pgd, va);
+        mem.set(slot, pte(data(0), R | W | U | A));
+        assert_eq!(s.fill(&m, pgd, va, Read), Fill::Mapped { exec: false });
+        assert_eq!(rights(s.leaf(va)), Some((AP_EL0_RO, false)));
+        assert_eq!(s.fill(&m, pgd, va + 8, Write), Fill::Fault(Write));
+        // Another CPU's fault path sets D (F10) and flushes only there.
+        mem.set(slot, pte(data(0), R | W | U | A | D));
+        assert_eq!(s.fill(&m, pgd, va + 8, Write), Fill::Upgraded { va });
+        assert_eq!(rights(s.leaf(va)), Some((AP_EL0_RW, false)));
+        assert_eq!(s.leaf(va).map(|d| d & OA), Some(data(0)));
+        assert!(s.compare(&m, pgd).is_empty());
+    }
+
+    #[test]
+    fn flush_of_33_pages_is_an_asid_flush() {
+        let (mut mem, pgd, pool) = setup();
+        let m = mem.view(LEN);
+        let mut s = pool.shadow();
+        for k in 0..33 {
+            mem.map(pgd, GROUP + k * P, pte(data(k % 16), R | U | A));
+        }
+        assert_eq!(
+            s.clear_range(GROUP, GROUP + 33 * P),
+            TlbOp::None,
+            "nothing mapped yet"
+        );
+        assert_eq!(s.fill(&m, pgd, GROUP, Read), Fill::Mapped { exec: false });
+        assert_eq!(pool.leaves(s.root_ipa()).len(), 33, "one batch fill");
+        assert_eq!(s.clear_range(GROUP, GROUP + 33 * P), TlbOp::Asid);
+        assert!(pool.leaves(s.root_ipa()).is_empty());
+        assert_eq!(s.fill(&m, pgd, GROUP, Read), Fill::Mapped { exec: false });
+        let pages = (0..32).map(|k| GROUP + k * P).collect();
+        assert_eq!(s.clear_range(GROUP, GROUP + 32 * P), TlbOp::Pages(pages));
+        assert_eq!(
+            pool.leaves(s.root_ipa()),
+            vec![(GROUP + 32 * P, s.leaf(GROUP + 32 * P).unwrap())]
+        );
+        // A range touches every page it overlaps; end is exclusive.
+        assert_eq!(
+            s.clear_range(GROUP + 32 * P - 1, GROUP + 32 * P),
+            TlbOp::None
+        );
+        assert_eq!(
+            s.clear_range(GROUP + 32 * P + 1, GROUP + 32 * P + 2),
+            TlbOp::Pages(vec![GROUP + 32 * P])
+        );
+        // The whole address space, with one leaf mapped.
+        assert_eq!(
+            s.fill(&m, pgd, GROUP + 7 * P, Read),
+            Fill::Mapped { exec: false }
+        );
+        s.clear_range(GROUP, GROUP + 7 * P);
+        s.clear_range(GROUP + 8 * P, GROUP + 64 * P);
+        assert_eq!(
+            s.clear_range(0, u64::MAX),
+            TlbOp::Pages(vec![GROUP + 7 * P])
+        );
+        assert_eq!(s.clear_range(5, 5), TlbOp::None);
+    }
+
+    #[test]
+    fn pool_exhaustion_drops_the_tree() {
+        let (mut mem, pgd, _) = setup();
+        let m = mem.view(LEN);
+        // 16 pages: the root and 15, three for each leaf in its own root entry.
+        let pool = Pool::new(64 << 10);
+        let mut s = pool.shadow();
+        let va = |k: u64| (k << 39) + k * P;
+        for k in 0..6 {
+            mem.map(pgd, va(k), pte(data(k), R | U | A));
+        }
+        for k in 0..5 {
+            assert_eq!(s.fill(&m, pgd, va(k), Read), Fill::Mapped { exec: false });
+            assert_eq!(s.take_pending(), TlbOp::None);
+        }
+        assert_eq!(pool.leaves(s.root_ipa()).len(), 5);
+        assert_eq!(s.fill(&m, pgd, va(5), Read), Fill::Mapped { exec: false });
+        assert_eq!(
+            s.take_pending(),
+            TlbOp::Asid,
+            "the drop asks for a flush by ASID"
+        );
+        assert_eq!(s.take_pending(), TlbOp::None);
+        // Only the new leaf: the reused table pages came back zeroed.
+        assert_eq!(
+            pool.leaves(s.root_ipa()),
+            vec![(va(5), s.leaf(va(5)).unwrap())]
+        );
+        for k in 0..5 {
+            assert_eq!(s.leaf(va(k)), None);
+        }
+        assert!(s.compare(&m, pgd).is_empty());
+        assert_eq!(s.clear_all(), TlbOp::Asid);
+        assert_eq!(s.clear_all(), TlbOp::None);
+        assert!(pool.leaves(s.root_ipa()).is_empty());
+    }
+
+    // ---- random trees --------------------------------------------------------------------------
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn pct(&mut self, p: u64) -> bool {
+            self.below(100) < p
+        }
+    }
+
+    const VA_MASK: u64 = (1 << 48) - 1;
+
+    /// A random kernel tree in a memory of `MEM_PAGES`, viewed through its first `len` bytes.
+    struct Tree {
+        pgd: u64,
+        len: u64,
+        vas: Vec<u64>,
+        /// Entries written: (address, level, a va under it).
+        slots: Vec<(u64, u32, u64)>,
+        /// Some table is reachable by two paths, so a change there needs a flush of everything.
+        aliased: bool,
+        /// Pages written, to zero before the next tree.
+        used: u64,
+    }
+
+    impl Tree {
+        fn put(&mut self, mem: &mut Mem, pa: u64, e: u64) {
+            mem.set(pa, e);
+            self.used |= 1 << (pa / P);
+        }
+
+        /// A zeroed page nothing uses yet: mostly inside the view, sometimes past its end.
+        fn new_table(&mut self, rng: &mut Rng) -> u64 {
+            let inside = self.len / P;
+            let mut k = if rng.pct(90) {
+                rng.below(inside)
+            } else {
+                rng.below(MEM_PAGES)
+            };
+            while (self.used >> k) & 1 != 0 {
+                k = (k + 1) % MEM_PAGES;
+            }
+            self.used |= 1 << k;
+            k * P
+        }
+    }
+
+    /// A page inside the view, across its end, past it, or anywhere a PPN reaches.
+    fn random_pa(rng: &mut Rng, len: u64) -> u64 {
+        match rng.below(20) {
+            0 => len & !(P - 1),
+            1 => len.next_multiple_of(P) + rng.below(MEM_PAGES) * P,
+            2 => (rng.next() & PPN44) << 12,
+            _ => rng.below(len / P) * P,
+        }
+    }
+
+    /// Bits a pointer carries that kwemu ignores (U, G, A, D, software, above the PPN).
+    fn junk(rng: &mut Rng) -> u64 {
+        let mut j = rng.next() & (U | G | A | D | 3 << 8);
+        if rng.pct(10) {
+            j |= rng.next() << 54;
+        }
+        j
+    }
+
+    fn pointer(rng: &mut Rng, pa: u64) -> u64 {
+        ((pa >> 12) << 10) | V | junk(rng)
+    }
+
+    fn random_leaf(rng: &mut Rng, len: u64) -> u64 {
+        let mut f = 0;
+        for (bit, p) in [
+            (V, 97),
+            (R, 80),
+            (W, 50),
+            (X, 35),
+            (U, 95),
+            (A, 90),
+            (D, 60),
+            (G, 20),
+            (3 << 8, 20),
+        ] {
+            if rng.pct(p) {
+                f |= bit;
+            }
+        }
+        if rng.pct(10) {
+            f |= rng.next() << 54;
+        }
+        ((random_pa(rng, len) >> 12) << 10) | f
+    }
+
+    fn random_tree(rng: &mut Rng, mem: &mut Mem, old: u64) -> Tree {
+        for k in 0..MEM_PAGES {
+            if old >> k & 1 != 0 {
+                mem.zero_page(k * P);
+            }
+        }
+        let mut len = (MEM_PAGES / 2 + rng.below(MEM_PAGES / 2 + 1)) * P;
+        if rng.pct(20) {
+            len -= 8 * (1 + rng.below(511));
+        }
+        let mut t = Tree {
+            pgd: 0,
+            len,
+            vas: Vec::new(),
+            slots: Vec::new(),
+            aliased: false,
+            used: 0,
+        };
+        t.pgd = if rng.pct(3) {
+            t.aliased = true;
+            random_pa(rng, len)
+        } else {
+            t.new_table(rng)
+        };
+        let regions = [0, 1].map(|_| rng.next() & VA_MASK & !((1 << 21) - 1));
+        for _ in 0..1 + rng.below(10) {
+            let va = if rng.pct(10) {
+                rng.next() & VA_MASK & !(P - 1)
+            } else {
+                regions[rng.below(2) as usize] + rng.below(512) * P
+            };
+            t.vas.push(va);
+            let mut table = t.pgd;
+            for level in (0..=3u32).rev() {
+                if !table.is_multiple_of(P) || table + P > mem.cap {
+                    break;
+                }
+                let a = table + idx(va, level) * 8;
+                let e = mem.get(a);
+                if level == 0 {
+                    if e == 0 || rng.pct(30) {
+                        let leaf = random_leaf(rng, len);
+                        t.put(mem, a, leaf);
+                        t.slots.push((a, 0, va));
+                    }
+                    break;
+                }
+                if e & V != 0 {
+                    if e & (R | W | X) != 0 {
+                        break;
+                    }
+                    table = ((e >> 10) & PPN44) << 12;
+                    continue;
+                }
+                let e = match rng.below(100) {
+                    0..=2 => random_leaf(rng, len) | R,
+                    3..=5 => {
+                        t.aliased = true;
+                        let pa = random_pa(rng, len);
+                        pointer(rng, pa)
+                    }
+                    6 => rng.next() & !V,
+                    _ => {
+                        let pa = t.new_table(rng);
+                        pointer(rng, pa)
+                    }
+                };
+                t.put(mem, a, e);
+                t.slots.push((a, level, va));
+                if e & V == 0 || e & (R | W | X) != 0 {
+                    break;
+                }
+                table = ((e >> 10) & PPN44) << 12;
+            }
+        }
+        t
+    }
+
+    /// A va to look up: a mapped one, its neighbours, its group, anywhere, or past 2^48.
+    fn pick_va(rng: &mut Rng, t: &Tree) -> u64 {
+        let va = t.vas[rng.below(t.vas.len() as u64) as usize];
+        match rng.below(12) {
+            0 => va.wrapping_add(P),
+            1 => va.wrapping_sub(P),
+            2 => (va & !(64 * P - 1)) + rng.below(64) * P + rng.below(P),
+            3 => rng.next() & VA_MASK,
+            4 => va | 1 << (48 + rng.below(16)),
+            _ => va + rng.below(P),
+        }
+    }
+
+    fn pick_access(rng: &mut Rng) -> AccessKind {
+        [Read, Write, Exec][rng.below(3) as usize]
+    }
+
+    const TREES: u64 = 100_000;
+
+    #[test]
+    fn reference_walker_agrees() {
+        let start = std::time::Instant::now();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut mem = Mem::new(MEM_PAGES * P);
+        let mut used = 0;
+        let mut allowed = 0u64;
+        let mut checked = 0u64;
+        for _ in 0..TREES {
+            let t = random_tree(&mut rng, &mut mem, used);
+            used = t.used;
+            let m = mem.view(t.len);
+            for _ in 0..8 {
+                let va = pick_va(&mut rng, &t);
+                let w = walk(&m, t.pgd, va);
+                for a in [Read, Write, Exec] {
+                    let mine = match w {
+                        Walk::Leaf { pa, .. } if w.allows(a) => Some(pa),
+                        _ => None,
+                    };
+                    let theirs = reference(&mem, t.len, t.pgd, va, a);
+                    assert_eq!(
+                        mine, theirs,
+                        "va 0x{va:x} {a:?} pgd 0x{:x} len 0x{:x}: {w:?}",
+                        t.pgd, t.len
+                    );
+                    allowed += u64::from(theirs.is_some());
+                    checked += 1;
+                }
+            }
+        }
+        // The trees must reach leaves often enough to mean something.
+        assert!(
+            allowed * 20 > checked,
+            "{allowed} of {checked} lookups allowed"
+        );
+        let took = start.elapsed();
+        println!("reference walker: {TREES} trees, {checked} lookups, {allowed} allowed, {took:?}");
+    }
+
+    #[test]
+    fn fuzz_never_maps_outside_memory_or_grants_more() {
+        let start = std::time::Instant::now();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut mem = Mem::new(MEM_PAGES * P);
+        // Five pages: one region's path and a little more, so fills find it full too.
+        let pool = Pool::new(5 * P as usize);
+        let mut s = pool.shadow();
+        let mut used = 0;
+        let (mut fills, mut mapped, mut drops) = (0u64, 0u64, 0u64);
+        for _ in 0..TREES {
+            let mut t = random_tree(&mut rng, &mut mem, used);
+            s.clear_all();
+            s.take_pending();
+            for _ in 0..4 {
+                if rng.pct(30) && !t.slots.is_empty() {
+                    mutate(&mut rng, &mut mem, &mut t, &mut s);
+                }
+                let m = mem.view(t.len);
+                let (va, a) = (pick_va(&mut rng, &t), pick_access(&mut rng));
+                let f = s.fill(&m, t.pgd, va, a);
+                let theirs = reference(&mem, t.len, t.pgd, va, a);
+                fills += 1;
+                drops += u64::from(s.take_pending() == TlbOp::Asid);
+                match f {
+                    Fill::Mapped { .. } | Fill::Upgraded { .. } => {
+                        mapped += 1;
+                        let pa = theirs.unwrap_or_else(|| {
+                            panic!("va 0x{va:x} {a:?} mapped, kernel says fault")
+                        });
+                        assert_eq!(s.leaf(va).map(|d| d & OA), Some(pa));
+                    }
+                    Fill::Fault(k) => {
+                        assert_eq!(k, a);
+                        assert_eq!(theirs, None, "va 0x{va:x} {a:?} faulted, kernel allows it");
+                    }
+                }
+                let bad = s.compare(&m, t.pgd);
+                assert!(bad.is_empty(), "compare: {bad:x?}");
+                for (lva, d) in pool.leaves(s.root_ipa()) {
+                    let oa = d & OA;
+                    assert!(
+                        oa + P <= t.len,
+                        "va 0x{lva:x} maps 0x{oa:x} past 0x{:x}",
+                        t.len
+                    );
+                    assert_eq!(d & !(AP | UXN | OA), LEAF_BITS, "va 0x{lva:x}: 0x{d:x}");
+                    let ap = d & AP;
+                    let grants = [
+                        (Read, ap == AP_EL0_RO || ap == AP_EL0_RW),
+                        (Write, ap == AP_EL0_RW),
+                        (Exec, d & UXN == 0),
+                    ];
+                    for (k, granted) in grants {
+                        if granted {
+                            let r = reference(&mem, t.len, t.pgd, lva, k);
+                            assert_eq!(r, Some(oa), "va 0x{lva:x} grants {k:?}: 0x{d:x}");
+                        }
+                    }
+                }
+            }
+            used = t.used;
+        }
+        assert!(mapped * 10 > fills, "{mapped} of {fills} fills mapped");
+        assert!(drops > 0, "no fill found the pool full");
+        let took = start.elapsed();
+        println!(
+            "fuzz: {TREES} trees, {fills} fills, {mapped} mapped, {drops} pool drops, {took:?}"
+        );
+    }
+
+    /// Changes one entry as a kernel would and flushes what it covers (F9), or sets D on a leaf
+    /// with no flush here, as another CPU's fault path does (F10).
+    fn mutate(rng: &mut Rng, mem: &mut Mem, t: &mut Tree, s: &mut Shadow) {
+        let (a, level, va) = t.slots[rng.below(t.slots.len() as u64) as usize];
+        let e = mem.get(a);
+        if level == 0 && rng.pct(50) {
+            t.put(mem, a, e | D);
+            return;
+        }
+        let new = match rng.below(4) {
+            0 => 0,
+            1 => random_leaf(rng, t.len),
+            2 => {
+                let pa = random_pa(rng, t.len);
+                pointer(rng, pa)
+            }
+            _ => e ^ 1 << rng.below(64),
+        };
+        if level > 0 && new & V != 0 && new & (R | W | X) == 0 {
+            t.aliased = true;
+        }
+        t.put(mem, a, new);
+        if t.aliased {
+            s.clear_all();
+        } else {
+            let span = 1u64 << (12 + 9 * level);
+            let start = va & !(span - 1);
+            s.clear_range(start, start + span);
+        }
+    }
+}

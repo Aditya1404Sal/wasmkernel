@@ -7,10 +7,14 @@
 #[allow(dead_code, reason = "only tests call the backend until an engine does")]
 mod backend;
 pub mod contract;
+#[allow(dead_code, reason = "only tests read memory until an engine does")]
+mod guestmem;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[doc(hidden)]
 pub mod hvf;
 mod off;
+#[allow(dead_code, reason = "only tests build shadows until an engine does")]
+mod shadow;
 
 pub use off::Off;
 
