@@ -166,16 +166,23 @@ enum Found<'a> {
     Old(Arc<Slot>),
 }
 
-/// One start in `Inner::starts`, from its raise to `finish_start`; dropped, also on an unwind, it
-/// lowers the count and wakes `shutdown`.
-pub(crate) struct InFlight<'a>(&'a Inner);
+/// One start in `Inner::starts`, from its raise to `finish_start`. Dropped before that (an unwind),
+/// it fails the start as `keep_start` does; dropped, it lowers the count and wakes `shutdown`.
+pub(crate) struct InFlight<'a> {
+    inner: &'a Inner,
+    /// The start's owner and slot, until `finish_start` has kept or failed it.
+    start: Option<(&'a OwnerState, Arc<Slot>)>,
+}
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        let mut starts = lock(&self.0.starts);
+        if let Some((owner, slot)) = self.start.take() {
+            self.inner.fail_start(owner, &slot);
+        }
+        let mut starts = lock(&self.inner.starts);
         *starts = starts.saturating_sub(1);
         drop(starts);
-        self.0.start_ended.notify_all();
+        self.inner.start_ended.notify_all();
     }
 }
 
@@ -372,24 +379,28 @@ impl Inner {
     }
 
     /// Takes the slots of a new sandbox `name` and puts it in the owner's table, `Starting`.
-    pub(crate) fn add_slot(
-        &self,
+    pub(crate) fn add_slot<'a>(
+        &'a self,
         reg: &mut Registry,
         table: &mut OwnerTable,
-        owner: &OwnerState,
+        owner: &'a OwnerState,
         name: &str,
-    ) -> Result<(Arc<Slot>, InFlight<'_>), Error> {
+    ) -> Result<(Arc<Slot>, InFlight<'a>), Error> {
         take_slot(reg, table, &self.config)?;
         let slot = Slot::new(&owner.key, name, &self.config.log_prefix);
         table.live.insert(name.to_string(), slot.clone());
         table.ended.remove(name);
-        Ok((slot, self.in_flight()))
+        let inflight = self.in_flight(owner, &slot);
+        Ok((slot, inflight))
     }
 
-    /// Counts a start until the returned guard drops.
-    fn in_flight(&self) -> InFlight<'_> {
+    /// Counts the start of `slot` until the returned guard drops.
+    fn in_flight<'a>(&'a self, owner: &'a OwnerState, slot: &Arc<Slot>) -> InFlight<'a> {
         *lock(&self.starts) += 1;
-        InFlight(self)
+        InFlight {
+            inner: self,
+            start: Some((owner, slot.clone())),
+        }
     }
 
     /// Restores the suspended `slot` from its saved file, taking its slots; None when it is no
@@ -407,7 +418,7 @@ impl Inner {
             }
             take_slot(&mut reg, &mut table, &self.config)?;
             state.phase = Phase::Starting;
-            self.in_flight()
+            self.in_flight(owner, slot)
         };
         self.start(owner, slot, true, inflight).map(Some)
     }
@@ -432,9 +443,11 @@ impl Inner {
         owner: &OwnerState,
         slot: &Arc<Slot>,
         started: Result<(Machine, Opened), Error>,
-        inflight: InFlight<'_>,
+        mut inflight: InFlight<'_>,
     ) -> Result<Opened, Error> {
         let finished = self.keep_start(owner, slot, started);
+        // Kept or failed: its drop only lowers the count.
+        inflight.start = None;
         drop(inflight);
         finished
     }
@@ -462,24 +475,31 @@ impl Inner {
                     code: 0,
                     reason: "the owner is closed".into(),
                 });
-                self.start_failed(owner, slot);
+                self.fail_start(owner, slot);
                 Err(Error::OwnerClosed)
             }
             Err(e) => {
-                {
-                    let mut table = lock(&owner.table);
-                    if table.holds(slot) {
-                        table.live.remove(slot.name());
-                    }
-                }
-                self.start_failed(owner, slot);
+                self.fail_start(owner, slot);
                 Err(e)
             }
         }
     }
 
-    fn start_failed(&self, owner: &OwnerState, slot: &Slot) {
-        slot.lock().phase = Phase::Closed;
+    /// Fails a start: out of the owner's table, `Closed`, its slots back. Once only: a slot no
+    /// longer `Starting` was kept or failed already.
+    fn fail_start(&self, owner: &OwnerState, slot: &Arc<Slot>) {
+        {
+            let mut table = lock(&owner.table);
+            let mut state = slot.lock();
+            if !matches!(state.phase, Phase::Starting) {
+                return;
+            }
+            state.phase = Phase::Closed;
+            drop(state);
+            if table.holds(slot) {
+                table.live.remove(slot.name());
+            }
+        }
         slot.notify();
         self.release(owner);
     }
@@ -973,19 +993,36 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::Ordering;
+    use std::sync::{Arc, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
+    use super::{InFlight, Inner, OwnerState};
+    use crate::maps;
+    use crate::slot::{Slot, lock};
     use crate::testing::{self, BEFORE_BOOT, DRAINED};
-    use crate::{Error, OwnerSpec, Sandboxes};
+    use crate::{Error, Opened, OwnerSpec, Sandboxes};
 
     fn spec(key: &str) -> OwnerSpec {
         OwnerSpec {
             save_key: key.into(),
             labels: Vec::new(),
         }
+    }
+
+    /// The host's slots, the owner's, and the map budget the process has reserved.
+    fn taken(inner: &Inner, owner: &OwnerState) -> (usize, usize, u64) {
+        let slots = lock(&inner.registry).slots;
+        (slots, lock(&owner.table).slots, maps::reserved())
+    }
+
+    /// A new sandbox `name` of `owner`, `Starting` with its slots taken.
+    fn claim<'a>(inner: &'a Inner, owner: &'a OwnerState, name: &str) -> (Arc<Slot>, InFlight<'a>) {
+        let mut reg = lock(&inner.registry);
+        let mut table = lock(&owner.table);
+        inner.add_slot(&mut reg, &mut table, owner, name).unwrap()
     }
 
     /// `Owner::close` leaves a start to end by itself; `shutdown` still waits for it.
@@ -1024,7 +1061,7 @@ mod tests {
         let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| x.open("a")));
         testing::PANIC_BEFORE_BOOT.store(false, Ordering::SeqCst);
         assert!(opened.is_err(), "the start did not panic");
-        // The panicked start's slot stays `Starting`, which close skips: only the count can hold shutdown.
+        // Its unwind failed the start and lowered the count: nothing holds shutdown.
         x.close();
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -1035,6 +1072,115 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(10)).is_ok(),
             "shutdown did not return within 10 s"
         );
+    }
+
+    /// A start that panics fails as it unwinds: its name opens again, its slots come back, and
+    /// `shutdown` ends while its owner is still open.
+    #[test]
+    fn a_start_that_panicked_frees_its_name_and_slots() {
+        let Some(cfg) = testing::config() else { return };
+        let _serial = testing::serial();
+        let sbs = Sandboxes::new(cfg).unwrap();
+        sbs.prepare().unwrap();
+        let x = sbs.owner(spec("x")).unwrap();
+        let before = taken(&sbs.inner, &x.state);
+        testing::PANIC_BEFORE_BOOT.store(true, Ordering::SeqCst);
+        let opened = catch_unwind(AssertUnwindSafe(|| x.open("a")));
+        testing::PANIC_BEFORE_BOOT.store(false, Ordering::SeqCst);
+        assert!(opened.is_err(), "the start did not panic");
+        let after_panic = taken(&sbs.inner, &x.state);
+
+        let (tx, rx) = mpsc::channel();
+        let opening = x.clone();
+        thread::spawn(move || {
+            let _ = tx.send(opening.open("a").map(|a| a.opened()));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Ok(Some(Opened::Fresh))),
+            "the name did not open again within 10 s"
+        );
+        assert_eq!(sbs.stats().live, 1);
+        assert_eq!(after_panic, before, "the panicked start kept its slots");
+        let one = maps::budget_of(&sbs.inner.config);
+        assert_eq!(
+            taken(&sbs.inner, &x.state),
+            (before.0 + 1, before.1 + 1, before.2 + one),
+            "the open now holds more than its own slots"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            sbs.shutdown();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "shutdown did not return within 10 s with the owner open"
+        );
+        drop(x);
+    }
+
+    /// A start that `keep_start` failed and that then unwinds gives its slots back once.
+    #[test]
+    fn a_failed_start_that_unwinds_gives_its_slots_back_once() {
+        let _serial = testing::serial();
+        let dir = std::env::temp_dir().join(format!("wks-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = testing::stand_in(&dir, |_| {});
+        let owner = inner.add_owner(spec("z")).unwrap();
+        let before = taken(&inner, &owner);
+        // A second start holds its slots, so a second give-back shows below them.
+        let (b, b_start) = claim(&inner, &owner, "b");
+        let held = taken(&inner, &owner);
+        let (a, a_start) = claim(&inner, &owner, "a");
+        let failed = inner.keep_start(&owner, &a, Err(Error::Other("failed".into())));
+        assert_eq!(failed, Err(Error::Other("failed".into())));
+        let unwound = catch_unwind(AssertUnwindSafe(move || {
+            let _start = a_start;
+            panic!("a start that panics after its cleanup");
+        }));
+        assert!(unwound.is_err(), "no panic");
+        assert_eq!(taken(&inner, &owner), held, "the slots came back twice");
+        let failed = inner.finish_start(&owner, &b, Err(Error::Other("b".into())), b_start);
+        assert!(failed.is_err());
+        assert_eq!(taken(&inner, &owner), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start that panics after `shutdown` took its owner's sandboxes out still fails: `shutdown`
+    /// ends, and the slots come back.
+    #[test]
+    fn shutdown_ends_when_a_start_it_waits_for_panics() {
+        let _serial = testing::serial();
+        let dir = std::env::temp_dir().join(format!("wks-unwound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = Arc::new(testing::stand_in(&dir, |_| {}));
+        let owner = inner.add_owner(spec("z")).unwrap();
+        let before = taken(&inner, &owner);
+        let (_a, a_start) = claim(&inner, &owner, "a");
+        let (tx, rx) = mpsc::channel();
+        let shutting = inner.clone();
+        thread::spawn(move || {
+            shutting.shutdown();
+            let _ = tx.send(());
+        });
+        let end = Instant::now() + Duration::from_secs(10);
+        while !lock(&owner.table).closed && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock(&owner.table).closed, "shutdown did not take the owner");
+        let unwound = catch_unwind(AssertUnwindSafe(move || {
+            let _start = a_start;
+            panic!("a start that panics while shutdown waits for it");
+        }));
+        assert!(unwound.is_err(), "no panic");
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "shutdown did not return within 10 s"
+        );
+        assert_eq!(taken(&inner, &owner), before, "the start kept its slots");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The keeper closes a dropped owner on a thread of its own; `shutdown` waits for that close.

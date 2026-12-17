@@ -97,11 +97,11 @@ impl Inner {
 
     /// The new sandbox `name` of a fork or an open_from, `Starting` with its slots taken; a name
     /// in use or with a saved state is `Busy`.
-    fn claim_new(
-        &self,
-        owner: &OwnerState,
+    fn claim_new<'a>(
+        &'a self,
+        owner: &'a OwnerState,
         name: &str,
-    ) -> Result<(Arc<Slot>, InFlight<'_>), Error> {
+    ) -> Result<(Arc<Slot>, InFlight<'a>), Error> {
         check_name(name)?;
         let saved = self
             .paths
