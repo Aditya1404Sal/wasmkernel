@@ -38,13 +38,14 @@ from the GitHub release (Distro images and the default kernel, below).
 ```text
 Cargo.toml            virtual workspace: members, [workspace.package], [workspace.dependencies], profiles
 Cargo.lock  README.md  AGENTS.md  LICENSE  .gitignore
-kernel/               the D7 patch (GPL-2.0-only), build.sh, SHA256SUMS, README
+kernel/               patches/ (GPL-2.0-only): set Q is 0001, set R adds 0002 (wkcpu) and 0003 (vDSO); build.sh (SET=Q|R), SHA256SUMS (Q), SHA256SUMS.R, README
 assets/               the logo: SVG for each GitHub theme, the mark alone, make-logo.py (the pixel grids)
 crates/
   wasmkernel/         the machine and the `wasmkernel` command
   wasmkernel-sandbox/ named sandboxes, no async runtime
   wasmkernel-wit/     wit/sandbox.wit, the host binding, fixtures/agent-p3 (a guest component for tests)
   wasmkernel-guest/   the guest API for wasm agents; wit-wasmcloud/sandbox.wit (the same WIT under the wasmcloud name)
+  wasmkernel-lane/    the native lane: the guest's user code on the real CPU (Hypervisor.framework)
 examples/
   native-agent/       its own [workspace], path dependencies
   wasm-agent/         a guest component, its own [workspace]
@@ -500,6 +501,38 @@ kernel's NR_CPUS).
   panic, a trap's backtrace when the CPU stops, and the JIT's lines (the
   budget line, failures) at the next `sched_yield` or `poll_oneoff`,
   since the JIT's imports cannot reach the log.
+
+## Native lane (`cpu.rs`, `machine.rs`, `lanetest.rs`)
+
+`--cpu-engine kwemu|auto|native` (`Options::cpu_engine`, the sandbox's
+`Config::cpu_engine`) picks what runs the guest's user code; the wasm
+kernel keeps every decision. `kwemu` is the default and never touches the
+hypervisor. `auto` and `native` need a set R kernel (it imports
+`unkernel.wasm_driver_wkcpu_init` and `wasmkernel:cpu`) with a shared
+memory, so a 1-CPU machine boots the SMP kernel (from the bundle's patch);
+a restore keeps today's rule.
+
+- The probe on CPU 0 opens the process's one VM (`Lane::open`). `auto`
+  logs `[host] native lane: off (WHY); kwemu runs user code` and goes on;
+  `native` ends the machine with `native lane: WHY`, exit 1 (a kernel
+  without the probe or a shared memory is refused before the boot).
+  On: `[host] native lane: on (Hypervisor.framework, N CPU[s])`.
+- One machine at a time holds the VM; a second one is off with "another
+  machine in this process holds the macOS VM". A machine lets the VM go
+  before its exit is told, so the next machine can open it.
+- Each CPU thread makes its `LaneCpu` at its first `wasmkernel:cpu` call
+  (L1); a call with the lane off is a fatal, exit 255. `run` is a stop
+  point. An IPI kicks the target vCPU.
+- `--lane-check` (needs `auto` or `native`) compares the shadow tables
+  with the kernel's on every fill; `--stats` adds `[host] lane: exits N
+  (...), fills N, ...`, with the check's counts when on.
+- Signing: Hypervisor.framework needs the `com.apple.security.hypervisor`
+  entitlement. A plain `cargo build` binary gets "no hypervisor
+  entitlement"; sign it with `scripts/macos-sign-run.sh` (the cargo runner
+  does this for tests) or `codesign --entitlements
+  scripts/hypervisor.entitlements -s - -f BIN`.
+- `lanetest.rs` holds the lane's machine tests; they take one process-wide
+  lock, since a process has one VM.
 
 ## JIT
 

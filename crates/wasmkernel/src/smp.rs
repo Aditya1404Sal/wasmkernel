@@ -18,7 +18,7 @@ use crate::console::{Control, Exit};
 use crate::cpu::{self, Counts, Cpu};
 use crate::jit::{JitBudget, JitConfig};
 use crate::load::KernelKind;
-use crate::machine::Shared;
+use crate::machine::{LaneSlot, Shared};
 use crate::mem::{GuestMem, Ram};
 
 /// NR_CPUS of the SMP kernel (`js/core/cpu.ts` MAX_CPUS): a kernel asked for more gets this many.
@@ -263,14 +263,18 @@ impl Smp {
         }
         // A view of its own: this CPU's Store may be gone (a fatal before its run).
         let (ram, mut store) = (Ram::Shared(p.memory.clone()), Store::new(&p.engine, ()));
-        self.raise(&ram.view(&mut store), p.word0, IPI_STOP);
+        self.raise(&ram.view(&mut store), 0, p.word0, IPI_STOP);
     }
 
-    /// Raises `bits` in the interrupt word at `word` and wakes all its waiters, as the kernel's
-    /// `kw_irq_raise` does: CPU 0's word has the watcher's wait too.
-    fn raise(&self, m: &GuestMem, word: u64, bits: u32) {
+    /// Raises `bits` in CPU `cpu`'s interrupt word at `word` and wakes all its waiters, as the
+    /// kernel's `kw_irq_raise` does: CPU 0's word has the watcher's wait too.
+    fn raise(&self, m: &GuestMem, cpu: u32, word: u64, bits: u32) {
         let _ = m.or_u32(word, bits);
         let _ = self.parts.memory.atomic_notify(word, u32::MAX);
+        // User code on the lane reads no word: its vCPU is forced out (6.5).
+        if let LaneSlot::Open(_, kicker, _) = &*self.parts.shared.lane() {
+            kicker.kick(cpu);
+        }
     }
 
     /// Ends the other CPUs after CPU 0's run returned: they stop at their next stop point (their
@@ -316,7 +320,7 @@ impl Smp {
             for (cpu, _) in &running {
                 // An idle CPU with no timer armed reads its clock only to take an interrupt.
                 if let Some(w) = words[*cpu as usize] {
-                    self.raise(&m, w, IPI_KICK);
+                    self.raise(&m, *cpu, w, IPI_KICK);
                 }
             }
             let (done, rest): (Vec<_>, Vec<_>) =

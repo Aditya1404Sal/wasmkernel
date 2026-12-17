@@ -28,6 +28,7 @@ pub(crate) fn options(
         jit_budget: Some(cfg.limits.jit_budget),
         jit_reset: true,
         max_tasks: Some(cfg.limits.max_tasks),
+        cpu_engine: cfg.cpu_engine,
         aslr: false,
         vsock: Some(Vsock::closed()),
         shm: None,
@@ -37,5 +38,32 @@ pub(crate) fn options(
         data: None,
         restore,
         ..Options::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmkernel::{CpuEngine, NetBackendKind};
+
+    #[test]
+    fn config_passes_cpu_engine() {
+        assert_eq!(Config::default().cpu_engine, CpuEngine::Kwemu);
+        let dir = std::env::temp_dir().join(format!("wks-engine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (k, i) = (dir.join("k.wasm"), dir.join("i.erofs"));
+        std::fs::write(&k, b"kernel").unwrap();
+        std::fs::write(&i, b"image").unwrap();
+        let zero = "0".repeat(64);
+        let set = KernelSet::new(&k, &zero, &i, &zero).unwrap();
+        for engine in [CpuEngine::Kwemu, CpuEngine::Auto, CpuEngine::Native] {
+            let cfg = Config {
+                cpu_engine: engine,
+                ..Config::default()
+            };
+            let net = Net::cli(NetBackendKind::Direct, None);
+            assert_eq!(options(&cfg, &set, net, None).cpu_engine, engine);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

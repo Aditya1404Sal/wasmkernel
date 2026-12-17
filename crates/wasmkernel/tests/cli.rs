@@ -50,7 +50,12 @@ const UNREACHABLE: &str = "http://127.0.0.1:1/";
 /// The host with its caches inside `dir`, so that the tests leave nothing in the user's caches,
 /// and a release that fails at once instead of reaching GitHub.
 fn host(dir: &TempDir, args: &[&str]) -> Command {
-    let mut c = Command::new(BIN);
+    host_bin(Path::new(BIN), dir, args)
+}
+
+/// `host` with the program `bin`.
+fn host_bin(bin: &Path, dir: &TempDir, args: &[&str]) -> Command {
+    let mut c = Command::new(bin);
     c.args(args)
         .env("XDG_CACHE_HOME", &dir.0)
         .env("UNKERNEL_CACHE_DIR", dir.0.join("release"))
@@ -105,9 +110,19 @@ fn tiny(extra: &str, start: &str) -> Vec<u8> {
 
 /// `tiny` with a function table of `slots` slots.
 fn tiny_with_table(slots: u32, extra: &str, start: &str) -> Vec<u8> {
+    tiny_module("(memory 1 65536)", slots, extra, start)
+}
+
+/// `tiny` with a shared memory, as an SMP kernel has.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn shared_tiny(extra: &str, start: &str) -> Vec<u8> {
+    tiny_module("(memory 1 65536 shared)", 1, extra, start)
+}
+
+fn tiny_module(memory: &str, slots: u32, extra: &str, start: &str) -> Vec<u8> {
     wat::parse_str(format!(
         r#"(module
-          (import "env" "memory" (memory 1 65536))
+          (import "env" "memory" {memory})
           (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
           (import "unkernel" "wasm_switch_to" (func $switch (param i64 i64 i32 i32) (result i64)))
           {extra}
@@ -1577,4 +1592,83 @@ fn swap_flags_give_the_guest_swap() {
     // 16 MiB less the swap header's page.
     assert_eq!(size, Some("16380"), "{d:?}");
     assert!(d.out.lines().any(|l| l.trim() == "Y"), "{d:?}");
+}
+
+/// A copy of the program signed ad hoc with no entitlements, as `cargo build` leaves one:
+/// Hypervisor.framework refuses it (a copy with no signature at all is killed on arm64 macOS).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn without_the_entitlement(dir: &TempDir) -> PathBuf {
+    let copy = dir.0.join("wasmkernel-plain");
+    fs::copy(BIN, &copy).unwrap();
+    let signed = Command::new("codesign")
+        .args(["-s", "-", "-f"])
+        .arg(&copy)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(signed.success(), "codesign: {signed}");
+    copy
+}
+
+/// Review Focus 2: `--cpu-engine auto` without the entitlement runs kwtest on kwemu, with the line.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn auto_without_the_entitlement_runs_kwemu() {
+    let Some(k) = real_kernel() else { return };
+    let Some(initrd) = base_test(&k) else {
+        eprintln!("skipped: no initramfs/base-test.cpio beside the kernel's bundle");
+        return;
+    };
+    let dir = TempDir::new();
+    let plain = without_the_entitlement(&dir);
+    let child = host_bin(
+        &plain,
+        &dir,
+        &["--distro", "none", "--no-net", "--timeout", "600"],
+    )
+    .args(["--cpu-engine", "auto"])
+    .args([
+        "--append",
+        "console=hvc0 rdinit=/usr/bin/kwtest",
+        "--initrd",
+    ])
+    .arg(&initrd)
+    .arg("--kernel")
+    .arg(&k)
+    .spawn()
+    .unwrap();
+    let d = wait(child, Duration::from_secs(900));
+    eprintln!("[test] {}", d.out);
+    let off = "[host] native lane: off (no hypervisor entitlement); kwemu runs user code";
+    assert!(host_lines(&d).contains(&off), "{d:?}");
+    // The lane asks for the SMP kernel, which the bundle's patch gives on one CPU too.
+    let derived = "[host] SMP kernel from the bundle's patch";
+    assert!(
+        host_lines(&d).iter().any(|l| l.starts_with(derived)),
+        "{d:?}"
+    );
+    assert!(d.out.contains("wkcpu: native lane off"), "{d:?}");
+    assert!(d.out.contains("kwtest: 0 failure(s)"), "{d:?}");
+    assert_eq!(d.status.code(), Some(0), "{d:?}");
+}
+
+/// `--cpu-engine native` without the entitlement ends the start with exit 1 and the reason.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn native_without_the_entitlement_is_a_start_error() {
+    let dir = TempDir::new();
+    let probe = r#"(import "unkernel" "wasm_driver_wkcpu_init" (func $probe (result i32)))"#;
+    let kernel = dir.kernel(&shared_tiny(
+        probe,
+        "(drop (call $probe)) (call $exit (i32.const 0))",
+    ));
+    let plain = without_the_entitlement(&dir);
+    let child = host_bin(&plain, &dir, &tiny_args(&kernel))
+        .args(["--cpu-engine", "native"])
+        .spawn()
+        .unwrap();
+    let d = wait(child, Duration::from_secs(60));
+    assert_eq!(d.status.code(), Some(1), "{d:?}");
+    let want = "[host] kernel exited: native lane: no hypervisor entitlement (code 1)";
+    assert_eq!(host_lines(&d).last(), Some(&want), "{d:?}");
 }

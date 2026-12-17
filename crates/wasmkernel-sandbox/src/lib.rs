@@ -124,7 +124,7 @@ pub use config::{Config, HostLimits, Idle, IdleAction, Kernels, MapShare, Stats}
 pub use egress::{Egress, EgressRequest};
 pub use error::{Error, Limit};
 pub use running::{Guard, OutputStream, Running};
-pub use wasmkernel::{Download, KernelSet, PinnedSet, SET_Q, Snapshot};
+pub use wasmkernel::{CpuEngine, Download, KernelSet, PinnedSet, SET_Q, Snapshot};
 
 use command::Place;
 use keeper::OwnerAlive;

@@ -32,6 +32,7 @@ use crate::vsock::{Vsock, VsockDevice, VsockDeviceStats, VsockShared};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
 use crate::{commands, engine, images, kpatch, kwsparse, load, mounts, netroutes};
+use wasmkernel_lane::{Kicker, Lane, Off, Stats, contract};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
 /// bundle has a command line, or there are disks and no initramfs.
@@ -99,6 +100,18 @@ const KW_ASLR: &str = " kw.aslr=1";
 pub enum Swap {
     Zram(Option<u64>),
     Zswap(Option<u64>),
+}
+
+/// What runs the guest's user code (design 6.11). The kernel keeps every decision either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CpuEngine {
+    /// kwemu, the kernel's own interpreter and JIT.
+    #[default]
+    Kwemu,
+    /// The native lane when it can run here, else kwemu with one line saying why.
+    Auto,
+    /// The native lane, or a start error naming why it cannot run (tests, measurements).
+    Native,
 }
 
 /// The command-line words that ask the base initramfs for `swap`.
@@ -172,6 +185,10 @@ pub struct Options {
     /// The most guest task stacks the CPUs hold at once: a new task past it ends the machine with
     /// 255, `the guest has more than N tasks (max_tasks)`. None: no cap.
     pub max_tasks: Option<u32>,
+    /// What runs user code: kwemu (the default) or the native lane.
+    pub cpu_engine: CpuEngine,
+    /// The lane compares its shadow tables with the kernel's at every entry (slow; tests).
+    pub lane_check: bool,
     /// That CPU's next `sched_yield` once every CPU runs panics with "test panic".
     #[cfg(test)]
     pub(crate) panic_on_yield: Option<u32>,
@@ -222,6 +239,8 @@ impl Default for Options {
             restore: None,
             jit_reset: true,
             max_tasks: None,
+            cpu_engine: CpuEngine::Kwemu,
+            lane_check: false,
             #[cfg(test)]
             panic_on_yield: None,
         }
@@ -242,6 +261,11 @@ pub(crate) struct Shared {
     pub left_running: Arc<AtomicU32>,
     /// The start failed because the restore does not fit this machine.
     restore_refused: AtomicBool,
+    /// `Options::cpu_engine` and `Options::lane_check`.
+    pub cpu_engine: CpuEngine,
+    pub lane_check: bool,
+    /// The native lane (6.11): opened at CPU 0's probe, let go at the machine's end.
+    lane: Mutex<LaneSlot>,
     exit: Mutex<Option<Exit>>,
     log: Mutex<Box<dyn Write + Send>>,
     /// `Options::panic_on_yield`.
@@ -267,6 +291,9 @@ impl Shared {
             live: LiveTasks::new(None),
             left_running: Arc::default(),
             restore_refused: AtomicBool::new(false),
+            cpu_engine: CpuEngine::Kwemu,
+            lane_check: false,
+            lane: Mutex::new(LaneSlot::Unasked),
             exit: Mutex::new(None),
             log: Mutex::new(log),
             #[cfg(test)]
@@ -296,6 +323,20 @@ impl Shared {
     pub(crate) fn log_line(&self, line: &str) {
         let _ = writeln!(self.log(), "{line}");
     }
+
+    pub(crate) fn lane(&self) -> MutexGuard<'_, LaneSlot> {
+        lock(&self.lane)
+    }
+}
+
+/// A machine's native lane.
+pub(crate) enum LaneSlot {
+    /// Not opened: kwemu runs user code, or CPU 0 has not probed yet.
+    Unasked,
+    /// The VM, its kicker, and the memory it maps, which the slot keeps alive past the Lane.
+    Open(Arc<Lane>, Kicker, wasmtime::SharedMemory),
+    /// Why it cannot run here: the probe answers its errno.
+    Refused(Off),
 }
 
 /// Boots the kernel and returns once it exits; `out` gets the console, `log` the host's lines as
@@ -358,6 +399,8 @@ pub(crate) fn run_machine(
     let mut on_boot = Some(on_boot);
     let shared = Shared {
         live: LiveTasks::new(opts.max_tasks),
+        cpu_engine: opts.cpu_engine,
+        lane_check: opts.lane_check,
         ..Shared::new(control.clone(), out, log)
     };
     #[cfg(test)]
@@ -419,6 +462,9 @@ pub(crate) fn run_machine(
         end.why = Some(why.clone());
         (fatal(&shared, why), None)
     });
+    // Every CPU has dropped its lane: the VM goes before the exit is told, so the next machine
+    // of the process can take it (Review Focus 1).
+    drop(std::mem::replace(&mut *shared.lane(), LaneSlot::Unasked));
     end.told(&exit);
     // After the exit is told, as Node's `exited` settles before vsock and shm close.
     if let Some(c) = &mut chan {
@@ -588,9 +634,105 @@ fn boot_and_run(
         lines.extend(c.block.as_ref().map(block_line));
         lines.extend(c.net.as_ref().map(net_line));
         lines.extend(c.vsock.as_ref().map(vsock_line));
+        if let LaneSlot::Open(lane, ..) = &*shared.lane() {
+            lines.push(lane_line(&lane.stats(), shared.lane_check));
+        }
         lines
     });
     (exit, lines)
+}
+
+/// `Auto`'s line when the lane cannot run this machine (6.11).
+pub(crate) fn lane_off_line(off: &Off) -> String {
+    format!("[host] native lane: off ({off}); kwemu runs user code")
+}
+
+/// `Native`'s start error when the lane cannot run this machine.
+pub(crate) fn lane_refused(off: &Off) -> String {
+    format!("native lane: {off}")
+}
+
+/// The line of a machine whose user code runs on the lane, on `cpus` CPUs.
+pub(crate) fn lane_on_line(cpus: u32) -> String {
+    let backend = match cfg!(target_os = "macos") {
+        true => "Hypervisor.framework",
+        false => "KVM",
+    };
+    let s = if cpus == 1 { "" } else { "s" };
+    format!("[host] native lane: on ({backend}, {cpus} CPU{s})")
+}
+
+/// The lane line of `--stats` (6.11); check mode adds its confirmed mismatches and stale leaves.
+pub(crate) fn lane_line(s: &Stats, check: bool) -> String {
+    let secs = |ns: u64| to_fixed(ns, 1_000_000_000, 3);
+    let mut line = format!(
+        "[host] lane: exits {} (syscall {}, fault {}, fill {}, emulate {}, preempt {}, kick {}, \
+         other {}), fills {}, batch-filled {}, flushes {}, TLBI {}, icache pages {}, guest time \
+         {} s, exit time {} s",
+        s.exits,
+        s.exits_syscall,
+        s.exits_fault,
+        s.exits_fill,
+        s.exits_emulate,
+        s.exits_preempt,
+        s.exits_kick,
+        s.exits_other,
+        s.fills,
+        s.batch_filled,
+        s.flushes,
+        s.tlbi,
+        s.icache_pages,
+        secs(s.guest_ns),
+        secs(s.exit_ns)
+    );
+    if check {
+        let (m, stale) = (s.check_mismatches, s.check_stale);
+        line.push_str(&format!(", check: {m} mismatches, {stale} stale"));
+    }
+    line
+}
+
+/// The lane cannot run this machine: `Native`'s start error, else `Auto`'s line, and the probe
+/// answers why from now on.
+pub(crate) fn lane_off(shared: &Shared, slot: &mut LaneSlot, off: Off) -> Result<(), String> {
+    if shared.cpu_engine == CpuEngine::Native {
+        return Err(lane_refused(&off));
+    }
+    shared.log_line(&lane_off_line(&off));
+    *slot = LaneSlot::Refused(off);
+    Ok(())
+}
+
+/// The selection's checks that need no VM, before the kernel runs (6.11): a kernel that imports
+/// the probe, over a shared memory. The rest is known at CPU 0's probe, which opens the VM.
+fn check_lane_kernel(
+    module: &wasmtime::Module,
+    shared_memory: bool,
+    shared: &Shared,
+) -> Result<(), String> {
+    if shared.cpu_engine == CpuEngine::Kwemu {
+        return Ok(());
+    }
+    let probe = module
+        .imports()
+        .any(|i| i.module() == "unkernel" && i.name() == contract::PROBE);
+    let off = match (probe, shared_memory) {
+        (false, _) => Off::NoLaneKernel,
+        (true, false) => Off::NotShared,
+        (true, true) => return Ok(()),
+    };
+    lane_off(shared, &mut shared.lane(), off)
+}
+
+/// A JIT reset's new memory under the machine's lane, in place of the old (6.10).
+fn remap_lane(shared: &Shared, memory: &wasmtime::SharedMemory) {
+    if let LaneSlot::Open(lane, _, old) = &mut *shared.lane() {
+        let (base, len) = cpu::lane_memory(memory);
+        // SAFETY: every CPU of the old core has ended and dropped its Store with its LaneCpu; the
+        // slot keeps the old memory until the remap returns, then the new one as `open` asks.
+        unsafe { lane.remap(base, len) };
+        *old = memory.clone();
+    }
 }
 
 /// A JIT reset that cannot go on, or a panic of CPU 0, ends the machine: Node's fatal line, exit
@@ -713,6 +855,7 @@ fn reset(
                 pages / 16
             )
         })?;
+        remap_lane(shared, &memory);
         parts.memory = Some(memory);
     }
     let memory = parts.memory.clone();
@@ -963,12 +1106,12 @@ struct Booted {
     next: NextCore,
 }
 
-/// Everything before the first task runs; an error is the reason of exit code 1.
-/// The bundle's SMP kernel when `cpus > 1`, the file is not SMP and it carries the patch; else the file.
-fn derive_smp(bytes: Vec<u8>, cpus: u32, log: &dyn Fn(&str)) -> Result<Vec<u8>, String> {
+/// The bundle's SMP kernel when `smp` is asked, the file is not SMP and it carries the patch;
+/// else the file.
+fn derive_smp(bytes: Vec<u8>, smp: bool, log: &dyn Fn(&str)) -> Result<Vec<u8>, String> {
     // A file `kernel_kind` cannot read is left to `read_kernel_file`'s error.
     let up = load::kernel_kind(&bytes).is_ok_and(|k| !k.smp);
-    if cpus <= 1 || !up || !kpatch::has_smp_patch(&bytes) {
+    if !smp || !up || !kpatch::has_smp_patch(&bytes) {
         return Ok(bytes);
     }
     let t = Instant::now();
@@ -987,6 +1130,7 @@ fn derive_smp(bytes: Vec<u8>, cpus: u32, log: &dyn Fn(&str)) -> Result<Vec<u8>, 
     }
 }
 
+/// Everything before the first task runs; an error is the reason of exit code 1.
 fn boot(
     opts: &Options,
     l: &Lookup,
@@ -1024,7 +1168,10 @@ fn boot(
     let restore = opts.restore.as_deref();
     let asked = asked_cpus(opts);
     // As js/cli.ts: with more than one CPU, a UP kernel that carries the patch becomes the SMP one.
-    let bytes = derive_smp(bytes, asked, &log)?;
+    // So it does for the lane, which runs a shared memory, also on one CPU (6.11); a restore
+    // keeps the kernel of the snapshot's CPU count.
+    let lane = opts.cpu_engine != CpuEngine::Kwemu && restore.is_none();
+    let bytes = derive_smp(bytes, asked > 1 || lane, &log)?;
     let load::KernelFile {
         wasm,
         initrd: bundled_initrd,
@@ -1095,6 +1242,7 @@ fn boot(
     }
     drop(wasm);
     let compile = read + t.elapsed();
+    check_lane_kernel(&module, kind.shared, shared)?;
     // A restore's memory is the snapshot's size, whatever `mem_mib` says.
     let pages = match restore {
         Some(s) => load::check_pages(&module, s.memory_bytes() / 65_536),
@@ -1459,10 +1607,10 @@ pub(crate) mod tests {
     }
 
     #[derive(Debug)]
-    struct Run {
-        exit: Exit,
-        out: String,
-        log: String,
+    pub(crate) struct Run {
+        pub(crate) exit: Exit,
+        pub(crate) out: String,
+        pub(crate) log: String,
     }
 
     /// `super::run` with the lookup `lookup` makes: the tests never read the environment.
@@ -1518,6 +1666,8 @@ pub(crate) mod tests {
             restore: None,
             jit_reset: true,
             max_tasks: None,
+            cpu_engine: CpuEngine::Kwemu,
+            lane_check: false,
             panic_on_yield: None,
         }
     }
@@ -1543,7 +1693,7 @@ pub(crate) mod tests {
         (exit, log.text())
     }
 
-    fn run_wasm(wasm: &[u8], tune: impl FnOnce(&mut Options)) -> Run {
+    pub(crate) fn run_wasm(wasm: &[u8], tune: impl FnOnce(&mut Options)) -> Run {
         let out = Sink::default();
         let (exit, log) = run_with(wasm, Control::new(), Box::new(out.clone()), |o, _| tune(o));
         Run {
@@ -1641,6 +1791,63 @@ pub(crate) mod tests {
         assert_eq!(r.exit.code, 0, "{r:?}");
     }
 
+    /// The lane's probe: the kernel exits with its answer negated.
+    pub(crate) const PROBE: &str =
+        r#"(import "unkernel" "wasm_driver_wkcpu_init" (func $probe (result i32)))"#;
+    pub(crate) const EXIT_PROBE: &str = "(call $exit (i32.sub (i32.const 0) (call $probe)))";
+
+    #[test]
+    fn default_engine_is_kwemu() {
+        assert_eq!(Options::default().cpu_engine, CpuEngine::Kwemu);
+        assert!(!Options::default().lane_check);
+        // kwemu answers the probe -ENODEV, as a host without an engine (Node) does, and says nothing.
+        let k = tiny(PROBE, EXIT_PROBE).replace("(memory 1 65536)", "(memory 1 65536 shared)");
+        let r = run_wasm(&wat(&k), |_| {});
+        assert_eq!(r.exit.code, 19, "{r:?}");
+        assert!(!r.log.contains("native lane"), "{r:?}");
+    }
+
+    #[test]
+    fn a_lane_call_without_the_lane_ends_the_machine_255() {
+        let calls = [
+            (
+                "select",
+                "(drop (call $f (i32.const 1) (i64.const 0)))",
+                "(param i32 i64) (result i32)",
+            ),
+            (
+                "run",
+                "(drop (call $f (i64.const 0) (i64.const 0)))",
+                "(param i64 i64) (result i32)",
+            ),
+            (
+                "set-pgd",
+                "(call $f (i64.const 0) (i64.const 0))",
+                "(param i64 i64)",
+            ),
+            (
+                "flush",
+                "(call $f (i64.const 0) (i64.const 0) (i64.const 0))",
+                "(param i64 i64 i64)",
+            ),
+            ("kick", "(call $f (i32.const 0))", "(param i32)"),
+            ("reset", "(call $f (i64.const 0))", "(param i64)"),
+            (
+                "time-map",
+                "(drop (call $f (i64.const 0)))",
+                "(param i64) (result i32)",
+            ),
+        ];
+        for (name, call, ty) in calls {
+            let import = format!(r#"(import "wasmkernel:cpu" "{name}" (func $f {ty}))"#);
+            let k = tiny(&import, &format!("{call} (call $exit (i32.const 0))"));
+            let r = run_wasm(&wat(&k), |_| {});
+            let why = format!("the kernel called wasmkernel:cpu.{name} with the native lane off");
+            assert_eq!((r.exit.code, &r.exit.reason), (255, &why), "{r:?}");
+            assert!(r.log.contains(&format!("[host] fatal: {why}")), "{r:?}");
+        }
+    }
+
     /// An SMP kernel as `kpatch/fixtures/smp.wat` builds one: a shared memory and the four SMP
     /// imports. It prints `count=1 start=-38 flag=2048` when the host answers so, else exits 1.
     fn smp_one_cpu_kernel(flag_export: &str, want_flag: i64) -> String {
@@ -1705,6 +1912,16 @@ pub(crate) mod tests {
         secs: u64,
         reason: &str,
     ) -> Option<Run> {
+        run_real_smp_with(cpus, cpio, append, secs, reason, |_| {})
+    }
+
+    /// The options of `run_real_smp` in `dir`; without the kernels, None and the skip line.
+    pub(crate) fn real_smp_options(
+        cpus: u32,
+        cpio: &str,
+        append: &str,
+        dir: &TempDir,
+    ) -> Option<Options> {
         // Words after ` -- ` go to init, not the kernel: the flag goes before them.
         let append = match append.split_once(" -- ") {
             Some((kernel, init)) => format!("{kernel}{SMP_BOOT} -- {init}"),
@@ -1725,15 +1942,28 @@ pub(crate) mod tests {
             eprintln!("skipped: no initramfs/{cpio} beside the kernel's bundle");
             return None;
         };
-        let dir = TempDir::new();
-        let opts = Options {
+        Some(Options {
             kernel: Some(smp.into()),
             initrd: Initrd::File(initrd),
             append: Some(append),
             cache_dir: Some(dir.cache()),
             cpus,
             ..Options::default()
-        };
+        })
+    }
+
+    /// `run_real_smp_stopped` with the options `tune` changes.
+    pub(crate) fn run_real_smp_with(
+        cpus: u32,
+        cpio: &str,
+        append: &str,
+        secs: u64,
+        reason: &str,
+        tune: impl FnOnce(&mut Options),
+    ) -> Option<Run> {
+        let dir = TempDir::new();
+        let mut opts = real_smp_options(cpus, cpio, append, &dir)?;
+        tune(&mut opts);
         let control = Control::new();
         let (out, log) = (Sink::default(), Sink::default());
         let (giver, (done, ran)) = (control.clone(), std::sync::mpsc::channel::<()>());

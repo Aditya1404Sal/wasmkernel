@@ -17,6 +17,8 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use wasmkernel_lane::contract::{self, WKCPU_VERSION};
+use wasmkernel_lane::{Kicker, Lane, LaneCpu, LaneOptions, RUN_FATAL};
 use wasmtime::{
     Caller, Engine, Instance, Linker, Memory, MemoryType, Module, SharedMemory, Store, Val,
     WasmBacktrace,
@@ -29,7 +31,7 @@ use crate::devices::{self, HasMemory};
 use crate::disk::Completions;
 use crate::jit::{self, HasJit, JitHost, JitStats};
 use crate::load;
-use crate::machine::{self, Shared};
+use crate::machine::{self, CpuEngine, LaneSlot, Shared};
 use crate::mem::{GuestMem, Ram};
 use crate::net::{IRQ_NET, NetDevice, NetStats};
 use crate::shm::{IRQ_SHM, ShmDevice};
@@ -51,6 +53,7 @@ pub(crate) const EXIT_PANIC: i32 = 253;
 const EIO: i32 = 5;
 const EAGAIN: i32 = 11;
 const ENODEV: i32 = 19;
+const ENOSYS: i32 = 38;
 
 /// The error an import returns to end the machine. The exit is already recorded in `Shared`.
 #[derive(Debug)]
@@ -90,6 +93,27 @@ pub(crate) struct HostState {
     pub cycle: Cycle,
     /// The kernel exports `kw_resume`, so a snapshot of it can be restored.
     pub can_resume: bool,
+    /// This CPU's part of the native lane, made at its first lane call (L1).
+    pub lane: Option<CpuLane>,
+}
+
+/// One CPU's lane engine, the lane's kicker, and the memory the lane maps, which it outlives.
+pub(crate) struct CpuLane {
+    cpu: LaneCpu,
+    kicker: Kicker,
+    /// Dropped after `cpu`: a Lane never outlives the memory it maps.
+    _memory: SharedMemory,
+}
+
+// SAFETY: a LaneCpu stays on its CPU's thread (L1) because it lives in that CPU's HostState, and
+// each Store with its data is made, used and dropped on its CPU's thread (T1); wasmtime asks for
+// Send only because an async call could move a Store, which this host never does.
+unsafe impl Send for CpuLane {}
+
+/// The base and length of `memory`, for the lane's stage 2.
+pub(crate) fn lane_memory(memory: &SharedMemory) -> (*mut u8, usize) {
+    let bytes = memory.data();
+    (UnsafeCell::raw_get(bytes.as_ptr()), bytes.len())
 }
 
 impl HasSwitch for HostState {
@@ -405,7 +429,178 @@ fn add_every_cpu_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()>
     )?;
     tasks::add_switch_import(linker)?;
     devices::add_dump_stacktrace(linker)?;
+    add_lane_imports(linker)?;
     jit::add_jit_imports(linker)
+}
+
+/// A reason of this CPU's: another CPU's starts with `CPU N: `.
+fn on_cpu(cpu: u32, why: String) -> String {
+    match cpu {
+        0 => why,
+        n => format!("CPU {n}: {why}"),
+    }
+}
+
+/// `wasm_driver_wkcpu_init` (6.2, 6.11). CPU 0's first probe opens the lane when the engine asks
+/// for one; the answer is its versions, else the errno of why not. Another CPU: -ENOSYS.
+fn probe(h: &mut HostState) -> wasmtime::Result<i32> {
+    let on = Ok(contract::probe_answer(WKCPU_VERSION, WKCPU_VERSION));
+    if h.cpu != 0 {
+        return Ok(-ENOSYS);
+    }
+    let shared = h.shared.clone();
+    let mut slot = shared.lane();
+    match &*slot {
+        LaneSlot::Open(..) => return on,
+        LaneSlot::Refused(off) => return Ok(off.errno()),
+        LaneSlot::Unasked if shared.cpu_engine == CpuEngine::Kwemu => return Ok(-ENODEV),
+        LaneSlot::Unasked => {}
+    }
+    let cpus = h.smp.as_ref().map_or(1, |s| s.cpus());
+    let opened = match h.memory.as_ref().and_then(Ram::shared) {
+        Some(memory) => {
+            let (base, len) = lane_memory(memory);
+            let o = LaneOptions {
+                check: shared.lane_check,
+                ..LaneOptions::default()
+            };
+            // SAFETY: the slot and every CPU's lane keep the memory alive past the Lane, and the
+            // host reaches its bytes only through GuestMem's raw views, never a lasting reference.
+            unsafe { Lane::open(base, len, cpus, o) }.map(|lane| (lane, memory.clone()))
+        }
+        None => Err(wasmkernel_lane::Off::NotShared),
+    };
+    match opened {
+        Ok((lane, memory)) => {
+            shared.log_line(&machine::lane_on_line(cpus));
+            let kicker = lane.kicker();
+            *slot = LaneSlot::Open(lane, kicker, memory);
+            on
+        }
+        Err(off) => {
+            let errno = off.errno();
+            match machine::lane_off(&shared, &mut slot, off) {
+                Ok(()) => Ok(errno),
+                // `Native`: the boot ends before any user code runs.
+                Err(why) => {
+                    drop(slot);
+                    h.end_with(Exit {
+                        code: 1,
+                        reason: why,
+                    });
+                    Err(ExitNow.into())
+                }
+            }
+        }
+    }
+}
+
+/// This CPU's lane, made at its first call on this thread (L1). Without an open lane the kernel
+/// is broken (it calls `name` after a refused probe): the machine ends with 255.
+fn cpu_lane<'a>(h: &'a mut HostState, name: &str) -> wasmtime::Result<&'a mut CpuLane> {
+    if h.lane.is_none() {
+        let made = match &*h.shared.lane() {
+            LaneSlot::Open(lane, kicker, memory) => Some(CpuLane {
+                cpu: LaneCpu::new(lane.clone(), h.cpu),
+                kicker: kicker.clone(),
+                _memory: memory.clone(),
+            }),
+            _ => None,
+        };
+        let Some(made) = made else {
+            let why = format!(
+                "the kernel called {}.{name} with the native lane off",
+                contract::IMPORT_MODULE
+            );
+            h.fatal(on_cpu(h.cpu, why));
+            return Err(ExitNow.into());
+        };
+        h.lane = Some(made);
+    }
+    h.lane.as_mut().ok_or_else(|| ExitNow.into())
+}
+
+/// The native lane's imports (6.2): the probe, and `wasmkernel:cpu`, which goes to this CPU's
+/// engine.
+fn add_lane_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
+    const M: &str = contract::IMPORT_MODULE;
+    linker.func_wrap(U, contract::PROBE, |mut c: Caller<'_, HostState>| {
+        probe(c.data_mut())
+    })?;
+    linker.func_wrap(
+        M,
+        "select",
+        |mut c: Caller<'_, HostState>, version: i32, isa: i64| -> wasmtime::Result<i32> {
+            let l = cpu_lane(c.data_mut(), "select")?;
+            Ok(l.cpu.select(version as u32, isa as u64))
+        },
+    )?;
+    linker.func_wrap(
+        M,
+        "run",
+        |mut c: Caller<'_, HostState>, cpu: i64, regs: i64| -> wasmtime::Result<i32> {
+            let h = c.data_mut();
+            // A stop point: user code may run long between the kernel's other ones.
+            h.check_stop()?;
+            let l = cpu_lane(h, "run")?;
+            // SAFETY: the Lane maps this machine's memory, which this CPU's lane keeps alive, and
+            // this import holds no reference into it during the call.
+            let ev = unsafe { l.cpu.run(cpu as u64, regs as u64) };
+            if ev != RUN_FATAL {
+                return Ok(ev as i32);
+            }
+            let why = l.cpu.fatal().unwrap_or("the engine stopped").to_string();
+            h.fatal(on_cpu(h.cpu, format!("native lane: {why}")));
+            Err(ExitNow.into())
+        },
+    )?;
+    linker.func_wrap(
+        M,
+        "set-pgd",
+        |mut c: Caller<'_, HostState>, cpu: i64, pgd: i64| -> wasmtime::Result<()> {
+            cpu_lane(c.data_mut(), "set-pgd")?
+                .cpu
+                .set_pgd(cpu as u64, pgd as u64);
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        M,
+        "flush",
+        |mut c: Caller<'_, HostState>, cpu: i64, start: i64, end: i64| -> wasmtime::Result<()> {
+            cpu_lane(c.data_mut(), "flush")?
+                .cpu
+                .flush(cpu as u64, start as u64, end as u64);
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        M,
+        "kick",
+        |mut c: Caller<'_, HostState>, target: i32| -> wasmtime::Result<()> {
+            cpu_lane(c.data_mut(), "kick")?.kicker.kick(target as u32);
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        M,
+        "reset",
+        |mut c: Caller<'_, HostState>, cpu: i64| -> wasmtime::Result<()> {
+            cpu_lane(c.data_mut(), "reset")?.cpu.reset(cpu as u64);
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        M,
+        "time-map",
+        |mut c: Caller<'_, HostState>, dst: i64| -> wasmtime::Result<i32> {
+            let h = c.data_mut();
+            let clock = h.shared.clock.clone();
+            let l = cpu_lane(h, "time-map")?;
+            Ok(l.cpu.time_map(dst as u64, &|| clock.monotonic_ns()))
+        },
+    )?;
+    Ok(())
 }
 
 /// The other WASI calls (arguments, input, the initrd, the idle wait), the console size, the disks,
@@ -1102,6 +1297,7 @@ impl Cpu {
             recorded: None,
             cycle: Cycle::default(),
             can_resume: false,
+            lane: None,
         };
         let mut store = Store::new(&engine, state);
         jit::limit_instances(&mut store);
@@ -1228,6 +1424,7 @@ impl Cpu {
             recorded: None,
             cycle: Cycle::default(),
             can_resume: false,
+            lane: None,
         };
         let mut store = Store::new(&p.engine, state);
         jit::limit_instances(&mut store);

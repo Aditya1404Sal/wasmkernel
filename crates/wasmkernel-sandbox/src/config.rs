@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use wasmkernel::{Download, KernelSet};
+use wasmkernel::{CpuEngine, Download, KernelSet};
 
 use crate::egress::Egress;
 use crate::error::Error;
@@ -46,6 +46,8 @@ pub struct Config {
     pub guest_state_dir: String,
     /// The first word of the library's log lines.
     pub log_prefix: String,
+    /// What runs the guests' user code; not in the base's key: a snapshot restores on either engine.
+    pub cpu_engine: CpuEngine,
 }
 
 impl Default for Config {
@@ -64,6 +66,7 @@ impl Default for Config {
             maps: MapShare::Auto,
             guest_state_dir: "/run/wasmkernel-sandbox".into(),
             log_prefix: "wasmkernel-sandbox".into(),
+            cpu_engine: CpuEngine::Kwemu,
         }
     }
 }

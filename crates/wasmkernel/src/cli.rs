@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wasmkernel::{
-    DataArg, Distro, ForwardSpec, HostDir, Initrd, MountOptions, MountSpec, Net, NetBackendKind,
-    Options, Shm, Snapshot, Swap, Vsock, WasiOptions, disk_of, is_name, normalize_mount_path,
+    CpuEngine, DataArg, Distro, ForwardSpec, HostDir, Initrd, MountOptions, MountSpec, Net,
+    NetBackendKind, Options, Shm, Snapshot, Swap, Vsock, WasiOptions, disk_of, is_name,
+    normalize_mount_path,
 };
 
 pub(crate) const USAGE: &str = r#"Usage: wasmkernel [kernel.wasm | --kernel kernel.wasm]
@@ -23,6 +24,7 @@ pub(crate) const USAGE: &str = r#"Usage: wasmkernel [kernel.wasm | --kernel kern
        [--no-vsock] [--forward HOSTPORT:GUESTPORT]...
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--shm] [--wasi]
        [--cpus N] [--no-jit] [--stats] [--jit-budget N] [--no-jit-reset]
+       [--cpu-engine kwemu|auto|native] [--lane-check]
        [--restore FILE] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU by default,
@@ -125,6 +127,20 @@ prints the counters at exit, with disks and a network also theirs, with the
 vsock device a "[host] vsock:" line, and the JIT resets on the "[host] jit:"
 line.
 
+--cpu-engine picks what runs the guest's user code: kwemu (the default),
+native or auto. native is the native lane: user code runs on this host's
+CPU in a Hypervisor.framework VM while the kernel keeps every decision. It
+needs arm64 macOS with LSE, a kernel built for it (set R: it probes
+wasm_driver_wkcpu_init) over a shared memory, a free VM (one machine per
+process has it), and this program signed with the hypervisor entitlement
+(scripts/macos-sign-run.sh signs it; a plain cargo build does not). A
+bundle gives the SMP kernel from its patch, also on one CPU. When the lane
+cannot run, native ends the start with exit 1 and "native lane: WHY"; auto
+runs kwemu instead, with "[host] native lane: off (WHY); kwemu runs user
+code". --lane-check compares the lane's shadow tables with the kernel's
+page tables at every entry (slow; for tests). --stats adds a "[host] lane:"
+line.
+
 Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
 the text is typed into the console (\n = Enter, ^C = Ctrl-C, {N} = pause N
 seconds, {sync} = ask the guest to sync: it writes back all file systems and
@@ -223,6 +239,8 @@ Where this host differs from js/cli.ts:
 - The JIT offers bit 10 (the wide multiplies kwemu's UMULH and SMULH use),
   which wasmtime has; on Node 24 it is off.
 - The JIT budget (--jit-budget) is for the whole machine, not per CPU.
+- --cpu-engine and --lane-check are this host's (js/cli.ts runs user code
+  on kwemu); --lane-check without --cpu-engine auto or native exits 255.
 - At the JIT budget the host restarts the kernel's code from a copy of its
   memory (js/cli.ts has no budget: V8 collects JIT code); --no-jit-reset
   runs later code on the interpreter instead.
@@ -531,6 +549,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut shm, mut wasi, mut aslr) = (false, false, false);
     let (mut cpus, mut restore) = (None, None);
     let (mut zram, mut zswap) = (None, None);
+    let (mut cpu_engine, mut lane_check) = (None, false);
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
@@ -675,6 +694,16 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--smp" => {
                 return Err("--smp is not a flag of js/cli.ts (it has --cpus N)".into());
             }
+            "--cpu-engine" => {
+                let e = match value("kwemu|auto|native")? {
+                    "kwemu" => CpuEngine::Kwemu,
+                    "auto" => CpuEngine::Auto,
+                    "native" => CpuEngine::Native,
+                    _ => return Err("--cpu-engine kwemu|auto|native".into()),
+                };
+                once(&mut cpu_engine, e, a)?;
+            }
+            "--lane-check" => lane_check = true,
             _ => return Err(format!("unknown flag {a} (see --help)")),
         }
     }
@@ -688,6 +717,10 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let input = input.filter(|i| !i.is_empty());
     if delay.is_some() && input.is_none() {
         return Err("--input-delay needs --input".into());
+    }
+    let cpu_engine = cpu_engine.unwrap_or_default();
+    if lane_check && cpu_engine == CpuEngine::Kwemu {
+        return Err("--lane-check needs --cpu-engine auto or native".into());
     }
     if no_vsock && !forwards.is_empty() {
         return Err("--forward needs vsock (kwtty connects in the guest); drop --no-vsock".into());
@@ -732,6 +765,8 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         jit_reset,
         stats,
         cpus: cpus.unwrap_or(defaults.cpus),
+        cpu_engine,
+        lane_check,
         distro,
         distro_is_default,
         disks,
@@ -876,8 +911,8 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
     use wasmkernel::{
-        ChannelLimits, DataArg, DiskArg, Distro, ForwardSpec, Initrd, Net, NetBackendKind, Shm,
-        WasiOptions,
+        ChannelLimits, CpuEngine, DataArg, DiskArg, Distro, ForwardSpec, Initrd, Net,
+        NetBackendKind, Shm, WasiOptions,
     };
 
     fn p(a: &[&str]) -> Parsed {
@@ -1213,6 +1248,53 @@ mod tests {
         }
         assert!(refused(&["k", "--cpus"]).contains("--cpus"));
         assert!(refused(&["k", "--cpus", "2", "--cpus", "3"]).contains("--cpus"));
+    }
+
+    #[test]
+    fn cpu_engine_flag_parses() {
+        let engine = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => (c.opts.cpu_engine, c.opts.lane_check),
+            _ => panic!("{a:?} was refused"),
+        };
+        assert_eq!(engine(&["k"]), (CpuEngine::Kwemu, false));
+        assert_eq!(
+            engine(&["k", "--cpu-engine", "kwemu"]),
+            (CpuEngine::Kwemu, false)
+        );
+        assert_eq!(
+            engine(&["k", "--cpu-engine", "auto"]),
+            (CpuEngine::Auto, false)
+        );
+        assert_eq!(
+            engine(&["k", "--cpu-engine", "native", "--lane-check"]),
+            (CpuEngine::Native, true)
+        );
+        assert_eq!(
+            engine(&["k", "--lane-check", "--cpu-engine", "auto"]),
+            (CpuEngine::Auto, true)
+        );
+        for bad in ["x", "", "Native", "kvm", "hvf"] {
+            assert_eq!(
+                refused(&["k", "--cpu-engine", bad]),
+                "--cpu-engine kwemu|auto|native"
+            );
+        }
+        assert!(refused(&["k", "--cpu-engine"]).contains("--cpu-engine"));
+        assert_eq!(
+            refused(&["k", "--cpu-engine", "auto", "--cpu-engine", "native"]),
+            "--cpu-engine is given twice"
+        );
+        // Check mode with kwemu would be ignored: refused, as --input-delay without --input.
+        for a in [
+            &["k", "--lane-check"][..],
+            &["k", "--cpu-engine", "kwemu", "--lane-check"],
+        ] {
+            assert_eq!(refused(a), "--lane-check needs --cpu-engine auto or native");
+        }
+        assert_eq!(
+            refused(&["k", "--cpu-engine=auto"]),
+            "unknown flag --cpu-engine=auto (see --help)"
+        );
     }
 
     #[test]
@@ -1730,6 +1812,19 @@ mod tests {
         }
         for s in ["--shm", "--wasi", "WASI programs", "shared memory"] {
             assert!(!lacks.contains(s), "{s}: {lacks}");
+        }
+        // The native lane's flags: in the flag list at the top and explained below it.
+        let synopsis = USAGE.split("\n\n").next().unwrap_or_default();
+        for s in ["[--cpu-engine kwemu|auto|native]", "[--lane-check]"] {
+            assert!(synopsis.contains(s), "{s}: {synopsis}");
+        }
+        for s in [
+            "--cpu-engine picks what runs the guest's user code",
+            "--lane-check compares",
+            "[host] lane:",
+            "hypervisor entitlement",
+        ] {
+            assert!(flat.contains(s), "{s}");
         }
     }
 
