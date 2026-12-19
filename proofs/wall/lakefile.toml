@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+name = "wall"
+version = "0.1.0"
+defaultTargets = ["Wall", "wall-vectors"]
+
+# The model and its proofs.
+[[lean_lib]]
+name = "Wall"
+
+# The vector writer: one module per file in vectors/.
+[[lean_lib]]
+name = "WallVectors"
+globs = ["WallVectors.+"]
+
+[[lean_exe]]
+name = "wall-vectors"
+root = "WallVectors.Main"

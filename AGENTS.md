@@ -570,6 +570,28 @@ smp.wasm`.
   `skipped: ... has no lane support`, the one skip the check allows for
   them, since set Q is the pinned set and has no lane.
 
+## Wall proof (`proofs/wall/`)
+
+The native lane's isolation wall is modelled in Lean 4 in `proofs/wall/`, a
+Lake project with no dependencies (no Mathlib). The model writes case files
+into `proofs/wall/vectors/`; they are committed, so the Rust tests that
+replay them need no Lean.
+
+- Install: `brew install elan-init`. The first `lake` command in
+  `proofs/wall/` downloads the toolchain pinned in `lean-toolchain` into
+  `~/.elan`.
+- From `proofs/wall/`: `lake build` checks the model and its proofs and
+  builds the writer; `lake exe wall-vectors` rewrites every file in
+  `vectors/`; `lake exe wall-vectors --check` regenerates them in memory
+  and exits 1, naming the first file and line that differ;
+  `lake exe wall-vectors --dump <file> <case-id>` prints the full state of
+  one case. The file formats and case ids are in `vectors/README.md`.
+- A change to the model regenerates the vectors and commits them with it.
+- The Rust side is `crates/wasmkernel-lane/src/wall.rs` (`#[cfg(test)]`):
+  its `wall_` tests read the files with `include_str!` and run on every
+  host in the default `cargo test`;
+  `cargo +stable test -p wasmkernel-lane wall_` runs them alone.
+
 ## JIT
 
 kwemu compiles hot blocks to small wasm modules and asks the host to put

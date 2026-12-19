@@ -52,6 +52,8 @@ mod time;
 mod vcpu;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod vm;
+#[cfg(test)]
+mod wall;
 
 pub use engine::{Kicker, Lane, LaneCpu, LaneOptions, RUN_FATAL, RingMode, Stats};
 #[cfg(any(test, feature = "test-hooks"))]
