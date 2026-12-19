@@ -319,29 +319,39 @@ impl Vm {
 
     /// The fixed registers of a vCPU whose data page is `data`, then its entry state.
     fn registers(&self, data: Slot, ttbr0: u64) -> Vec<(SysReg, u64)> {
-        let h = &self.host;
-        let dp = UPPER | data.ipa;
-        vec![
-            (SysReg::SctlrEl1, sctlr(h)),
-            (SysReg::TcrEl1, tcr(h)),
-            (SysReg::MairEl1, MAIR),
-            (SysReg::CpacrEl1, CPACR_FPEN),
-            (SysReg::CntkctlEl1, CNTKCTL_EL0VCTEN),
-            (SysReg::MdscrEl1, MDSCR_TDCC),
-            (SysReg::TpidrroEl0, 0),
-            (SysReg::CntvCtlEl0, 0),
-            (SysReg::Ttbr1El1, self.layout.tables().ipa),
-            (SysReg::Ttbr0El1, ttbr0),
-            (SysReg::VbarEl1, UPPER | self.layout.stub().ipa),
-            (SysReg::TpidrEl1, dp),
-            (SysReg::SpEl1, dp + 4096),
-            (
-                SysReg::Pc,
-                UPPER | (self.layout.stub().ipa + stub::entry_offset() as u64),
-            ),
-            (SysReg::Pstate, PSTATE_EL1H_MASKED_PAN),
-        ]
+        fixed_registers(&self.host, &self.layout, data, ttbr0)
     }
+}
+
+/// The fixed registers of a vCPU on `h` whose data page is `data` and whose TTBR0_EL1 is
+/// `ttbr0`, then its entry state, in the order they are set.
+pub(crate) fn fixed_registers(
+    h: &HostCpu,
+    layout: &HostLayout,
+    data: Slot,
+    ttbr0: u64,
+) -> Vec<(SysReg, u64)> {
+    let dp = UPPER | data.ipa;
+    vec![
+        (SysReg::SctlrEl1, sctlr(h)),
+        (SysReg::TcrEl1, tcr(h)),
+        (SysReg::MairEl1, MAIR),
+        (SysReg::CpacrEl1, CPACR_FPEN),
+        (SysReg::CntkctlEl1, CNTKCTL_EL0VCTEN),
+        (SysReg::MdscrEl1, MDSCR_TDCC),
+        (SysReg::TpidrroEl0, 0),
+        (SysReg::CntvCtlEl0, 0),
+        (SysReg::Ttbr1El1, layout.tables().ipa),
+        (SysReg::Ttbr0El1, ttbr0),
+        (SysReg::VbarEl1, UPPER | layout.stub().ipa),
+        (SysReg::TpidrEl1, dp),
+        (SysReg::SpEl1, dp + 4096),
+        (
+            SysReg::Pc,
+            UPPER | (layout.stub().ipa + stub::entry_offset() as u64),
+        ),
+        (SysReg::Pstate, PSTATE_EL1H_MASKED_PAN),
+    ]
 }
 
 // System register fields (Arm ARM D19), each checked against facts.md.

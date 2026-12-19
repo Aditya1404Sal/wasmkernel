@@ -93,6 +93,11 @@ fn access(a: exits::AccessKind) -> AccessKind {
     }
 }
 
+/// CPU `index`'s TTBR0_EL1: its shadow root, and its own ASID, `index + 1`, in bits 48 and up.
+pub(crate) fn ttbr0(root_ipa: u64, index: u32) -> u64 {
+    root_ipa | (u64::from(index) + 1) << 48
+}
+
 /// TLB operations owed to the stub, merged as Vm > Asid > Pages.
 fn merge(a: TlbOp, b: TlbOp) -> TlbOp {
     match (a, b) {
@@ -453,8 +458,7 @@ impl Runner {
                 (*self.data).ctr_el0 = features::ctr_for_guest(host.ctr);
                 (*self.data).cache_ops = codegen::cache_ops(host.ctr);
             }
-            let asid = u64::from(self.index) + 1;
-            let ttbr0 = self.shadow.root_ipa() | asid << 48;
+            let ttbr0 = ttbr0(self.shadow.root_ipa(), self.index);
             let time = lane.vm.time().clone();
             let live = Live {
                 cpus: lane.cpus.clone(),
