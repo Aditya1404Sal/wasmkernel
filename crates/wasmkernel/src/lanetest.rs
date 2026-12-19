@@ -87,12 +87,12 @@ fn assert_summary(r: &Run, prog: &str, what: &str) {
 /// set Q lacks: set R's `vdso` row, and set Q's `clock_gettime without a vDSO` row name.
 #[test]
 fn set_r_with_the_lane_off_equals_set_q() {
-    let Some(q) = set_q() else {
-        return;
-    };
     if !set_r() {
         return;
     }
+    let Some(q) = set_q() else {
+        return;
+    };
     let (q_smp, q_cpio) = (
         q.join("smp.wasm"),
         q.join("initramfs").join("base-test.cpio"),
@@ -657,10 +657,10 @@ mod hvf {
 
     impl Guests {
         fn start(cpus: u32, engine: CpuEngine, tune: impl FnOnce(&mut Options)) -> Option<Self> {
-            let host = guest_dir()?;
             if !set_r() {
                 return None;
             }
+            let host = guest_dir()?;
             let dir = TempDir::new();
             let append = "console=hvc0 rdinit=/init";
             let mut o = real_smp_options(cpus, "base-test.cpio", append, &dir)?;

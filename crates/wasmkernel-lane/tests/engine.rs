@@ -774,9 +774,8 @@ fn remap_maps_new_memory_in_place_of_the_old() {
     drop((k, k2));
 }
 
-/// While CPU 1's vCPU lives, CPU 0 dropped and made again with a far later clock keeps the lane's
-/// offset, so both read one counter. Once no vCPU of the lane lives the next map sets a new one,
-/// and a clock behind the counter then never steps it back.
+/// While CPU 1's vCPU lives, a re-made CPU 0 with a far later clock keeps the lane's offset; once
+/// no vCPU lives, the next map sets a new one, and a clock behind the counter never steps it back.
 #[test]
 fn a_new_offset_waits_until_no_vcpu_of_the_lane_lives() {
     let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);

@@ -134,9 +134,9 @@ needs arm64 macOS with LSE, a kernel built for it (set R: it probes
 wasm_driver_wkcpu_init) over a shared memory, a free VM (one machine per
 process has it), and this program signed with the hypervisor entitlement
 (scripts/macos-sign-run.sh signs it; a plain cargo build does not). A
-bundle gives the SMP kernel from its patch, also on one CPU; a snapshot of
-such a one-CPU machine does not restore yet (the restore picks the UP
-kernel). When the lane cannot run, native ends the start with exit 1 and
+bundle gives the SMP kernel from its patch, also on one CPU; a restore
+takes the kernel its snapshot names, so such a save restores from the same
+bundle on any engine. When the lane cannot run, native ends the start with exit 1 and
 "native lane: WHY"; auto runs kwemu instead, with "[host] native lane: off
 (WHY); kwemu runs user code". --lane-check compares the lane's shadow tables
 with the kernel's page tables at every entry (slow; for tests). --stats adds
@@ -240,6 +240,9 @@ Where this host differs from js/cli.ts:
 - The JIT offers bit 10 (the wide multiplies kwemu's UMULH and SMULH use),
   which wasmtime has; on Node 24 it is off.
 - The JIT budget (--jit-budget) is for the whole machine, not per CPU.
+- A one-CPU --restore from a bundle takes the SMP kernel the snapshot's
+  banner names, on every engine including kwemu; js/cli.ts picks the UP
+  kernel there and refuses (it needs --kernel smp.wasm).
 - --cpu-engine and --lane-check are this host's (js/cli.ts runs user code
   on kwemu); --lane-check without --cpu-engine auto or native exits 255.
 - At the JIT budget the host restarts the kernel's code from a copy of its

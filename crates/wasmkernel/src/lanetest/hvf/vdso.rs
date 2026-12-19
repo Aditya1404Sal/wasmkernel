@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::snapshots::{assert_lane_ran, bundle, end, shell};
 use super::{Guests, guest_dir, guests_mount, lane_lock, on_both};
+use crate::lanetest::set_r;
 use crate::machine::{CpuEngine, Options};
 use crate::restoretest::{LIMIT, Started};
 use crate::smpsnaptest::{assert_stopped_after_the_snapshot, ended, sh, stop_snapshot};
@@ -236,6 +237,9 @@ fn assert_engine_clock(s: &Started, lane: bool, what: &str) {
 #[test]
 fn time_goes_forward_across_an_engine_change() {
     let _lane = lane_lock();
+    if !set_r() {
+        return;
+    }
     let Some(host) = guest_dir() else {
         return;
     };

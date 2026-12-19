@@ -46,8 +46,8 @@ pub struct Config {
     pub guest_state_dir: String,
     /// The first word of the library's log lines.
     pub log_prefix: String,
-    /// What runs the guests' user code; not in the base's key. With `cpus` 1 on arm64 macOS, `Auto`
-    /// and `Native` boot the SMP kernel, whose snapshots do not restore yet: use 2 CPUs or more.
+    /// What runs the guests' user code; not in the base's key. One VM serves a process: `Auto` falls back to
+    /// kwemu while another sandbox holds it, and `Native` fails to open.
     pub cpu_engine: CpuEngine,
 }
 

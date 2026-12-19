@@ -158,7 +158,8 @@ struct State {
 
 /// The machine's one vtimer offset. The first map after every vCPU is gone sets it so the
 /// counter reads the clock's ns * hz / 10^9, so it follows the machine clock across snapshots,
-/// but never back; while vCPUs live, maps absorb shifts.
+/// and never goes back within one machine (a restore opens a new lane); while vCPUs live, maps
+/// absorb shifts.
 pub(crate) struct TimeBase {
     s: Mutex<State>,
 }

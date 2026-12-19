@@ -208,6 +208,9 @@ fn plain(text: &str) -> String {
 #[test]
 fn node_restores_a_lane_snapshot() {
     let _lane = lane_lock();
+    if !set_r() {
+        return;
+    }
     let Some((node, root)) = node() else {
         return;
     };
@@ -255,6 +258,9 @@ fn node_restores_a_lane_snapshot() {
 #[test]
 fn a_node_snapshot_restores_on_the_lane() {
     let _lane = lane_lock();
+    if !set_r() {
+        return;
+    }
     let Some(saves) = var("WASMKERNEL_TEST_LANE_SNAPSHOTS") else {
         return;
     };
@@ -321,8 +327,7 @@ fn restore_while_a_task_spins() {
 }
 
 /// A JIT reset on the lane, with the old memory overwritten before the new one is mapped: the
-/// re-probe takes the lane again, and the shell and a spinning task run on from the new
-/// memory on the lane, so stage 2 maps it in place of the old; at 1 and 2 CPUs.
+/// shell and a spinning task run on from the new memory on the lane; at 1 and 2 CPUs.
 #[test]
 fn a_jit_reset_on_the_lane_keeps_running() {
     let _lane = lane_lock();
