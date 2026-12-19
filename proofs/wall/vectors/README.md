@@ -1,8 +1,9 @@
 # Wall vectors
 
 The Lean model in `proofs/wall/` writes these files with `lake exe wall-vectors` (run from
-`proofs/wall/`); they are committed, so the Rust tests in `crates/wasmkernel-lane/src/wall.rs` replay
-them with no Lean installed. Do not edit them by hand: change the model, run `lake exe wall-vectors`,
+`proofs/wall/`); they are committed, so the Rust tests in `crates/wasmkernel-lane/src/wall.rs`
+(every host) and `src/vm.rs` (arm64 macOS, where that module builds) replay them with no Lean
+installed. Do not edit them by hand: change the model, run `lake exe wall-vectors`,
 and commit the files with the change. `lake exe wall-vectors --check` fails if a file is not what the
 model writes.
 
@@ -98,3 +99,34 @@ walk <case> <len> <pgd> <va> <n> <a1> <w1> ... <an> <wn> <leaf_entry> <walk> <kw
   inside or outside, invalid entries, leaves above the last level, random bits). The draws are in
   `WallVectors/Walk.lean`; the seed is `0x77616c6b` ("walk").
 - Case id: the line number (the named cases are lines 2 to 12).
+
+## `fence.txt`
+
+The outer fence (`Wall/Fence.lean`): for every CPU count from 1 to 64, what stage 2 maps and the
+words the lane stores for TTBR1; for every combination of the host features the two registers
+depend on, the TCR_EL1 and SCTLR_EL1 values. Tests: `wall_fence_vectors` and
+`wall_register_vectors` in `crates/wasmkernel-lane/src/vm.rs`, on arm64 macOS only.
+
+```text
+stage2 <cpus> <len> <n> <hash>
+stage2-map <cpus> <len> <i> <ipa> <size> <flags>
+el1 <cpus> <stub-pages> <n> <hash>
+el1-word <cpus> <stub-pages> <i> <ipa> <word>
+regs <asid16> <e0pd> <pan> <dze> <tcr> <sctlr>
+```
+
+- `stage2`: `stage2_maps(len, &HostLayout::new(cpus))` has `n` maps, and `hash` is FNV-1a 64 (as in
+  `selftest.txt`) over each map's IPA, length and flags word (read 1, write 2, exec 4), first map
+  first. Each CPU count has three lengths: 16 KiB, 4 GiB, and `16 KiB * (1 + d % 2^18)` from one
+  draw `d` per CPU count, drawn in CPU-count order. The seed is `0x66656e63` ("fenc").
+- `stage2-map`: map `i` of that list in full, for 1 and 64 CPUs with a 4 GiB memory. `flags` is
+  `rwx` with `-` for each right that is off.
+- `el1`: `el1_table_words(&HostLayout::new(cpus), stub_pages)` gives `n` (IPA, word) pairs, and
+  `hash` is FNV-1a 64 over each pair's IPA then word. Every CPU count has stub sizes 1 to 4 pages;
+  the test checks that the real stub's size is among them.
+- `el1-word`: pair `i` of that list in full, for 1 and 64 CPUs and stubs of 1 and 4 pages.
+- `regs`: the `tcr` and `sctlr` values for a host whose probe reads these features, `0` or `1`
+  each (`dze` is `HostCpu::dze`, from DCZID_EL0); all 16 combinations, `asid16` the most
+  significant.
+- Case id: the line number. `--dump` prints the whole list of a `stage2` or `el1` case (TTBR1 words
+  with their table level), and for a `regs` case every field `tcrOk` and `sctlrOk` read.

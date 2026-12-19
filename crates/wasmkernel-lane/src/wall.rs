@@ -14,7 +14,7 @@ const LEAF: &str = include_str!("../../../proofs/wall/vectors/leaf.txt");
 const WALK: &str = include_str!("../../../proofs/wall/vectors/walk.txt");
 
 /// The case lines of a vector file, split on spaces, with their 1-based line numbers; `#` lines are skipped.
-fn vector_lines(text: &'static str) -> impl Iterator<Item = (usize, Vec<&'static str>)> {
+pub(crate) fn vector_lines(text: &'static str) -> impl Iterator<Item = (usize, Vec<&'static str>)> {
     text.lines()
         .enumerate()
         .filter(|(_, line)| !line.starts_with('#'))
@@ -22,7 +22,7 @@ fn vector_lines(text: &'static str) -> impl Iterator<Item = (usize, Vec<&'static
 }
 
 /// A word written as `0x` and hex digits.
-fn hex(s: &str) -> u64 {
+pub(crate) fn hex(s: &str) -> u64 {
     let digits = s
         .strip_prefix("0x")
         .unwrap_or_else(|| panic!("{s:?} has no 0x prefix"));
@@ -30,7 +30,7 @@ fn hex(s: &str) -> u64 {
 }
 
 /// FNV-1a 64 over each word's 8 bytes in little-endian order, first word first.
-fn fnv1a64(words: impl IntoIterator<Item = u64>) -> u64 {
+pub(crate) fn fnv1a64(words: impl IntoIterator<Item = u64>) -> u64 {
     words
         .into_iter()
         .flat_map(u64::to_le_bytes)
@@ -67,7 +67,7 @@ fn wall_selftest_fnv() {
 }
 
 /// A `0` or `1` field.
-fn flag(s: &str) -> bool {
+pub(crate) fn flag(s: &str) -> bool {
     match s {
         "0" => false,
         "1" => true,

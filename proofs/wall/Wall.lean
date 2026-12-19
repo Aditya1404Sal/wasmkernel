@@ -6,3 +6,5 @@ import Wall.Kwemu
 import Wall.Arm
 import Wall.Lane
 import Wall.Layer1
+import Wall.Fence
+import Wall.Layer2

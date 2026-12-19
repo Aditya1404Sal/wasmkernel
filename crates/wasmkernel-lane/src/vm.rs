@@ -492,6 +492,8 @@ fn write_el1_tables(region: &Region, layout: &HostLayout) -> Result<(), Off> {
 mod tests {
     use super::*;
     use crate::VM_LOCK;
+    use crate::layout::MAX_VCPUS;
+    use crate::wall::{flag, fnv1a64, hex, vector_lines};
     use std::sync::PoisonError;
 
     const MEM: usize = 4 << 20;
@@ -612,5 +614,144 @@ mod tests {
         assert_eq!(walk(UPPER | layout.tables().ipa), None);
         assert_eq!(walk(UPPER | layout.pool(0).unwrap().ipa), None);
         assert_eq!(walk(UPPER), None);
+    }
+
+    const FENCE: &str = include_str!("../../../proofs/wall/vectors/fence.txt");
+
+    /// Stage-2 flags as the vector files write them: `rwx`, `-` for each right that is off.
+    fn flags_text(f: MapFlags) -> String {
+        [
+            (MapFlags::READ, 'r'),
+            (MapFlags::WRITE, 'w'),
+            (MapFlags::EXEC, 'x'),
+        ]
+        .iter()
+        .map(|&(b, c)| if f.contains(b) { c } else { '-' })
+        .collect()
+    }
+
+    /// Stage-2 flags as the hashed word: read 1, write 2, exec 4.
+    fn flags_word(f: MapFlags) -> u64 {
+        [MapFlags::READ, MapFlags::WRITE, MapFlags::EXEC]
+            .iter()
+            .enumerate()
+            .filter(|&(_, &b)| f.contains(b))
+            .map(|(i, _)| 1 << i)
+            .sum()
+    }
+
+    fn layout_of(cpus: &str, line: usize) -> HostLayout {
+        let n = cpus
+            .parse()
+            .unwrap_or_else(|e| panic!("fence.txt:{line}: {e}"));
+        HostLayout::new(n).unwrap_or_else(|| panic!("fence.txt:{line}: no layout for {n} CPUs"))
+    }
+
+    fn count(s: &str, line: usize) -> usize {
+        s.parse()
+            .unwrap_or_else(|e| panic!("fence.txt:{line}: {e}"))
+    }
+
+    #[test]
+    fn wall_fence_vectors() {
+        assert!(
+            FENCE.starts_with("# format 1 kind fence "),
+            "fence.txt: unknown header"
+        );
+        let stub_pages = stub::code().len().div_ceil(PAGE as usize) as u64;
+        let (mut stage2, mut maps, mut el1, mut words, mut real) = (0, 0, 0, 0, 0);
+        let mut cpus_seen = std::collections::BTreeSet::new();
+        for (line, fields) in vector_lines(FENCE) {
+            match fields.as_slice() {
+                ["stage2", cpus, len, n, hash] => {
+                    let m = stage2_maps(hex(len), &layout_of(cpus, line));
+                    assert_eq!(m.len(), count(n, line), "fence.txt:{line}: map count");
+                    let found = fnv1a64(m.iter().flat_map(|s| [s.ipa, s.len, flags_word(s.flags)]));
+                    assert_eq!(found, hex(hash), "fence.txt:{line}: stage-2 maps");
+                    cpus_seen.insert(count(cpus, line));
+                    stage2 += 1;
+                }
+                ["stage2-map", cpus, len, i, ipa, size, flags] => {
+                    let m = stage2_maps(hex(len), &layout_of(cpus, line))[count(i, line)];
+                    assert_eq!(
+                        (m.ipa, m.len, flags_text(m.flags)),
+                        (hex(ipa), hex(size), flags.to_string()),
+                        "fence.txt:{line}: stage-2 map"
+                    );
+                    maps += 1;
+                }
+                ["el1", cpus, pages, n, hash] => {
+                    let pages = count(pages, line) as u64;
+                    let w = el1_table_words(&layout_of(cpus, line), pages)
+                        .unwrap_or_else(|e| panic!("fence.txt:{line}: {e:?}"));
+                    assert_eq!(w.len(), count(n, line), "fence.txt:{line}: word count");
+                    let found = fnv1a64(w.iter().flat_map(|&(ipa, word)| [ipa, word]));
+                    assert_eq!(found, hex(hash), "fence.txt:{line}: TTBR1 words");
+                    if pages == stub_pages {
+                        real += 1;
+                    }
+                    el1 += 1;
+                }
+                ["el1-word", cpus, pages, i, ipa, word] => {
+                    let w = el1_table_words(&layout_of(cpus, line), count(pages, line) as u64)
+                        .unwrap_or_else(|e| panic!("fence.txt:{line}: {e:?}"));
+                    assert_eq!(
+                        w[count(i, line)],
+                        (hex(ipa), hex(word)),
+                        "fence.txt:{line}: TTBR1 word"
+                    );
+                    words += 1;
+                }
+                ["regs", ..] => {}
+                _ => panic!("fence.txt:{line}: not a fence case: {fields:?}"),
+            }
+        }
+        // Three lengths and four stub sizes per CPU count; full lists for 1 and 64 CPUs.
+        assert_eq!(cpus_seen.len(), MAX_VCPUS, "fence.txt: CPU counts");
+        assert_eq!(stage2, 3 * MAX_VCPUS, "fence.txt: stage2 cases");
+        assert_eq!(el1, 4 * MAX_VCPUS, "fence.txt: el1 cases");
+        assert_eq!(
+            real, MAX_VCPUS,
+            "fence.txt: words for the stub's {stub_pages} page(s)"
+        );
+        assert_eq!(
+            maps,
+            (1 + 2 + 2) + (1 + 2 + 2 * MAX_VCPUS),
+            "fence.txt: stage2-map lines"
+        );
+        assert_eq!(
+            words,
+            (4 + 1) + (7 + 1) + (4 + MAX_VCPUS) + (7 + MAX_VCPUS),
+            "fence.txt: el1-word lines"
+        );
+    }
+
+    #[test]
+    fn wall_register_vectors() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (line, fields) in vector_lines(FENCE) {
+            let ["regs", asid16, e0pd, pan, dze, want_tcr, want_sctlr] = fields.as_slice() else {
+                continue;
+            };
+            let (asid16, e0pd, pan, dze) = (flag(asid16), flag(e0pd), flag(pan), flag(dze));
+            let h = HostCpu {
+                lse: true,
+                lse2: true,
+                asid16,
+                pan,
+                e0pd,
+                gran4: true,
+                ctr: 0,
+                dczid: if dze { 4 } else { 0 },
+            };
+            assert_eq!(h.dze(), dze, "fence.txt:{line}: DCZID_EL0 for dze");
+            assert_eq!(tcr(&h), hex(want_tcr), "fence.txt:{line}: TCR_EL1");
+            assert_eq!(sctlr(&h), hex(want_sctlr), "fence.txt:{line}: SCTLR_EL1");
+            assert!(
+                seen.insert((asid16, e0pd, pan, dze)),
+                "fence.txt:{line}: twice"
+            );
+        }
+        assert_eq!(seen.len(), 16, "fence.txt: every feature combination");
     }
 }
