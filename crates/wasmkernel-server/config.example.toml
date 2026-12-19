@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+# The keys of the two accounts below ("test-a-key" and "test-b-key") are for
+# local tests only. The file stores each key's SHA-256 as lowercase hex.
+
+listen = "127.0.0.1:7878"
+# The two paths below are placeholders: state_dir is where the server keeps its state, and
+# each [kernel_sets] entry names a kernel set folder.
+state_dir = "/path/to/state"
+kernel_set = "d972500+d7.1"                      # the newest set: new sandboxes use it
+
+[kernel_sets]
+"d972500+d7.1" = "/path/to/kernels/d972500-d7.1"
+
+[server]                                          # totals promised across all accounts
+max_cpus = 32
+max_memory_mib = 32768
+max_disk_mib = 262144
+
+[templates]
+minimal = ""
+python = "/etc/kw-apk-enable && apk add python3 py3-pip"
+node = "/etc/kw-apk-enable && apk add nodejs npm"
+full = "/etc/kw-apk-enable && apk add python3 py3-pip nodejs npm git curl jq build-base"
+
+[plans.dev]
+max_cpus = 4
+max_memory_mib = 2048
+max_disk_mib = 8192
+max_time_limit_secs = 1800
+max_idle_secs = 86400
+max_age_secs = 86400
+max_live = 10
+max_kept = 5
+max_kept_bytes = 10737418240
+network = "mirrors"                               # or "open"
+templates = ["minimal", "python", "node", "full"]
+
+[[accounts]]
+id = "test-a"
+key_sha256 = "eb400d2e8b477a0bd03cdfdf5d89b3a7f56dabd09b4b98cf721525574bc35733"
+plan = "dev"
+hosts = ["example.org"]
+
+[[accounts]]
+id = "test-b"
+key_sha256 = "e5d8fae85accded8f57f25063551f7543128d2131b04c4ad55444e624a0167f6"
+plan = "dev"
+hosts = []
