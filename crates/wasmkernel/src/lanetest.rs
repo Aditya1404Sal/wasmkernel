@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The native lane in the machine (design 6.11): selection, fallback and kernel set R on the
+//! The native lane in the machine: selection, fallback and kernel set R on the
 //! lane. The checks that need no VM run on every host; `hvf` opens the lane on an arm64 Mac.
 
 use wasmkernel_lane::{Lane, Off, Stats};
@@ -194,7 +194,7 @@ mod hvf {
     const ON_1: &str = "[host] native lane: on (Hypervisor.framework, 1 CPU)";
     const KERNEL_ON: &str = "wkcpu: native lane on (version 1)";
 
-    /// The rows kwtest may fail on the lane: FPCR keeps the hardware's bits (design 6.12).
+    /// The rows kwtest may fail on the lane: FPCR keeps the hardware's bits, a known difference.
     const LANE_FAILS: [&str; 1] = ["fp: FPCR reads back"];
 
     /// kwtest's rows that failed: `FAIL name: text`.

@@ -40,7 +40,7 @@ impl GuestView {
     }
 
     /// The little-endian word at `pa` by one sequentially consistent load, if 4-aligned and
-    /// inside (the interrupt word: 6.5's Dekker pair needs SeqCst).
+    /// inside (the interrupt word: the Dekker pair with kicks needs SeqCst).
     pub(crate) fn load_u32(&self, pa: u64) -> Option<u32> {
         let end = pa.checked_add(4)?;
         if end > self.len || !pa.is_multiple_of(4) {

@@ -36,7 +36,7 @@ pub const REGS_PA: u64 = 0x2000;
 const FIRST_FREE: u64 = 0x4000;
 /// Anonymous mmap regions start here, each on its own 2 MiB.
 pub const MMAP_BASE: u64 = 0x10_0000_0000;
-/// The kernel's slice (F7): `serve` refills the budget with it after BUDGET and INTERRUPT.
+/// The kernel's slice: `serve` refills the budget with it after BUDGET and INTERRUPT.
 pub const KW_SLICE: u64 = 200_000;
 const VA_LIMIT: u64 = 1 << 48;
 /// The host page size on Apple Silicon: `hv_vm_map` takes whole host pages.
@@ -68,7 +68,7 @@ pub struct KwCpu {
     pub flush_all: u32,
 }
 
-/// `struct kw_regs` (kw_emu.h:86-105, F1).
+/// `struct kw_regs` (kw_emu.h:86-105).
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 pub struct KwRegs {
@@ -396,7 +396,7 @@ impl MiniKernel {
         }
     }
 
-    /// The fault path, as the kernel's (F10): map the page, or add A (D for a write) and the right
+    /// The fault path, as the kernel's: map the page, or add A (D for a write) and the right
     /// the region grants to the mapped page and flush it locally.
     fn fix_fault(&mut self, addr: u64, access: u32) -> bool {
         let page = addr & !(PAGE - 1);

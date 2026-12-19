@@ -440,7 +440,7 @@ fn on_cpu(cpu: u32, why: String) -> String {
     }
 }
 
-/// `wasm_driver_wkcpu_init` (6.2, 6.11). CPU 0's first probe opens the lane when the engine asks
+/// `wasm_driver_wkcpu_init`. CPU 0's first probe opens the lane when the engine asks
 /// for one; the answer is its versions, else the errno of why not. Another CPU: -ENOSYS.
 fn probe(h: &mut HostState) -> wasmtime::Result<i32> {
     let on = Ok(contract::probe_answer(WKCPU_VERSION, WKCPU_VERSION));
@@ -519,7 +519,7 @@ fn cpu_lane<'a>(h: &'a mut HostState, name: &str) -> wasmtime::Result<&'a mut Cp
     h.lane.as_mut().ok_or_else(|| ExitNow.into())
 }
 
-/// The native lane's imports (6.2): the probe, and `wasmkernel:cpu`, which goes to this CPU's
+/// The native lane's imports: the probe, and `wasmkernel:cpu`, which goes to this CPU's
 /// engine.
 fn add_lane_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     const M: &str = contract::IMPORT_MODULE;

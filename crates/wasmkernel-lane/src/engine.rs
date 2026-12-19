@@ -25,7 +25,7 @@ pub const RUN_FATAL: u32 = u32::MAX;
 const EFAULT: i32 = 14;
 const EINVAL: i32 = 22;
 
-/// When a CPU polls a ring instead of exiting (design 6.14).
+/// When a CPU polls a ring instead of exiting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RingMode {
     #[default]
@@ -36,7 +36,7 @@ pub enum RingMode {
 
 #[derive(Clone, Debug)]
 pub struct LaneOptions {
-    /// Compare the whole shadow with the kernel's tables at every entry (6.6).
+    /// Compare the whole shadow with the kernel's tables at every entry.
     pub check: bool,
     pub rings: RingMode,
     /// Shadow-table pool per vCPU: whole 4 KiB pages, 16 KiB to 32 MiB.
@@ -61,7 +61,7 @@ impl Default for LaneOptions {
 /// Declares `Stats` and the per-CPU atomic `Counters` with the same fields.
 macro_rules! counters {
     ($($(#[$doc:meta])* $name:ident,)*) => {
-        /// The counters of the `--stats` line (6.11), summed over the CPUs.
+        /// The counters of the `--stats` line, summed over the CPUs.
         #[derive(Clone, Debug, Default, PartialEq, Eq)]
         pub struct Stats {
             $($(#[$doc])* pub $name: u64,)*
@@ -110,16 +110,16 @@ counters! {
     guest_ns,
     /// Time in `run` outside the vCPU.
     exit_ns,
-    /// Aborts on kernel tables that point outside the memory (6.6).
+    /// Aborts on kernel tables that point outside the memory.
     bad_tables,
-    /// Mismatches check mode confirmed, each counted once (6.6).
+    /// Mismatches check mode confirmed, each counted once.
     check_mismatches,
-    /// Check-mode suspects no flush covered for 1 s, each counted once (6.6): a flush the kernel
+    /// Check-mode suspects no flush covered for 1 s, each counted once: a flush the kernel
     /// defers makes a suspect, not a mismatch.
     check_stale,
 }
 
-/// The vCPU may run: a kicker must force it out (6.5).
+/// The vCPU may run: a kicker must force it out.
 #[cfg_attr(
     not(all(target_arch = "aarch64", target_os = "macos")),
     allow(dead_code, reason = "no backend on this host yet")
@@ -132,24 +132,24 @@ pub(crate) const OUT: u32 = 0;
 #[repr(align(128))]
 pub(crate) struct CpuSlot {
     claimed: AtomicBool,
-    /// IN or OUT, the runner's half of the Dekker pair with kicks (6.4 step 4).
+    /// IN or OUT, the runner's half of the Dekker pair with kicks (step 4 of `run_steps`).
     pub(crate) state: AtomicU32,
     /// Forces this CPU's vCPU out; set while the vCPU exists.
     pub(crate) exit: Mutex<Option<CpuExit>>,
     pub(crate) c: Counters,
 }
 
-/// One machine's VM (6.3). Dropping the last `Arc<Lane>` destroys it and frees the process's slot.
+/// One machine's VM. Dropping the last `Arc<Lane>` destroys it and frees the process's slot.
 pub struct Lane {
     pub(crate) vm: Vm,
     pub(crate) cpus: Arc<[CpuSlot]>,
-    /// The out-of-memory table line was logged (6.6).
+    /// The out-of-memory table line was logged.
     #[cfg_attr(
         not(all(target_arch = "aarch64", target_os = "macos")),
         allow(dead_code, reason = "no backend on this host yet")
     )]
     pub(crate) bad_logged: AtomicBool,
-    /// Check mode (6.6) on every CPU.
+    /// Check mode on every CPU.
     #[cfg_attr(
         not(all(target_arch = "aarch64", target_os = "macos")),
         allow(dead_code, reason = "no backend on this host yet")
@@ -248,7 +248,7 @@ impl Lane {
     }
 }
 
-/// Forces a CPU's vCPU out of its run, from any thread (6.5).
+/// Forces a CPU's vCPU out of its run, from any thread.
 #[derive(Clone)]
 pub struct Kicker {
     cpus: Arc<[CpuSlot]>,
@@ -261,7 +261,7 @@ const _: () = {
 
 impl Kicker {
     /// Bits were raised in CPU `target`'s word: force its vCPU out unless OUT. After the caller's
-    /// SeqCst atomic_or, this SeqCst load is the kicker's half of 6.5's Dekker pair.
+    /// SeqCst atomic_or, this SeqCst load is the kicker's half of the Dekker pair.
     pub fn kick(&self, target: u32) {
         let Some(c) = self.cpus.get(target as usize) else {
             return;
@@ -354,7 +354,7 @@ impl LaneCpu {
         }
     }
 
-    /// The vDSO's time map (6.9): 24 bytes at `dst` relating the counter to `clock_ns` (wasm_clock).
+    /// The vDSO's time map: 24 bytes at `dst` relating the counter to `clock_ns` (wasm_clock).
     /// 0, or -EFAULT when `dst..dst + 24` is outside the memory; any CPU's thread may call it.
     pub fn time_map(&mut self, dst: u64, clock_ns: &dyn Fn() -> u64) -> i32 {
         // A failed remap leaves no memory to write.

@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The host CPU the lane runs on, and the CPU user code is told about (design 6.7, 6.8): kwemu's.
+//! The host CPU the lane runs on, and the CPU user code is told about: kwemu's.
 
 use crate::Off;
 
-/// kwemu's CTR_EL0 (F13): 64-byte lines, IDC = DIC = 0.
+/// kwemu's CTR_EL0: 64-byte lines, IDC = DIC = 0.
 const KWEMU_CTR: u64 = 0x8444_c004;
 /// CTR_EL0's line-size fields, log2 of words: IminLine and DminLine.
 const CTR_LINES: [u32; 2] = [0, 16];
 /// DCZID_EL0 of kwemu: a 64-byte block (BS = 4), DZP clear.
 const KWEMU_DCZID: u64 = 4;
 
-/// What the host CPU offers the lane, read at VM creation (6.7's probe; facts row l).
+/// What the host CPU offers the lane, read at VM creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostCpu {
     pub lse: bool,
@@ -26,7 +26,7 @@ pub struct HostCpu {
 }
 
 impl HostCpu {
-    /// Reads the ID registers through the feature-register API, which needs no VM (facts row l).
+    /// Reads the ID registers through the feature-register API, which needs no VM.
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     pub(crate) fn probe(hv: &crate::hvf::Hv) -> Result<HostCpu, Off> {
         use crate::hvf::feature;
@@ -55,7 +55,7 @@ impl HostCpu {
         })
     }
 
-    /// The lane needs LSE (C9: kwemu's 128-bit pairs) and the 4 KiB granule (6.6).
+    /// The lane needs LSE (kwemu's 128-bit pairs) and the 4 KiB granule (the shadow's pages).
     pub(crate) fn usable(&self) -> Result<(), Off> {
         if !self.lse {
             return Err(Off::NoLse);
@@ -66,7 +66,7 @@ impl HostCpu {
         Ok(())
     }
 
-    /// DC ZVA runs natively only with kwemu's block (6.7).
+    /// DC ZVA runs natively only with kwemu's block.
     pub(crate) fn dze(&self) -> bool {
         dze_allowed(self.dczid)
     }
@@ -89,7 +89,7 @@ impl HostCpu {
 }
 
 /// The CTR_EL0 user code reads: kwemu's, with a line size lowered to the real one if smaller,
-/// since a larger line would skip lines in a cache-maintenance loop (6.8).
+/// since a larger line would skip lines in a cache-maintenance loop.
 pub(crate) fn ctr_for_guest(real: u64) -> u64 {
     CTR_LINES.iter().fold(KWEMU_CTR, |v, &shift| {
         let line = |c: u64| (c >> shift) & 0xf;
@@ -106,7 +106,7 @@ pub(crate) fn dze_allowed(dczid: u64) -> bool {
 mod tests {
     use super::*;
 
-    /// The real value on this Mac (facts row l): 64-byte lines, IDC = 1, TminLine set.
+    /// The real value on this Mac: 64-byte lines, IDC = 1, TminLine set.
     const M5_CTR: u64 = 0x9_9444_c004;
 
     #[test]

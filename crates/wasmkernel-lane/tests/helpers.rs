@@ -201,7 +201,7 @@ fn serve_runs_the_syscalls_and_demand_maps() {
     assert_eq!(
         k.take_flushes(),
         [(m, m + 4096)],
-        "A/D on a mapped page flushes it (F10)"
+        "A/D on a mapped page flushes it"
     );
 
     // A mapped page that lacks a right its region grants gets it on a fault.

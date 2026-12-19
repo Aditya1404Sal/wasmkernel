@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The EL1 stub (design 6.4): vectors and a loop that enters EL0 and turns every EL0 exception
+//! The EL1 stub: vectors and a loop that enters EL0 and turns every EL0 exception
 //! into an exit. It holds no policy and is copied into the host-only region's stub page.
 
 use crate::layout::*;

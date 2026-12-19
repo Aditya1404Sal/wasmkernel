@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Decode an EL0 exception's ESR and FAR into what the host does next (design 6.4).
+//! Decode an EL0 exception's ESR and FAR into what the host does next.
 
 /// How the faulting instruction touched memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +43,7 @@ const ISS_CM: u64 = 1 << 8;
 /// FAR not valid: the abort carries no address.
 const ISS_FNV: u64 = 1 << 10;
 
-/// Clear the tag byte when bit 55 is clear (TBI0, design 6.12).
+/// Clear the tag byte when bit 55 is clear (TBI0).
 pub(crate) fn untag(far: u64) -> u64 {
     if far & (1 << 55) == 0 {
         far & 0x00ff_ffff_ffff_ffff
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn cache_maintenance_abort_is_a_read() {
-        // DC CVAU: CM and WnR both set (facts row j2).
+        // DC CVAU: CM and WnR both set, as this Mac reports it.
         assert_eq!(
             decode(0x9200_0147, 0x4008_0000),
             Decoded::Abort {
@@ -232,7 +232,7 @@ mod tests {
                 "{ec:#x}"
             );
         }
-        // Real values from facts rows j and j2.
+        // Real values from this Mac (tests/facts.rs prints them).
         for esr in [0x0200_0000, 0x6230_0001, 0x7600_0000, 0x1fe0_0000] {
             assert_eq!(decode(esr, 0), Decoded::Emulate, "{esr:#x}");
         }

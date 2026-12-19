@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! One CPU's engine (design 6.4): its vCPU, shadow and data page, and `run`'s steps (1)-(7).
+//! One CPU's engine: its vCPU, shadow and data page, and `run`'s steps (1)-(7).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
@@ -53,7 +53,7 @@ type Step = Result<Next, String>;
 enum Next {
     /// Back to step (1): a fill, a skipped WFx.
     Again,
-    /// A PREEMPT exit: 6.4's table decides.
+    /// A PREEMPT exit: INTERRUPT, BUDGET or continue, by the word and the budget.
     Preempted,
     Event(u32, u32, u64, u64),
 }
@@ -119,11 +119,11 @@ pub(crate) struct Runner {
     /// The address space the shadow mirrors.
     pgd: Option<u64>,
     pending: TlbOp,
-    /// Pages whose new exec leaves need cache maintenance before the next entry (6.7).
+    /// Pages whose new exec leaves need cache maintenance before the next entry.
     code: CodePages,
-    /// Check mode's state, when it is on (6.6).
+    /// Check mode's state, when it is on.
     check: Option<Check>,
-    /// The last FAULT: its regs, address and access, for the fill after a fault (6.6).
+    /// The last FAULT: its regs, address and access, for the fill after a fault.
     after_fault: Option<(u64, u64, AccessKind)>,
     /// kw_regs as last read, so its padding goes back unchanged.
     regs: [u8; REGS_LEN],
@@ -290,7 +290,7 @@ impl Runner {
                 }
                 self.fill_after_fault(&m, slot, regs, pgd);
             }
-            // (4): the runner's half of 6.5's Dekker pair with the kicker.
+            // (4): the runner's half of the Dekker pair with the kicker.
             slot.state.store(IN, Ordering::SeqCst);
             let raised = irq_raised(&m, cpu);
             if raised != Ok(false) {
@@ -298,7 +298,7 @@ impl Runner {
                 raised?;
                 break (Event::Interrupt as u32, 0, 0, 0);
             }
-            // The slice deadline and the charge share one start (6.5).
+            // The slice deadline and the charge share one start.
             let start = time::host_ticks();
             let cval = time::counter_now(self.offset())
                 .saturating_add(tb.ns_to_ticks_ceil(budget))
@@ -315,7 +315,7 @@ impl Runner {
             // (7)
             match self.decode(lane, slot, &m, exit, regs, pgd)? {
                 Next::Again => continue,
-                // INTERRUPT if the word is set, else BUDGET if 0, else continue (6.4).
+                // INTERRUPT if the word is set, else BUDGET if 0, else continue.
                 Next::Preempted => {
                     if irq_raised(&m, cpu)? {
                         break (Event::Interrupt as u32, 0, 0, 0);
@@ -339,7 +339,7 @@ impl Runner {
         Ok(kind)
     }
 
-    /// Budget and icount count nanoseconds on the lane (6.5).
+    /// Budget and icount count nanoseconds on the lane.
     fn charge(&self, m: &GuestView, cpu: u64, ns: u64) {
         let at = |off: usize| cpu + off as u64;
         let budget = m.load_u64(at(contract::cpu::BUDGET)).unwrap_or(0);
@@ -456,7 +456,7 @@ impl Runner {
         if self.made.is_none() {
             let host = lane.vm.host();
             // SAFETY: this CPU's data page, while no vCPU uses it; zeroed for the new one, then
-            // the stub's answer to EL0's MRS CTR_EL0 (6.8) and its cache maintenance (6.7).
+            // the stub's answer to EL0's MRS CTR_EL0 and its cache maintenance.
             unsafe {
                 self.data.write_bytes(0, 1);
                 (*self.data).ctr_el0 = features::ctr_for_guest(host.ctr);
@@ -546,7 +546,7 @@ impl Runner {
     }
 
     /// Runs the vCPU until it leaves through the stub. A deadline or a kick (maybe late: never an
-    /// error) stops it anywhere; the virtual IRQ then brings exact registers by PREEMPT (6.4).
+    /// error) stops it anywhere; the virtual IRQ then brings exact registers by PREEMPT.
     fn enter(&mut self, lane: &Lane, slot: &CpuSlot) -> Result<RawExit, String> {
         let hvf = lane.vm.hvf();
         let offset = self.offset();
@@ -718,7 +718,7 @@ fn irq_raised(m: &GuestView, cpu: u64) -> Result<bool, String> {
         .ok_or_else(|| format!("irq_pending 0x{p:x} outside the memory"))
 }
 
-/// A broken kernel's tables point outside its memory: said once per Lane (6.6).
+/// A broken kernel's tables point outside its memory: said once per Lane.
 fn log_outside_once(logged: &AtomicBool, va: u64) {
     if !logged.swap(true, Ordering::Relaxed) {
         eprintln!(

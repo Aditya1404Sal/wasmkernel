@@ -29,8 +29,8 @@ impl BitOr for MapFlags {
     }
 }
 
-/// The vCPU registers the host sets or reads: 6.3's table, the entry state and the exception
-/// registers. EL0's registers live in the stub's save area instead (6.4).
+/// The vCPU registers the host sets or reads: the VM's fixed registers, the entry state and the
+/// exception registers. EL0's registers live in the stub's save area instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SysReg {
     Pc,
@@ -64,7 +64,7 @@ pub(crate) enum SysReg {
 /// Why a vCPU run returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RawExit {
-    /// The guest ran `hvc #imm`: the stub's way out (6.4).
+    /// The guest ran `hvc #imm`: the stub's way out.
     Hvc(u16),
     /// The virtual timer reached its compare value (the slice deadline, 6.5).
     Vtimer,

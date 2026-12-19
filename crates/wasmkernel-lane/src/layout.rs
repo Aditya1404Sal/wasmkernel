@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The per-vCPU data page the EL1 stub and the host share, and the host-only region's slots (design 6.3).
+//! The per-vCPU data page the EL1 stub and the host share, and the host-only region's slots.
 
 use std::mem::offset_of;
 
-/// Pending TLB operand pages per exit (design 6.5).
+/// Pending TLB operand pages per exit.
 pub(crate) const MAX_TLBI_PAGES: usize = 32;
 /// Pending icache-clean ranges per entry.
 pub(crate) const MAX_ICACHE_RANGES: usize = 8;
 /// The stub's stack inside the data page.
 pub(crate) const STACK_BYTES: usize = 2792;
-/// `cache_ops` bits: the maintenance the stub runs over each icache range (6.7).
+/// `cache_ops` bits: the maintenance the stub runs over each icache range.
 pub(crate) const CACHE_DC_CVAU: u64 = 1 << 0;
 pub(crate) const CACHE_IC_IVAU: u64 = 1 << 1;
 
@@ -76,13 +76,13 @@ pub(crate) const OFF_VM_FLUSH: usize = offset_of!(DataPage, vm_flush);
 pub(crate) const OFF_CACHE_OPS: usize = offset_of!(DataPage, cache_ops);
 pub(crate) const OFF_STACK: usize = offset_of!(DataPage, stack);
 
-/// Stage 2 maps 16 KiB units only (facts row g).
+/// Stage 2 maps 16 KiB units only (Hypervisor.framework on Apple Silicon).
 pub(crate) const UNIT: u64 = 16 * 1024;
 /// Start of the host-only region in the VM's IPA space.
 pub(crate) const HOST_IPA: u64 = 1 << 32;
 /// The VM's IPA size is 36 bits.
 pub(crate) const IPA_LIMIT: u64 = 1 << 36;
-/// Most vCPUs one VM holds (facts row o).
+/// Most vCPUs one VM holds (tests/facts.rs prints this Mac's `hv_vm_get_max_vcpu_count`).
 pub(crate) const MAX_VCPUS: usize = 64;
 /// Shadow pool reserved per vCPU.
 pub(crate) const POOL_LEN: u64 = 32 << 20;

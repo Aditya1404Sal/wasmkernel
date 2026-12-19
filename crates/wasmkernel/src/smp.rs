@@ -271,7 +271,7 @@ impl Smp {
     fn raise(&self, m: &GuestMem, cpu: u32, word: u64, bits: u32) {
         let _ = m.or_u32(word, bits);
         let _ = self.parts.memory.atomic_notify(word, u32::MAX);
-        // User code on the lane reads no word: its vCPU is forced out (6.5).
+        // User code on the lane reads no word: its vCPU is forced out.
         if let LaneSlot::Open(_, kicker, _) = &*self.parts.shared.lane() {
             kicker.kick(cpu);
         }

@@ -674,7 +674,7 @@ fn fact_j(lab: &mut Lab, t: &mut Table) {
         [
             "ESR classes at EL0: UDF, HVC, MRS MIDR_EL1, SVE trapped by CPACR",
             "6.4 table (EMULATE row); 6.8",
-            "each traps to EL1 with pc at it; UDF and HVC 0x00, MRS 0x18 (or 0x00), SVE 0x19 (or 0x00 without SVE): classes of 6.4's EMULATE row",
+            "each traps to EL1 with pc at it; UDF and HVC 0x00, MRS 0x18 (or 0x00), SVE 0x19 (or 0x00 without SVE): the classes the lane hands kwemu as EMULATE",
         ],
         parts.join("; "),
         same,
@@ -901,7 +901,7 @@ fn fact_j2(lab: &mut Lab, t: &mut Table) {
     t.row(
         "j2",
         [
-            "ESR values for the rest of 6.4's table and the stub's own cases",
+            "ESR values for the rest of the exits the stub decodes, and its own cases",
             "6.4 table and stub (WFI/WFE, CTR_EL0)",
             "BRK 0x3C imm; WFI/WFE 0x01; CTR 0x18; SME 0x1D/0x00; FP 0x07; MSR EL1 0x00/0x18; ERET, SMC 0x00; DA 0x24 (L3 translation 0x07, permission 0x0F, WnR on stores, CM on DC); IA 0x20; PC alignment 0x22",
         ],
@@ -975,7 +975,7 @@ fn fact_j3(lab: &mut Lab, t: &mut Table) {
         [
             "unaligned exclusive, acquire/release and LSE atomic accesses at EL0 (SCTLR_EL1.A = 0, nAA = 0)",
             "F2 (MISALIGNED); 6.3 SCTLR nAA; 6.4 alignment row; 6.12; tests/engine.rs `an_unaligned_ldxr_is_misaligned`",
-            "exclusives fault when unaligned (alignment DFSC 0x21, as kwemu's MISALIGNED); acquire/release fault when crossing 16 B (nAA = 0); inside 16 B and LSE atomics may not fault (6.12)",
+            "exclusives fault when unaligned (alignment DFSC 0x21, as kwemu's MISALIGNED); acquire/release fault when crossing 16 B (nAA = 0); inside 16 B and LSE atomics may not fault (a known difference from kwemu)",
         ],
         parts.join("; "),
         exclusives && crossing_acq_rel,

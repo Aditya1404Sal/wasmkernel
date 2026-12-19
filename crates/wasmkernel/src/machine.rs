@@ -102,7 +102,7 @@ pub enum Swap {
     Zswap(Option<u64>),
 }
 
-/// What runs the guest's user code (design 6.11). The kernel keeps every decision either way.
+/// What runs the guest's user code. The kernel keeps every decision either way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CpuEngine {
     /// kwemu, the kernel's own interpreter and JIT.
@@ -264,7 +264,7 @@ pub(crate) struct Shared {
     /// `Options::cpu_engine` and `Options::lane_check`.
     pub cpu_engine: CpuEngine,
     pub lane_check: bool,
-    /// The native lane (6.11): opened at CPU 0's probe, let go at the machine's end.
+    /// The native lane: opened at CPU 0's probe, let go at the machine's end.
     lane: Mutex<LaneSlot>,
     exit: Mutex<Option<Exit>>,
     log: Mutex<Box<dyn Write + Send>>,
@@ -642,7 +642,7 @@ fn boot_and_run(
     (exit, lines)
 }
 
-/// `Auto`'s line when the lane cannot run this machine (6.11).
+/// `Auto`'s line when the lane cannot run this machine.
 pub(crate) fn lane_off_line(off: &Off) -> String {
     format!("[host] native lane: off ({off}); kwemu runs user code")
 }
@@ -662,7 +662,7 @@ pub(crate) fn lane_on_line(cpus: u32) -> String {
     format!("[host] native lane: on ({backend}, {cpus} CPU{s})")
 }
 
-/// The lane line of `--stats` (6.11); check mode adds its confirmed mismatches and stale leaves.
+/// The lane line of `--stats`; check mode adds its confirmed mismatches and stale leaves.
 pub(crate) fn lane_line(s: &Stats, check: bool) -> String {
     let secs = |ns: u64| to_fixed(ns, 1_000_000_000, 3);
     let mut line = format!(
@@ -703,7 +703,7 @@ pub(crate) fn lane_off(shared: &Shared, slot: &mut LaneSlot, off: Off) -> Result
     Ok(())
 }
 
-/// The selection's checks that need no VM, before the kernel runs (6.11): a host with a backend,
+/// The selection's checks that need no VM, before the kernel runs: a host with a backend,
 /// a kernel that imports the probe, over a shared memory, with no `kw.isa=` mask. The rest is
 /// known at CPU 0's probe.
 fn check_lane_kernel(kind: load::KernelKind, cmdline: &str, shared: &Shared) -> Result<(), String> {
@@ -736,7 +736,7 @@ pub(crate) fn isa_masked(cmdline: &str) -> bool {
         .any(|t| t == "armv8" || t.starts_with('-'))
 }
 
-/// A JIT reset's new memory under the machine's lane, in place of the old (6.10).
+/// A JIT reset's new memory under the machine's lane, in place of the old.
 fn remap_lane(shared: &Shared, memory: &wasmtime::SharedMemory) {
     if let LaneSlot::Open(lane, _, old) = &mut *shared.lane() {
         let (base, len) = cpu::lane_memory(memory);
@@ -1180,7 +1180,7 @@ fn boot(
     let restore = opts.restore.as_deref();
     let asked = asked_cpus(opts);
     // As js/cli.ts: with more than one CPU, a UP kernel that carries the patch becomes the SMP one.
-    // So it does for the lane, which runs a shared memory, also on one CPU (6.11); a restore
+    // So it does for the lane, which runs a shared memory, also on one CPU; a restore
     // keeps the kernel of the snapshot's CPU count.
     let mut lane = opts.cpu_engine != CpuEngine::Kwemu && restore.is_none();
     // A host with no backend, then a file without the probe, is refused before any kernel is

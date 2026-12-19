@@ -512,7 +512,7 @@ fn brk_is_breakpoint_with_its_insn() {
 fn an_unaligned_ldxr_is_misaligned() {
     let Some(mut r) = rig() else { return };
     r.k.map(DATA, pte::USER_RW);
-    // Aligned: runs. Across 16 bytes (facts row j3): MISALIGNED at the address.
+    // Aligned: runs. Across 16 bytes: MISALIGNED at the address.
     let mut code = a64::mov64(1, DATA + 8).to_vec();
     code.extend([a64::ldxr(0, 1), a64::svc(0)]);
     code.extend(a64::mov64(1, DATA + 12));
@@ -798,12 +798,12 @@ fn the_spike_numbers_hold() {
     assert!(median < 2000, "median {median} ns");
 }
 
-// Time, deadlines, kicks and the time map (design 6.5, 6.9).
+// Time, deadlines, kicks and the time map.
 
 /// Free bytes between kw_regs and MiniKernel's first page: room for time maps.
 const MAP_PA: u64 = 0x3000;
 const EFAULT: i32 = -14;
-/// CNTFRQ_EL0 on Apple Silicon (facts row k).
+/// CNTFRQ_EL0 on Apple Silicon.
 const HZ: u64 = 24_000_000;
 /// A machine clock far ahead of the host's uptime, so the vtimer offset wraps below zero.
 const FAR_AHEAD_NS: u64 = 10_000_000_000_000_000;
@@ -1005,8 +1005,8 @@ fn a_kick_from_another_thread_returns_interrupt() {
     assert!(r.lane.stats().exits_kick >= 100);
 }
 
-/// 6.5's Dekker pair; a lost kick shows as a round that lasts its whole 20 ms slice. The kicker
-/// aims at the runner's way in, so rounds gather where the two halves meet.
+/// The Dekker pair of runner and kicker: a lost kick shows as a round that lasts its whole 20 ms
+/// slice. The kicker aims at the runner's way in, so rounds gather where the two halves meet.
 #[test]
 fn a_kick_never_loses_the_word() {
     const ROUNDS: u64 = 100_000;
@@ -1148,7 +1148,7 @@ fn the_counter_reads_with_no_trap_and_tracks_the_clock() {
         );
         let regs = r.k.regs_mut();
         let (cnt, frq) = (regs.x[0], regs.x[1]);
-        assert_eq!(frq, HZ, "facts row k");
+        assert_eq!(frq, HZ, "Apple Silicon's 24 MHz counter");
         let ns = (u128::from(cnt) * 1_000_000_000 / u128::from(frq)) as u64;
         // The last read lies inside the run, give or take one counter tick.
         assert!(
@@ -1349,14 +1349,14 @@ fn after_reset_the_counter_follows_the_clock_again() {
     }
 }
 
-// Code-generating guests, the CPU user code sees, and check mode (design 6.6-6.8).
+// Code-generating guests, the CPU user code sees, and check mode.
 
 /// A page of generated code, apart from CODE's pages.
 const JIT: u64 = 0x60_0000;
 /// CTR_EL0's IDC and DIC bits.
 const CTR_IDC: u64 = 1 << 28;
 const CTR_DIC: u64 = 1 << 29;
-/// kwemu's CTR_EL0 (F13).
+/// kwemu's CTR_EL0.
 const KWEMU_CTR: u64 = 0x8444_c004;
 /// DCZID_EL0.DZP: DC ZVA prohibited.
 const DZP: u64 = 1 << 4;
@@ -1381,7 +1381,7 @@ fn with_host(h: HostCpu) -> LaneOptions {
 }
 
 /// The kernel writes code, maps it X, the guest runs it; then 300 times the kernel rewrites it in
-/// place and flushes the page, and the guest must run the new code (6.7).
+/// place and flushes the page, and the guest must run the new code.
 #[test]
 fn an_exec_fill_cleans_the_icache() {
     let Some(real) = host_cpu() else { return };
@@ -1521,7 +1521,7 @@ fn dc_zva_guest(r: &mut Rig) -> (u32, Vec<u8>) {
 #[test]
 fn dczid_follows_the_real_block() {
     let Some(real) = host_cpu() else { return };
-    assert_eq!(real.dczid, 4, "facts row l: 64-byte blocks here");
+    assert_eq!(real.dczid, 4, "64-byte blocks on this Mac");
     if let Some(mut r) = rig() {
         let before = r.lane.stats();
         let (ev, mem) = dc_zva_guest(&mut r);
@@ -1563,7 +1563,7 @@ fn expect_emulate(r: &mut Rig, insns: &[u32]) {
     }
 }
 
-/// kwemu answers the ID registers (F13): EL0's MRS of them traps, as 6.8's table says.
+/// kwemu answers the ID registers, so EL0's MRS of them traps.
 #[test]
 fn mrs_midr_returns_emulate() {
     let Some(mut r) = rig() else { return };
@@ -1579,7 +1579,7 @@ fn mrs_midr_returns_emulate() {
     expect_emulate(&mut r, &insns);
 }
 
-/// SVE and SME stay off (CPACR_EL1.ZEN = SMEN = 0): kwemu raises SIGILL for them (6.8).
+/// SVE and SME stay off (CPACR_EL1.ZEN = SMEN = 0): kwemu raises SIGILL for them.
 #[test]
 fn sve_returns_emulate() {
     let Some(mut r) = rig() else { return };

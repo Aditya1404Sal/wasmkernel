@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Why the lane is off: the reasons of design 6.11, each with its log text.
+//! Why the lane is off: each reason with its log text.
 
 use std::fmt;
 
@@ -11,7 +11,7 @@ pub enum Off {
     NotAarch64,
     NoLse,
     NoEntitlement,
-    /// The detail (the open error) is for logs; `Display` keeps 6.11's text.
+    /// The detail (the open error) is for logs; `Display` keeps the short text.
     NoKvm(String),
     VmTaken,
     NoLaneKernel,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Shadow tables (design 6.6): arm64 stage-1 tables built leaf by leaf from the kernel's Sv48.
+//! Shadow tables: arm64 stage-1 tables built leaf by leaf from the kernel's Sv48.
 
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +18,7 @@ const ROOT: u32 = 3;
 const VA_BITS: u32 = 48;
 /// One fill also maps the eligible data leaves of its aligned group of 64 (256 KiB, 6.6).
 const BATCH: usize = 64;
-/// Pages flushed one by one; more become one flush by ASID (6.6).
+/// Pages flushed one by one; more become one flush by ASID.
 const TLBI_PAGES: usize = 32;
 /// Table levels below the root, each with its own pages in the pool.
 const LEVELS: usize = ROOT as usize;
@@ -41,7 +41,7 @@ mod desc {
     pub(super) const VALID: u64 = 1;
     /// The type bits of a table descriptor above the last level and of a page descriptor at it.
     pub(super) const TYPE: u64 = 0b11;
-    /// AttrIndx 0: MAIR_EL1's one attribute, normal write-back (6.3).
+    /// AttrIndx 0: MAIR_EL1's one attribute, normal write-back.
     pub(super) const ATTR_NORMAL: u64 = 0;
     pub(super) const AP_EL1_ONLY: u64 = 0;
     pub(super) const AP_EL0_RW: u64 = 0b01 << 6;
@@ -55,7 +55,7 @@ mod desc {
     pub(super) const UXN: u64 = 1 << 54;
     /// Output address, bits 12-47.
     pub(super) const OA: u64 = ((1 << 48) - 1) & !0xfff;
-    /// What every shadow leaf carries besides its address, AP and UXN (6.6).
+    /// What every shadow leaf carries besides its address, AP and UXN.
     pub(super) const LEAF: u64 = TYPE | ATTR_NORMAL | SH_INNER | AF | NG | PXN;
 }
 
@@ -67,7 +67,8 @@ fn pte_pa(e: u64) -> u64 {
     ((e >> pte::PPN_SHIFT) & pte::PPN_MASK) << PAGE_SHIFT
 }
 
-/// What the kernel's tables give a virtual address (F5): a leaf the shadow may map, or nothing.
+/// What the kernel's tables give a virtual address (kw_emu.h's rules): a leaf the shadow may
+/// map, or nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Walk {
     Leaf {
@@ -81,7 +82,7 @@ pub(crate) enum Walk {
 }
 
 impl Walk {
-    /// Whether kwemu lets `a` through this leaf (F5: a write needs D).
+    /// Whether kwemu lets `a` through this leaf (a write needs D).
     pub(crate) fn allows(&self, a: AccessKind) -> bool {
         match (*self, a) {
             (Walk::Leaf { r, .. }, AccessKind::Read) => r,
@@ -92,7 +93,7 @@ impl Walk {
     }
 }
 
-/// Walks the kernel's tables at `pgd` for `va`, reading each level once (F5).
+/// Walks the kernel's tables at `pgd` for `va`, reading each level once, as kwemu does.
 pub(crate) fn walk(m: &GuestView, pgd: u64, va: u64) -> Walk {
     leaf_entry(m, pgd, va).map_or(Walk::Fault, |(_, e)| kernel_leaf(m, e))
 }
@@ -141,7 +142,8 @@ pub(crate) fn outside_memory(m: &GuestView, pgd: u64, va: u64) -> bool {
     false
 }
 
-/// F5's rules for a last-level entry, and 6.6's: the page lies wholly inside the memory.
+/// kw_emu.h's rules for a last-level entry, and the shadow's: the page lies wholly inside the
+/// memory.
 fn kernel_leaf(m: &GuestView, e: u64) -> Walk {
     let (r, w, x) = (e & pte::R != 0, e & pte::W != 0, e & pte::X != 0);
     let pa = pte_pa(e);
@@ -164,7 +166,7 @@ fn kernel_leaf(m: &GuestView, e: u64) -> Walk {
     }
 }
 
-/// The shadow leaf descriptor for `w`: its output address with 6.6's rights and attributes.
+/// The shadow leaf descriptor for `w`: its output address with the shadow's rights and attributes.
 pub(crate) fn leaf_attr(w: &Walk) -> Option<u64> {
     let Walk::Leaf {
         pa,
@@ -219,9 +221,9 @@ pub(crate) fn judge(d: u64, w: &Walk) -> bool {
 /// The result of a fill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fill {
-    /// A new entry: it needs only the DSB before ERET; `exec` asks for 6.7's cache maintenance.
+    /// A new entry: it needs only the DSB before ERET; `exec` asks for icache maintenance.
     Mapped { exec: bool },
-    /// An existing entry changed: TLBI VAE1IS for `va`'s page, and 6.7's cache maintenance if
+    /// An existing entry changed: TLBI VAE1IS for `va`'s page, and the icache maintenance if
     /// `Shadow::leaf` now executes.
     Upgraded { va: u64 },
     /// The kernel's tables refuse the access: a FAULT event for the kernel.
@@ -379,7 +381,7 @@ impl Shadow {
         }
     }
 
-    /// Batch fill: the data leaves of `i`'s aligned group of 64 that kwemu could fill now (6.6).
+    /// Batch fill: the data leaves of `i`'s aligned group of 64 that kwemu could fill now.
     /// Returns how many it mapped.
     fn fill_group(&mut self, m: &GuestView, va: u64, table: u64, page: usize, i: usize) -> u64 {
         let mut n = 0;
@@ -395,7 +397,7 @@ impl Shadow {
                 continue;
             };
             let w = kernel_leaf(m, e);
-            // Exec leaves fill one at a time, each with its cache maintenance (6.7).
+            // Exec leaves fill one at a time, each with its cache maintenance.
             if let Walk::Leaf {
                 r: true, x: false, ..
             } = w
@@ -614,7 +616,7 @@ impl Shadow {
         }
     }
 
-    /// The leaf table for `va`, made as needed. Short of tables, a fill drops the tree (6.6) if no
+    /// The leaf table for `va`, made as needed. Short of tables, a fill drops the tree if no
     /// level has a free page, and re-levels the pool (the pool invariant) if another level has.
     fn leaf_table(&mut self, va: u64) -> Option<usize> {
         if !self.fits(self.missing(va)) {
@@ -982,7 +984,7 @@ mod tests {
         }
     }
 
-    /// A walker written from kw_emu.h:20-35 and design F5 alone, over the memory's bytes: the
+    /// A walker written from kw_emu.h:20-35 alone, over the memory's bytes: the
     /// physical page `va` reaches for `a`, or None.
     fn reference(mem: &Mem, len: u64, pgd: u64, va: u64, a: AccessKind) -> Option<u64> {
         // "user virtual addresses below 2^48".
@@ -1020,7 +1022,7 @@ mod tests {
                 Write => W | U | A | D,
                 Exec => X | U | A,
             };
-            // F5: the access's bits, and W without R is reserved.
+            // kw_emu.h: the access's bits, and W without R is reserved.
             if e & need != need || e & (R | W) == W {
                 return None;
             }
@@ -1409,7 +1411,7 @@ mod tests {
         assert_eq!(s.fill(&m, pgd, va, Read), Fill::Mapped { exec: false });
         assert_eq!(rights(s.leaf(va)), Some((AP_EL0_RO, false)));
         assert_eq!(s.fill(&m, pgd, va + 8, Write), Fill::Fault(Write));
-        // Another CPU's fault path sets D (F10) and flushes only there.
+        // Another CPU's fault path sets D and flushes only there.
         mem.set(slot, pte(data(0), R | W | U | A | D));
         assert_eq!(s.fill(&m, pgd, va + 8, Write), Fill::Upgraded { va });
         assert_eq!(rights(s.leaf(va)), Some((AP_EL0_RW, false)));
@@ -1821,7 +1823,7 @@ mod tests {
         mem.set(xs, pte(data(1), X | U | A));
         assert_eq!(s.fill(&m, pgd, clean, Read), Fill::Mapped { exec: false });
         assert_eq!(s.fill(&m, pgd, xonly, Exec), Fill::Mapped { exec: true });
-        // The kernel gains D on one and R W on the other, a gain this CPU is not flushed for (F9).
+        // The kernel gains D on one and R W on the other, a gain this CPU is not flushed for.
         mem.set(cs, pte(data(0), R | W | U | A | D));
         mem.set(xs, pte(data(1), R | W | X | U | A | D));
         assert!(s.compare(&m, pgd).is_empty());
@@ -2161,8 +2163,8 @@ mod tests {
         );
     }
 
-    /// Changes one entry as a kernel would and flushes what it covers (F9), or sets D on a leaf
-    /// with no flush here, as another CPU's fault path does (F10).
+    /// Changes one entry as a kernel would and flushes what it covers, or sets D on a leaf
+    /// with no flush here, as another CPU's fault path does.
     fn mutate(rng: &mut Rng, mem: &mut Mem, t: &mut Tree, s: &mut Shadow) {
         let (a, level, va) = t.slots[rng.below(t.slots.len() as u64) as usize];
         let e = mem.get(a);

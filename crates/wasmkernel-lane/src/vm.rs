@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The VM (design 6.3): stage 2 maps the wasm memory at IPA 0 and the host-only region at 4 GiB,
+//! The VM: stage 2 maps the wasm memory at IPA 0 and the host-only region at 4 GiB,
 //! nothing else; TTBR1 maps the stub and the data pages for EL1 only.
 
 use std::ffi::c_void;
@@ -18,7 +18,7 @@ use crate::layout::{DataPage, HOST_IPA, HostLayout, POOL_LEN, Rights, Slot, UNIT
 use crate::stub;
 use crate::time::TimeBase;
 
-/// The VM's IPA size (facts row f: HVF's default).
+/// The VM's IPA size (HVF's default).
 const IPA_BITS: u32 = 36;
 /// TTBR1's range with T1SZ = 16: an EL1 address is the IPA in the upper half.
 const UPPER: u64 = 0xffff_0000_0000_0000;
@@ -116,7 +116,7 @@ pub(crate) struct Vm {
     /// The wasm memory as stage 2 maps it now.
     base: AtomicPtr<u8>,
     len: AtomicU64,
-    /// The vtimer offset every vCPU of the machine uses (6.9).
+    /// The vtimer offset every vCPU of the machine uses.
     time: Arc<TimeBase>,
 }
 
@@ -249,8 +249,8 @@ impl Vm {
         Some(self.region.at(s.ipa).cast())
     }
 
-    /// Makes CPU `index`'s vCPU on this thread with 6.3's registers and the machine's vtimer
-    /// `offset`; it starts in the stub.
+    /// Makes CPU `index`'s vCPU on this thread with the VM's fixed registers and the machine's
+    /// vtimer `offset`; it starts in the stub.
     pub(crate) fn make_vcpu(&self, index: u32, ttbr0: u64, offset: u64) -> Result<Vcpu, String> {
         let data = self
             .layout
@@ -299,7 +299,7 @@ impl Vm {
         }
     }
 
-    /// 6.3's register table for a vCPU whose data page is `data`, then its entry state.
+    /// The fixed registers of a vCPU whose data page is `data`, then its entry state.
     fn registers(&self, data: Slot, ttbr0: u64) -> Vec<(SysReg, u64)> {
         let h = &self.host;
         let dp = UPPER | data.ipa;
@@ -344,7 +344,7 @@ const SCTLR_NTLSMD: u64 = 1 << 28;
 const SCTLR_LSMAOE: u64 = 1 << 29;
 
 /// M, C, I; A = SA0 = nAA = UMA = WXN = 0; UCT = nTWI = nTWE = 0 (traps); UCI; DZE per the
-/// block; SPAN = 0; PAC, BTI and MTE off (their bits 0). Facts j2, j3, l, n.
+/// block; SPAN = 0; PAC, BTI and MTE off (their bits 0).
 fn sctlr(h: &HostCpu) -> u64 {
     let mut v = SCTLR_M
         | SCTLR_C
@@ -365,7 +365,7 @@ fn sctlr(h: &HostCpu) -> u64 {
 }
 
 /// T0SZ = T1SZ = 16, 4 KiB granules, inner shareable write-back walks for both halves, IPS 36
-/// bits, AS with 16-bit ASIDs, TBI0 = 1 (6.12), HA = HD = 0, E0PD1 with FEAT_E0PD. Facts f, l.
+/// bits, AS with 16-bit ASIDs, TBI0 = 1, HA = HD = 0, E0PD1 with FEAT_E0PD.
 fn tcr(h: &HostCpu) -> u64 {
     const WALK: u64 = 1 | 1 << 2 | 3 << 4; // IRGN, ORGN write-back; SH inner
     let mut v = 16 | WALK << 8 | 16 << 16 | WALK << 24 | 2 << 30 | 1 << 32 | 1 << 37;
@@ -521,8 +521,8 @@ mod tests {
             h.lse && h.lse2 && h.asid16 && h.pan && h.e0pd && h.gran4,
             "{h:?}"
         );
-        assert_eq!(h.ctr, 0x9_9444_c004, "facts row l");
-        assert_eq!(h.dczid, 4, "facts row l");
+        assert_eq!(h.ctr, 0x9_9444_c004, "this Mac's CTR_EL0");
+        assert_eq!(h.dczid, 4, "this Mac's DCZID_EL0");
         let data = vm.layout.data(1).unwrap();
         let v = vm.make_vcpu(1, 0x1234_5000 | 2 << 48, 77).expect("vCPU");
         assert_eq!(v.vtimer_offset(), Ok(77));

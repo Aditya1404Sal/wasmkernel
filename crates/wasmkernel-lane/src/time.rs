@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Time on the lane (design 6.5, 6.9): the guest's CNTVCT_EL0 is the host's mach counter minus one
+//! Time on the lane: the guest's CNTVCT_EL0 is the host's mach counter minus one
 //! vtimer offset per machine, and the time map turns it into the kernel's clock.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -101,7 +101,8 @@ fn sat(v: u128) -> u64 {
     u64::try_from(v).unwrap_or(u64::MAX)
 }
 
-/// The kernel's 24 bytes (6.2 `time-map`): the counter read `counter` when the clock read `ns`.
+/// The kernel's 24 bytes (wasmkernel:cpu's `time-map`): the counter read `counter` when the clock
+/// read `ns`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TimeMap {
     pub(crate) counter: u64,
@@ -153,7 +154,7 @@ struct State {
     stale: bool,
 }
 
-/// The machine's one vtimer offset (6.9). The first map after every vCPU is gone sets it so the
+/// The machine's one vtimer offset. The first map after every vCPU is gone sets it so the
 /// counter reads the clock's ns * hz / 10^9, so it follows the machine clock across snapshots;
 /// while vCPUs live, maps absorb shifts.
 pub(crate) struct TimeBase {
@@ -223,8 +224,8 @@ mod tests {
     #[test]
     fn this_mac_counts_24_mhz() {
         let tb = timebase();
-        assert_eq!(tb, APPLE, "facts row q");
-        assert_eq!(counter_hz(), 24_000_000, "facts row k");
+        assert_eq!(tb, APPLE, "Apple Silicon's mach timebase");
+        assert_eq!(counter_hz(), 24_000_000, "Apple Silicon's 24 MHz counter");
     }
 
     #[test]

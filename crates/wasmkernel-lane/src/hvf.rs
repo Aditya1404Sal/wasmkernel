@@ -519,8 +519,8 @@ impl Drop for Vcpu {
     }
 }
 
-/// The process's VM as the engine's `Backend`. It holds the owner slot (6.3): one VM per
-/// process (facts row a), and making an `Hvf` is the crate's only way to one.
+/// The process's VM as the engine's `Backend`. It holds the owner slot: one VM per
+/// process (Hypervisor.framework's rule), and making an `Hvf` is the crate's only way to one.
 pub(crate) struct Hvf {
     hv: &'static Hv,
 }

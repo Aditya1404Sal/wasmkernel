@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Code-generating guests (design 6.7): code the kernel writes reaches instruction fetch through
+//! Code-generating guests: code the kernel writes reaches instruction fetch through
 //! the stub's cache maintenance over every page an exec fill maps, before the next ERET.
 
 use crate::layout::{CACHE_DC_CVAU, CACHE_IC_IVAU, MAX_ICACHE_RANGES};
@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn cache_ops_follow_idc_and_dic() {
-        // This Mac (facts row l): IDC = 1, DIC = 0.
+        // This Mac's CTR_EL0: IDC = 1, DIC = 0.
         assert_eq!(cache_ops(0x9_9444_c004), CACHE_IC_IVAU);
         assert_eq!(cache_ops(0x8444_c004), CACHE_DC_CVAU | CACHE_IC_IVAU);
         assert_eq!(cache_ops(0x8444_c004 | CTR_DIC), CACHE_DC_CVAU);
