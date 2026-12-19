@@ -71,7 +71,18 @@ def named : List Case :=
    { name := "invalid-above", len := 0x4000, pgd := 0, va := foundVa,
      words := put found 0x2018 (pte 0x3000 0 &&& ~~~Lane.Pte.V) },
    { name := "leaf-above", len := 0x4000, pgd := 0, va := foundVa,
-     words := put found 0x1010 (pte 0x2000 Lane.Pte.R) }]
+     words := put found 0x1010 (pte 0x2000 Lane.Pte.R) },
+   -- The level-1 entry points the leaf table past the end: the load after the loop refuses.
+   { name := "leaf-table-outside", len := 0x4000, pgd := 0, va := foundVa,
+     words := put found 0x2018 (pte 0x10000 0) },
+   -- Bit 47 set: root index 257, a user address both walks accept.
+   { name := "va-bit47", len := 0x4000, pgd := 0, va := foundVa ||| (1 <<< 47),
+     words := put found 0x808 (pte 0x1000 0) },
+   -- The last page below 2^48: index 511 at every level, the leaf in the memory's last word.
+   { name := "va-max", len := 0x4000, pgd := 0, va := (1 <<< 48) - 4096,
+     words := [(0xff8, pte 0x1000 0), (0x1ff8, pte 0x2000 0), (0x2ff8, pte 0x3000 0),
+       (0x3ff8, pte 0 0xd6)] },
+   { name := "va-2p48", len := 0x4000, pgd := 0, va := 1 <<< 48, words := found }]
 
 /-! Random cases. -/
 

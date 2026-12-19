@@ -204,15 +204,20 @@ impl Mem {
     }
 }
 
-/// The cases with a name: one per way `leaf_entry` refuses, and a leaf it finds.
-const WALK_NAMED: [&str; 7] = [
+/// The cases with a name: one per way `leaf_entry` refuses, a leaf it finds, and the address
+/// boundaries at 2^47 and 2^48.
+const WALK_NAMED: [&str; 11] = [
     "va-high",
     "root-wraps",
     "root-unaligned",
     "table-outside",
     "invalid-above",
     "leaf-above",
+    "leaf-table-outside",
     "found",
+    "va-bit47",
+    "va-max",
+    "va-2p48",
 ];
 
 #[test]

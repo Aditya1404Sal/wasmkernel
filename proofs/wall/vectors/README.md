@@ -88,11 +88,13 @@ walk <case> <len> <pgd> <va> <n> <a1> <w1> ... <an> <wn> <leaf_entry> <walk> <kw
   in pages 1 to 3: `found`, `va-high` (a bit above 47), `root-wraps` (`pgd + 8 * index` wraps past
   2^64; kwemu reads address 8), `root-unaligned` (`pgd` 4; kwemu reads the root entry at byte 12),
   `table-outside`, `invalid-above` (V clear above the last level), `leaf-above` (R set above the last
-  level). In `root-wraps` and `root-unaligned` kwemu finds the leaf and the lane refuses: the lane is
-  stricter there.
+  level), `leaf-table-outside` (the leaf table past the end, so the last load refuses), and the
+  address boundaries `va-bit47` (bit 47 set, found), `va-max` (2^48 - 4096, found) and `va-2p48`
+  (exactly 2^48, refused). In `root-wraps` and `root-unaligned` kwemu finds the leaf and the lane
+  refuses: the lane is stricter there.
 - Then 2,000 `random` cases: a memory of 16 to 64 KiB; `va` below 2^47, from 2^47 to 2^48, at or
   above 2^48, or any 64 bits; `pgd` a page inside, a page past the end, or any 64 bits; up to two
   random words; then, along `va`'s walk, one entry per level wherever its address lies inside (tables
   inside or outside, invalid entries, leaves above the last level, random bits). The draws are in
   `WallVectors/Walk.lean`; the seed is `0x77616c6b` ("walk").
-- Case id: the line number (the named cases are lines 2 to 8).
+- Case id: the line number (the named cases are lines 2 to 12).
