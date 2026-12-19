@@ -9,12 +9,18 @@ use std::path::{Path, PathBuf};
 
 use crate::{disk, store};
 
+pub use crate::disk::{FAIL_DISK_CLONE, FailClone};
+
 /// What the file takes on the host: its allocated blocks, not its length.
 pub fn allocated_bytes(path: &Path) -> io::Result<u64> {
     disk::allocated_bytes(path)
 }
 
-/// Where a save of the sandbox `name` of the owner `save_key` puts its data disk under `save_dir`.
-pub fn saved_disk(save_dir: &Path, save_key: &str, name: &str) -> PathBuf {
-    store::Paths::new(save_dir).saved_disk(&store::okey(save_key), name)
+/// The data disk that the saved state of the sandbox `name` of the owner `save_key` under
+/// `save_dir` restores with, found as a restore finds it; None without one.
+pub fn saved_disk(save_dir: &Path, save_key: &str, name: &str) -> Option<PathBuf> {
+    let paths = store::Paths::new(save_dir);
+    let okey = store::okey(save_key);
+    let snap = store::read_saved(&paths.snapshot(&okey, name)).ok()?;
+    store::saved_disk(&paths, &okey, name, &snap).ok()
 }

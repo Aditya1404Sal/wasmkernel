@@ -108,7 +108,6 @@ impl Slot {
     }
 
     /// The data disk the machine runs on, once the start made it.
-    #[allow(dead_code)]
     pub(crate) fn disk(&self) -> Option<PathBuf> {
         lock(&self.disk).clone()
     }

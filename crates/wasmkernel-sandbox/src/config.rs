@@ -50,7 +50,9 @@ pub struct Config {
     /// kwemu while another sandbox holds it, and `Native` fails to open.
     pub cpu_engine: CpuEngine,
     /// Some: every sandbox runs on a sparse ext4 data disk of this many MiB (1024 to 32768), a
-    /// copy-on-write clone of the base's, and its root changes go to `/data`. Needs `save_dir`.
+    /// copy-on-write clone of the base's, and its root changes go to `/data`. A fork's child gets
+    /// a clone of its parent's, and a save or an idle suspend keeps one beside the saved state.
+    /// Needs `save_dir`.
     pub data_disk_mib: Option<u32>,
 }
 

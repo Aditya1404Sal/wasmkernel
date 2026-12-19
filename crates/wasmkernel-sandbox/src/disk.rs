@@ -8,10 +8,13 @@ use std::fs::{self, File, FileTimes};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
+
+use crate::slot::lock;
 
 /// A 1 GiB ext4, label `kwdata`, as gzipped kwsparse; the guest grows it to the disk's size.
 const TEMPLATE: &[u8] = include_bytes!("../assets/kwdata-1g.kwsparse.gz");
@@ -19,6 +22,31 @@ const TEMPLATE: &[u8] = include_bytes!("../assets/kwdata-1g.kwsparse.gz");
 const SIZE_AT: std::ops::Range<usize> = 8..16;
 /// The most the gunzipped template may take; its real size is 656,664 bytes.
 const MAX_PLAIN: u64 = 16 << 20;
+
+/// Folders whose next copy fails, each once: a test hook. Empty unless a test arms it.
+pub struct FailClone(Mutex<Vec<PathBuf>>);
+
+/// Makes the next disk copy into a folder fail (`testing::FAIL_DISK_CLONE`).
+pub static FAIL_DISK_CLONE: FailClone = FailClone(Mutex::new(Vec::new()));
+
+impl FailClone {
+    /// The next copy to a path under `dir` fails, once.
+    pub fn arm(&self, dir: &Path) {
+        lock(&self.0).push(dir.to_path_buf());
+    }
+
+    /// True, once per arm, for a copy to `to` under an armed folder.
+    fn fires(&self, to: &Path) -> bool {
+        let mut armed = lock(&self.0);
+        match armed.iter().position(|dir| to.starts_with(dir)) {
+            Some(at) => {
+                armed.swap_remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+}
 
 /// SHA-256 hex of the embedded template, for the base key.
 pub(crate) fn template_sha256() -> String {
@@ -132,6 +160,9 @@ fn clone_one(from: &Path, to: &Path) -> io::Result<()> {
 /// Clones the disk `from` and its sidecar to `to`; the sidecar goes last, so a failure leaves a
 /// copy that restores nothing rather than a pair that does.
 pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
+    if FAIL_DISK_CLONE.fires(to) {
+        return Err(io::Error::other("a test hook failed the copy"));
+    }
     clone_one(from, to)?;
     if let Err(e) = clone_one(&sidecar(from), &sidecar(to)) {
         let _ = fs::remove_file(to);
@@ -140,9 +171,33 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Moves the disk `from` and its sidecar to `to`; a move keeps the modification time a restore
+/// checks. The sidecar goes last: when it cannot move, the disk moves back.
+pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)?;
+    if let Err(e) = fs::rename(sidecar(from), sidecar(to)) {
+        let _ = fs::rename(to, from);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Syncs the disk and its sidecar to the host's storage.
+pub(crate) fn sync(path: &Path) -> io::Result<()> {
+    for file in [path.to_path_buf(), sidecar(path)] {
+        File::open(&file)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// True when the disk and its sidecar are both there.
 pub(crate) fn exists(path: &Path) -> bool {
     path.is_file() && sidecar(path).is_file()
+}
+
+/// True when the disk or its sidecar is there.
+pub(crate) fn taken(path: &Path) -> bool {
+    path.symlink_metadata().is_ok() || sidecar(path).symlink_metadata().is_ok()
 }
 
 /// Removes the disk and its sidecar; a missing file is fine.
@@ -264,6 +319,47 @@ mod tests {
         fs::write(&src, b"disk").unwrap();
         assert!(clone(&src, &dst).is_err());
         assert!(!dst.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_moves_both_files_and_keeps_their_times() {
+        let d = dir("rename");
+        let (src, dst) = (d.join("s.kwdisk"), d.join("d.kwdisk"));
+        fs::write(&src, b"disk").unwrap();
+        fs::write(sidecar(&src), b"{}").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 789);
+        let h = fs::OpenOptions::new().write(true).open(&src).unwrap();
+        h.set_times(FileTimes::new().set_modified(old)).unwrap();
+        drop(h);
+        assert!(taken(&src) && !taken(&dst));
+        rename(&src, &dst).unwrap();
+        sync(&dst).unwrap();
+        assert!(!taken(&src) && exists(&dst));
+        assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), old);
+        // Without its sidecar the disk stays where it was.
+        fs::remove_file(sidecar(&dst)).unwrap();
+        assert!(rename(&dst, &src).is_err());
+        assert!(dst.is_file() && !src.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_copy_into_an_armed_folder_fails_once() {
+        let d = dir("armed");
+        let (src, dst) = (d.join("s"), d.join("sub").join("d"));
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&src, b"disk").unwrap();
+        fs::write(sidecar(&src), b"{}").unwrap();
+        FAIL_DISK_CLONE.arm(&d.join("sub"));
+        assert!(
+            clone(&src, &d.join("other")).is_ok(),
+            "a copy elsewhere fails"
+        );
+        assert!(clone(&src, &dst).is_err());
+        assert!(!dst.exists());
+        clone(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"disk");
         let _ = fs::remove_dir_all(&d);
     }
 

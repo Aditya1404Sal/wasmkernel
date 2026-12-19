@@ -7,16 +7,33 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use common::{TempDir, config, test_set};
+use common::{TempDir, config, eventually, slack, stdout, test_set};
 use wasmkernel_sandbox::testing;
-use wasmkernel_sandbox::{Cmd, Error, Exit, Limits, OwnerSpec, Sandboxes};
+use wasmkernel_sandbox::{
+    Cmd, Config, Error, Exit, Idle, IdleAction, Limits, Opened, OwnerSpec, Sandbox, Sandboxes,
+    State,
+};
 
 fn sandboxes(dir: &TempDir) -> Option<Sandboxes> {
+    sandboxes_with(dir, |_| {})
+}
+
+fn sandboxes_with(dir: &TempDir, edit: impl FnOnce(&mut Config)) -> Option<Sandboxes> {
     let mut c = config(&test_set()?);
     c.save_dir = Some(dir.0.clone());
     c.data_disk_mib = Some(1024);
+    edit(&mut c);
     Some(Sandboxes::new(c).unwrap())
+}
+
+/// Idle sandboxes are suspended after 2 s.
+fn suspending(c: &mut Config) {
+    c.idle = Idle {
+        timeout: Some(Duration::from_secs(2)),
+        action: IdleAction::Suspend,
+    };
 }
 
 #[test]
@@ -122,13 +139,38 @@ fn live_disks(dir: &TempDir) -> Vec<PathBuf> {
     files(&dir.0.join("v1").join("live"), ".kwdisk")
 }
 
+/// The saved disks of every owner.
+fn saved_disks(dir: &TempDir) -> Vec<PathBuf> {
+    files(&dir.0.join("v1").join("w"), ".kwdisk")
+}
+
 fn sidecar(disk: &Path) -> PathBuf {
     PathBuf::from(format!("{}.kwsnap", disk.display()))
 }
 
-fn ok(sb: &wasmkernel_sandbox::Sandbox, cmd: impl Into<Cmd>) {
+fn ok(sb: &Sandbox, cmd: impl Into<Cmd>) {
     let out = sb.run(cmd, Limits::default()).unwrap();
     assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+}
+
+/// The file at `path` in the guest, read as root.
+fn read(sb: &Sandbox, path: &str) -> String {
+    stdout(sb, Cmd::new(format!("cat {path}")).root())
+}
+
+/// Whether `path` is there in the guest, looked at as root.
+fn exists_in(sb: &Sandbox, path: &str) -> bool {
+    let out = sb
+        .run(
+            Cmd::new(format!("test -e {path}")).root(),
+            Limits::default(),
+        )
+        .unwrap();
+    match out.exit {
+        Exit::Status(0) => true,
+        Exit::Status(1) => false,
+        _ => panic!("test -e {path}: {out:?}"),
+    }
 }
 
 #[test]
@@ -180,10 +222,13 @@ fn an_ended_sandbox_removes_its_live_disk() {
     let sb = sbs.open("a").unwrap();
     let live = live_disks(&dir);
     assert_eq!(live.len(), 1);
-    // Powering off ends the machine; the next call records the end.
+    // Powering off ends the machine; a later call or the keeper records the end.
     let _ = sb.run(Cmd::new("poweroff -f").root(), Limits::default());
-    let _ = sb.state();
-    assert!(!live[0].exists() && !sidecar(&live[0]).exists());
+    let removed = eventually(slack(Duration::from_secs(5)), || {
+        let _ = sb.state();
+        !live[0].exists() && !sidecar(&live[0]).exists()
+    });
+    assert!(removed, "{:?} is still there", live[0]);
 }
 
 fn okey(save_key: &str) -> String {
@@ -202,17 +247,32 @@ fn delete_saved_removes_the_saved_disk() {
     let sb = sbs.open("a").unwrap();
     sb.save().unwrap();
     sb.close().unwrap();
-    // A save writes no disk yet: place one where a save will put it.
-    let saved = testing::saved_disk(&dir.0, "default", "a");
+    let saved = testing::saved_disk(&dir.0, "default", "a").expect("a saved disk");
     assert_eq!(
         saved.parent().unwrap(),
         dir.0.join("v1").join("w").join(okey("default"))
     );
-    fs::write(&saved, b"disk").unwrap();
-    fs::write(sidecar(&saved), b"{}").unwrap();
+    assert!(saved.is_file() && sidecar(&saved).is_file());
     sbs.delete_saved("a").unwrap();
     assert!(!saved.exists() && !sidecar(&saved).exists());
     assert!(files(&dir.0.join("v1").join("w"), ".kwsnap.zst").is_empty());
+    assert!(saved_disks(&dir).is_empty());
+}
+
+#[test]
+fn delete_saved_removes_the_disk_of_a_snapshot_already_gone() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes(&dir) else { return };
+    let sb = sbs.open("a").unwrap();
+    sb.save().unwrap();
+    sb.close().unwrap();
+    let saved = testing::saved_disk(&dir.0, "default", "a").expect("a saved disk");
+    for snap in files(&dir.0.join("v1").join("w"), ".kwsnap.zst") {
+        fs::remove_file(snap).unwrap();
+    }
+    assert_eq!(sbs.delete_saved("a"), Err(Error::NoSavedState));
+    assert!(!saved.exists() && !sidecar(&saved).exists());
+    assert!(saved_disks(&dir).is_empty());
 }
 
 #[test]
@@ -222,6 +282,9 @@ fn restoring_without_the_saved_disk_fails() {
     let sb = sbs.open("a").unwrap();
     sb.save().unwrap();
     sb.close().unwrap();
+    let saved = testing::saved_disk(&dir.0, "default", "a").expect("a saved disk");
+    fs::remove_file(sidecar(&saved)).unwrap();
+    fs::remove_file(&saved).unwrap();
     let e = sbs.open("a").map(drop).unwrap_err();
     assert!(
         matches!(&e, Error::RestoreFailed(t) if t.contains("saved disk")),
@@ -355,4 +418,180 @@ fn a_disk_above_the_template_is_grown() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     assert!(size > 4000, "{text}");
+}
+
+#[test]
+fn a_fork_sees_files_written_before_it_and_not_after() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes(&dir) else { return };
+    let p = sbs.open("p").unwrap();
+    // Not synced: at the point it is in the guest's memory, on its way to the disk.
+    ok(&p, Cmd::new("echo before > /root/before").root());
+    let c = p.fork("c").unwrap();
+    ok(&p, Cmd::new("echo after > /root/after && sync").root());
+    ok(&c, Cmd::new("echo child > /root/child && sync").root());
+    assert!(exists_in(&c, "/root/before"));
+    assert!(!exists_in(&c, "/root/after"));
+    assert!(exists_in(&p, "/root/after"));
+    assert!(!exists_in(&p, "/root/child"));
+    // With the caches dropped, the child reads its files from its own disk.
+    ok(
+        &c,
+        Cmd::new("sync && echo 3 > /proc/sys/vm/drop_caches").root(),
+    );
+    assert_eq!(read(&c, "/root/before"), "before\n");
+    assert!(!exists_in(&c, "/root/after"));
+    assert_eq!(live_disks(&dir).len(), 2);
+}
+
+#[test]
+fn a_fork_whose_disk_copy_fails_leaves_no_child() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes(&dir) else { return };
+    let p = sbs.open("p").unwrap();
+    ok(&p, "true");
+    testing::FAIL_DISK_CLONE.arm(&dir.0);
+    let e = p.fork("c").map(drop).unwrap_err();
+    assert!(matches!(&e, Error::Other(t) if t.contains("disk")), "{e}");
+    assert_eq!(live_disks(&dir).len(), 1, "{:?}", live_disks(&dir));
+    assert!(sbs.list().unwrap().iter().all(|i| i.name != "c"));
+    // The parent runs on, and the name is free.
+    ok(&p, "true");
+    let c = p.fork("c").unwrap();
+    ok(&c, "true");
+    assert_eq!(live_disks(&dir).len(), 2);
+}
+
+#[test]
+fn a_saved_sandbox_restores_its_disk_in_a_new_sandboxes() {
+    let dir = TempDir::new();
+    {
+        let Some(sbs) = sandboxes(&dir) else { return };
+        let a = sbs.open("a").unwrap();
+        ok(&a, Cmd::new("echo kept > /root/kept").root());
+        a.save().unwrap();
+        sbs.shutdown();
+    }
+    let sbs = sandboxes(&dir).unwrap();
+    let a = sbs.open("a").unwrap();
+    assert_eq!(a.opened(), Some(Opened::Restored));
+    assert_eq!(read(&a, "/root/kept"), "kept\n");
+    // It runs on a copy: the saved disk stays for the next restore.
+    assert_eq!(saved_disks(&dir).len(), 1);
+    assert_eq!(live_disks(&dir).len(), 1);
+}
+
+#[test]
+fn a_second_save_replaces_the_saved_disk() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes(&dir) else { return };
+    let a = sbs.open("a").unwrap();
+    a.save().unwrap();
+    let first = saved_disks(&dir);
+    assert_eq!(first.len(), 1);
+    ok(&a, Cmd::new("echo second > /root/f").root());
+    a.save().unwrap();
+    let second = saved_disks(&dir);
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_ne!(second, first);
+    assert!(!sidecar(&first[0]).exists());
+    a.close().unwrap();
+    let a = sbs.open("a").unwrap();
+    assert_eq!(read(&a, "/root/f"), "second\n");
+}
+
+#[test]
+fn a_suspended_sandbox_wakes_with_its_disk() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes_with(&dir, suspending) else {
+        return;
+    };
+    let a = sbs.open("a").unwrap();
+    ok(&a, Cmd::new("echo awake > /root/awake").root());
+    let limit = slack(Duration::from_secs(10));
+    assert!(
+        eventually(limit, || a.state() == Ok(State::Suspended)),
+        "not suspended within {limit:?}"
+    );
+    // Its live disk became its saved disk.
+    assert!(live_disks(&dir).is_empty(), "{:?}", live_disks(&dir));
+    assert_eq!(saved_disks(&dir).len(), 1);
+    assert_eq!(read(&a, "/root/awake"), "awake\n");
+    assert_eq!(saved_disks(&dir).len(), 1);
+    assert_eq!(live_disks(&dir).len(), 1);
+}
+
+#[test]
+fn a_fork_of_a_suspended_sandbox_copies_its_saved_disk() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes_with(&dir, suspending) else {
+        return;
+    };
+    let p = sbs.open("p").unwrap();
+    ok(&p, Cmd::new("echo asleep > /root/f").root());
+    let limit = slack(Duration::from_secs(10));
+    assert!(
+        eventually(limit, || p.state() == Ok(State::Suspended)),
+        "not suspended within {limit:?}"
+    );
+    let c = p.fork("c").unwrap();
+    assert_eq!(read(&c, "/root/f"), "asleep\n");
+    assert_eq!(p.state(), Ok(State::Suspended));
+    assert_eq!(saved_disks(&dir).len(), 1);
+}
+
+#[test]
+fn a_failed_save_keeps_the_old_saved_disk() {
+    let dir = TempDir::new();
+    {
+        let Some(sbs) = sandboxes(&dir) else { return };
+        let a = sbs.open("a").unwrap();
+        ok(&a, Cmd::new("echo v1 > /root/f").root());
+        a.save().unwrap();
+        let kept = saved_disks(&dir);
+        assert_eq!(kept.len(), 1);
+        testing::FAIL_DISK_CLONE.arm(&dir.0);
+        ok(&a, Cmd::new("echo v2 > /root/f").root());
+        let e = a.save().unwrap_err();
+        assert!(matches!(&e, Error::Other(t) if t.contains("disk")), "{e}");
+        // Nothing of the failed save is left, and the sandbox runs on.
+        assert_eq!(saved_disks(&dir), kept);
+        assert_eq!(read(&a, "/root/f"), "v2\n");
+        sbs.shutdown();
+    }
+    let sbs = sandboxes(&dir).unwrap();
+    let a = sbs.open("a").unwrap();
+    assert_eq!(a.opened(), Some(Opened::Restored));
+    assert_eq!(read(&a, "/root/f"), "v1\n");
+}
+
+#[test]
+fn a_failed_start_removes_its_live_disk() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes(&dir) else { return };
+    let a = sbs.open("a").unwrap();
+    a.save().unwrap();
+    a.close().unwrap();
+    // Not the disk the snapshot recorded: the start copies it, and the boot refuses it.
+    let saved = testing::saved_disk(&dir.0, "default", "a").expect("a saved disk");
+    fs::write(&saved, b"disk").unwrap();
+    fs::write(sidecar(&saved), b"{}").unwrap();
+    let e = sbs.open("a").map(drop).unwrap_err();
+    assert!(matches!(e, Error::RestoreFailed(_)), "{e}");
+    assert!(live_disks(&dir).is_empty(), "{:?}", live_disks(&dir));
+}
+
+#[test]
+fn a_failed_base_build_leaves_no_base_disk() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes_with(&dir, |c| c.prepare = "exit 3".into()) else {
+        return;
+    };
+    let e = sbs.open("a").map(drop).unwrap_err();
+    assert!(matches!(e, Error::Other(_)), "{e}");
+    let base = dir.0.join("v1").join("base");
+    for suffix in [".kwdisk", ".kwdisk.kwsnap", ".kwsparse"] {
+        assert!(files(&base, suffix).is_empty(), "{:?}", files(&base, ""));
+    }
+    assert!(live_disks(&dir).is_empty(), "{:?}", live_disks(&dir));
 }
