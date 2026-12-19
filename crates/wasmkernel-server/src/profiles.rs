@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Profiles: one library `Sandboxes` per set of sandbox settings, made on first use, with one
+//! owner per account in it.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use wasmkernel_sandbox::{
+    Config, Error as LibError, HostLimits, Idle, IdleAction, KernelSet, Kernels, Owner, OwnerSpec,
+    Sandboxes,
+};
+
+use crate::clock::Clock;
+use crate::config::ServerConfig;
+use crate::egress::{self, Refusals};
+use crate::service::ServiceError;
+use crate::settings::Granted;
+
+/// An idle sandbox is suspended to disk after this.
+const IDLE_SUSPEND: Duration = Duration::from_secs(300);
+/// The longest command time limit the settings allow.
+const MAX_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// How a sandbox's guest code runs. v1 has one way; the native lane adds another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CpuEngine {
+    Default,
+}
+
+/// What makes one profile: sandboxes with the same key share a `Sandboxes`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProfileKey {
+    pub template: String,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub disk_mib: u32,
+    pub kernel_set: String,
+    pub cpu_engine: CpuEngine,
+}
+
+impl ProfileKey {
+    pub fn new(granted: &Granted, kernel_set: &str) -> ProfileKey {
+        ProfileKey {
+            template: granted.template.clone(),
+            cpus: granted.cpus,
+            memory_mib: granted.memory_mib,
+            disk_mib: granted.disk_mib,
+            kernel_set: kernel_set.to_string(),
+            cpu_engine: CpuEngine::Default,
+        }
+    }
+
+    /// One `key value` line per field, in a fixed order. Its hash names the profile's folder:
+    /// a change here leaves every kept sandbox behind.
+    pub fn canonical(&self) -> String {
+        let engine = match self.cpu_engine {
+            CpuEngine::Default => "default",
+        };
+        format!(
+            "template {}\ncpus {}\nmemory_mib {}\ndisk_mib {}\nkernel_set {}\ncpu_engine {}\n",
+            self.template, self.cpus, self.memory_mib, self.disk_mib, self.kernel_set, engine
+        )
+    }
+
+    /// The first 16 hex digits of the SHA-256 of `canonical`.
+    pub fn id(&self) -> String {
+        Sha256::digest(self.canonical().as_bytes())[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+struct Profile {
+    sandboxes: Sandboxes,
+    owners: Mutex<HashMap<String, Owner>>,
+}
+
+impl Profile {
+    fn owner(&self, account: &str) -> Result<Owner, LibError> {
+        if let Some(owner) = lock(&self.owners).get(account) {
+            return Ok(owner.clone());
+        }
+        let made = self.sandboxes.owner(OwnerSpec {
+            save_key: account.to_string(),
+            labels: vec![("account".into(), account.into())],
+        })?;
+        // Another call may have made one meanwhile: the first stays, and the drop of this one
+        // closes it (it holds no sandbox).
+        let mut owners = lock(&self.owners);
+        Ok(owners.entry(account.to_string()).or_insert(made).clone())
+    }
+}
+
+enum Place {
+    /// One call is making its `Sandboxes`; the others wait.
+    Opening,
+    /// `busy_at`: its last `owner` call, or the last `close_idle` that found a live sandbox.
+    Open {
+        profile: Arc<Profile>,
+        busy_at: SystemTime,
+    },
+    /// Being shut down; a new one waits for its end, so two never share a save folder.
+    Closing,
+}
+
+/// Every open profile of the service.
+pub struct Profiles {
+    cfg: Arc<ServerConfig>,
+    refusals: Refusals,
+    clock: Arc<dyn Clock>,
+    places: Mutex<HashMap<ProfileKey, Place>>,
+    changed: Condvar,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Removes an `Opening` place that its call left without a profile (an error or a panic).
+struct OpeningGuard<'a> {
+    profiles: &'a Profiles,
+    key: &'a ProfileKey,
+    armed: bool,
+}
+
+impl Drop for OpeningGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut places = self.profiles.lock();
+            if matches!(places.get(self.key), Some(Place::Opening)) {
+                places.remove(self.key);
+            }
+            drop(places);
+            self.profiles.changed.notify_all();
+        }
+    }
+}
+
+impl Profiles {
+    pub fn new(cfg: Arc<ServerConfig>, refusals: Refusals, clock: Arc<dyn Clock>) -> Profiles {
+        Profiles {
+            cfg,
+            refusals,
+            clock,
+            places: Mutex::new(HashMap::new()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<ProfileKey, Place>> {
+        lock(&self.places)
+    }
+
+    /// `<state_dir>/profiles/<id>/saves`: each profile has its own, because a new `Sandboxes`
+    /// clears the live disks in its save folder.
+    pub fn save_dir(&self, key: &ProfileKey) -> PathBuf {
+        self.cfg
+            .state_dir
+            .join("profiles")
+            .join(key.id())
+            .join("saves")
+    }
+
+    /// The account's owner in the profile `key`, the profile made on first use.
+    pub fn owner(&self, key: &ProfileKey, account: &str) -> Result<Owner, ServiceError> {
+        // A profile closed between its lookup and the owner's making is made again.
+        for _ in 0..3 {
+            match self.open(key)?.owner(account) {
+                Ok(owner) => return Ok(owner),
+                Err(LibError::OwnerClosed) => continue,
+                Err(e) => return Err(ServiceError::Internal(format!("owner {account}: {e}"))),
+            }
+        }
+        Err(ServiceError::Internal(format!(
+            "profile {} kept closing under owner {account}",
+            key.id()
+        )))
+    }
+
+    /// The account's owner when the profile is open and has one; it opens nothing.
+    pub fn peek(&self, key: &ProfileKey, account: &str) -> Option<Owner> {
+        let profile = match self.lock().get(key) {
+            Some(Place::Open { profile, .. }) => profile.clone(),
+            _ => return None,
+        };
+        lock(&profile.owners).get(account).cloned()
+    }
+
+    fn open(&self, key: &ProfileKey) -> Result<Arc<Profile>, ServiceError> {
+        let mut places = self.lock();
+        loop {
+            match places.get_mut(key) {
+                Some(Place::Open { profile, busy_at }) => {
+                    *busy_at = self.clock.now();
+                    return Ok(profile.clone());
+                }
+                Some(Place::Opening | Place::Closing) => {
+                    places = self.changed.wait(places).unwrap_or_else(|e| e.into_inner());
+                }
+                None => break,
+            }
+        }
+        places.insert(key.clone(), Place::Opening);
+        drop(places);
+        let mut guard = OpeningGuard {
+            profiles: self,
+            key,
+            armed: true,
+        };
+        let sandboxes = Sandboxes::new(self.config(key)?).map_err(|e| {
+            ServiceError::Internal(format!("profile {}: {e}", key.canonical().trim_end()))
+        })?;
+        let profile = Arc::new(Profile {
+            sandboxes,
+            owners: Mutex::new(HashMap::new()),
+        });
+        let busy_at = self.clock.now();
+        self.lock().insert(
+            key.clone(),
+            Place::Open {
+                profile: profile.clone(),
+                busy_at,
+            },
+        );
+        guard.armed = false;
+        self.changed.notify_all();
+        Ok(profile)
+    }
+
+    /// The library config of the profile `key`.
+    pub(crate) fn config(&self, key: &ProfileKey) -> Result<Config, ServiceError> {
+        let cfg = &self.cfg;
+        let dir = cfg.kernel_sets.get(&key.kernel_set).ok_or_else(|| {
+            ServiceError::Internal(format!(
+                "kernel set {} is not in the config",
+                key.kernel_set
+            ))
+        })?;
+        let set = KernelSet::from_dir(dir)
+            .map_err(|e| ServiceError::Internal(format!("kernel set {}: {e}", key.kernel_set)))?;
+        let prepare = cfg.templates.get(&key.template).ok_or_else(|| {
+            ServiceError::Internal(format!("template {} is not in the config", key.template))
+        })?;
+        Ok(Config {
+            kernels: Kernels::Set(set),
+            cpus: key.cpus,
+            memory_mib: key.memory_mib,
+            prepare: prepare.clone(),
+            save_dir: Some(self.save_dir(key)),
+            cache_dir: Some(cfg.state_dir.join("cache")),
+            egress: egress::policy(cfg.clone(), self.refusals.clone()),
+            limits: limits(cfg, key),
+            idle: Idle {
+                timeout: Some(IDLE_SUSPEND),
+                action: IdleAction::Suspend,
+            },
+            data_disk_mib: Some(key.disk_mib),
+            ..Config::default()
+        })
+    }
+
+    /// Shuts down each profile that has had no live sandbox and no `owner` call for
+    /// `older_than`. Its saved states stay; the next `owner` call makes it again.
+    pub fn close_idle(&self, older_than: Duration) {
+        let now = self.clock.now();
+        let closing: Vec<(ProfileKey, Arc<Profile>)> = {
+            let mut places = self.lock();
+            let mut idle = Vec::new();
+            for (key, place) in places.iter_mut() {
+                let Place::Open { profile, busy_at } = place else {
+                    continue;
+                };
+                // A count the library keeps in an atomic: no lock, no machine call.
+                if profile.sandboxes.stats().live > 0 {
+                    *busy_at = now;
+                } else if now.duration_since(*busy_at).unwrap_or_default() >= older_than {
+                    idle.push((key.clone(), profile.clone()));
+                }
+            }
+            for (key, _) in &idle {
+                places.insert(key.clone(), Place::Closing);
+            }
+            idle
+        };
+        self.close(closing);
+    }
+
+    /// Shuts down every profile.
+    pub fn shutdown(&self) {
+        let closing: Vec<(ProfileKey, Arc<Profile>)> = {
+            let mut places = self.lock();
+            let open: Vec<(ProfileKey, Arc<Profile>)> = places
+                .iter()
+                .filter_map(|(key, place)| match place {
+                    Place::Open { profile, .. } => Some((key.clone(), profile.clone())),
+                    _ => None,
+                })
+                .collect();
+            for (key, _) in &open {
+                places.insert(key.clone(), Place::Closing);
+            }
+            open
+        };
+        self.close(closing);
+    }
+
+    /// Shuts the profiles down with no lock held, then frees their places.
+    fn close(&self, closing: Vec<(ProfileKey, Arc<Profile>)>) {
+        for (key, profile) in closing {
+            profile.sandboxes.shutdown();
+            self.lock().remove(&key);
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// The library's caps in one profile, set so that the plans' and the server's caps bind first.
+fn limits(cfg: &ServerConfig, key: &ProfileKey) -> HostLimits {
+    let most_live = cfg.plans.values().map(|p| p.max_live).max().unwrap_or(1);
+    let most_kept = cfg.plans.values().map(|p| p.max_kept).max().unwrap_or(0);
+    let per_owner = most_live.max(1) as usize;
+    HostLimits {
+        max_sandboxes: (cfg.server.max_cpus / key.cpus.max(1)).max(1) as usize,
+        max_sandboxes_per_owner: per_owner,
+        max_saved_per_owner: per_owner + most_kept as usize,
+        max_time_limit: MAX_TIME_LIMIT,
+        ..HostLimits::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::SystemClock;
+    use std::path::Path;
+    use wasmkernel_sandbox::Egress;
+
+    fn key() -> ProfileKey {
+        ProfileKey {
+            template: "python".into(),
+            cpus: 2,
+            memory_mib: 1024,
+            disk_mib: 2048,
+            kernel_set: "d972500+d7.1".into(),
+            cpu_engine: CpuEngine::Default,
+        }
+    }
+
+    #[test]
+    fn the_profile_id_is_16_hex_of_the_canonical_text() {
+        let k = key();
+        assert_eq!(
+            k.canonical(),
+            "template python\ncpus 2\nmemory_mib 1024\ndisk_mib 2048\n\
+             kernel_set d972500+d7.1\ncpu_engine default\n"
+        );
+        let full: String = Sha256::digest(k.canonical().as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(k.id(), full[..16]);
+        // Pinned: the folder of every kept sandbox depends on it.
+        assert_eq!(k.id(), "eab443056345b9dd");
+        let mut other = key();
+        other.disk_mib = 4096;
+        assert_ne!(other.id(), k.id());
+    }
+
+    /// A folder in set Q's layout that `KernelSet::from_dir` accepts; its files are empty.
+    fn fake_set(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let sums = format!(
+            "{}  smp.wasm\n{}  alpine.erofs\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+        std::fs::write(dir.join("smp.wasm"), b"").unwrap();
+        std::fs::write(dir.join("alpine.erofs"), b"").unwrap();
+    }
+
+    #[test]
+    fn a_profile_has_its_own_save_folder_and_the_shared_cache() {
+        let tmp = std::env::temp_dir().join(format!("wks-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        fake_set(&tmp.join("set"));
+        let text = include_str!("../config.example.toml");
+        let mut cfg = ServerConfig::parse(text).unwrap();
+        cfg.state_dir = tmp.join("state");
+        cfg.kernel_sets
+            .insert(cfg.kernel_set.clone(), tmp.join("set"));
+        let profiles = Profiles::new(
+            Arc::new(cfg.clone()),
+            Refusals::new(),
+            Arc::new(SystemClock),
+        );
+        let k = key();
+        let c = profiles.config(&k).unwrap();
+        let saves = tmp.join("state/profiles").join(k.id()).join("saves");
+        assert_eq!(c.save_dir.as_deref(), Some(saves.as_path()));
+        assert_eq!(c.cache_dir, Some(tmp.join("state/cache")));
+        assert_eq!(
+            (c.cpus, c.memory_mib, c.data_disk_mib),
+            (2, 1024, Some(2048))
+        );
+        assert_eq!(c.prepare, cfg.templates["python"]);
+        assert_eq!(
+            c.idle,
+            Idle {
+                timeout: Some(Duration::from_secs(300)),
+                action: IdleAction::Suspend
+            }
+        );
+        assert!(matches!(c.egress, Egress::Policy(_)));
+        assert_eq!(c.limits.max_time_limit, Duration::from_secs(1800));
+        assert_eq!(c.limits.max_sandboxes_per_owner, 10);
+        assert!(matches!(c.kernels, Kernels::Set(_)));
+
+        let mut other = key();
+        other.template = "minimal".into();
+        let o = profiles.config(&other).unwrap();
+        assert_ne!(o.save_dir, c.save_dir);
+        assert_eq!(o.cache_dir, c.cache_dir);
+        assert_eq!(o.prepare, "");
+
+        let mut lost = key();
+        lost.kernel_set = "gone".into();
+        assert!(matches!(
+            profiles.config(&lost),
+            Err(ServiceError::Internal(t)) if t.contains("gone")
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
