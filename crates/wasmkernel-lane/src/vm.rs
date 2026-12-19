@@ -503,7 +503,8 @@ mod tests {
     use super::*;
     use crate::VM_LOCK;
     use crate::layout::MAX_VCPUS;
-    use crate::wall::{flag, fnv1a64, hex, vector_lines};
+    use crate::vcpu::ttbr0;
+    use crate::wall::{FENCE, fence_layout, flag, fnv1a64, hex, vector_lines};
     use std::sync::PoisonError;
 
     const MEM: usize = 4 << 20;
@@ -626,8 +627,6 @@ mod tests {
         assert_eq!(walk(UPPER), None);
     }
 
-    const FENCE: &str = include_str!("../../../proofs/wall/vectors/fence.txt");
-
     /// Stage-2 flags as the vector files write them: `rwx`, `-` for each right that is off.
     fn flags_text(f: MapFlags) -> String {
         [
@@ -650,13 +649,6 @@ mod tests {
             .sum()
     }
 
-    fn layout_of(cpus: &str, line: usize) -> HostLayout {
-        let n = cpus
-            .parse()
-            .unwrap_or_else(|e| panic!("fence.txt:{line}: {e}"));
-        HostLayout::new(n).unwrap_or_else(|| panic!("fence.txt:{line}: no layout for {n} CPUs"))
-    }
-
     fn count(s: &str, line: usize) -> usize {
         s.parse()
             .unwrap_or_else(|e| panic!("fence.txt:{line}: {e}"))
@@ -674,7 +666,7 @@ mod tests {
         for (line, fields) in vector_lines(FENCE) {
             match fields.as_slice() {
                 ["stage2", cpus, len, n, hash] => {
-                    let m = stage2_maps(hex(len), &layout_of(cpus, line));
+                    let m = stage2_maps(hex(len), &fence_layout(cpus, line));
                     assert_eq!(m.len(), count(n, line), "fence.txt:{line}: map count");
                     let found = fnv1a64(m.iter().flat_map(|s| [s.ipa, s.len, flags_word(s.flags)]));
                     assert_eq!(found, hex(hash), "fence.txt:{line}: stage-2 maps");
@@ -682,7 +674,7 @@ mod tests {
                     stage2 += 1;
                 }
                 ["stage2-map", cpus, len, i, ipa, size, flags] => {
-                    let m = stage2_maps(hex(len), &layout_of(cpus, line))[count(i, line)];
+                    let m = stage2_maps(hex(len), &fence_layout(cpus, line))[count(i, line)];
                     assert_eq!(
                         (m.ipa, m.len, flags_text(m.flags)),
                         (hex(ipa), hex(size), flags.to_string()),
@@ -692,7 +684,7 @@ mod tests {
                 }
                 ["el1", cpus, pages, n, hash] => {
                     let pages = count(pages, line) as u64;
-                    let w = el1_table_words(&layout_of(cpus, line), pages)
+                    let w = el1_table_words(&fence_layout(cpus, line), pages)
                         .unwrap_or_else(|e| panic!("fence.txt:{line}: {e:?}"));
                     assert_eq!(w.len(), count(n, line), "fence.txt:{line}: word count");
                     let found = fnv1a64(w.iter().flat_map(|&(ipa, word)| [ipa, word]));
@@ -703,7 +695,7 @@ mod tests {
                     el1 += 1;
                 }
                 ["el1-word", cpus, pages, i, ipa, word] => {
-                    let w = el1_table_words(&layout_of(cpus, line), count(pages, line) as u64)
+                    let w = el1_table_words(&fence_layout(cpus, line), count(pages, line) as u64)
                         .unwrap_or_else(|e| panic!("fence.txt:{line}: {e:?}"));
                     assert_eq!(
                         w[count(i, line)],
@@ -712,7 +704,7 @@ mod tests {
                     );
                     words += 1;
                 }
-                ["regs", ..] => {}
+                ["regs", ..] | ["ttbr", ..] | ["ttbr0", ..] => {}
                 _ => panic!("fence.txt:{line}: not a fence case: {fields:?}"),
             }
         }
@@ -736,32 +728,115 @@ mod tests {
         );
     }
 
+    /// The one value `regs` sets `r` to.
+    fn only(regs: &[(SysReg, u64)], r: SysReg) -> u64 {
+        let set: Vec<u64> = regs
+            .iter()
+            .filter(|&&(q, _)| q == r)
+            .map(|&(_, v)| v)
+            .collect();
+        assert_eq!(set.len(), 1, "{r:?} set {} times", set.len());
+        set[0]
+    }
+
+    /// A host with every feature the probe reads.
+    fn full_host() -> HostCpu {
+        HostCpu {
+            lse: true,
+            lse2: true,
+            asid16: true,
+            pan: true,
+            e0pd: true,
+            gran4: true,
+            ctr: 0,
+            dczid: 4,
+        }
+    }
+
     #[test]
     fn wall_register_vectors() {
         let mut seen = std::collections::BTreeSet::new();
+        let layout = HostLayout::new(1).unwrap();
         for (line, fields) in vector_lines(FENCE) {
             let ["regs", asid16, e0pd, pan, dze, want_tcr, want_sctlr] = fields.as_slice() else {
                 continue;
             };
             let (asid16, e0pd, pan, dze) = (flag(asid16), flag(e0pd), flag(pan), flag(dze));
             let h = HostCpu {
-                lse: true,
-                lse2: true,
                 asid16,
                 pan,
                 e0pd,
-                gran4: true,
-                ctr: 0,
                 dczid: if dze { 4 } else { 0 },
+                ..full_host()
             };
             assert_eq!(h.dze(), dze, "fence.txt:{line}: DCZID_EL0 for dze");
-            assert_eq!(tcr(&h), hex(want_tcr), "fence.txt:{line}: TCR_EL1");
-            assert_eq!(sctlr(&h), hex(want_sctlr), "fence.txt:{line}: SCTLR_EL1");
+            // The values the vCPU gets, from the list `Vm::registers` sets.
+            let regs = fixed_registers(&h, &layout, layout.data(0).unwrap(), 0);
+            assert_eq!(
+                only(&regs, SysReg::TcrEl1),
+                hex(want_tcr),
+                "fence.txt:{line}: TCR_EL1"
+            );
+            assert_eq!(
+                only(&regs, SysReg::SctlrEl1),
+                hex(want_sctlr),
+                "fence.txt:{line}: SCTLR_EL1"
+            );
             assert!(
                 seen.insert((asid16, e0pd, pan, dze)),
                 "fence.txt:{line}: twice"
             );
         }
         assert_eq!(seen.len(), 16, "fence.txt: every feature combination");
+    }
+
+    #[test]
+    fn wall_ttbr_vectors() {
+        let (mut layouts, mut full) = (0, 0);
+        for (line, fields) in vector_lines(FENCE) {
+            match fields.as_slice() {
+                ["ttbr", cpus, ttbr1, hash] => {
+                    let layout = fence_layout(cpus, line);
+                    let mut ttbr0s = Vec::new();
+                    for c in 0..count(cpus, line) {
+                        // Runner::vcpu's TTBR0: the root of CPU c's shadow, which starts its pool.
+                        let t0 = ttbr0(layout.pool(c).unwrap().ipa, c as u32);
+                        let regs =
+                            fixed_registers(&full_host(), &layout, layout.data(c).unwrap(), t0);
+                        assert_eq!(
+                            only(&regs, SysReg::Ttbr0El1),
+                            t0,
+                            "fence.txt:{line}: TTBR0_EL1"
+                        );
+                        assert_eq!(
+                            only(&regs, SysReg::Ttbr1El1),
+                            hex(ttbr1),
+                            "fence.txt:{line}: TTBR1_EL1"
+                        );
+                        ttbr0s.push(t0);
+                    }
+                    assert_eq!(
+                        fnv1a64(ttbr0s),
+                        hex(hash),
+                        "fence.txt:{line}: TTBR0 of each CPU"
+                    );
+                    layouts += 1;
+                }
+                ["ttbr0", cpus, cpu, want] => {
+                    let layout = fence_layout(cpus, line);
+                    let c = count(cpu, line);
+                    assert_eq!(
+                        ttbr0(layout.pool(c).unwrap().ipa, c as u32),
+                        hex(want),
+                        "fence.txt:{line}: TTBR0_EL1"
+                    );
+                    full += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(layouts, MAX_VCPUS, "fence.txt: ttbr cases");
+        // Every CPU of the layouts of 1 and 64 CPUs.
+        assert_eq!(full, 1 + MAX_VCPUS, "fence.txt: ttbr0 lines");
     }
 }

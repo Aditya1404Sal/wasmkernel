@@ -102,10 +102,12 @@ walk <case> <len> <pgd> <va> <n> <a1> <w1> ... <an> <wn> <leaf_entry> <walk> <kw
 
 ## `fence.txt`
 
-The outer fence (`Wall/Fence.lean`): for every CPU count from 1 to 64, what stage 2 maps and the
-words the lane stores for TTBR1; for every combination of the host features the two registers
-depend on, the TCR_EL1 and SCTLR_EL1 values. Tests: `wall_fence_vectors` and
-`wall_register_vectors` in `crates/wasmkernel-lane/src/vm.rs`, on arm64 macOS only.
+The outer fence (`Wall/Fence.lean`): for every CPU count from 1 to 64, what stage 2 maps, the
+words the lane stores for TTBR1, and the TTBR0 and TTBR1 values; for every combination of the host
+features the two registers depend on, the TCR_EL1 and SCTLR_EL1 values. Tests:
+`wall_fence_vectors`, `wall_register_vectors` and `wall_ttbr_vectors` in
+`crates/wasmkernel-lane/src/vm.rs`, on arm64 macOS only; `wall_slot_vectors` in `src/wall.rs`
+checks `HostLayout`'s slots against the stage-2 lines on every host.
 
 ```text
 stage2 <cpus> <len> <n> <hash>
@@ -113,6 +115,8 @@ stage2-map <cpus> <len> <i> <ipa> <size> <flags>
 el1 <cpus> <stub-pages> <n> <hash>
 el1-word <cpus> <stub-pages> <i> <ipa> <word>
 regs <asid16> <e0pd> <pan> <dze> <tcr> <sctlr>
+ttbr <cpus> <ttbr1> <hash>
+ttbr0 <cpus> <cpu> <ttbr0>
 ```
 
 - `stage2`: `stage2_maps(len, &HostLayout::new(cpus))` has `n` maps, and `hash` is FNV-1a 64 (as in
@@ -120,13 +124,21 @@ regs <asid16> <e0pd> <pan> <dze> <tcr> <sctlr>
   first. Each CPU count has three lengths: 16 KiB, 4 GiB, and `16 KiB * (1 + d % 2^18)` from one
   draw `d` per CPU count, drawn in CPU-count order. The seed is `0x66656e63` ("fenc").
 - `stage2-map`: map `i` of that list in full, for 1 and 64 CPUs with a 4 GiB memory. `flags` is
-  `rwx` with `-` for each right that is off.
+  `rwx` with `-` for each right that is off. `wall_slot_vectors` checks maps 1 and up, and the
+  `stage2` hashes with the memory map first, against `HostLayout::slots` and each slot's rights as
+  stage 2 maps them.
 - `el1`: `el1_table_words(&HostLayout::new(cpus), stub_pages)` gives `n` (IPA, word) pairs, and
   `hash` is FNV-1a 64 over each pair's IPA then word. Every CPU count has stub sizes 1 to 4 pages;
   the test checks that the real stub's size is among them.
 - `el1-word`: pair `i` of that list in full, for 1 and 64 CPUs and stubs of 1 and 4 pages.
-- `regs`: the `tcr` and `sctlr` values for a host whose probe reads these features, `0` or `1`
-  each (`dze` is `HostCpu::dze`, from DCZID_EL0); all 16 combinations, `asid16` the most
-  significant.
+- `regs`: the TCR_EL1 and SCTLR_EL1 entries of the register list (`fixed_registers`, which
+  `Vm::registers` sets) for a host whose probe reads these features, `0` or `1` each (`dze` is
+  `HostCpu::dze`, from DCZID_EL0); all 16 combinations, `asid16` the most significant. The test
+  also checks that the list sets each register once.
+- `ttbr`: for each CPU count, the TTBR1_EL1 entry of the register list, and `hash`, FNV-1a 64 over
+  the TTBR0 of each CPU, CPU 0 first: `ttbr0(root, cpu)` in vcpu.rs with the root at the CPU's
+  pool slot, which the register list must also set as TTBR0_EL1.
+- `ttbr0`: one CPU's TTBR0 in full, for every CPU of the layouts of 1 and 64 CPUs.
 - Case id: the line number. `--dump` prints the whole list of a `stage2` or `el1` case (TTBR1 words
-  with their table level), and for a `regs` case every field `tcrOk` and `sctlrOk` read.
+  with their table level), every CPU's TTBR0 with its base and ASID for a `ttbr` case, and for a
+  `regs` case every field `tcrOk` and `sctlrOk` read.

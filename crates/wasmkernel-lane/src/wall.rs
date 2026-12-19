@@ -7,11 +7,13 @@ use std::collections::BTreeSet;
 
 use crate::contract::AccessKind;
 use crate::guestmem::GuestView;
+use crate::layout::{HostLayout, MAX_VCPUS, Rights};
 use crate::shadow::{Walk, judge, kernel_leaf, leaf_attr, leaf_entry, walk};
 
 const SELFTEST: &str = include_str!("../../../proofs/wall/vectors/selftest.txt");
 const LEAF: &str = include_str!("../../../proofs/wall/vectors/leaf.txt");
 const WALK: &str = include_str!("../../../proofs/wall/vectors/walk.txt");
+pub(crate) const FENCE: &str = include_str!("../../../proofs/wall/vectors/fence.txt");
 
 /// The case lines of a vector file, split on spaces, with their 1-based line numbers; `#` lines are skipped.
 pub(crate) fn vector_lines(text: &'static str) -> impl Iterator<Item = (usize, Vec<&'static str>)> {
@@ -271,4 +273,76 @@ fn wall_walk_vectors() {
     }
     assert_eq!(random, 2_000, "walk.txt: random case count");
     assert_eq!(named.len(), WALK_NAMED.len(), "walk.txt: named cases");
+}
+
+/// A slot's rights as stage 2 maps them (`stage2` in vm.rs), as `fence.txt` hashes them: read 1,
+/// write 2, exec 4.
+fn rights_word(r: Rights) -> u64 {
+    match r {
+        Rights::Rx => 1 | 4,
+        Rights::Ro => 1,
+        Rights::Rw => 1 | 2,
+    }
+}
+
+fn rights_text(r: Rights) -> &'static str {
+    match r {
+        Rights::Rx => "r-x",
+        Rights::Ro => "r--",
+        Rights::Rw => "rw-",
+    }
+}
+
+/// The layout of a `fence.txt` CPU-count field.
+pub(crate) fn fence_layout(cpus: &str, line: usize) -> HostLayout {
+    let n = cpus
+        .parse()
+        .unwrap_or_else(|e| panic!("fence.txt:{line}: {e}"));
+    HostLayout::new(n).unwrap_or_else(|| panic!("fence.txt:{line}: no layout for {n} CPUs"))
+}
+
+/// `HostLayout::slots` against the stage-2 lists of `fence.txt` after their first map, the wasm
+/// memory: the layout on every host, where the vm.rs tests replay the whole list on arm64 macOS.
+#[test]
+fn wall_slot_vectors() {
+    assert!(
+        FENCE.starts_with("# format 1 kind fence "),
+        "fence.txt: unknown header"
+    );
+    let (mut lists, mut maps) = (0, 0);
+    for (line, fields) in vector_lines(FENCE) {
+        match fields.as_slice() {
+            ["stage2", cpus, len, n, hash] => {
+                let slots = fence_layout(cpus, line).slots();
+                let n: usize = n
+                    .parse()
+                    .unwrap_or_else(|e| panic!("fence.txt:{line}: {e}"));
+                assert_eq!(1 + slots.len(), n, "fence.txt:{line}: slot count");
+                // The hash covers the memory (IPA 0, `len`, read, write and exec) first.
+                let words = [0, hex(len), 1 | 2 | 4].into_iter().chain(
+                    slots
+                        .iter()
+                        .flat_map(|s| [s.ipa, s.len, rights_word(s.rights)]),
+                );
+                assert_eq!(fnv1a64(words), hex(hash), "fence.txt:{line}: slots");
+                lists += 1;
+            }
+            ["stage2-map", cpus, _, i, ipa, size, flags] if *i != "0" => {
+                let i: usize = i
+                    .parse()
+                    .unwrap_or_else(|e| panic!("fence.txt:{line}: {e}"));
+                let s = fence_layout(cpus, line).slots()[i - 1];
+                assert_eq!(
+                    (s.ipa, s.len, rights_text(s.rights)),
+                    (hex(ipa), hex(size), *flags),
+                    "fence.txt:{line}: slot"
+                );
+                maps += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(lists, 3 * MAX_VCPUS, "fence.txt: stage2 cases");
+    // Every slot of the full lists for 1 and 64 CPUs.
+    assert_eq!(maps, (2 + 2) + (2 + 2 * MAX_VCPUS), "fence.txt: slot lines");
 }

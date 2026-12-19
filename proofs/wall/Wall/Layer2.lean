@@ -123,7 +123,7 @@ word of the first three pages (levels 0 to 2) is a table descriptor with APTable
 = 1 and nothing else in bits 59 to 63, linking page 1, 2 or 3 of the same slot; each word of the
 last page (level 3) is a leaf with AP[1] = 0 and UXN = 1, so `Arm.el0Page` gives EL0 no right.
 
-TTBR1 is the slot's first page (`Vm::registers`). By Arm's hierarchical permissions
+TTBR1 is the slot's first page (`l2_ttbr_roots`). By Arm's hierarchical permissions
 (TCR_EL1.HPD1 = 0, `l2_registers`), every TTBR1 walk passes a level-0 entry, which is zero (the
 slot is new, zeroed memory) or one of these table descriptors, so EL0 has no access to any TTBR1
 address. With FEAT_E0PD the lane also sets TCR_EL1.E0PD1, and the CPU refuses EL0's TTBR1
@@ -144,33 +144,71 @@ theorem l2_ttbr1_no_el0 (cpus stubPages : Nat) (hcpus : 1 ≤ cpus ∧ cpus ≤ 
 
 /-! L2.c TTBR0. -/
 
+/-- Page `k` below 2^36 as a 64-bit address: `K * 4096` for a word `K` that is `k`. -/
+private theorem page_word (k : Nat) (hk : k < 2 ^ 36) :
+    ∃ K : Word, BitVec.ofNat 64 (k * 4096) = K * 4096 ∧ K.toNat = k ∧ K < 0x10_0000_0000 ∧
+      (K * 4096).toNat = k * 4096 := by
+  have hnat : (BitVec.ofNat 64 k).toNat = k := by
+    rw [BitVec.toNat_ofNat]
+    omega
+  refine ⟨BitVec.ofNat 64 k, by rw [BitVec.ofNat_mul]; rfl, hnat, ?_, ?_⟩
+  · rw [BitVec.lt_def, hnat]
+    exact hk
+  · have h4096 : (4096 : Word).toNat = 4096 := rfl
+    rw [BitVec.toNat_mul, h4096, hnat]
+    omega
+
 /-- A 4 KiB-aligned IPA below 2^48 with the type bits: a table descriptor whose output address is
 that IPA. -/
 private theorem table_desc_oa (k : Nat) (hk : k < 2 ^ 36) :
     (BitVec.ofNat 64 (k * 4096) ||| Lane.TYPE) &&& DESC = DESC ∧
     ((BitVec.ofNat 64 (k * 4096) ||| Lane.TYPE) &&& Lane.OA).toNat = k * 4096 := by
-  have hmul : BitVec.ofNat 64 (k * 4096) = BitVec.ofNat 64 k * 4096 := by
-    rw [BitVec.ofNat_mul]
-    rfl
-  have hnat : (BitVec.ofNat 64 k).toNat = k := by
-    rw [BitVec.toNat_ofNat]
-    omega
-  have hlt : BitVec.ofNat 64 k < 0x10_0000_0000 := by
-    rw [BitVec.lt_def, hnat]
-    exact hk
-  rw [hmul]
-  generalize BitVec.ofNat 64 k = K at hlt hnat
-  subst hnat
+  obtain ⟨K, hK, -, hlt, hmul⟩ := page_word k hk
+  rw [hK]
   have hoa : (K * 4096 ||| Lane.TYPE) &&& Lane.OA = K * 4096 := by
     simp only [Lane.TYPE, Lane.OA]
     bv_decide
   refine ⟨by simp only [Lane.TYPE, DESC]; bv_decide, ?_⟩
-  have h4096 : (4096 : Word).toNat = 4096 := rfl
-  rw [hoa, BitVec.toNat_mul, h4096]
-  omega
+  rw [hoa, hmul]
 
-/-- L2.c TTBR0. TTBR0 is the CPU's shadow root, the first page of its pool, and every
-descriptor the shadow holds is a leaf `leaf_attr` built or a table descriptor `table_desc` built.
+/-- The roots of the two walks. TTBR0 of CPU `c` (`ttbr0` in vcpu.rs) has the first page of CPU
+`c`'s pool as its base address, bits 11 to 0 clear (CnP among them), and the CPU's ASID in bits 63
+to 48. TTBR1 (`fixed_registers` in vm.rs) has the first page of the tables slot as its base
+address, and bits 11 to 0 and 63 to 48 clear. `fence.txt` ties `ttbr0` and `ttbr1` to the code:
+the TTBR0 of every CPU of every layout, and the TTBR0_EL1 and TTBR1_EL1 entries of the register
+list `Vm::registers` sets. -/
+theorem l2_ttbr_roots (cpus c : Nat) (hcpus : cpus ≤ MAX_VCPUS) (hc : c < cpus) :
+    (ttbr0 cpus c &&& Lane.OA).toNat = (poolSlot cpus c).ipa ∧ ttbr0 cpus c &&& 0xfff = 0 ∧
+    (ttbr0 cpus c >>> 48).toNat = asid c ∧
+    (ttbr1 &&& Lane.OA).toNat = tablesSlot.ipa ∧ ttbr1 &&& 0xfff = 0 ∧ ttbr1 >>> 48 = 0 := by
+  simp only [MAX_VCPUS] at hcpus
+  obtain ⟨k, hk⟩ : ∃ k, k = 2 ^ 20 + (2 + cpus) * 4 + c * 8192 := ⟨_, rfl⟩
+  have hipa : (poolSlot cpus c).ipa = k * 4096 := by
+    simp only [poolSlot, HOST_IPA, UNIT, POOL_LEN]
+    omega
+  obtain ⟨K, hK, -, hlt, hmul⟩ := page_word k (by omega)
+  have hA : (BitVec.ofNat 64 (asid c)).toNat = asid c := by
+    rw [BitVec.toNat_ofNat]
+    simp only [asid]
+    omega
+  have hAlt : BitVec.ofNat 64 (asid c) < 0x1_0000 := by
+    have h : (0x1_0000 : Word).toNat = 0x1_0000 := rfl
+    rw [BitVec.lt_def, hA, h]
+    simp only [asid]
+    omega
+  simp only [ttbr0, hipa, hK]
+  generalize BitVec.ofNat 64 (asid c) = A at hA hAlt
+  have hbits : (K * (4096 : Word) ||| A <<< 48) &&& Lane.OA = K * 4096 ∧
+      (K * (4096 : Word) ||| A <<< 48) &&& (0xfff : Word) = 0 ∧
+      (K * (4096 : Word) ||| A <<< 48) >>> 48 = A := by
+    simp only [Lane.OA]
+    bv_decide
+  obtain ⟨h1, h2, h3⟩ := hbits
+  refine ⟨by rw [h1, hmul], h2, by rw [h3, hA], by decide, by decide, by decide⟩
+
+/-- L2.c TTBR0. TTBR0 is the CPU's shadow root, the first page of its own pool
+(`l2_ttbr_roots`), and every descriptor the shadow holds is a leaf `leaf_attr` built or a table
+descriptor `table_desc` built.
 
 1. A leaf: whenever `leaf_attr` gives a descriptor for a kernel PTE and a memory of at most 4 GiB
    (`check_memory`), its page ends at or below 2^32 (`l1_below_host`), so below every slot of the
@@ -226,8 +264,9 @@ theorem l2_registers : ∀ f, tcrOk f (tcr f) = true ∧ sctlrOk (sctlr f) = tru
 
 /-! L2.e ASIDs. -/
 
-/-- L2.e ASIDs. CPU `i` uses ASID `i + 1`: for up to 64 CPUs it is never 0, below 256 (it fits an
-8-bit ASID, whatever TCR_EL1.AS), and no two CPUs share one. -/
+/-- L2.e ASIDs. CPU `i` uses ASID `i + 1` (the ASID field of its TTBR0, `l2_ttbr_roots`): for up
+to 64 CPUs it is never 0, below 256 (it fits an 8-bit ASID, whatever TCR_EL1.AS), and no two CPUs
+share one. -/
 theorem l2_asids (cpus : Nat) (hcpus : cpus ≤ MAX_VCPUS) :
     ∀ i < cpus, ∀ j < cpus, asid i ≠ 0 ∧ asid i < 256 ∧ (asid i = asid j → i = j) := by
   intro i hi j hj

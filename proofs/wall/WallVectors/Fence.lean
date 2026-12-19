@@ -53,6 +53,10 @@ def el1Hash (words : List (Nat × Word)) : Word :=
 
 def nat64 (n : Nat) : String := hex64 (BitVec.ofNat 64 n)
 
+/-- FNV-1a 64 over the TTBR0 of each CPU, CPU 0 first. -/
+def ttbrHash (cpus : Nat) : Word :=
+  fnv1a64 ((List.range cpus).map (ttbr0 cpus))
+
 /-- Every combination of the four features, `asid16` the most significant. -/
 def features : List Features :=
   (List.range 16).map fun i =>
@@ -65,6 +69,8 @@ inductive Case
   | el1 (cpus stubPages : Nat)
   | el1Word (cpus stubPages i : Nat)
   | regs (f : Features)
+  | ttbr (cpus : Nat)
+  | ttbr0 (cpus cpu : Nat)
 
 def cases : Array Case :=
   let stage2s := stage2Cases.map fun (c, len) => Case.stage2 c len
@@ -73,11 +79,14 @@ def cases : Array Case :=
   let el1s := cpuCounts.flatMap fun c => stubPageCounts.map (Case.el1 c)
   let words := fullCpus.flatMap fun c => fullStubPages.flatMap fun k =>
     (List.range (el1TableWords c k).length).map (Case.el1Word c k)
-  (stage2s ++ maps ++ el1s ++ words ++ features.map Case.regs).toArray
+  let ttbrs := cpuCounts.map Case.ttbr
+  let roots := fullCpus.flatMap fun c => (List.range c).map (Case.ttbr0 c)
+  (stage2s ++ maps ++ el1s ++ words ++ features.map Case.regs ++ ttbrs ++ roots).toArray
 
 /-- `stage2 <cpus> <len> <n> <hash>`, `stage2-map <cpus> <len> <i> <ipa> <size> <flags>`,
 `el1 <cpus> <stub-pages> <n> <hash>`, `el1-word <cpus> <stub-pages> <i> <ipa> <word>`,
-`regs <asid16> <e0pd> <pan> <dze> <tcr> <sctlr>`. -/
+`regs <asid16> <e0pd> <pan> <dze> <tcr> <sctlr>`, `ttbr <cpus> <ttbr1> <hash>`,
+`ttbr0 <cpus> <cpu> <ttbr0>`. -/
 def caseLine : Case → String
   | .stage2 c len =>
     let m := stage2 len c
@@ -95,6 +104,8 @@ def caseLine : Case → String
   | .regs f =>
     " ".intercalate ["regs", bit f.asid16, bit f.e0pd, bit f.pan, bit f.dze, hex64 (tcr f),
       hex64 (sctlr f)]
+  | .ttbr c => " ".intercalate ["ttbr", toString c, hex64 ttbr1, hex64 (ttbrHash c)]
+  | .ttbr0 c i => " ".intercalate ["ttbr0", toString c, toString i, hex64 (ttbr0 c i)]
 
 /-- Cases start on line 2, after the header. -/
 def firstLine : Nat := 2
@@ -132,6 +143,10 @@ def regsText (f : Features) : List String :=
    s!"TCR_EL1 {hex64 t}: tcrOk {bit (tcrOk f t)}", "  " ++ fieldsText t tcrFields,
    s!"SCTLR_EL1 {hex64 s}: sctlrOk {bit (sctlrOk s)}", "  " ++ fieldsText s sctlrFields]
 
+def ttbr0Text (cpus cpu : Nat) : String :=
+  let t := ttbr0 cpus cpu
+  s!"CPU {cpu}: {hex64 t} base {hex64 (t &&& Lane.OA)} ASID {(t >>> 48).toNat}"
+
 def dumpCase : Case → List String
   | .stage2 c len => s!"stage-2 maps for {c} CPUs and a {len}-byte memory:" ::
     (stage2 len c).map mapText
@@ -142,6 +157,9 @@ def dumpCase : Case → List String
   | .el1Word c k i => [s!"TTBR1 word {i} for {c} CPUs and {k} stub page(s):",
     wordText (el1TableWords c k)[i]!]
   | .regs f => regsText f
+  | .ttbr c => s!"TTBR1 {hex64 ttbr1}; TTBR0 of each of {c} CPUs (base, ASID):" ::
+    (List.range c).map (ttbr0Text c)
+  | .ttbr0 c i => [s!"TTBR0 of CPU {i} of {c}:", ttbr0Text c i]
 
 def dump (id : String) : Except String String := do
   let some line := id.toNat? | throw s!"fence.txt: case ids are line numbers, not {id}"

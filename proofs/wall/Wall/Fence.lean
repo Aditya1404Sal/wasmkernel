@@ -116,8 +116,17 @@ with the type bits 0b11. -/
 def poolTableDesc (poolIpa : Word) (page : Nat) : Word :=
   (poolIpa + BitVec.ofNat 64 page * 4096) ||| Lane.TYPE
 
-/-- The ASID of CPU `cpu` (`Runner::vcpu`: `index + 1`, in TTBR0 bits 48 and up). -/
+/-- The ASID of CPU `cpu` (`ttbr0` in vcpu.rs: `index + 1`, in TTBR0 bits 48 and up). -/
 def asid (cpu : Nat) : Nat := cpu + 1
+
+/-- `ttbr0` in vcpu.rs for CPU `cpu` of `cpus`: the root of its shadow, which is the first page of
+its pool (`Runner::new` gives the shadow the pool at `HostLayout::pool`), with its ASID in bits 48
+and up. -/
+def ttbr0 (cpus cpu : Nat) : Word :=
+  BitVec.ofNat 64 (poolSlot cpus cpu).ipa ||| (BitVec.ofNat 64 (asid cpu) <<< 48)
+
+/-- TTBR1_EL1 as `fixed_registers` in vm.rs sets it: the first page of the tables slot. -/
+def ttbr1 : Word := BitVec.ofNat 64 tablesSlot.ipa
 
 /-! The system registers the lane writes (`tcr` and `sctlr` in `vm.rs`). -/
 
