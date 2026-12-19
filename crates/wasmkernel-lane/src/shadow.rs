@@ -270,7 +270,9 @@ pub(crate) struct TlbWords {
     pub pages: Vec<u64>,
 }
 
-/// The data-page words for `op`; `merge` turns more than MAX_TLBI_PAGES into Asid.
+/// The data-page words for `op`. Queued page lists hold at most MAX_TLBI_PAGES pages:
+/// `clear_range` gives at most TLBI_PAGES or Asid, an upgrade one page, `clear_all` None or
+/// Asid, and `merge` turns appended lists longer than MAX_TLBI_PAGES into Asid.
 pub(crate) fn tlb_words(op: TlbOp) -> TlbWords {
     let mut w = TlbWords {
         vm_flush: 0,
@@ -283,6 +285,7 @@ pub(crate) fn tlb_words(op: TlbOp) -> TlbWords {
         TlbOp::Vm => w.vm_flush = 1,
         TlbOp::Asid => w.asid_flush = 1,
         TlbOp::Pages(mut p) => {
+            // Drops no page while queued lists hold at most MAX_TLBI_PAGES (above).
             p.truncate(MAX_TLBI_PAGES);
             w.tlbi_count = p.len() as u64;
             w.pages = p;

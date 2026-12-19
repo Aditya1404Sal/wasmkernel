@@ -223,8 +223,11 @@ batched - <n> <hash>
 - Besides each value, the test asserts that the traces drop the tree and re-level the pool (at
   least 50 `pending` results `asid` and 50 `vm`, which `take_pending` gives only after a drop or a
   re-level, and 50 fills tagged each), change the kernel's tables (at least 500 writes), and meet
-  tables outside the memory (at least 100 fills whose walk `leaf_entry` refuses because a table lies
-  outside the memory, which the test finds with `outside_memory`).
+  tables outside the memory and in the pool's IPA range, counted from the memory each fill reads:
+  at least 100 fills whose walk loads its root entry and that `leaf_entry` then refuses because a
+  table lies outside the memory (found with `outside_memory`; a root past the memory's end does
+  not count), and at least 50 fills whose walk reaches, through a table entry, a table at an
+  address in `[pool_ipa, pool_ipa + pages * 4096)`.
 - Case id: `<trace>` prints the trace's lines with their operation numbers; `<trace>:<op>` prints
   the model's state after operation `op` (0 for the new shadow): `next`, the flags, the free and
   used lists of each level, every nonzero pool word, and the words written outside the zone.

@@ -539,6 +539,7 @@ struct Run {
     hash: u64,
     shadow: Shadow,
     pool: Mem,
+    pool_ipa: u64,
     mem: Mem,
 }
 
@@ -564,6 +565,45 @@ impl Run {
     }
 }
 
+/// The index of `va`'s entry in its table at `level` (kwemu's numbering, 3 the root).
+fn entry_index(va: u64, level: u32) -> u64 {
+    va >> (12 + 9 * level) & 511
+}
+
+/// Whether the walk for `va` loads its root entry: the root table lies inside the memory.
+fn root_loads(m: &GuestView, pgd: u64, va: u64) -> bool {
+    va >> 48 == 0
+        && pgd
+            .checked_add(entry_index(va, 3) * 8)
+            .and_then(|a| m.load_u64(a))
+            .is_some()
+}
+
+/// The tables the walk for `va` reaches through table entries, read from the memory as
+/// `leaf_entry` reads it: the level-2 table first, the leaf table last.
+fn tables_below_root(m: &GuestView, pgd: u64, va: u64) -> Vec<u64> {
+    let mut tables = Vec::new();
+    if va >> 48 != 0 {
+        return tables;
+    }
+    let mut table = pgd;
+    for level in (1..=3).rev() {
+        let Some(e) = table
+            .checked_add(entry_index(va, level) * 8)
+            .and_then(|a| m.load_u64(a))
+        else {
+            break;
+        };
+        // V clear, or R, W or X set: not a table entry, so the walk stops.
+        if e & 1 == 0 || e & 0b1110 != 0 {
+            break;
+        }
+        table = (e >> 10 & ((1 << 44) - 1)) << 12;
+        tables.push(table);
+    }
+    tables
+}
+
 /// The traces made by hand, one per path of the pool.
 const TRACE_PATHS: [&str; 6] = [
     "drop",
@@ -585,7 +625,7 @@ fn wall_trace_vectors() {
     let mut run: Option<Run> = None;
     let mut names = BTreeSet::new();
     let mut tags: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut traces, mut writes, mut outside) = (0, 0, 0);
+    let (mut traces, mut writes, mut outside, mut in_pool) = (0, 0, 0, 0);
     let (mut pending_asid, mut pending_vm) = (0, 0);
     for (line, fields) in vector_lines(TRACES) {
         if let [
@@ -639,6 +679,7 @@ fn wall_trace_vectors() {
                 hash: 0,
                 shadow,
                 pool,
+                pool_ipa,
                 mem,
             };
             r.check(hash, line);
@@ -657,8 +698,20 @@ fn wall_trace_vectors() {
         match fields.as_slice() {
             ["fill", tag, va, a, want, hash] => {
                 let va = hex(va);
-                if leaf_entry(&m, r.pgd, va).is_none() && outside_memory(&m, r.pgd, va) {
+                // Only fills whose root entry loads: a root past the memory's end would count
+                // every fill of its trace.
+                if root_loads(&m, r.pgd, va)
+                    && leaf_entry(&m, r.pgd, va).is_none()
+                    && outside_memory(&m, r.pgd, va)
+                {
                     outside += 1;
+                }
+                let pool = r.pool_ipa..r.pool_ipa + r.pool.len;
+                if tables_below_root(&m, r.pgd, va)
+                    .iter()
+                    .any(|t| pool.contains(t))
+                {
+                    in_pool += 1;
                 }
                 let got = r.shadow.fill(&m, r.pgd, va, access(a));
                 assert_eq!(fill_text(got), *want, "{at}: fill");
@@ -698,7 +751,7 @@ fn wall_trace_vectors() {
         }
     }
     println!(
-        "traces.txt: {traces} traces, {writes} writes, {outside} fills with a table outside the memory, pending asid {pending_asid}, vm {pending_vm}; tags {tags:?}"
+        "traces.txt: {traces} traces, {writes} writes, {outside} fills with a table outside the memory, {in_pool} with a table in the pool's IPA range, pending asid {pending_asid}, vm {pending_vm}; tags {tags:?}"
     );
     for name in TRACE_PATHS {
         assert!(names.contains(name), "traces.txt: no {name} trace");
@@ -706,7 +759,7 @@ fn wall_trace_vectors() {
     assert_eq!(traces, TRACE_PATHS.len() + 320, "traces.txt: trace count");
     // Drops and re-levels really happen (take_pending gives Asid only after a drop, Vm only
     // after a re-level), the kernel's tables change between operations, and fills meet tables
-    // outside the memory.
+    // outside the memory and in the pool's IPA range, counted from the memory each fill read.
     assert!(
         pending_asid >= 50,
         "traces.txt: {pending_asid} Asid results from drops"
@@ -723,5 +776,9 @@ fn wall_trace_vectors() {
     assert!(
         outside >= 100,
         "traces.txt: {outside} fills whose walk met a table outside the memory"
+    );
+    assert!(
+        in_pool >= 50,
+        "traces.txt: {in_pool} fills whose walk met a table in the pool's IPA range"
     );
 }
