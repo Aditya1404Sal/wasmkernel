@@ -95,11 +95,11 @@ impl Walk {
 
 /// Walks the kernel's tables at `pgd` for `va`, reading each level once, as kwemu does.
 pub(crate) fn walk(m: &GuestView, pgd: u64, va: u64) -> Walk {
-    leaf_entry(m, pgd, va).map_or(Walk::Fault, |(_, e)| kernel_leaf(m, e))
+    leaf_entry(m, pgd, va).map_or(Walk::Fault, |(_, e)| kernel_leaf(m.len(), e))
 }
 
 /// The leaf table and the last-level entry for `va`, or None if the walk stops above them.
-fn leaf_entry(m: &GuestView, pgd: u64, va: u64) -> Option<(u64, u64)> {
+pub(crate) fn leaf_entry(m: &GuestView, pgd: u64, va: u64) -> Option<(u64, u64)> {
     if va >> VA_BITS != 0 {
         return None;
     }
@@ -143,8 +143,8 @@ pub(crate) fn outside_memory(m: &GuestView, pgd: u64, va: u64) -> bool {
 }
 
 /// kw_emu.h's rules for a last-level entry, and the shadow's: the page lies wholly inside the
-/// memory.
-fn kernel_leaf(m: &GuestView, e: u64) -> Walk {
+/// memory of `len` bytes.
+pub(crate) fn kernel_leaf(len: u64, e: u64) -> Walk {
     let (r, w, x) = (e & pte::R != 0, e & pte::W != 0, e & pte::X != 0);
     let pa = pte_pa(e);
     let vua = pte::V | pte::U | pte::A;
@@ -152,7 +152,7 @@ fn kernel_leaf(m: &GuestView, e: u64) -> Walk {
     let ok = e & vua == vua
         && (r || x)
         && !(w && !r)
-        && pa.checked_add(PAGE).is_some_and(|end| end <= m.len());
+        && pa.checked_add(PAGE).is_some_and(|end| end <= len);
     if ok {
         Walk::Leaf {
             pa,
@@ -352,7 +352,7 @@ impl Shadow {
         let Some((table, e)) = leaf_entry(m, pgd, va) else {
             return Fill::Fault(a);
         };
-        let w = kernel_leaf(m, e);
+        let w = kernel_leaf(m.len(), e);
         let Some(want) = leaf_attr(&w).filter(|_| w.allows(a)) else {
             return Fill::Fault(a);
         };
@@ -396,7 +396,7 @@ impl Shadow {
             else {
                 continue;
             };
-            let w = kernel_leaf(m, e);
+            let w = kernel_leaf(m.len(), e);
             // Exec leaves fill one at a time, each with its cache maintenance.
             if let Walk::Leaf {
                 r: true, x: false, ..
@@ -543,7 +543,7 @@ impl Shadow {
             .filter_map(|f| {
                 let d = self.load(f.page, f.i);
                 let (va, kernel) = if self.slot_of(f.va) == Some((f.page, f.i)) {
-                    (f.va, kernel_leaf(m, f.e))
+                    (f.va, kernel_leaf(m.len(), f.e))
                 } else {
                     // A slot no table links grants nothing: the hardware walks from the root.
                     let va = self.slot_va(f.page, f.i)?;
