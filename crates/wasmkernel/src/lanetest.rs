@@ -53,6 +53,10 @@ fn set_q() -> Option<PathBuf> {
 struct Row<'a> {
     ok: bool,
     name: &'a str,
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code, reason = "only the hvf tests read it")
+    )]
     text: &'a str,
 }
 
