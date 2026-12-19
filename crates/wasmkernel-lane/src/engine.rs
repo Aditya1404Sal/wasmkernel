@@ -202,7 +202,7 @@ impl Lane {
         }))
     }
 
-    /// Maps new memory in place of the old (a JIT reset, 6.10). A failure ends the machine at
+    /// Maps new memory in place of the old (a JIT reset). A failure ends the machine at
     /// its next `run`.
     ///
     /// # Safety

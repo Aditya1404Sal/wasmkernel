@@ -589,8 +589,12 @@ fn add_lane_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.func_wrap(
         M,
         "reset",
-        |mut c: Caller<'_, HostState>, cpu: i64| -> wasmtime::Result<()> {
-            cpu_lane(c.data_mut(), "reset")?.cpu.reset(cpu as u64);
+        |mut c: Caller<'_, HostState>, _cpu: i64| -> wasmtime::Result<()> {
+            // The whole LaneCpu goes, its vCPU on this thread, so a restore's or a JIT reset's
+            // new vtimer offset waits until every CPU has made its own again.
+            let h = c.data_mut();
+            cpu_lane(h, "reset")?;
+            h.lane = None;
             Ok(())
         },
     )?;

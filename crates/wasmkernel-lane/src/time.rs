@@ -152,11 +152,13 @@ struct State {
     live: u32,
     /// No time map has set `offset` since the last vCPU went.
     stale: bool,
+    /// A map has set `offset` once: a new one may only move the counter forward.
+    set: bool,
 }
 
 /// The machine's one vtimer offset. The first map after every vCPU is gone sets it so the
-/// counter reads the clock's ns * hz / 10^9, so it follows the machine clock across snapshots;
-/// while vCPUs live, maps absorb shifts.
+/// counter reads the clock's ns * hz / 10^9, so it follows the machine clock across snapshots,
+/// but never back; while vCPUs live, maps absorb shifts.
 pub(crate) struct TimeBase {
     s: Mutex<State>,
 }
@@ -169,6 +171,7 @@ impl TimeBase {
                 offset: 0,
                 live: 0,
                 stale: true,
+                set: false,
             }),
         }
     }
@@ -198,8 +201,12 @@ impl TimeBase {
         let (host, ns, _) = reading(clock_ns);
         let mut s = self.state();
         if s.live == 0 && s.stale {
-            s.offset = host.wrapping_sub(tb.ns_to_ticks_floor(ns));
-            s.stale = false;
+            let new = host.wrapping_sub(tb.ns_to_ticks_floor(ns));
+            // A larger offset is a smaller counter: keep the old one then.
+            if !s.set || (new.wrapping_sub(s.offset) as i64) <= 0 {
+                s.offset = new;
+            }
+            (s.set, s.stale) = (true, false);
         }
         let (mult, shift) = tb.mult_shift();
         TimeMap {
@@ -348,6 +355,30 @@ mod tests {
         }
         println!(
             "{n} readings: {fallback} fell back to a midpoint, {ahead} ahead (all of them midpoints)"
+        );
+    }
+
+    /// Every vCPU gone, a map whose clock reads less than the counter's (rounding, a reading's
+    /// window) keeps the old offset; a clock ahead of it (a hold's catch-up) moves it on.
+    #[test]
+    fn a_new_offset_never_steps_the_counter_back() {
+        let t = TimeBase::new();
+        t.map(&|| 5_000_000_000);
+        let first = t.attach();
+        t.detach();
+        t.map(&|| 4_000_000_000);
+        assert_eq!(
+            t.attach(),
+            first,
+            "a clock 1 s behind steps the counter back"
+        );
+        t.detach();
+        t.map(&|| 9_000_000_000);
+        let later = t.attach();
+        let ahead = counter_now(later).wrapping_sub(counter_now(first));
+        assert!(
+            (3 * 24_000_000..5 * 24_000_000).contains(&ahead),
+            "a clock 4 s ahead: {ahead} ticks"
         );
     }
 

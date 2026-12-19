@@ -736,27 +736,127 @@ fn set_pgd_drops_every_translation() {
     r.expect_fault(AccessKind::Exec, CODE + 16);
 }
 
+/// The same tables in a memory, the word `v` at DATA, and the CPU at a load of it.
+fn word_reader(k: &mut MiniKernel, v: u64) {
+    k.load_code(CODE, &[a64::ldr_x(0, 1, 0), a64::svc(0)]);
+    k.map(DATA, pte::USER_R);
+    assert!(k.write_user(DATA, &v.to_le_bytes()));
+    let r = k.regs_mut();
+    (r.pc, r.x[1]) = (CODE, DATA);
+}
+
+/// A page the guest read in the old memory reads the new memory's content after a remap: stage 2
+/// maps the new memory, and no translation of the old one is left.
 #[test]
 fn remap_maps_new_memory_in_place_of_the_old() {
-    let Some(r) = rig() else { return };
+    let Some(mut r) = rig() else { return };
+    word_reader(&mut r.k, 0x1111);
+    assert_eq!(r.run_alone(), SYSCALL);
+    assert_eq!(r.k.regs_mut().x[0], 0x1111);
     let Rig {
         cpu, lane, k, _g, ..
     } = r;
     drop(cpu);
-    let mut k2 = MiniKernel::new(8);
-    k2.load_code(CODE, &[a64::movz(0, 42, 0), a64::svc(0)]);
-    k2.regs_mut().pc = CODE;
+    let mut k2 = MiniKernel::new(MEM_MIB);
+    word_reader(&mut k2, 0x2222);
+    assert_eq!(k2.pa_of(DATA), k.pa_of(DATA), "the same page in both");
     // SAFETY: no vCPU exists; `k2` outlives the Lane, dropped first below.
     unsafe { lane.remap(k2.base(), k2.mem_len()) };
     let mut cpu = LaneCpu::new(lane.clone(), 0);
+    k2.cpu_mut().budget = 1_000_000_000;
     // SAFETY: the Lane now maps `k2`'s memory, which holds both structs.
     let ev = unsafe { cpu.run(k2.cpu_addr(), k2.regs_addr()) };
     assert_eq!(ev, SYSCALL, "fatal {:?}", cpu.fatal());
-    assert_eq!(k2.regs_mut().x[0], 42);
+    assert_eq!(k2.regs_mut().x[0], 0x2222, "the new memory's word");
     assert_eq!(lane.stats().check_mismatches, 0);
     drop(cpu);
     drop(lane);
     drop((k, k2));
+}
+
+/// While CPU 1's vCPU lives, CPU 0 made again (a reset) with a far later clock keeps the machine's
+/// offset, so both read one counter. Once both are made again the next map sets a new one, and a
+/// clock behind the counter then never steps it back.
+#[test]
+fn a_new_offset_waits_for_every_cpu_to_be_made_again() {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut k = MiniKernel::new(MEM_MIB);
+    // SAFETY: the memory lives in `k`, dropped after the Lane below.
+    let lane = match unsafe { Lane::open(k.base(), k.mem_len(), 2, LaneOptions::default()) } {
+        Ok(lane) => lane,
+        Err(off) => {
+            println!("skipped: no usable hypervisor ({off})");
+            return;
+        }
+    };
+    k.load_code(
+        CODE,
+        &[a64::isb(), a64::mrs(0, sr::CNTVCT_EL0), a64::svc(0)],
+    );
+    k.cpu_mut().budget = 1_000_000_000;
+    let (cpu_at, regs_at) = (k.cpu_addr(), k.regs_addr());
+    let ns = |cnt: u64| (u128::from(cnt) * 1_000_000_000 / u128::from(HZ)) as u64;
+    let (early, late) = (machine_clock(1_000_000_000), machine_clock(FAR_AHEAD_NS));
+    // One counter read on `cpu`: the guest's CNTVCT_EL0.
+    let read = |cpu: &mut LaneCpu, k: &mut MiniKernel| {
+        k.regs_mut().pc = CODE;
+        // SAFETY: the Lane maps `k`'s memory, which holds both structs.
+        let ev = unsafe { cpu.run(cpu_at, regs_at) };
+        assert_eq!(ev, SYSCALL, "fatal {:?}", cpu.fatal());
+        k.regs_mut().x[0]
+    };
+    thread::scope(|s| {
+        // CPU 1 on its own thread (L1): `true` runs the reader once, `false` drops its LaneCpu.
+        let (go, runs) = std::sync::mpsc::channel::<bool>();
+        let (ran, done) = std::sync::mpsc::channel::<u32>();
+        let one = lane.clone();
+        let cpu1 = s.spawn(move || {
+            let mut cpu1 = LaneCpu::new(one, 1);
+            while runs.recv() == Ok(true) {
+                // SAFETY: the Lane maps the test's memory, which outlives this scope; the main
+                // thread leaves it alone until `ran` answers.
+                let _ = ran.send(unsafe { cpu1.run(cpu_at, regs_at) });
+            }
+        });
+        let on_cpu1 = |k: &mut MiniKernel| {
+            k.regs_mut().pc = CODE;
+            go.send(true).unwrap();
+            assert_eq!(done.recv().unwrap(), SYSCALL);
+            k.regs_mut().x[0]
+        };
+        let mut cpu0 = LaneCpu::new(lane.clone(), 0);
+        assert_eq!(cpu0.time_map(MAP_PA, &early), 0);
+        let first = read(&mut cpu0, &mut k);
+        on_cpu1(&mut k);
+        drop(cpu0);
+        let mut cpu0 = LaneCpu::new(lane.clone(), 0);
+        assert_eq!(cpu0.time_map(MAP_PA, &late), 0);
+        let c0 = read(&mut cpu0, &mut k);
+        let c1 = on_cpu1(&mut k);
+        assert!(
+            ns(c0).abs_diff(early()) < 1_000_000_000 && c0 <= c1,
+            "CPU 1 alive: CPU 0 {c0}, CPU 1 {c1} (first {first}), the early clock {} ns",
+            early()
+        );
+        go.send(false).unwrap();
+        cpu1.join().expect("CPU 1's thread");
+        drop(cpu0);
+        let mut cpu0 = LaneCpu::new(lane.clone(), 0);
+        assert_eq!(cpu0.time_map(MAP_PA, &late), 0);
+        let moved = read(&mut cpu0, &mut k);
+        assert!(
+            ns(moved).abs_diff(late()) < 1_000_000_000,
+            "every CPU made again: {moved}, the late clock {} ns",
+            late()
+        );
+        drop(cpu0);
+        let mut cpu0 = LaneCpu::new(lane.clone(), 0);
+        assert_eq!(cpu0.time_map(MAP_PA, &early), 0);
+        let after = read(&mut cpu0, &mut k);
+        assert!(after >= moved, "a clock behind: {after} after {moved}");
+    });
+    drop(lane);
+    drop(k);
 }
 
 #[test]

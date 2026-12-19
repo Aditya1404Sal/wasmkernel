@@ -392,3 +392,50 @@ fn open_from_a_snapshot_of_another_cpu_count_is_restore_failed() {
     assert_eq!(two.stats().live, live + 4);
     two.shutdown();
 }
+
+/// The kernel's last word on the native lane in `sb`: `on` or `off`.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn lane_word(sb: &Sandbox) -> String {
+    let cmd = Cmd::new("dmesg | grep -o 'wkcpu: native lane o[nf]*' | tail -n 1").root();
+    let line = stdout(sb, cmd);
+    line.trim()
+        .rsplit(' ')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// On macOS a process has one VM. A fork is a restore into a new machine: it runs on kwemu while
+/// its parent holds the VM, both run on, and a sandbox opened once the parent closed takes it.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn a_sandbox_fork_falls_back_while_the_vm_is_held() {
+    let Some(set) = test_set() else { return };
+    let kernel = set.dir.join("smp.wasm");
+    let probe = b"wasm_driver_wkcpu_init";
+    let lane = fs::read(&kernel).is_ok_and(|k| k.windows(probe.len()).any(|w| w == probe));
+    if !lane {
+        eprintln!(
+            "skipped: set WASMKERNEL_TEST_SET to a set R folder: {} has no lane support",
+            kernel.display()
+        );
+        return;
+    }
+    let sbs = sandboxes(&set, None, |c| {
+        c.cpu_engine = wasmkernel_sandbox::CpuEngine::Auto;
+    });
+    let a = sbs.open("a").unwrap();
+    assert_eq!(lane_word(&a), "on", "the first sandbox takes the VM");
+    stdout(&a, "echo both > before");
+    let b = a.fork("b").unwrap();
+    assert_eq!(lane_word(&b), "off", "the fork while a holds the VM");
+    assert_eq!(lane_word(&a), "on");
+    assert_eq!(stdout(&b, "cat before"), "both\n");
+    stdout(&a, "echo a > only-a");
+    assert_eq!(has(&b, "only-a"), "no\n");
+    a.close().unwrap();
+    let c = sbs.open("c").unwrap();
+    assert_eq!(lane_word(&c), "on", "once a let the VM go");
+    assert_eq!(lane_word(&b), "off");
+    sbs.shutdown();
+}

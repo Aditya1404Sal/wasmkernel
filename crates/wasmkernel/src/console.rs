@@ -201,6 +201,10 @@ pub(crate) struct ResetProbe {
     pub(crate) panic: bool,
     /// That panic comes right after a stop with this exit.
     pub(crate) stop_first: Option<Exit>,
+    /// The next reset fills the memory the lane maps with 0xff before it maps the new one.
+    pub(crate) poison_old_memory: bool,
+    /// The lane's system calls when that reset ended the old core.
+    pub(crate) lane_syscalls: Option<u64>,
 }
 
 impl Control {

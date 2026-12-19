@@ -127,6 +127,33 @@ pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
     })
 }
 
+/// Whether `text` lies in the module's data section (a snapshot's fingerprint, the kernel's
+/// banner), not in a custom section; true for empty `text`, false for bad bytes.
+pub(crate) fn data_holds(wasm: &[u8], text: &[u8]) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
+        return false;
+    }
+    let mut pos = 8;
+    while pos < wasm.len() {
+        let id = wasm[pos];
+        pos += 1;
+        let Ok(size) = leb_u32(wasm, &mut pos) else {
+            return false;
+        };
+        let Some(end) = pos.checked_add(size as usize).filter(|&e| e <= wasm.len()) else {
+            return false;
+        };
+        if id == 11 {
+            return wasm[pos..end].windows(text.len()).any(|w| w == text);
+        }
+        pos = end;
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KernelKind {
     pub smp: bool,
@@ -462,6 +489,29 @@ mod tests {
         }
         assert!(kernel_kind(&w[..w.len() - 1]).is_err());
         assert_eq!(kernel_kind(b"hello world"), Err(LoadError::NotWasm));
+    }
+    /// The banner a snapshot names is looked for in the data only: a custom section, as the
+    /// bundle's SMP patch, never counts.
+    #[test]
+    fn data_holds_reads_the_data_section_only() {
+        let k = wat::parse_str(
+            r#"(module (import "env" "memory" (memory 1 2))
+                 (data (i32.const 64) "Linux version 7 #1 Thu\n"))"#,
+        )
+        .unwrap();
+        assert!(data_holds(&k, b"Linux version 7 #1 Thu"));
+        assert!(data_holds(&k, b""));
+        assert!(!data_holds(&k, b"Linux version 7 #1 SMP Thu"));
+        let mut with_patch = k.clone();
+        with_patch.extend(
+            &module_with(&[("unkernel.kernel.smp.kwpatch", b"Linux version 7 #1 SMP Thu")])[8..],
+        );
+        assert!(!data_holds(&with_patch, b"Linux version 7 #1 SMP Thu"));
+        assert!(data_holds(&with_patch, b"7 #1 Thu"));
+        for n in 0..k.len() {
+            let _ = data_holds(&k[..n], b"Linux");
+        }
+        assert!(!data_holds(b"hello world", b"hello"));
     }
     #[test]
     fn initrd_fit_rule() {

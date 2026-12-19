@@ -758,6 +758,18 @@ fn remap_lane(shared: &Shared, memory: &wasmtime::SharedMemory) {
     }
 }
 
+/// Fills the memory the lane maps with 0xff: after the remap only the new memory is right. Notes
+/// the lane's system calls so far, so a test sees user code run on the lane after the reset.
+#[cfg(test)]
+fn poison_lane_memory(shared: &Shared) {
+    if let LaneSlot::Open(lane, _, old) = &*shared.lane() {
+        shared.control.reset_probe().lane_syscalls = Some(lane.stats().exits_syscall);
+        let (base, len) = cpu::lane_memory(old);
+        // SAFETY: every CPU of the old core has ended and the copy is taken: nothing reads it.
+        unsafe { std::ptr::write_bytes(base, 0xff, len) };
+    }
+}
+
 /// A JIT reset that cannot go on, or a panic of CPU 0, ends the machine: Node's fatal line, exit
 /// 255; the machine's exit, which an earlier one keeps.
 fn fatal(shared: &Shared, why: String) -> Exit {
@@ -878,6 +890,10 @@ fn reset(
                 pages / 16
             )
         })?;
+        #[cfg(test)]
+        if std::mem::take(&mut shared.control.reset_probe().poison_old_memory) {
+            poison_lane_memory(shared);
+        }
         remap_lane(shared, &memory);
         parts.memory = Some(memory);
     }
@@ -1191,8 +1207,8 @@ fn boot(
     let restore = opts.restore.as_deref();
     let asked = asked_cpus(opts);
     // As js/cli.ts: with more than one CPU, a UP kernel that carries the patch becomes the SMP one.
-    // So it does for the lane, which runs a shared memory, also on one CPU; a restore
-    // keeps the kernel of the snapshot's CPU count.
+    // So it does for the lane, which runs a shared memory, also on one CPU; a restore takes the
+    // kernel its snapshot names (the banner), so a 1-CPU lane machine's save gets the SMP one.
     let mut lane = opts.cpu_engine != CpuEngine::Kwemu && restore.is_none();
     // A host with no backend, then a file without the probe, is refused before any kernel is
     // swapped for the lane.
@@ -1203,7 +1219,8 @@ fn boot(
             lane = false;
         }
     }
-    let bytes = derive_smp(bytes, asked > 1 || lane, &log)?;
+    let named = restore.is_some_and(|s| !load::data_holds(&bytes, s.fingerprint.as_bytes()));
+    let bytes = derive_smp(bytes, asked > 1 || lane || named, &log)?;
     let load::KernelFile {
         wasm,
         initrd: bundled_initrd,

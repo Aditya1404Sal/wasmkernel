@@ -1201,4 +1201,6 @@ mod hvf {
             16384 - kwemu.len()
         );
     }
+
+    mod snapshots;
 }

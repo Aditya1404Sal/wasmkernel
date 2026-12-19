@@ -510,10 +510,13 @@ kernel's NR_CPUS).
 kernel keeps every decision. `kwemu` is the default and never touches the
 hypervisor. `auto` and `native` need a set R kernel (it imports
 `unkernel.wasm_driver_wkcpu_init` and `wasmkernel:cpu`) with a shared
-memory, so a 1-CPU machine boots the SMP kernel (from the bundle's patch);
-a restore keeps today's rule. So on arm64 macOS a snapshot of a 1-CPU
-`auto` or `native` machine does not restore yet: the restore picks the UP
-kernel and fails with "saved by another kernel build".
+memory, so a 1-CPU machine boots the SMP kernel (from the bundle's patch).
+A restore takes the kernel its snapshot names: when the snapshot's
+fingerprint (the kernel's banner) is not in the file's data section, the
+bundle's SMP kernel is derived, so a 1-CPU `auto` or `native` machine's
+save restores from the same bundle on any engine. Node's CLI picks the UP
+kernel for one CPU and refuses such a save; it restores it with `--kernel
+smp.wasm`.
 
 - The probe on CPU 0 opens the process's one VM (`Lane::open`). `auto`
   logs `[host] native lane: off (WHY); kwemu runs user code` and goes on;
@@ -530,6 +533,20 @@ kernel and fails with "saved by another kernel build".
 - Each CPU thread makes its `LaneCpu` at its first `wasmkernel:cpu` call
   (L1); a call with the lane off is a fatal, exit 255. `run` is a stop
   point. An IPI kicks the target vCPU.
+- Snapshots do not change: the VM, the vCPUs and the shadows are never
+  saved, and every CPU is out of `run` at the point. A restore's
+  `kw_resume` probes again on CPU 0, so it takes the engine of the machine
+  it lands on: a lane save restores on kwemu and in Node, and a kwemu or
+  Node save of the SMP kernel on the lane (a UP kernel's memory is not
+  shared, so its saves stay on kwemu). `reset` drops the CPU's whole
+  `LaneCpu`, made again at its next call. The vtimer offset changes only
+  at a time map made while no vCPU of the machine exists: it puts the
+  counter on the machine clock (restored at a restore), and never moves
+  it back. A JIT reset keeps the machine's VM: once every CPU of the old
+  core has dropped its `LaneCpu`, `Lane::remap` maps the new memory in
+  place of the old (it refuses while a `LaneCpu` exists), and the
+  re-probe takes the lane again. A sandbox fork is a restore into a new
+  machine, so it runs on kwemu while its parent holds the VM.
 - `--lane-check` (needs `auto` or `native`) compares the shadow tables
   with the kernel's page tables at every entry and checks each new leaf a
   fill writes against its PTE; `--stats` adds `[host] lane: exits N
@@ -541,9 +558,11 @@ kernel and fails with "saved by another kernel build".
   scripts/hypervisor.entitlements -s - -f BIN`.
 - `lanetest.rs` holds the lane's machine tests; they take one process-wide
   lock, since a process has one VM. Its `hvf` tests boot set R's
-  `smp.wasm` from `UNKERNEL_TEST_SMP_KERNEL`; with a set Q kernel there
-  they print `skipped: ... has no lane support`, the one skip the check
-  allows for them, since set Q is the pinned set and has no lane.
+  `smp.wasm` from `UNKERNEL_TEST_SMP_KERNEL`, and its snapshot tests
+  (`lanetest/hvf/snapshots.rs`) the bundle from `UNKERNEL_TEST_KERNEL`;
+  with a set Q kernel there they print
+  `skipped: ... has no lane support`, the one skip the check allows for
+  them, since set Q is the pinned set and has no lane.
 
 ## JIT
 
@@ -2777,7 +2796,7 @@ The `rust` blocks of `README.md` and `crates/wasmkernel-sandbox/README.md` are d
 
 The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root) and the lane's tests on a kernel set without lane support (`has no lane support`: set Q on macOS; set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL` runs them). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set Q's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
 
-On an arm64 Mac the lane's tests (`lanetest.rs`) need set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL`, and two folders, or they print `skipped: set NAME`: `WASMKERNEL_TEST_LANE_GUESTS` (the lane's test guests, built as below) and `WASMKERNEL_TEST_SET_Q` (set Q's folder, which the run of set R with the lane off is compared against). `WASMKERNEL_TEST_STRESS_SECS` shortens `shootdown_stress_for_five_minutes` (300 s) while iterating; the check runs it whole.
+On an arm64 Mac the lane's tests (`lanetest.rs`) need set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL`, and two folders, or they print `skipped: set NAME`: `WASMKERNEL_TEST_LANE_GUESTS` (the lane's test guests, built as below) and `WASMKERNEL_TEST_SET_Q` (set Q's folder, which the run of set R with the lane off is compared against). `WASMKERNEL_TEST_STRESS_SECS` shortens `shootdown_stress_for_five_minutes` (300 s) while iterating; the check runs it whole. The crossing tests also need `WASMKERNEL_TEST_NODE` (a node binary) with `UNKERNEL_DIR` (Node's CLI restores a save made on the lane) and `WASMKERNEL_TEST_LANE_SNAPSHOTS` (a folder with Node's `smp1-console.kwsnap` and `smp2-console.kwsnap`: set R's `smp.wasm` on 1 and 2 CPUs, base.cpio's shell with `X=kept`, as Node's console saves of `UNKERNEL_TEST_NODE_SNAPSHOTS`). The sandbox's `a_sandbox_fork_falls_back_while_the_vm_is_held` needs `WASMKERNEL_TEST_SET` to be set R; with set Q it prints `has no lane support`.
 
 `--all-features` turns on `zstd` and `wash-runtime-features`, so the tests
 and clippy see the build that wash-runtime makes; the first clippy line checks the
@@ -2908,6 +2927,8 @@ instruction can run stale on a real CPU). Then:
 ```sh
 export WASMKERNEL_TEST_LANE_GUESTS=OUT
 export WASMKERNEL_TEST_SET_Q=<set Q's folder>
+export WASMKERNEL_TEST_NODE=<a node binary> UNKERNEL_DIR=<an unkernel checkout>
+export WASMKERNEL_TEST_LANE_SNAPSHOTS=<a folder of Node's saves of set R's smp.wasm>
 export WASMKERNEL_TEST_STRESS_SECS=30    # optional, while iterating
 ```
 

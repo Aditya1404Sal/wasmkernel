@@ -144,7 +144,7 @@ impl std::fmt::Debug for Ran {
     }
 }
 
-fn stop_snapshot() -> SnapshotOptions {
+pub(crate) fn stop_snapshot() -> SnapshotOptions {
     SnapshotOptions {
         stop: true,
         ..SnapshotOptions::default()
@@ -153,7 +153,7 @@ fn stop_snapshot() -> SnapshotOptions {
 
 /// The machine's exit within `limit`, else it is stopped with 124; returned once the end's
 /// lines (`--stats`, the channel's) are in the log.
-fn ended(m: &Machine, limit: Duration) -> Exit {
+pub(crate) fn ended(m: &Machine, limit: Duration) -> Exit {
     match m.wait_timeout(limit) {
         Some(_) => m.join(),
         None => m.stop(Exit {
@@ -163,7 +163,7 @@ fn ended(m: &Machine, limit: Duration) -> Exit {
     }
 }
 
-fn assert_stopped_after_the_snapshot(exit: &Exit, log: &str) {
+pub(crate) fn assert_stopped_after_the_snapshot(exit: &Exit, log: &str) {
     let got = (exit.code, exit.reason.as_str());
     assert_eq!(got, (0, "stopped after a snapshot"), "{log}");
     assert!(!log.contains("did not stop"), "{log}");
@@ -344,12 +344,12 @@ fn smp_options_with(
 }
 
 /// Waits for the shell (typing a line until it answers).
-fn ready(s: &Started) {
+pub(crate) fn ready(s: &Started) {
     type_until(&s.ctl, &s.out, "echo ready-$((6*7))\n", "ready-42", LIMIT);
 }
 
 /// Types `cmd` once and returns its output, between marks that the typed line's echo lacks.
-fn sh(s: &Started, cmd: &str, limit: Duration) -> String {
+pub(crate) fn sh(s: &Started, cmd: &str, limit: Duration) -> String {
     let n = MARK.fetch_add(1, Ordering::Relaxed);
     let (open, close) = (format!("Q{}Q", n + n), format!("Z{}Z", n * 7));
     s.ctl
