@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! The HTTP API through `tower::ServiceExt::oneshot`, no socket. Each test has its own
+//! `state_dir`; the tests that start a sandbox need the real kernel.
+
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use wasmkernel_server::clock::SystemClock;
+use wasmkernel_server::config::ServerConfig;
+use wasmkernel_server::http;
+use wasmkernel_server::service::Service;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("wks-http-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        TempDir(d)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Api {
+    app: Router,
+    cfg: ServerConfig,
+    dir: TempDir,
+}
+
+const KEY_A: &str = "test-a-key";
+const KEY_B: &str = "test-b-key";
+
+/// The example config with a temporary `state_dir` and, when set, the test kernel.
+fn config(dir: &Path) -> ServerConfig {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+    let mut cfg = ServerConfig::load(&example).unwrap();
+    cfg.state_dir = dir.to_path_buf();
+    if let Some(set) = std::env::var_os("WASMKERNEL_TEST_SET") {
+        cfg.kernel_sets
+            .insert(cfg.kernel_set.clone(), PathBuf::from(set));
+    }
+    cfg
+}
+
+fn api() -> Api {
+    let dir = TempDir::new();
+    let cfg = config(&dir.0);
+    let app = http::router(Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock))));
+    Api { app, cfg, dir }
+}
+
+/// An API for a test that starts sandboxes; None after the skip line without a kernel.
+fn kernel_api() -> Option<Api> {
+    if std::env::var_os("WASMKERNEL_TEST_SET").is_none() {
+        eprintln!("skipped: set WASMKERNEL_TEST_SET");
+        return None;
+    }
+    Some(api())
+}
+
+struct Reply {
+    status: StatusCode,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("not json ({e}): {:?}", String::from_utf8_lossy(&self.body)))
+    }
+
+    fn error_kind(&self) -> String {
+        self.json()["error"]["kind"].as_str().unwrap().to_string()
+    }
+}
+
+struct Call<'a> {
+    method: &'a str,
+    path: &'a str,
+    key: Option<&'a str>,
+    idem: Option<&'a str>,
+    body: Vec<u8>,
+}
+
+fn call<'a>(method: &'a str, path: &'a str) -> Call<'a> {
+    Call {
+        method,
+        path,
+        key: Some(KEY_A),
+        idem: None,
+        body: Vec::new(),
+    }
+}
+
+impl<'a> Call<'a> {
+    fn key(mut self, key: Option<&'a str>) -> Self {
+        self.key = key;
+        self
+    }
+    fn idem(mut self, idem: &'a str) -> Self {
+        self.idem = Some(idem);
+        self
+    }
+    fn json(mut self, v: Value) -> Self {
+        self.body = serde_json::to_vec(&v).unwrap();
+        self
+    }
+    fn raw(mut self, body: Vec<u8>) -> Self {
+        self.body = body;
+        self
+    }
+}
+
+async fn send(app: &Router, c: Call<'_>) -> Reply {
+    let mut req = Request::builder().method(c.method).uri(c.path);
+    if let Some(k) = c.key {
+        req = req.header("authorization", format!("Bearer {k}"));
+    }
+    if let Some(i) = c.idem {
+        req = req.header("idempotency-key", i);
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::from(c.body)).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_string());
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    Reply {
+        status,
+        content_type,
+        body,
+    }
+}
+
+fn b64(bytes: &[u8]) -> String {
+    wasmkernel_server::b64::encode(bytes)
+}
+
+fn unb64(s: &str) -> Vec<u8> {
+    wasmkernel_server::b64::decode(s).unwrap()
+}
+
+fn idem_files(dir: &Path) -> usize {
+    fs::read_dir(dir.join("idempotency")).map_or(0, |d| d.count())
+}
+
+#[tokio::test]
+async fn no_key_is_401() {
+    let t = api();
+    for c in [
+        call("GET", "/v1/account").key(None),
+        call("GET", "/v1/sandboxes").key(None),
+        call("POST", "/v1/sandboxes").key(None).json(json!({})),
+    ] {
+        let r = send(&t.app, c).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(r.error_kind(), "unauthorized");
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_key_is_401() {
+    let t = api();
+    let r = send(&t.app, call("GET", "/v1/account").key(Some("nope"))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.error_kind(), "unauthorized");
+    // The right key works, and shows the account.
+    let r = send(&t.app, call("GET", "/v1/account")).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let v = r.json();
+    assert_eq!(v["id"], "test-a");
+    assert_eq!(v["plan"]["max_cpus"], 4);
+    assert_eq!(v["use"]["live"], 0);
+}
+
+#[tokio::test]
+async fn over_cap_is_400_with_the_cap_in_the_message() {
+    let t = api();
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"cpus": 8})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.error_kind(), "over-cap");
+    let msg = r.json()["error"]["message"].as_str().unwrap().to_string();
+    assert!(msg.contains("cap of 4"), "{msg}");
+}
+
+#[tokio::test]
+async fn a_reused_key_with_another_body_is_422() {
+    let t = api();
+    let first = send(
+        &t.app,
+        call("POST", "/v1/sandboxes")
+            .idem("k1")
+            .json(json!({"cpus": 8})),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::BAD_REQUEST);
+    let other = send(
+        &t.app,
+        call("POST", "/v1/sandboxes")
+            .idem("k1")
+            .json(json!({"cpus": 16})),
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(other.error_kind(), "idempotency-key-reused");
+    // Another path under the same key is another request too.
+    let other = send(
+        &t.app,
+        call("POST", "/v1/sandboxes/x/keep")
+            .idem("k1")
+            .json(json!({"cpus": 8})),
+    )
+    .await;
+    assert_eq!(other.error_kind(), "idempotency-key-reused");
+    // The same request replays the stored answer exactly.
+    let again = send(
+        &t.app,
+        call("POST", "/v1/sandboxes")
+            .idem("k1")
+            .json(json!({"cpus": 8})),
+    )
+    .await;
+    assert_eq!(
+        (again.status, &again.body, &again.content_type),
+        (first.status, &first.body, &first.content_type)
+    );
+    // Another account's same key is its own entry.
+    let b = send(
+        &t.app,
+        call("POST", "/v1/sandboxes")
+            .key(Some(KEY_B))
+            .idem("k1")
+            .json(json!({"cpus": 16})),
+    )
+    .await;
+    assert_eq!(b.status, StatusCode::BAD_REQUEST, "{:?}", b.json());
+}
+
+#[tokio::test]
+async fn the_stored_answer_outlives_the_router_and_is_dropped_after_a_day() {
+    let t = api();
+    let req = || {
+        call("POST", "/v1/sandboxes")
+            .idem("k2")
+            .json(json!({"cpus": 8}))
+    };
+    let first = send(&t.app, req()).await;
+    assert_eq!(idem_files(&t.dir.0), 1);
+    let name = fs::read_dir(t.dir.0.join("idempotency"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // The file name is a SHA-256 hex: the key names no path.
+    let stem = name.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(
+        stem.len() >= 64 && stem[..64].bytes().all(|b| b.is_ascii_hexdigit()),
+        "{stem}"
+    );
+
+    let app2 = http::router(Arc::new(Service::new(t.cfg.clone(), Arc::new(SystemClock))));
+    let again = send(&app2, req()).await;
+    assert_eq!((again.status, &again.body), (first.status, &first.body));
+
+    // A stored answer older than 24 hours is dropped on read: the request runs again.
+    let mut v: Value = serde_json::from_slice(&fs::read(&name).unwrap()).unwrap();
+    v["stored_at"] = json!(1);
+    fs::write(&name, serde_json::to_vec(&v).unwrap()).unwrap();
+    let fresh = send(&app2, req().idem("k2")).await;
+    assert_eq!(fresh.status, StatusCode::BAD_REQUEST);
+    let v: Value = serde_json::from_slice(&fs::read(&name).unwrap()).unwrap();
+    assert!(v["stored_at"].as_u64().unwrap() > 1_000_000_000);
+}
+
+#[tokio::test]
+async fn a_call_without_a_key_runs_and_a_get_is_never_stored() {
+    let t = api();
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"cpus": 8})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = send(&t.app, call("GET", "/v1/account").idem("g1")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(idem_files(&t.dir.0), 0);
+}
+
+#[tokio::test]
+async fn bad_requests_name_a_kind_and_no_host_path() {
+    let t = api();
+    let r = send(&t.app, call("POST", "/v1/sandboxes").raw(b"{nope".to_vec())).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.error_kind(), "out-of-range");
+    let r = send(&t.app, call("GET", "/v1/nothing")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "a b"})),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::BAD_REQUEST, "bad-name".into())
+    );
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"template": "nope"})),
+    )
+    .await;
+    assert_eq!(r.error_kind(), "unknown-template");
+    let r = send(&t.app, call("GET", "/v1/sandboxes/x/files")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes/x/run").json(json!({"script": "true", "stdin_b64": "!!"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn unknown_sandbox_is_404_and_taken_name_is_409() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(&t.app, call("GET", "/v1/sandboxes/ghost")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.error_kind(), "not-found");
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes/ghost/run").json(json!({"script": "true"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "dup"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "dup"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.error_kind(), "name-taken");
+    // Another account does not see it.
+    let r = send(&t.app, call("GET", "/v1/sandboxes/dup").key(Some(KEY_B))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = send(&t.app, call("DELETE", "/v1/sandboxes/dup")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert!(r.body.is_empty());
+}
+
+#[tokio::test]
+async fn idempotent_create_returns_the_first_answer() {
+    let Some(t) = kernel_api() else { return };
+    let first = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").idem("c1").json(json!({})),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{:?}", first.json());
+    let v = first.json();
+    let name = v["name"].as_str().unwrap().to_string();
+    assert_eq!(v["keep"], false);
+    assert!(v["created_at"].is_u64() && v["expires_at"].is_u64(), "{v}");
+    assert_eq!(v["template"], "minimal");
+
+    let second = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").idem("c1").json(json!({})),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::CREATED);
+    assert_eq!(second.body, first.body);
+    let list = send(&t.app, call("GET", "/v1/sandboxes")).await.json();
+    let names: Vec<&str> = list["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [name.as_str()]);
+    let r = send(&t.app, call("DELETE", &format!("/v1/sandboxes/{name}"))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_key_in_flight_waits_and_replays() {
+    let Some(t) = kernel_api() else { return };
+    let req = || call("POST", "/v1/sandboxes").idem("flight").json(json!({}));
+    let (a, b, c) = tokio::join!(
+        send(&t.app, req()),
+        send(&t.app, req()),
+        send(&t.app, req())
+    );
+    assert_eq!(a.status, StatusCode::CREATED, "{:?}", a.json());
+    assert_eq!((&a.body, &a.body), (&b.body, &c.body));
+    let list = send(&t.app, call("GET", "/v1/sandboxes")).await.json();
+    assert_eq!(list["sandboxes"].as_array().unwrap().len(), 1);
+    let name = a.json()["name"].as_str().unwrap().to_string();
+    send(&t.app, call("DELETE", &format!("/v1/sandboxes/{name}"))).await;
+}
+
+#[tokio::test]
+async fn binary_stdout_round_trips() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "bin"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes/bin/run").json(json!({"script": "printf '\\377\\376'"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let v = r.json();
+    assert_eq!(unb64(v["stdout_b64"].as_str().unwrap()), [0xff, 0xfe]);
+    assert_eq!(v["exit"], json!({"kind": "status", "code": 0}));
+    assert_eq!(v["truncated"], false);
+    assert!(v["duration_ms"].is_u64());
+    assert_eq!(v["blocked"], json!([]));
+
+    // Stdin and exit codes.
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes/bin/run").json(json!({
+            "script": "cat; exit 3",
+            "stdin_b64": b64(&[0, 1, 2, 0xff]),
+        })),
+    )
+    .await;
+    let v = r.json();
+    assert_eq!(unb64(v["stdout_b64"].as_str().unwrap()), [0, 1, 2, 0xff]);
+    assert_eq!(v["exit"], json!({"kind": "status", "code": 3}));
+
+    // Files: raw bytes in, raw bytes out; a missing file is a file-error.
+    let data: Vec<u8> = (0..=255u8).collect();
+    let r = send(
+        &t.app,
+        call("PUT", "/v1/sandboxes/bin/files?path=/root/blob")
+            .idem("put1")
+            .raw(data.clone()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json(), json!({"bytes": 256}));
+    let r = send(
+        &t.app,
+        call("GET", "/v1/sandboxes/bin/files?path=/root/blob"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.content_type.as_deref(), Some("application/octet-stream"));
+    assert_eq!(r.body, data);
+    let r = send(
+        &t.app,
+        call("GET", "/v1/sandboxes/bin/files?path=/root/none"),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::BAD_REQUEST, "file-error".into())
+    );
+
+    // A body past axum's 2 MB default goes through.
+    let big = vec![7u8; 3 << 20];
+    let r = send(
+        &t.app,
+        call("PUT", "/v1/sandboxes/bin/files?path=/root/big").raw(big.clone()),
+    )
+    .await;
+    assert_eq!(r.json(), json!({"bytes": 3 << 20}));
+    let r = send(
+        &t.app,
+        call("GET", "/v1/sandboxes/bin/files?path=/root/big"),
+    )
+    .await;
+    assert!(r.body == big);
+
+    // Keep, fork, account.
+    let r = send(&t.app, call("POST", "/v1/sandboxes/bin/keep")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["kept"], true);
+    assert!(r.json()["saved_bytes"].as_u64().unwrap() > 0);
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes/bin/fork").json(json!({"new_name": "kid"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    assert_eq!(r.json()["name"], "kid");
+    let acct = send(&t.app, call("GET", "/v1/account")).await.json();
+    assert_eq!(acct["use"]["live"], 2);
+    assert_eq!(acct["use"]["kept"], 1);
+    let shown = send(&t.app, call("GET", "/v1/sandboxes/bin")).await.json();
+    assert_eq!(
+        (shown["keep"].clone(), shown["expires_at"].clone()),
+        (json!(true), Value::Null)
+    );
+    for n in ["bin", "kid"] {
+        send(&t.app, call("DELETE", &format!("/v1/sandboxes/{n}"))).await;
+    }
+}
