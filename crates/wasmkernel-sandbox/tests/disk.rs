@@ -50,8 +50,13 @@ fn a_write_past_the_disk_size_fails() {
     let dir = TempDir::new();
     let Some(sbs) = sandboxes(&dir) else { return };
     let sb = sbs.open("a").unwrap();
-    let cmd = Cmd::new("dd if=/dev/zero of=/root/big bs=1M count=1100").root();
-    let out = sb.run(cmd, Limits::default()).unwrap();
+    // 900 MiB do not fit the 512 MiB memory-backed root, so this proves the root is on the disk.
+    let fill = Cmd::new("dd if=/dev/zero of=/root/big bs=1M count=900 && sync").root();
+    let out = sb.run(fill, Limits::default()).unwrap();
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    // The 1024 MiB disk has about 980 MiB free: 200 MiB more do not fit.
+    let more = Cmd::new("dd if=/dev/zero of=/root/big2 bs=1M count=200").root();
+    let out = sb.run(more, Limits::default()).unwrap();
     assert_ne!(out.exit, Exit::Status(0), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("No space left on device"), "{err}");
