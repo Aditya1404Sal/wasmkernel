@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use wasmkernel::{Control, DataArg, Exit as MachineExit, KernelSet, Machine, Snapshot};
 
-use crate::base::{self, BaseCell};
+use crate::base::{self, BaseCell, BaseDisk};
 use crate::command::end_reason;
 use crate::config::{Config, Stats};
 use crate::disk;
@@ -234,6 +234,10 @@ impl Inner {
         };
         let id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
         let default_owner = Arc::new(OwnerState::new(id, default));
+        let paths = config.save_dir.as_deref().map(Paths::new);
+        if let Some(paths) = &paths {
+            paths.clear_live();
+        }
         let registry = Registry {
             shut: false,
             slots: 0,
@@ -244,7 +248,7 @@ impl Inner {
                 free: Mutex::new(config.limits.concurrent_starts),
                 freed: Condvar::new(),
             },
-            paths: config.save_dir.as_deref().map(Paths::new),
+            paths,
             config,
             set,
             registry: Mutex::new(registry),
@@ -302,12 +306,15 @@ impl Inner {
                 control
             };
             self.bases_built.fetch_add(1, Ordering::SeqCst);
-            let disk = self
+            let files = self
                 .paths
                 .as_ref()
                 .filter(|_| self.config.data_disk_mib.is_some())
-                .map(|paths| paths.base_disk(&key));
-            let made = base::build(&self.config, &self.set, control, covered, disk.as_deref());
+                .map(|paths| (paths.base_disk(&key), paths.base(&key)));
+            let disk = files
+                .as_ref()
+                .map(|(file, snapshot)| BaseDisk { file, snapshot });
+            let made = base::build(&self.config, &self.set, control, covered, disk);
             *lock(&self.building) = None;
             let made = made?;
             if let Some(paths) = &self.paths
@@ -512,7 +519,15 @@ impl Inner {
             }
         }
         slot.notify();
+        self.drop_disk(slot);
         self.release(owner);
+    }
+
+    /// Removes the live data disk `slot` recorded, after its machine has ended; none is fine.
+    fn drop_disk(&self, slot: &Slot) {
+        if let Some(file) = slot.take_disk() {
+            disk::remove(&file);
+        }
     }
 
     /// The machine of `slot`: from its saved state if it has one, else from the base unless
@@ -541,8 +556,8 @@ impl Inner {
             None => Source::Base(self.base(true)?),
         };
         let _permit = self.permits.acquire();
-        let data = match (&source, &self.paths, self.config.data_disk_mib) {
-            (Source::Base(_), Some(paths), Some(_)) => Some(self.new_disk(paths, owner, slot)?),
+        let data = match (&self.paths, self.config.data_disk_mib) {
+            (Some(paths), Some(_)) => Some(self.new_disk(paths, owner, slot, &source)?),
             _ => None,
         };
         let (snap, opened) = match source {
@@ -569,21 +584,47 @@ impl Inner {
         Ok((machine, opened))
     }
 
-    /// The data disk of a new sandbox: a clone of the base's, at a path no other start has had.
-    fn new_disk(&self, paths: &Paths, owner: &OwnerState, slot: &Slot) -> Result<DataArg, Error> {
-        let key = base::base_key(&self.config, &self.set);
+    /// The data disk of a start: a clone of the base's disk for a new sandbox, of the saved disk
+    /// for a restored one (the saved disk is never written), at a path no other start has had.
+    fn new_disk(
+        &self,
+        paths: &Paths,
+        owner: &OwnerState,
+        slot: &Slot,
+        source: &Source,
+    ) -> Result<DataArg, Error> {
         static STARTS: AtomicU64 = AtomicU64::new(0);
+        let from = match source {
+            Source::Base(_) => paths.base_disk(&base::base_key(&self.config, &self.set)),
+            Source::Saved(_) => {
+                let saved = paths.saved_disk(&owner.okey, slot.name());
+                if !disk::exists(&saved) {
+                    return Err(Error::RestoreFailed(format!(
+                        "the saved disk {} is missing",
+                        saved.display()
+                    )));
+                }
+                saved
+            }
+        };
+        let restored = matches!(source, Source::Saved(_));
+        let fail = |e: std::io::Error| match restored {
+            true => Error::RestoreFailed(format!("the saved disk was not copied: {e}")),
+            false => Error::Other(format!("the data disk was not made: {e}")),
+        };
+        // A slot that starts again (a wake) has no machine on its earlier disk.
+        self.drop_disk(slot);
         let n = STARTS.fetch_add(1, Ordering::Relaxed);
         let file = paths.live_disk(&owner.okey, slot.name(), n);
-        let cloned = match file.parent() {
+        match file.parent() {
             Some(dir) => std::fs::create_dir_all(dir),
             None => Ok(()),
         }
         .and_then(|()| {
             disk::remove(&file);
-            disk::clone(&paths.base_disk(&key), &file)
-        });
-        cloned.map_err(|e| Error::Other(format!("the data disk was not made: {e}")))?;
+            disk::clone(&from, &file)
+        })
+        .map_err(fail)?;
         slot.set_disk(&file);
         Ok(DataArg {
             file,
@@ -723,6 +764,7 @@ impl Inner {
             }
         }
         drop(machine);
+        self.drop_disk(slot);
         self.live.fetch_sub(1, Ordering::SeqCst);
         self.release(owner);
         // Last: the subscriber is embedder code, and a panic in it must not keep the slots.
@@ -867,7 +909,9 @@ impl Inner {
                 Closing::Suspended,
             );
         }
-        store::delete_saved(paths, &owner.okey, name)
+        store::delete_saved(paths, &owner.okey, name)?;
+        disk::remove(&paths.saved_disk(&owner.okey, name));
+        Ok(())
     }
 
     pub(crate) fn save_paths(&self) -> Result<&Paths, Error> {
@@ -950,6 +994,8 @@ impl Inner {
             self.live.fetch_sub(1, Ordering::SeqCst);
             self.release(owner);
         }
+        // Its machine has ended (a suspended sandbox has none).
+        self.drop_disk(slot);
         Ok(())
     }
 

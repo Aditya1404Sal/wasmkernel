@@ -116,6 +116,11 @@ mod slot;
 mod store;
 #[cfg(test)]
 mod testing;
+/// The unit tests have their own `testing` above.
+#[cfg(not(test))]
+#[doc(hidden)]
+#[path = "testing_hooks.rs"]
+pub mod testing;
 
 use std::fmt;
 use std::sync::Arc;

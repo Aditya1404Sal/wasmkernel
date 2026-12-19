@@ -78,9 +78,19 @@ impl Paths {
     }
 
     /// The saved sandbox's data disk.
-    #[allow(dead_code)]
     pub(crate) fn saved_disk(&self, okey: &str, name: &str) -> PathBuf {
         self.owner_dir(okey).join(format!("{name}{DISK_SUFFIX}"))
+    }
+
+    /// Removes every live disk a process left: no live sandbox outlives its process. Only the
+    /// live folder; the base and the saved states stay.
+    pub(crate) fn clear_live(&self) {
+        let live = self.root.join("v1").join("live");
+        if let Err(e) = std::fs::remove_dir_all(&live)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!("the live disks in {} were not removed: {e}", live.display());
+        }
     }
 
     pub(crate) fn owner_dir(&self, okey: &str) -> PathBuf {
@@ -94,7 +104,7 @@ impl Paths {
 }
 
 /// `<file>.kwsnap.zst` -> `<file>.json`.
-fn sidecar(snapshot: &Path) -> PathBuf {
+pub(crate) fn sidecar(snapshot: &Path) -> PathBuf {
     let text = snapshot.to_string_lossy();
     PathBuf::from(format!(
         "{}.json",

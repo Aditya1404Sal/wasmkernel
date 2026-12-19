@@ -70,8 +70,20 @@ impl Inner {
         Ok(opened)
     }
 
+    /// A snapshot a caller keeps has no data disk, so with one configured there are no such
+    /// snapshots.
+    fn no_free_snapshot(&self) -> Result<(), Error> {
+        match self.config.data_disk_mib {
+            Some(_) => Err(Error::NotSupported(
+                "a free-standing snapshot has no data disk".into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// A live copy of the sandbox `name`'s state, by fork's rule; the machine runs on.
     pub(crate) fn snapshot(&self, owner: &OwnerState, name: &str) -> Result<Arc<Snapshot>, Error> {
+        self.no_free_snapshot()?;
         let held = self.begin_op(owner, name, Op::Snapshot)?;
         let _permit = self.permits.acquire();
         self.state_now(owner, name, held, "snapshot")
@@ -84,6 +96,7 @@ impl Inner {
         name: &str,
         snap: Arc<Snapshot>,
     ) -> Result<Opened, Error> {
+        self.no_free_snapshot()?;
         let (slot, inflight) = self.claim_new(owner, name)?;
         let booted = {
             let _permit = self.permits.acquire();

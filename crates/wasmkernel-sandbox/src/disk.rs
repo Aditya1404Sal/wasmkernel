@@ -157,7 +157,6 @@ pub(crate) fn remove(path: &Path) {
 }
 
 /// What the file takes on the host: its allocated blocks, not its length.
-#[allow(dead_code)]
 pub(crate) fn allocated_bytes(path: &Path) -> io::Result<u64> {
     Ok(File::open(path)?.metadata()?.blocks() * 512)
 }

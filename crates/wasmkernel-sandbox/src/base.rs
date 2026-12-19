@@ -23,6 +23,7 @@ use crate::maps::{self, Reservation};
 use crate::options::options;
 use crate::save::snapshot_now;
 use crate::slot::{LogLines, Ring, RingWriter, last_line, lock, split_lines};
+use crate::store;
 
 /// The guest's `threads-max` stays this far below `max_tasks`: at most 5 more host tasks than guest
 /// threads were seen at 1, 2 and 4 CPUs, plus 16, rounded up to 16, at least 32 (Ruling 10).
@@ -166,7 +167,7 @@ pub(crate) fn build(
     set: &KernelSet,
     control: Arc<Control>,
     covered: bool,
-    disk: Option<&Path>,
+    disk: Option<BaseDisk<'_>>,
 ) -> Result<Arc<Snapshot>, Error> {
     let prefix = cfg.log_prefix.as_str();
     let began = Instant::now();
@@ -179,11 +180,11 @@ pub(crate) fn build(
         true => None,
         false => Some(Reservation::take(maps::budget_of(cfg))?),
     };
-    let (data, template) = match (disk, cfg.data_disk_mib) {
-        (Some(file), Some(mib)) => {
-            let template = prepare_disk(file, mib)?;
+    let (data, template) = match (&disk, cfg.data_disk_mib) {
+        (Some(disk), Some(mib)) => {
+            let template = prepare_disk(disk, mib)?;
             let data = DataArg {
-                file: file.to_path_buf(),
+                file: disk.file.to_path_buf(),
                 template: Some(template.clone()),
             };
             (Some(data), Some(template))
@@ -206,7 +207,13 @@ pub(crate) fn build(
     if let Some(template) = &template {
         let _ = std::fs::remove_file(template);
     }
-    let machine = started?;
+    // A base that fails leaves no half-made disk for a later start to find.
+    let discard = || {
+        if let Some(disk) = &disk {
+            disk::remove(disk.file);
+        }
+    };
+    let machine = started.inspect_err(|_| discard())?;
     let made = make(cfg, &machine);
     machine.stop(MachineExit {
         code: 0,
@@ -218,21 +225,40 @@ pub(crate) fn build(
             tracing::info!("{prefix}: the base is ready after {secs:.1} s");
             Ok(snap)
         }
-        Err(e) => Err(Error::Other(format!(
-            "{e}; the console's end: {}",
-            last_line(&ring.text())
-        ))),
+        Err(e) => {
+            discard();
+            Err(Error::Other(format!(
+                "{e}; the console's end: {}",
+                last_line(&ring.text())
+            )))
+        }
     }
 }
 
-/// Clears an old base disk and writes the template for one of `mib` MiB beside it; its path.
-fn prepare_disk(file: &Path, mib: u32) -> Result<PathBuf, Error> {
+/// Where the base's data disk goes, and the saved base state that belongs to the disk it replaces.
+pub(crate) struct BaseDisk<'a> {
+    pub(crate) file: &'a Path,
+    pub(crate) snapshot: &'a Path,
+}
+
+/// Clears the old base state and disk and writes the template for one of `mib` MiB beside the
+/// disk; its path. The state goes first: left behind, it would pair with the rebuilt disk and
+/// every start would fail with no rebuild.
+fn prepare_disk(disk: &BaseDisk<'_>, mib: u32) -> Result<PathBuf, Error> {
     let fail = |e: std::io::Error| Error::Other(format!("base: the data disk was not made: {e}"));
-    if let Some(dir) = file.parent() {
+    if let Some(dir) = disk.file.parent() {
         std::fs::create_dir_all(dir).map_err(fail)?;
     }
-    disk::remove(file);
-    let template = file.with_extension("kwsparse");
+    for old in [disk.snapshot.to_path_buf(), store::sidecar(disk.snapshot)] {
+        std::fs::remove_file(&old)
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            })
+            .map_err(fail)?;
+    }
+    disk::remove(disk.file);
+    let template = disk.file.with_extension("kwsparse");
     disk::make(&template, mib).map_err(fail)?;
     Ok(template)
 }
@@ -445,6 +471,34 @@ fn run_prepare(cfg: &Config, machine: &Machine) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_base_disk_clears_the_old_state_and_disk() {
+        let dir = std::env::temp_dir().join(format!("wks-prep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, snapshot) = (dir.join("k.kwdisk"), dir.join("k.kwsnap.zst"));
+        let old = [
+            file.clone(),
+            dir.join("k.kwdisk.kwsnap"),
+            snapshot.clone(),
+            dir.join("k.json"),
+        ];
+        for f in &old {
+            std::fs::write(f, b"old").unwrap();
+        }
+        let template = prepare_disk(
+            &BaseDisk {
+                file: &file,
+                snapshot: &snapshot,
+            },
+            1024,
+        )
+        .unwrap();
+        assert!(old.iter().all(|f| !f.exists()), "{old:?}");
+        assert!(template.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_base_key_text_is_the_specs() {

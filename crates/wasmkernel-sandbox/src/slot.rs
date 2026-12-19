@@ -67,8 +67,9 @@ pub(crate) struct Slot {
     last_use: Mutex<Instant>,
     /// The parent of a sandbox a fork made, for its sidecar.
     forked_from: OnceLock<String>,
-    /// The data disk this start runs on; every later use reads it here, never rebuilds it.
-    disk: OnceLock<PathBuf>,
+    /// The data disk the machine runs on; every use reads it here, never rebuilds it. A restart
+    /// of the slot (a wake) records its own.
+    disk: Mutex<Option<PathBuf>>,
 }
 
 /// The commands running in a sandbox, from admission to their end (SB5).
@@ -94,7 +95,7 @@ impl Slot {
             jobs: Mutex::new(Jobs::default()),
             last_use: Mutex::new(Instant::now()),
             forked_from: OnceLock::new(),
-            disk: OnceLock::new(),
+            disk: Mutex::new(None),
         })
     }
 
@@ -108,13 +109,18 @@ impl Slot {
 
     /// The data disk the machine runs on, once the start made it.
     #[allow(dead_code)]
-    pub(crate) fn disk(&self) -> Option<&Path> {
-        self.disk.get().map(PathBuf::as_path)
+    pub(crate) fn disk(&self) -> Option<PathBuf> {
+        lock(&self.disk).clone()
     }
 
-    /// Records the disk of this start once; a later call keeps the first.
+    /// Records the disk of this start; it replaces the one of an earlier start.
     pub(crate) fn set_disk(&self, file: &Path) {
-        let _ = self.disk.set(file.to_path_buf());
+        *lock(&self.disk) = Some(file.to_path_buf());
+    }
+
+    /// Takes the recorded disk away: the one to remove once its machine has ended.
+    pub(crate) fn take_disk(&self) -> Option<PathBuf> {
+        lock(&self.disk).take()
     }
 
     /// Records the parent once; a later call keeps the first.
