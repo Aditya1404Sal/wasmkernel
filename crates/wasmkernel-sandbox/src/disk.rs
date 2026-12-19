@@ -5,7 +5,7 @@
 //! starts on. A disk is an image and its sidecar `<image>.kwsnap`; they always go together.
 
 use std::fs::{self, File, FileTimes};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,15 +65,58 @@ pub(crate) fn make(path: &Path, mib: u32) -> io::Result<()> {
     fs::write(path, plain)
 }
 
+/// Copies `from` to `to` without writing its zero chunks: they stay holes. Unused on macOS, where
+/// the copy is a clone, but built and tested everywhere.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn sparse_copy(from: &Path, to: &Path) -> io::Result<()> {
+    const CHUNK: usize = 1 << 20;
+    let mut src = File::open(from)?;
+    let mut dst = File::create(to)?;
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let mut got = 0;
+        while got < CHUNK {
+            match src.read(&mut buf[got..])? {
+                0 => break,
+                n => got += n,
+            }
+        }
+        if got == 0 {
+            break;
+        }
+        if buf[..got].iter().all(|b| *b == 0) {
+            dst.seek(SeekFrom::Current(got as i64))?;
+        } else {
+            dst.write_all(&buf[..got])?;
+        }
+        if got < CHUNK {
+            break;
+        }
+    }
+    dst.set_len(src.metadata()?.len())
+}
+
+/// The copy of one file: an APFS clone on macOS, a sparse copy elsewhere (the Linux reflink fast
+/// path, FICLONE, is later work).
+#[cfg(target_os = "macos")]
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to).map(|_| ())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    sparse_copy(from, to)
+}
+
 /// Copies `from` to `to` through a temporary name and a rename, and gives the copy the source's
-/// modification time: a restore checks it to the nanosecond. On APFS the copy is a clone.
+/// modification time: a restore checks it to the nanosecond.
 fn clone_one(from: &Path, to: &Path) -> io::Result<()> {
     static N: AtomicU64 = AtomicU64::new(0);
     let name = to.file_name().unwrap_or_default().to_string_lossy();
     let n = N.fetch_add(1, Ordering::Relaxed);
     let tmp = to.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let done = (|| {
-        fs::copy(from, &tmp)?;
+        copy_file(from, &tmp)?;
         let mtime = fs::metadata(from)?.modified()?;
         let copy = fs::OpenOptions::new().write(true).open(&tmp)?;
         copy.set_times(FileTimes::new().set_modified(mtime))?;
@@ -187,6 +230,31 @@ mod tests {
         remove(&dst);
         assert!(!dst.exists() && !sidecar(&dst).exists());
         assert!(src.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sparse_copy_keeps_holes_and_content() {
+        let d = dir("sparse");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        let f = File::create(&src).unwrap();
+        f.set_len(64 << 20).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &vec![0xa5; 1 << 20], 32 << 20).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 456);
+        f.set_times(FileTimes::new().set_modified(old)).unwrap();
+        drop(f);
+        sparse_copy(&src, &dst).unwrap();
+        let mtime = fs::metadata(&src).unwrap().modified().unwrap();
+        let copy = fs::OpenOptions::new().write(true).open(&dst).unwrap();
+        copy.set_times(FileTimes::new().set_modified(mtime))
+            .unwrap();
+        drop(copy);
+        assert!(
+            fs::read(&src).unwrap() == fs::read(&dst).unwrap(),
+            "bytes differ"
+        );
+        assert!(allocated_bytes(&dst).unwrap() < 4 << 20);
+        assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), old);
         let _ = fs::remove_dir_all(&d);
     }
 

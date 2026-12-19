@@ -61,3 +61,36 @@ fn a_write_past_the_disk_size_fails() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("No space left on device"), "{err}");
 }
+
+#[test]
+fn a_reopened_name_gets_its_own_disk_path() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes(&dir) else { return };
+    let live_disks = || -> Vec<String> {
+        let mut found = Vec::new();
+        let Ok(owners) = std::fs::read_dir(dir.0.join("v1").join("live")) else {
+            return found;
+        };
+        for owner in owners.flatten() {
+            for f in std::fs::read_dir(owner.path()).unwrap().flatten() {
+                let name = f.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".kwdisk") {
+                    found.push(name);
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let first = sbs.open("a").unwrap();
+    let before = live_disks();
+    first.close().unwrap();
+    let _second = sbs.open("a").unwrap();
+    let after = live_disks();
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(
+        after.contains(&before[0]) && after.iter().all(|n| n.starts_with("a.")),
+        "{after:?}"
+    );
+}

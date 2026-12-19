@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,8 @@ pub(crate) struct Slot {
     last_use: Mutex<Instant>,
     /// The parent of a sandbox a fork made, for its sidecar.
     forked_from: OnceLock<String>,
+    /// The data disk this start runs on; every later use reads it here, never rebuilds it.
+    disk: OnceLock<PathBuf>,
 }
 
 /// The commands running in a sandbox, from admission to their end (SB5).
@@ -91,6 +94,7 @@ impl Slot {
             jobs: Mutex::new(Jobs::default()),
             last_use: Mutex::new(Instant::now()),
             forked_from: OnceLock::new(),
+            disk: OnceLock::new(),
         })
     }
 
@@ -100,6 +104,17 @@ impl Slot {
 
     pub(crate) fn forked_from(&self) -> Option<&str> {
         self.forked_from.get().map(String::as_str)
+    }
+
+    /// The data disk the machine runs on, once the start made it.
+    #[allow(dead_code)]
+    pub(crate) fn disk(&self) -> Option<&Path> {
+        self.disk.get().map(PathBuf::as_path)
+    }
+
+    /// Records the disk of this start once; a later call keeps the first.
+    pub(crate) fn set_disk(&self, file: &Path) {
+        let _ = self.disk.set(file.to_path_buf());
     }
 
     /// Records the parent once; a later call keeps the first.

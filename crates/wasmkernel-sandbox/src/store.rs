@@ -67,13 +67,14 @@ impl Paths {
             .join(format!("{key}{DISK_SUFFIX}"))
     }
 
-    /// The running sandbox's data disk.
-    pub(crate) fn live_disk(&self, okey: &str, name: &str) -> PathBuf {
+    /// A running sandbox's data disk; `n` is unique to the start, so two machines never share a
+    /// path, also when a name is reopened while the old machine still stops.
+    pub(crate) fn live_disk(&self, okey: &str, name: &str, n: u64) -> PathBuf {
         self.root
             .join("v1")
             .join("live")
             .join(okey)
-            .join(format!("{name}{DISK_SUFFIX}"))
+            .join(format!("{name}.{n}{DISK_SUFFIX}"))
     }
 
     /// The saved sandbox's data disk.

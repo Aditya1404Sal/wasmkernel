@@ -569,10 +569,12 @@ impl Inner {
         Ok((machine, opened))
     }
 
-    /// The data disk of a new sandbox: a clone of the base's, in place of any leftover disk.
+    /// The data disk of a new sandbox: a clone of the base's, at a path no other start has had.
     fn new_disk(&self, paths: &Paths, owner: &OwnerState, slot: &Slot) -> Result<DataArg, Error> {
         let key = base::base_key(&self.config, &self.set);
-        let file = paths.live_disk(&owner.okey, slot.name());
+        static STARTS: AtomicU64 = AtomicU64::new(0);
+        let n = STARTS.fetch_add(1, Ordering::Relaxed);
+        let file = paths.live_disk(&owner.okey, slot.name(), n);
         let cloned = match file.parent() {
             Some(dir) => std::fs::create_dir_all(dir),
             None => Ok(()),
@@ -582,6 +584,7 @@ impl Inner {
             disk::clone(&paths.base_disk(&key), &file)
         });
         cloned.map_err(|e| Error::Other(format!("the data disk was not made: {e}")))?;
+        slot.set_disk(&file);
         Ok(DataArg {
             file,
             template: None,
