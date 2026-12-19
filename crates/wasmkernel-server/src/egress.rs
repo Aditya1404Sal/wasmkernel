@@ -110,6 +110,9 @@ pub fn allows(cfg: &ServerConfig, scheme: &str, host: &str, port: u16, owner: &s
     if is_mirror(host) {
         return true;
     }
+    if owner.is_empty() {
+        return false;
+    }
     let Some(account) = cfg.accounts.iter().find(|a| a.id == owner) else {
         return false;
     };
@@ -225,6 +228,20 @@ mod tests {
         assert!(allows(&cfg, "https", "dl-cdn.alpinelinux.org", 443, ""));
         assert!(!allows(&cfg, "https", "example.org", 443, ""));
         assert!(!allows(&cfg, "https", "anything.test", 443, ""));
+    }
+
+    #[test]
+    fn prepare_gets_mirrors_only_even_if_an_account_id_is_empty() {
+        // parse refuses an empty id, so the account is pushed in directly.
+        let mut cfg = cfg();
+        let mut blank = cfg.accounts[0].clone();
+        blank.id = String::new();
+        blank.plan = "wide".into();
+        cfg.accounts.push(blank);
+        assert!(allows(&cfg, "https", "dl-cdn.alpinelinux.org", 443, ""));
+        assert!(!allows(&cfg, "https", "example.org", 443, ""));
+        assert!(!allows(&cfg, "https", "anything.test", 443, ""));
+        assert!(!allows(&cfg, "dns", "anything.test", 0, ""));
     }
 
     #[test]

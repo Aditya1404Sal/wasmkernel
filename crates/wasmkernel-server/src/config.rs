@@ -17,6 +17,8 @@ pub type Templates = BTreeMap<String, String>;
 pub enum ConfigError {
     Read(PathBuf, std::io::Error),
     Parse(String),
+    EmptyAccountId,
+    DuplicateAccountId(String),
     UnknownPlan { account: String, plan: String },
     BadKeyHash { account: String },
     UnknownKernelSet(String),
@@ -28,6 +30,8 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Read(p, e) => write!(f, "cannot read {}: {e}", p.display()),
             Self::Parse(e) => write!(f, "cannot parse the config: {e}"),
+            Self::EmptyAccountId => write!(f, "account id \"\" is empty"),
+            Self::DuplicateAccountId(id) => write!(f, "account id \"{id}\" appears twice"),
             Self::UnknownPlan { account, plan } => {
                 write!(f, "account {account} names the unknown plan {plan}")
             }
@@ -164,6 +168,12 @@ impl ServerConfig {
         }
         let mut accounts = Vec::new();
         for a in raw.accounts {
+            if a.id.is_empty() {
+                return Err(ConfigError::EmptyAccountId);
+            }
+            if accounts.iter().any(|b: &Account| b.id == a.id) {
+                return Err(ConfigError::DuplicateAccountId(a.id));
+            }
             if !raw.plans.contains_key(&a.plan) {
                 return Err(ConfigError::UnknownPlan {
                     account: a.id,
@@ -244,5 +254,22 @@ mod tests {
         assert_eq!(cfg.account_by_key("test-b-key").unwrap().id, "test-b");
         assert!(cfg.account_by_key("wrong").is_none());
         assert!(cfg.account_by_key("").is_none());
+    }
+
+    #[test]
+    fn an_empty_account_id_is_refused() {
+        let text = include_str!("../config.example.toml").replace("id = \"test-b\"", "id = \"\"");
+        let err = ServerConfig::parse(&text).unwrap_err();
+        assert!(matches!(err, ConfigError::EmptyAccountId));
+        assert_eq!(err.to_string(), "account id \"\" is empty");
+    }
+
+    #[test]
+    fn a_repeated_account_id_is_refused() {
+        let text =
+            include_str!("../config.example.toml").replace("id = \"test-b\"", "id = \"test-a\"");
+        let err = ServerConfig::parse(&text).unwrap_err();
+        assert!(matches!(&err, ConfigError::DuplicateAccountId(id) if id == "test-a"));
+        assert_eq!(err.to_string(), "account id \"test-a\" appears twice");
     }
 }
