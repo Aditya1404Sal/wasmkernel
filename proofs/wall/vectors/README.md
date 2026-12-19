@@ -142,3 +142,89 @@ ttbr0 <cpus> <cpu> <ttbr0>
 - Case id: the line number. `--dump` prints the whole list of a `stage2` or `el1` case (TTBR1 words
   with their table level), every CPU's TTBR0 with its base and ASID for a `ttbr` case, and for a
   `regs` case every field `tcrOk` and `sctlrOk` read.
+
+## `tlbops.txt`
+
+The TLB operations of the shadow (`Wall/Tlb.lean`): `merge` for every pair of small operations,
+and the data-page words `tlb_words` gives for each. Test: `wall_tlbop_vectors`.
+
+```text
+merge <a> <b> <result>
+words <op> <vm_flush> <asid_flush> <tlbi_count> <pages-hash>
+```
+
+- The small operations are `none`, `asid`, `vm` and `pages/<n>` for `n` from 0 to 40. Page `i` of
+  a left operand (`a`, and the `words` operand) is `0x0000700000000000 + i * 4096`, of a right
+  operand (`b`) `0x1000 + i * 4096`, so a merge that drops, sorts or reorders a page changes the
+  result.
+- `result` is `none`, `asid`, `vm`, or `pages/<n>/<hash>`: a page list of `n` pages, `hash` being
+  FNV-1a 64 (as in `selftest.txt`) over its pages in order.
+- `words`: the `vm_flush` and `asid_flush` flags (`0` or `1`), `tlbi_count`, and FNV-1a 64 over the
+  pages written for the stub.
+- The merges come first, `a` the outer loop (44 x 44 lines), then the 44 `words` lines. There are no
+  random cases; the seed is 0.
+- Case id: the line number. `--dump` prints the operands' and the result's pages in full.
+
+## `traces.txt`
+
+Traces of the shadow pool (`Wall/Shadow.lean`, the exact model of `Shadow` in `shadow.rs`): each
+trace sets up a pool and a memory, then runs operations; after each one the file has what it
+returns and FNV-1a 64 over every pool word. Test: `wall_trace_vectors`, which replays each trace
+against a real `Shadow` (over a 4 KiB-aligned zeroed buffer of the trace's pages, `pool_ipa` from
+the trace, and a `GuestView` over the trace's memory).
+
+```text
+trace <id> <name> <pages> <pool_ipa> <len> <pgd> <groups> <memseed> <memhash> <hash>
+fill <tag> <va> <access> <result> <hash>
+write <tag> <pa> <word>
+clear <tag> <start> <end> <op> <hash>
+clearall - <op> <hash>
+pending - <op> <hash>
+batched - <n> <hash>
+```
+
+- A `trace` line starts a trace: `Shadow::new` over `pages` pool pages at `pool_ipa`, the kernel's
+  root table at `pgd`, and a memory of `len` bytes. The operation lines up to the next `trace` line
+  are its operations, numbered from 1.
+- The memory: its first `4 * groups` pages are the zone, the kernel's tables; every other word is
+  zero until a `write`. The zone's word at byte address `a` comes from one SplitMix64 output
+  `z = next(memseed ^ (a >> 3))` (`zoneWord` in `WallVectors/Traces.lean`, ported in `wall.rs`):
+  page `p` holds tables of level `p % 4`; above the last level mostly table entries to a zone page
+  of the level below, at it mostly leaves inside the memory with drawn rights; and of each broken
+  kind some: tables of the wrong level, leaves above the last level, tables outside the memory or
+  into the pool's IPA range, leaves at or past the memory's end or in the pool's IPA range, table
+  entries at the last level, V clear, raw bits, zero. `memhash` is FNV-1a 64 over the zone's words;
+  the test checks its expansion against it before the first operation.
+- `hash` is FNV-1a 64 over every word of the pool, page 0 first, or `-` when it is the same as after
+  the previous operation (or the `trace` line). The test computes it after every operation but a
+  `write`, which does not touch the shadow.
+- `fill`: `Shadow::fill(memory, pgd, va, access)`; `result` is `mapped/x` or `mapped/-` (the
+  `exec` flag), `upgraded/<va>`, or `fault/<access>`.
+- `write`: the kernel changes word `pa` of its memory to `word` (8-aligned, inside the memory).
+- `clear`: `clear_range(start, end)`. `clearall`: `clear_all()`. `pending`: `take_pending()`.
+  `batched`: `take_batched()`, a count. `op` is `none`, `asid`, `vm`, or `pages/` with the pages
+  separated by commas.
+- Tags say what the generator made an operation for. Fills: `path` (a walk through tables inside
+  the memory to a leaf), `near` (sharing a mapped address's tables down to a level), `again` (a
+  mapped address again), `outside` (through a table entry at or past the memory's end), `pool`
+  (through a table entry into the pool's IPA range), `random`, `plain` (hand-made); a fill that
+  drops the tree for room is tagged `drop` and one that re-levels the pool `relevel`, by the
+  model. Writes: `setup` (hand-made tables), `unmap`, `dirty`, `rights`, `remap`, `outside`,
+  `pool`, `retarget`, `random`. Clears: `page`, `few`, `group`, `all` (every user address),
+  `empty` (`end <= start`), `high` (`start` at or above 2^48), `past` (`end` past 2^48), `random`.
+- Names: six traces made by hand, one per path of the pool, come first: `drop` (drop for room),
+  `relevel`, `upgrade`, `group-exec` (fill_group skipping exec leaves and the other ineligible
+  ones), `clear-tree` (a clear of the whole tree: 32 leaves as pages, 33 as `asid`, a range past
+  2^48), `clear-empty` (every clear on an empty tree). Their memories have no zone: writes lay out
+  their tables. Then 320 `random` traces of 20 to 200 operations: pools of 5 to 64 pages (half of
+  them at most 16), at the IPA a layout gives a CPU, inside the memory, or anywhere below 2^48;
+  memories of 64 KiB to 4 MiB with 1 to 4 groups; a root table in the zone or past the memory's
+  end. The draws are in `WallVectors/Traces.lean`; the seed is `0x74726163` ("trac").
+- Besides each value, the test asserts that the traces drop the tree and re-level the pool (at
+  least 50 `pending` results `asid` and 50 `vm`, which `take_pending` gives only after a drop or a
+  re-level, and 50 fills tagged each), change the kernel's tables (at least 500 writes), and meet
+  tables outside the memory (at least 100 fills whose walk `leaf_entry` refuses because a table lies
+  outside the memory, which the test finds with `outside_memory`).
+- Case id: `<trace>` prints the trace's lines with their operation numbers; `<trace>:<op>` prints
+  the model's state after operation `op` (0 for the new shadow): `next`, the flags, the free and
+  used lists of each level, every nonzero pool word, and the words written outside the zone.

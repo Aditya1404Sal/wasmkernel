@@ -8,3 +8,5 @@ import Wall.Lane
 import Wall.Layer1
 import Wall.Fence
 import Wall.Layer2
+import Wall.Tlb
+import Wall.Shadow

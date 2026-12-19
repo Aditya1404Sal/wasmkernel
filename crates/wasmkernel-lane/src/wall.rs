@@ -3,17 +3,22 @@
 
 //! Replays the vector files the Lean model of the wall writes (`proofs/wall/vectors/`, format in its README).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract::AccessKind;
 use crate::guestmem::GuestView;
 use crate::layout::{HostLayout, MAX_VCPUS, Rights};
-use crate::shadow::{Walk, judge, kernel_leaf, leaf_attr, leaf_entry, walk};
+use crate::shadow::{
+    Fill, Shadow, TlbOp, Walk, judge, kernel_leaf, leaf_attr, leaf_entry, merge, outside_memory,
+    tlb_words, walk,
+};
 
 const SELFTEST: &str = include_str!("../../../proofs/wall/vectors/selftest.txt");
 const LEAF: &str = include_str!("../../../proofs/wall/vectors/leaf.txt");
 const WALK: &str = include_str!("../../../proofs/wall/vectors/walk.txt");
 pub(crate) const FENCE: &str = include_str!("../../../proofs/wall/vectors/fence.txt");
+const TLBOPS: &str = include_str!("../../../proofs/wall/vectors/tlbops.txt");
+const TRACES: &str = include_str!("../../../proofs/wall/vectors/traces.txt");
 
 /// The case lines of a vector file, split on spaces, with their 1-based line numbers; `#` lines are skipped.
 pub(crate) fn vector_lines(text: &'static str) -> impl Iterator<Item = (usize, Vec<&'static str>)> {
@@ -31,14 +36,19 @@ pub(crate) fn hex(s: &str) -> u64 {
     u64::from_str_radix(digits, 16).unwrap_or_else(|e| panic!("{s:?}: {e}"))
 }
 
-/// FNV-1a 64 over each word's 8 bytes in little-endian order, first word first.
+/// FNV-1a 64 over each word's 8 bytes in little-endian order, first word first. A zero word's
+/// eight steps only multiply by the prime, so they are one multiply by its 8th power.
 pub(crate) fn fnv1a64(words: impl IntoIterator<Item = u64>) -> u64 {
-    words
-        .into_iter()
-        .flat_map(u64::to_le_bytes)
-        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-        })
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    words.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, w| {
+        if w == 0 {
+            h.wrapping_mul(PRIME.wrapping_pow(8))
+        } else {
+            w.to_le_bytes()
+                .into_iter()
+                .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(PRIME))
+        }
+    })
 }
 
 #[test]
@@ -345,4 +355,373 @@ fn wall_slot_vectors() {
     assert_eq!(lists, 3 * MAX_VCPUS, "fence.txt: stage2 cases");
     // Every slot of the full lists for 1 and 64 CPUs.
     assert_eq!(maps, (2 + 2) + (2 + 2 * MAX_VCPUS), "fence.txt: slot lines");
+}
+
+/// The page lists of `tlbops.txt`: a left operand's page `i` is `TLB_LEFT + i * 4096`, a right
+/// operand's `TLB_RIGHT + i * 4096`, so a merge that reorders or drops a page changes the hash.
+const TLB_LEFT: u64 = 0x0000_7000_0000_0000;
+const TLB_RIGHT: u64 = 0x1000;
+
+/// A `tlbops.txt` operand: `none`, `asid`, `vm` or `pages/<n>`, its pages from `base`.
+fn tlb_operand(s: &str, base: u64, line: usize) -> TlbOp {
+    match s {
+        "none" => TlbOp::None,
+        "asid" => TlbOp::Asid,
+        "vm" => TlbOp::Vm,
+        _ => {
+            let n: u64 = s
+                .strip_prefix("pages/")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("tlbops.txt:{line}: operand {s:?}"));
+            TlbOp::Pages((0..n).map(|i| base + i * 4096).collect())
+        }
+    }
+}
+
+/// A `tlbops.txt` result: `none`, `asid`, `vm`, or `pages/<n>/<hash>` with FNV-1a 64 over the pages.
+fn tlb_result(op: &TlbOp) -> String {
+    match op {
+        TlbOp::None => "none".into(),
+        TlbOp::Asid => "asid".into(),
+        TlbOp::Vm => "vm".into(),
+        TlbOp::Pages(p) => format!("pages/{}/0x{:016x}", p.len(), fnv1a64(p.iter().copied())),
+    }
+}
+
+/// `merge` for every pair of small operations, and the words `tlb_words` gives the stub for each.
+#[test]
+fn wall_tlbop_vectors() {
+    assert!(
+        TLBOPS.starts_with("# format 1 kind tlbops "),
+        "tlbops.txt: unknown header"
+    );
+    let (mut merges, mut words) = (0, 0);
+    for (line, fields) in vector_lines(TLBOPS) {
+        match fields.as_slice() {
+            ["merge", a, b, want] => {
+                let got = merge(
+                    tlb_operand(a, TLB_LEFT, line),
+                    tlb_operand(b, TLB_RIGHT, line),
+                );
+                assert_eq!(tlb_result(&got), *want, "tlbops.txt:{line}: merge");
+                merges += 1;
+            }
+            ["words", op, vm, asid, count, pages] => {
+                let w = tlb_words(tlb_operand(op, TLB_LEFT, line));
+                assert_eq!(w.pages.len() as u64, w.tlbi_count, "tlbops.txt:{line}");
+                let parse = |s: &str| -> u64 {
+                    s.parse()
+                        .unwrap_or_else(|e| panic!("tlbops.txt:{line}: {s:?}: {e}"))
+                };
+                assert_eq!(
+                    (
+                        w.vm_flush,
+                        w.asid_flush,
+                        w.tlbi_count,
+                        fnv1a64(w.pages.iter().copied())
+                    ),
+                    (parse(vm), parse(asid), parse(count), hex(pages)),
+                    "tlbops.txt:{line}: tlb_words"
+                );
+                words += 1;
+            }
+            _ => panic!("tlbops.txt:{line}: not a tlbops case: {fields:?}"),
+        }
+    }
+    // None, Asid, Vm and page lists of 0 to 40 pages: every pair, and each alone.
+    assert_eq!(merges, 44 * 44, "tlbops.txt: merge cases");
+    assert_eq!(words, 44, "tlbops.txt: words cases");
+}
+
+/// `Wall.SplitMix64.next`: the next state and the output.
+fn splitmix64(s: u64) -> (u64, u64) {
+    let s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let z = (s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (s, z ^ (z >> 31))
+}
+
+/// A trace's kernel tables: the first `4 * groups` pages of its memory, each word drawn from
+/// `seed` and its address (`zoneWord` in `proofs/wall/WallVectors/Traces.lean`).
+struct Zone {
+    seed: u64,
+    groups: u64,
+    len_pages: u64,
+    pool_ipa: u64,
+    pool_pages: u64,
+}
+
+impl Zone {
+    /// The word at 8-aligned `a`. Page `p` holds tables of level `p % 4`: above the last level
+    /// mostly table entries to the level below, at it mostly leaves; and some of every kind of
+    /// broken entry (outside the memory, into the pool's IPA range, invalid, raw bits).
+    fn word(&self, a: u64) -> u64 {
+        const V: u64 = 1;
+        const R: u64 = 1 << 1;
+        const W: u64 = 1 << 2;
+        const X: u64 = 1 << 3;
+        const G: u64 = 1 << 5;
+        const UA: u64 = 1 << 4 | 1 << 6;
+        const D: u64 = 1 << 7;
+        let pte = |page: u64, flags: u64| page << 10 | flags;
+        let z = splitmix64(self.seed ^ (a >> 3)).1;
+        let (k, r) = (z & 15, z >> 4);
+        let high = z >> 54 << 54;
+        let level = (a >> 12) % 4;
+        let pool_page = (self.pool_ipa >> 12) + r % self.pool_pages;
+        if level > 0 {
+            return match k {
+                0..=8 => pte(4 * (r % self.groups) + level - 1, V | r & 0xf0 | high),
+                9 => pte(r % (4 * self.groups), V),
+                10 => pte(r % self.len_pages, V | R | UA | r & (W | X | D)),
+                11 => pte(self.len_pages + r % 16, V),
+                12 => pte(pool_page, V),
+                13 => z & !V,
+                14 => z,
+                _ => 0,
+            };
+        }
+        let rights = (r >> 20) & (R | W | X | G | D);
+        let ua = if (r >> 30) % 8 != 0 {
+            UA
+        } else {
+            (r >> 33) & UA
+        };
+        let high = if (r >> 36) % 16 == 0 { high } else { 0 };
+        match k {
+            0..=9 => pte(r % self.len_pages, V | rights | ua | high),
+            10 => pte(self.len_pages - 1 + r % 3, V | rights | UA),
+            11 => pte(pool_page, V | R | UA | (r >> 20) & (W | X | D)),
+            12 => pte(r % (4 * self.groups), V),
+            13 => z & !V,
+            14 => z,
+            _ => 0,
+        }
+    }
+}
+
+fn access_text(a: AccessKind) -> &'static str {
+    match a {
+        AccessKind::Read => "read",
+        AccessKind::Write => "write",
+        AccessKind::Exec => "exec",
+    }
+}
+
+/// How `traces.txt` writes what `fill` returns.
+fn fill_text(f: Fill) -> String {
+    match f {
+        Fill::Mapped { exec: true } => "mapped/x".into(),
+        Fill::Mapped { exec: false } => "mapped/-".into(),
+        Fill::Upgraded { va } => format!("upgraded/0x{va:016x}"),
+        Fill::Fault(a) => format!("fault/{}", access_text(a)),
+    }
+}
+
+/// How `traces.txt` writes a TLB operation: `none`, `asid`, `vm`, or `pages/` and the pages.
+fn tlb_text(op: &TlbOp) -> String {
+    match op {
+        TlbOp::None => "none".into(),
+        TlbOp::Asid => "asid".into(),
+        TlbOp::Vm => "vm".into(),
+        TlbOp::Pages(p) => {
+            let pages: Vec<String> = p.iter().map(|va| format!("0x{va:016x}")).collect();
+            format!("pages/{}", pages.join(","))
+        }
+    }
+}
+
+/// One trace being replayed: its pool, the real `Shadow` over it, and its memory.
+struct Run {
+    id: usize,
+    op: usize,
+    pgd: u64,
+    hash: u64,
+    shadow: Shadow,
+    pool: Mem,
+    mem: Mem,
+}
+
+impl Run {
+    /// FNV-1a 64 over every word of the pool, page 0 first.
+    fn pool_hash(&self) -> u64 {
+        let words = self.pool.len / 8;
+        let base = self.pool.base.cast::<u64>();
+        // SAFETY: aligned words inside the pool buffer; the Shadow is idle between operations.
+        fnv1a64((0..words as usize).map(|k| unsafe { base.add(k).read() }))
+    }
+
+    /// Checks the pool's hash after an operation: `-` means unchanged since the last check.
+    fn check(&mut self, field: &str, line: usize) {
+        let want = if field == "-" { self.hash } else { hex(field) };
+        let got = self.pool_hash();
+        assert_eq!(
+            got, want,
+            "traces.txt:{line}: trace {} op {}: the pool's hash",
+            self.id, self.op
+        );
+        self.hash = got;
+    }
+}
+
+/// The traces made by hand, one per path of the pool.
+const TRACE_PATHS: [&str; 6] = [
+    "drop",
+    "relevel",
+    "upgrade",
+    "group-exec",
+    "clear-tree",
+    "clear-empty",
+];
+
+/// Replays `traces.txt` against a real `Shadow`: after each operation, what it returns and the
+/// hash of every pool word.
+#[test]
+fn wall_trace_vectors() {
+    assert!(
+        TRACES.starts_with("# format 1 kind traces "),
+        "traces.txt: unknown header"
+    );
+    let mut run: Option<Run> = None;
+    let mut names = BTreeSet::new();
+    let mut tags: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut traces, mut writes, mut outside) = (0, 0, 0);
+    let (mut pending_asid, mut pending_vm) = (0, 0);
+    for (line, fields) in vector_lines(TRACES) {
+        if let [
+            "trace",
+            id,
+            name,
+            pages,
+            pool_ipa,
+            len,
+            pgd,
+            groups,
+            seed,
+            memhash,
+            hash,
+        ] = fields.as_slice()
+        {
+            let num = |s: &str| -> u64 {
+                s.parse()
+                    .unwrap_or_else(|e| panic!("traces.txt:{line}: {s:?}: {e}"))
+            };
+            let (pages, pool_ipa, len) = (num(pages), hex(pool_ipa), hex(len));
+            let mut mem = Mem::new(len);
+            let zone = Zone {
+                seed: hex(seed),
+                groups: num(groups),
+                len_pages: len / 4096,
+                pool_ipa,
+                pool_pages: pages,
+            };
+            let zone_words = 4 * zone.groups * 512;
+            for k in 0..zone_words {
+                mem.set(k * 8, zone.word(k * 8));
+            }
+            assert_eq!(
+                fnv1a64((0..zone_words).map(|k| zone.word(k * 8))),
+                hex(memhash),
+                "traces.txt:{line}: trace {id}: the memory's tables"
+            );
+            let pool = Mem::new(pages * 4096);
+            // SAFETY: the pool lives in `Run` beside the Shadow, and only this Shadow writes it.
+            let shadow = unsafe { Shadow::new(pool.base, pool_ipa, pool.len as usize) };
+            assert_eq!(
+                shadow.root_ipa(),
+                pool_ipa,
+                "traces.txt:{line}: the shadow's root is the pool's first page"
+            );
+            let mut r = Run {
+                id: num(id) as usize,
+                op: 0,
+                pgd: hex(pgd),
+                hash: 0,
+                shadow,
+                pool,
+                mem,
+            };
+            r.check(hash, line);
+            run = Some(r);
+            names.insert(name.to_string());
+            traces += 1;
+            continue;
+        }
+        let r = run
+            .as_mut()
+            .unwrap_or_else(|| panic!("traces.txt:{line}: an operation before any trace"));
+        r.op += 1;
+        let (id, op) = (r.id, r.op);
+        let at = format!("traces.txt:{line}: trace {id} op {op}");
+        let m = r.mem.view();
+        match fields.as_slice() {
+            ["fill", tag, va, a, want, hash] => {
+                let va = hex(va);
+                if leaf_entry(&m, r.pgd, va).is_none() && outside_memory(&m, r.pgd, va) {
+                    outside += 1;
+                }
+                let got = r.shadow.fill(&m, r.pgd, va, access(a));
+                assert_eq!(fill_text(got), *want, "{at}: fill");
+                r.check(hash, line);
+                *tags.entry(format!("fill/{tag}")).or_default() += 1;
+            }
+            ["write", tag, pa, w] => {
+                r.mem.set(hex(pa), hex(w));
+                writes += 1;
+                *tags.entry(format!("write/{tag}")).or_default() += 1;
+            }
+            ["clear", tag, start, end, want, hash] => {
+                let got = r.shadow.clear_range(hex(start), hex(end));
+                assert_eq!(tlb_text(&got), *want, "{at}: clear_range");
+                r.check(hash, line);
+                *tags.entry(format!("clear/{tag}")).or_default() += 1;
+            }
+            ["clearall", _, want, hash] => {
+                assert_eq!(tlb_text(&r.shadow.clear_all()), *want, "{at}: clear_all");
+                r.check(hash, line);
+            }
+            ["pending", _, want, hash] => {
+                let got = r.shadow.take_pending();
+                assert_eq!(tlb_text(&got), *want, "{at}: take_pending");
+                r.check(hash, line);
+                pending_asid += usize::from(got == TlbOp::Asid);
+                pending_vm += usize::from(got == TlbOp::Vm);
+            }
+            ["batched", _, want, hash] => {
+                let n: u64 = want
+                    .parse()
+                    .unwrap_or_else(|e| panic!("{at}: {want:?}: {e}"));
+                assert_eq!(r.shadow.take_batched(), n, "{at}: take_batched");
+                r.check(hash, line);
+            }
+            _ => panic!("{at}: not a trace operation: {fields:?}"),
+        }
+    }
+    println!(
+        "traces.txt: {traces} traces, {writes} writes, {outside} fills with a table outside the memory, pending asid {pending_asid}, vm {pending_vm}; tags {tags:?}"
+    );
+    for name in TRACE_PATHS {
+        assert!(names.contains(name), "traces.txt: no {name} trace");
+    }
+    assert_eq!(traces, TRACE_PATHS.len() + 320, "traces.txt: trace count");
+    // Drops and re-levels really happen (take_pending gives Asid only after a drop, Vm only
+    // after a re-level), the kernel's tables change between operations, and fills meet tables
+    // outside the memory.
+    assert!(
+        pending_asid >= 50,
+        "traces.txt: {pending_asid} Asid results from drops"
+    );
+    assert!(
+        pending_vm >= 50,
+        "traces.txt: {pending_vm} Vm results from re-levels"
+    );
+    for tag in ["fill/drop", "fill/relevel"] {
+        let n = tags.get(tag).copied().unwrap_or(0);
+        assert!(n >= 50, "traces.txt: {n} fills tagged {tag}");
+    }
+    assert!(writes >= 500, "traces.txt: {writes} write operations");
+    assert!(
+        outside >= 100,
+        "traces.txt: {outside} fills whose walk met a table outside the memory"
+    );
 }
