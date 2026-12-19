@@ -3,7 +3,15 @@
 
 //! Replays the vector files the Lean model of the wall writes (`proofs/wall/vectors/`, format in its README).
 
+use std::collections::BTreeSet;
+
+use crate::contract::AccessKind;
+use crate::guestmem::GuestView;
+use crate::shadow::{Walk, judge, kernel_leaf, leaf_attr, leaf_entry, walk};
+
 const SELFTEST: &str = include_str!("../../../proofs/wall/vectors/selftest.txt");
+const LEAF: &str = include_str!("../../../proofs/wall/vectors/leaf.txt");
+const WALK: &str = include_str!("../../../proofs/wall/vectors/walk.txt");
 
 /// The case lines of a vector file, split on spaces, with their 1-based line numbers; `#` lines are skipped.
 fn vector_lines(text: &'static str) -> impl Iterator<Item = (usize, Vec<&'static str>)> {
@@ -56,4 +64,206 @@ fn wall_selftest_fnv() {
     }
     // The empty list, [0], [2^64 - 1] and 16 seeded random lists.
     assert_eq!(cases, 19, "selftest.txt: case count");
+}
+
+/// A `0` or `1` field.
+fn flag(s: &str) -> bool {
+    match s {
+        "0" => false,
+        "1" => true,
+        _ => panic!("{s:?} is not 0 or 1"),
+    }
+}
+
+fn access(s: &str) -> AccessKind {
+    match s {
+        "read" => AccessKind::Read,
+        "write" => AccessKind::Write,
+        "exec" => AccessKind::Exec,
+        _ => panic!("{s:?} is not an access"),
+    }
+}
+
+/// A walk field: `fault`, or `<pa>/<rwxd>` with `-` for a missing right.
+fn parse_walk(s: &str) -> Walk {
+    if s == "fault" {
+        return Walk::Fault;
+    }
+    let (pa, bits) = s
+        .split_once('/')
+        .unwrap_or_else(|| panic!("{s:?} is not a walk"));
+    let [r, w, x, d] = bits.as_bytes() else {
+        panic!("{s:?}: four flags")
+    };
+    Walk::Leaf {
+        pa: hex(pa),
+        r: *r == b'r',
+        w: *w == b'w',
+        x: *x == b'x',
+        d: *d == b'd',
+    }
+}
+
+// The descriptor bits the judge probe turns on, written out here rather than taken from `shadow`.
+const AP: u64 = 0b11 << 6;
+const AP_EL0_RW: u64 = 0b01 << 6;
+const UXN: u64 = 1 << 54;
+
+/// The output-address and high-bit classes of the enumerated `leaf.txt` cases.
+const OA_CLASSES: [&str; 6] = ["zero", "last", "end", "top32", "oa48", "ppn-ones"];
+const HIGH_CLASSES: [&str; 5] = ["none", "b8-9", "b63", "b54-62", "b54-63"];
+
+#[test]
+fn wall_leaf_vectors() {
+    assert!(
+        LEAF.starts_with("# format 1 kind leaf "),
+        "leaf.txt: unknown header"
+    );
+    let mut classes = BTreeSet::new();
+    let mut cases = 0;
+    for (line, fields) in vector_lines(LEAF) {
+        let ["leaf", class, len, e, a, kernel, attr, arm, allows, judged] = fields.as_slice()
+        else {
+            panic!("leaf.txt:{line}: not a leaf case: {fields:?}");
+        };
+        let (len, e, a) = (hex(len), hex(e), access(a));
+        let w = kernel_leaf(len, e);
+        assert_eq!(w, parse_walk(kernel), "leaf.txt:{line}: kernel_leaf");
+        let d = leaf_attr(&w);
+        let want = (*attr != "none").then(|| hex(attr));
+        assert_eq!(d, want, "leaf.txt:{line}: leaf_attr");
+        assert_eq!(w.allows(a), flag(allows), "leaf.txt:{line}: Walk::allows");
+        // The leaf with every EL0 right turned on, or `e` read as a descriptor when there is none.
+        let probe = d.map_or(e, |d| d & !(AP | UXN) | AP_EL0_RW);
+        assert_eq!(judge(probe, &w), flag(judged), "leaf.txt:{line}: judge");
+        if let Some(d) = d {
+            assert!(judge(d, &w), "leaf.txt:{line}: judge refuses its own leaf");
+        }
+        // The CPU's EL0 rights from the model: one for this access exactly when fill would map it.
+        let [r, wr, x] = arm.as_bytes() else {
+            panic!("leaf.txt:{line}: arm rights {arm:?}")
+        };
+        let right = match a {
+            AccessKind::Read => *r == b'r',
+            AccessKind::Write => *wr == b'w',
+            AccessKind::Exec => *x == b'x',
+        };
+        assert_eq!(
+            right,
+            d.is_some() && w.allows(a),
+            "leaf.txt:{line}: arm rights"
+        );
+        classes.insert(*class);
+        cases += 1;
+    }
+    // 256 low-bit values x 6 address classes x 5 high-bit classes x 3 accesses, and 2,000 random
+    // pairs x 3 accesses.
+    assert_eq!(cases, 256 * 6 * 5 * 3 + 2_000 * 3, "leaf.txt: case count");
+    for oa in OA_CLASSES {
+        for high in HIGH_CLASSES {
+            let class = format!("{oa}+{high}");
+            assert!(
+                classes.contains(class.as_str()),
+                "leaf.txt: no {class} case"
+            );
+        }
+    }
+    for class in ["random", "random-inside"] {
+        assert!(classes.contains(class), "leaf.txt: no {class} case");
+    }
+}
+
+/// Guest memory in a `Vec<u8>`: a 4 KiB-aligned window of `len` bytes.
+struct Mem {
+    _buf: Vec<u8>,
+    base: *mut u8,
+    len: u64,
+}
+
+impl Mem {
+    fn new(len: u64) -> Mem {
+        let mut buf = vec![0u8; len as usize + 4096];
+        let p = buf.as_mut_ptr();
+        let base = p.wrapping_add(p.align_offset(4096));
+        Mem {
+            _buf: buf,
+            base,
+            len,
+        }
+    }
+
+    fn set(&mut self, pa: u64, v: u64) {
+        assert!(pa.is_multiple_of(8) && pa + 8 <= self.len);
+        // SAFETY: an aligned word inside the window.
+        unsafe { self.base.add(pa as usize).cast::<u64>().write(v.to_le()) }
+    }
+
+    fn view(&self) -> GuestView {
+        // SAFETY: the window lives in `_buf` for as long as the test keeps `self`.
+        unsafe { GuestView::new(self.base, self.len) }
+    }
+}
+
+/// The cases with a name: one per way `leaf_entry` refuses, and a leaf it finds.
+const WALK_NAMED: [&str; 7] = [
+    "va-high",
+    "root-wraps",
+    "root-unaligned",
+    "table-outside",
+    "invalid-above",
+    "leaf-above",
+    "found",
+];
+
+#[test]
+fn wall_walk_vectors() {
+    assert!(
+        WALK.starts_with("# format 1 kind walk "),
+        "walk.txt: unknown header"
+    );
+    let (mut named, mut random) = (BTreeSet::new(), 0);
+    for (line, fields) in vector_lines(WALK) {
+        let ["walk", case, len, pgd, va, n, rest @ ..] = fields.as_slice() else {
+            panic!("walk.txt:{line}: not a walk case: {fields:?}");
+        };
+        let n: usize = n.parse().unwrap_or_else(|e| panic!("walk.txt:{line}: {e}"));
+        assert_eq!(rest.len(), 2 * n + 3, "walk.txt:{line}: field count");
+        let (words, [entry, walked, kwemu]) = rest.split_at(2 * n) else {
+            unreachable!()
+        };
+        let (len, pgd, va) = (hex(len), hex(pgd), hex(va));
+        let mut mem = Mem::new(len);
+        for pair in words.chunks(2) {
+            mem.set(hex(pair[0]), hex(pair[1]));
+        }
+        let m = mem.view();
+        let found = leaf_entry(&m, pgd, va);
+        let want = (*entry != "none").then(|| {
+            let (t, e) = entry
+                .split_once('/')
+                .unwrap_or_else(|| panic!("walk.txt:{line}: entry {entry:?}"));
+            (hex(t), hex(e))
+        });
+        assert_eq!(found, want, "walk.txt:{line}: leaf_entry");
+        assert_eq!(
+            walk(&m, pgd, va),
+            parse_walk(walked),
+            "walk.txt:{line}: walk"
+        );
+        // The lane never finds more than kwemu: an entry it finds is where kwemu's walk ends.
+        if let Some((_, e)) = found {
+            assert!(
+                *kwemu != "trap" && (*kwemu == "fault" || hex(kwemu) == e),
+                "walk.txt:{line}: the lane found 0x{e:x}, kwemu {kwemu}"
+            );
+        }
+        if *case == "random" {
+            random += 1;
+        } else {
+            assert!(WALK_NAMED.contains(case), "walk.txt:{line}: case {case}");
+            named.insert(*case);
+        }
+    }
+    assert_eq!(random, 2_000, "walk.txt: random case count");
+    assert_eq!(named.len(), WALK_NAMED.len(), "walk.txt: named cases");
 }
