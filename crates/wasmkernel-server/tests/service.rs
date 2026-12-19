@@ -440,3 +440,18 @@ fn a_fork_onto_a_leftover_names_the_child() {
         "{e:?}"
     );
 }
+
+#[test]
+fn a_fork_of_a_busy_parent_is_busy_even_onto_the_name_a() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("parent")).unwrap();
+    let e = thread::scope(|s| {
+        let running = s.spawn(|| t.run(&a, "parent", "sleep 3"));
+        thread::sleep(Duration::from_millis(800));
+        let e = t.svc.fork(&a, "parent", Some("a".into())).unwrap_err();
+        running.join().unwrap();
+        e
+    });
+    assert!(matches!(e, ServiceError::Busy(_)), "{e:?}");
+}

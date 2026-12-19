@@ -173,30 +173,36 @@ async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
         }
     };
     parts.extensions.insert(account);
-    let resp = next
-        .run(Request::from_parts(parts, Body::from(bytes)))
-        .await;
-    let Some(guard) = guard else { return resp };
-    let (head, body) = resp.into_parts();
-    let Ok(body) = to_bytes(body, usize::MAX).await else {
-        return ApiError::new(
+    let req = Request::from_parts(parts, Body::from(bytes));
+    let Some(guard) = guard else {
+        return next.run(req).await;
+    };
+    // The service call cannot be cancelled, so its answer must be stored even when the client
+    // goes away: the work runs in its own task, and dropping this future only detaches it.
+    let task = tokio::spawn(async move {
+        let (head, body) = next.run(req).await.into_parts();
+        let body = to_bytes(body, usize::MAX).await.ok()?;
+        let answer = Answer {
+            status: head.status.as_u16(),
+            content_type: head
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            body: body.to_vec(),
+        };
+        guard.finish(&answer).await;
+        Some((head, body))
+    });
+    match task.await {
+        Ok(Some((head, body))) => Response::from_parts(head, Body::from(body)),
+        _ => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
             "internal error",
         )
-        .into_response();
-    };
-    let answer = Answer {
-        status: head.status.as_u16(),
-        content_type: head
-            .headers
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
-        body: body.to_vec(),
-    };
-    guard.finish(&answer).await;
-    Response::from_parts(head, Body::from(body))
+        .into_response(),
+    }
 }
 
 fn replay(a: Answer) -> Response {

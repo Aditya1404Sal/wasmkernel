@@ -543,3 +543,35 @@ async fn binary_stdout_round_trips() {
         send(&t.app, call("DELETE", &format!("/v1/sandboxes/{n}"))).await;
     }
 }
+
+#[tokio::test]
+async fn a_dropped_request_is_not_run_twice() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "drop"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let req = || {
+        call("POST", "/v1/sandboxes/drop/run")
+            .idem("slow")
+            .json(json!({"script": "echo x >> /root/n; sleep 2"}))
+    };
+    // The client goes away after 300 ms; the command keeps running.
+    let first =
+        tokio::time::timeout(std::time::Duration::from_millis(300), send(&t.app, req())).await;
+    assert!(first.is_err(), "the first call must still be running");
+    // The same key waits for the first run and gets its answer.
+    let again = send(&t.app, req()).await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.json());
+    assert_eq!(again.json()["exit"], json!({"kind": "status", "code": 0}));
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes/drop/run").json(json!({"script": "wc -l < /root/n"})),
+    )
+    .await;
+    let out = unb64(r.json()["stdout_b64"].as_str().unwrap());
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "1");
+    send(&t.app, call("DELETE", "/v1/sandboxes/drop")).await;
+}

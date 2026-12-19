@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_503_is_not_stored_and_a_dropped_guard_releases_the_key() {
+    async fn a_503_is_not_stored_and_a_panic_releases_the_key() {
         let d = dir("503");
         let store = Store::new(&d);
         let Begin::Run(g) = store.begin("a", "k", "h").await else {
@@ -333,7 +333,12 @@ mod tests {
         let Begin::Run(g) = store.begin("a", "k", "h").await else {
             panic!("a 503 is not stored")
         };
-        drop(g);
+        // A panic in the task that holds the guard is not a cancellation: the key is released.
+        let task = tokio::spawn(async move {
+            let _g = g;
+            panic!("the request task failed");
+        });
+        assert!(task.await.is_err());
         assert!(matches!(store.begin("a", "k", "h").await, Begin::Run(_)));
         let _ = fs::remove_dir_all(d);
     }

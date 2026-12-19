@@ -359,7 +359,10 @@ impl Service {
             // The library refuses a child name that is open or has a saved state with `Busy`
             // naming the child; that is a taken name, not a busy parent.
             return Err(match e {
-                LibError::Busy(why) if why.starts_with(&format!("{child} ")) => {
+                LibError::Busy(why)
+                    if why == format!("{child} is open")
+                        || why == format!("{child} has a saved state") =>
+                {
                     ServiceError::NameTaken(format!("a sandbox named {child} already exists"))
                 }
                 e => self.failed(account, &found, e),
