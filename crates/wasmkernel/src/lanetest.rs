@@ -633,6 +633,18 @@ mod hvf {
         Some(d.into())
     }
 
+    /// The guests' folder `host`, read-only at /mnt/g.
+    fn guests_mount(host: &std::path::Path) -> MountSpec {
+        MountSpec {
+            path: "/mnt/g".into(),
+            fs: Arc::new(HostDir::new(host).expect("the guests' folder")),
+            opts: MountOptions {
+                read_only: true,
+                ..MountOptions::default()
+            },
+        }
+    }
+
     /// Set R on `cpus` CPUs with the shell's init (guest ASLR off), the guests at /mnt/g and
     /// `--stats`; stopped and joined when dropped, so a failed assertion never keeps the VM.
     struct Guests {
@@ -652,16 +664,8 @@ mod hvf {
             let dir = TempDir::new();
             let append = "console=hvc0 rdinit=/init";
             let mut o = real_smp_options(cpus, "base-test.cpio", append, &dir)?;
-            let mount = MountSpec {
-                path: "/mnt/g".into(),
-                fs: Arc::new(HostDir::new(&host).expect("the guests' folder")),
-                opts: MountOptions {
-                    read_only: true,
-                    ..MountOptions::default()
-                },
-            };
             o.vsock = Some(Vsock {
-                mounts: vec![mount],
+                mounts: vec![guests_mount(&host)],
                 ..Vsock::cli()
             });
             o.cpu_engine = engine;
@@ -1203,4 +1207,5 @@ mod hvf {
     }
 
     mod snapshots;
+    mod vdso;
 }

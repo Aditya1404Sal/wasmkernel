@@ -17,7 +17,7 @@ src=$(cd "$(dirname "$0")" && pwd)
 CC=${CC:-zig cc -target aarch64-linux-musl -mcpu=generic}
 
 mkdir -p "$out"
-for g in segv sigill prot munmap spin stress hotemu bigheap fptrap rewrite mrssweep; do
+for g in segv sigill prot munmap spin stress hotemu bigheap fptrap rewrite mrssweep vdso; do
     $CC -static -O2 -Wall -Werror -pthread -o "$out/$g" "$src/$g.c"
 done
 [ -n "$unkernel" ] || exit 0

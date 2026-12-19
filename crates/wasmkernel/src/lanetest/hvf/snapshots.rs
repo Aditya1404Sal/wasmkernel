@@ -22,7 +22,7 @@ use crate::vsock::Vsock;
 
 /// Set R's bundle (the kind of file the CLI boots) with base-test's shell on `cpus` CPUs, the
 /// CLI's vsock device and `--stats`, on `engine`; with `restore`, its CPU count.
-fn bundle(
+pub(super) fn bundle(
     dir: &TempDir,
     cpus: u32,
     engine: CpuEngine,
@@ -50,7 +50,7 @@ fn bundle(
 
 /// `opts` started, its shell answering; `what` ran on the engine it asked for: the host's lane
 /// line and the kernel's own, or kwemu's.
-fn shell(opts: Options, cpus: u32, what: &str) -> Started {
+pub(super) fn shell(opts: Options, cpus: u32, what: &str) -> Started {
     let lane = opts.cpu_engine != CpuEngine::Kwemu;
     let s = start(opts);
     ready(&s);
@@ -83,7 +83,7 @@ fn restored(opts: Options, cpus: u32, what: &str) -> Started {
 }
 
 /// Stops `s`: its log with the `--stats` lines.
-fn end(s: Started) -> String {
+pub(super) fn end(s: Started) -> String {
     s.m.stop(Exit {
         code: 124,
         reason: "the test is done with it".into(),
@@ -92,7 +92,7 @@ fn end(s: Started) -> String {
 }
 
 /// The lane ran user code's system calls (its `--stats` line), not kwemu alone.
-fn assert_lane_ran(log: &str, what: &str) {
+pub(super) fn assert_lane_ran(log: &str, what: &str) {
     let n = lane_count(log, "syscall");
     eprintln!("{what}: the lane took {n} system calls");
     assert!(n > 0, "{what}: {log}");
