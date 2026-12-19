@@ -24,7 +24,7 @@ use crate::disk;
 use crate::error::{Error, Limit};
 use crate::registry::{Inner, OwnerState, end_if_ended};
 use crate::slot::{Op, Phase, Slot, lock};
-use crate::store::{self, Paths};
+use crate::store::{self, NewDisk, Paths};
 
 /// What `begin_op` found.
 pub(crate) enum Held {
@@ -233,7 +233,7 @@ impl Inner {
 
     /// The limit check, then the snapshot and the files, under a start permit. A data disk is
     /// copied at the snapshot's point to a new saved disk, which the files then commit; a failure
-    /// removes that copy, so the previous saved state stays whole.
+    /// before the commit removes that copy, so the previous saved state stays whole.
     fn write_state(
         &self,
         paths: &Paths,
@@ -251,23 +251,25 @@ impl Inner {
         std::fs::create_dir_all(paths.owner_dir(&owner.okey))
             .map_err(|e| Error::Other(format!("the save failed: {e}")))?;
         let (snap, _) = snapshot_copying(machine, true, &live, &saved, "save")?;
-        let written = recorded_state(&snap, &live)
-            .and_then(|state| self.write_saved(paths, owner, slot, &snap, Some((&saved, state))));
-        if written.is_err() {
-            disk::remove(&saved);
-        }
-        written
+        let undo = || disk::remove(&saved);
+        let state = recorded_state(&snap, &live).inspect_err(|_| undo())?;
+        let new = NewDisk {
+            file: &saved,
+            state,
+            undo: &undo,
+        };
+        self.write_saved(paths, owner, slot, &snap, Some(new))
     }
 
-    /// The snapshot file of the sandbox and its sidecar, with the new saved disk and the state the
-    /// snapshot recorded for it; the size on disk. With a disk, an Err committed nothing.
+    /// The snapshot file of the sandbox and its sidecar, with the new saved disk; the size on disk.
+    /// The store undoes the new disk only when nothing was committed.
     fn write_saved(
         &self,
         paths: &Paths,
         owner: &OwnerState,
         slot: &Slot,
         snap: &Snapshot,
-        disk: Option<(&Path, &DiskState)>,
+        disk: Option<NewDisk<'_>>,
     ) -> Result<u64, Error> {
         store::write_saved(
             paths,
@@ -294,8 +296,8 @@ impl Inner {
     }
 
     /// Moves the stopped sandbox's live disk to a new saved disk (a move keeps the time a restore
-    /// checks) and commits it with `snap`. Before the commit a failure moves it back, where the
-    /// restart after the failure needs it.
+    /// checks) and commits it with `snap`. Only when nothing was committed does a failure move it
+    /// back, where the restart after the failure needs it.
     fn move_and_commit(
         &self,
         paths: &Paths,
@@ -313,20 +315,24 @@ impl Inner {
         };
         std::fs::create_dir_all(paths.owner_dir(&owner.okey)).map_err(fail)?;
         disk::rename(&live, &saved).map_err(fail)?;
-        let written = self.write_saved(paths, owner, slot, snap, Some((&saved, state)));
-        if written.is_err()
-            && let Err(e) = disk::rename(&saved, &live)
-        {
-            tracing::warn!(
-                owner = %owner.key,
-                sandbox = slot.name(),
-                "{}: {} idle: its data disk did not move back: {e}",
-                self.config.log_prefix,
-                slot.name()
-            );
-            disk::remove(&saved);
-        }
-        written
+        let undo = || {
+            if let Err(e) = disk::rename(&saved, &live) {
+                tracing::warn!(
+                    owner = %owner.key,
+                    sandbox = slot.name(),
+                    "{}: {} idle: its data disk did not move back: {e}",
+                    self.config.log_prefix,
+                    slot.name()
+                );
+                disk::remove(&saved);
+            }
+        };
+        let new = NewDisk {
+            file: &saved,
+            state,
+            undo: &undo,
+        };
+        self.write_saved(paths, owner, slot, snap, Some(new))
     }
 
     /// Counts `name` against `max_saved_per_owner` (the files there and the saves under way)
@@ -488,11 +494,19 @@ impl Inner {
             slot.take_disk();
             return Idled::Suspended;
         };
-        // The state is still in memory: the sandbox runs on from it, on the disk it recorded.
+        // The state is still in memory: the sandbox runs on from it, on the disk it recorded. A
+        // disk that did not come back stays with a save that may have been committed.
         let data = slot.disk().map(|file| DataArg {
             file,
             template: None,
         });
+        if let Some(data) = &data
+            && !disk::exists(&data.file)
+        {
+            return Idled::Ended(format!(
+                "idle: the suspend failed: {e}; its data disk stays with the saved state"
+            ));
+        }
         match self.boot(owner, slot, snap, data) {
             Ok(again) => {
                 runs_on(&format!("the suspend failed: {e}"));

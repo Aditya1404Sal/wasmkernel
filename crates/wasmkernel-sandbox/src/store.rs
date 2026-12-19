@@ -11,6 +11,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +22,7 @@ use wasmkernel::{DiskState, KernelSet, Snapshot};
 
 use crate::OwnerSpec;
 use crate::config::Config;
-use crate::disk;
+use crate::disk::{self, FailHook};
 use crate::error::Error;
 
 /// The file format number of every sidecar.
@@ -35,6 +36,13 @@ const SNAPSHOT_SUFFIX: &str = ".kwsnap.zst";
 const DISK_SUFFIX: &str = ".kwdisk";
 /// The sidecar key of a saved state's data disks, newest first.
 const DATA_DISKS: &str = "data_disks";
+
+/// Makes the next snapshot write of a save with a data disk into a folder fail before its
+/// rename (`testing::FAIL_BEFORE_COMMIT`).
+pub static FAIL_BEFORE_COMMIT: FailHook = FailHook::new();
+/// Makes the next snapshot write of a save with a data disk into a folder answer an error after
+/// its rename, the commit (`testing::FAIL_AFTER_COMMIT`).
+pub static FAIL_AFTER_COMMIT: FailHook = FailHook::new();
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -345,9 +353,17 @@ fn write_pair(path: &Path, snap: &Snapshot, meta: impl FnOnce(u64) -> Value) -> 
     Ok(stored)
 }
 
+/// The new saved disk of a save: in place at `file`, a copy of the disk the snapshot recorded as
+/// `state`. `undo` takes it away again; the save calls it only when nothing was committed.
+pub(crate) struct NewDisk<'a> {
+    pub(crate) file: &'a Path,
+    pub(crate) state: &'a DiskState,
+    pub(crate) undo: &'a dyn Fn(),
+}
+
 /// Saves a sandbox's state; the size on disk. A failure keeps the previous file. `disk`: the new
-/// saved disk, in place, and the state `snap` recorded for it; with one, an Err means nothing was
-/// committed, so the previous snapshot and disk are still the saved state.
+/// saved disk. With one, once the snapshot's rename has committed the save nothing takes the new
+/// disk or the sidecar away: a later failure is a warning, and the save is Ok.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_saved(
     paths: &Paths,
@@ -357,19 +373,25 @@ pub(crate) fn write_saved(
     set: &KernelSet,
     snap: &Snapshot,
     forked_from: Option<&str>,
-    disk: Option<(&Path, &DiskState)>,
+    disk: Option<NewDisk<'_>>,
 ) -> io::Result<u64> {
     let key = okey(&owner.save_key);
     let dir = paths.owner_dir(&key);
-    std::fs::create_dir_all(&dir)?;
     let labels: Map<String, Value> = owner
         .labels
         .iter()
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
     let marker = dir.join(MARKER);
-    if !marker.exists() {
-        write_json(&marker, &Value::Object(labels.clone()))?;
+    let prepared = std::fs::create_dir_all(&dir).and_then(|()| match marker.exists() {
+        true => Ok(()),
+        false => write_json(&marker, &Value::Object(labels.clone())),
+    });
+    if let Err(e) = prepared {
+        if let Some(disk) = &disk {
+            (disk.undo)();
+        }
+        return Err(e);
     }
     let raw = snap.encoded_len();
     let meta = |stored, disks: &[SavedDisk]| {
@@ -385,28 +407,77 @@ pub(crate) fn write_saved(
     let path = paths.snapshot(&key, name);
     match disk {
         None => write_pair(&path, snap, |stored| meta(stored, &[])),
-        Some((file, state)) => {
-            let new = SavedDisk::new(file, state);
-            commit_with_disk(&path, name, snap, file, new, &cfg.log_prefix, meta)
-        }
+        Some(disk) => commit_with_disk(&path, name, snap, &disk, &cfg.log_prefix, meta),
     }
 }
 
-/// Saves `snap` with its new disk `file`, in place. First the sidecar, synced: the new disk
-/// ahead of the ones it named, so the snapshot in place, old or new, finds its own disk there.
-/// Then the snapshot's atomic rename: the commit. Then the sidecar names the new disk alone, and
-/// the older disks go. An Err: nothing was committed.
+/// A file's device, inode and length; None when there is none.
+fn file_id(path: &Path) -> io::Result<Option<(u64, u64, u64)>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some((m.dev(), m.ino(), m.len()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a snapshot write that answered an error had made its rename.
+#[derive(Debug, PartialEq)]
+enum Commit {
+    No,
+    /// Yes, and the new file's length.
+    Yes(u64),
+    /// Its file cannot be looked at.
+    Unknown,
+}
+
+/// The commit of a write that failed, from the file at its path before the write (device and
+/// inode) and now. The rename puts a new file there, never the one that was: a file that
+/// changed, or one that is new, was committed.
+fn commit_after_error(
+    before: Option<(u64, u64)>,
+    now: io::Result<Option<(u64, u64, u64)>>,
+) -> Commit {
+    match now {
+        Err(_) => Commit::Unknown,
+        Ok(None) => Commit::No,
+        Ok(Some((dev, ino, _))) if before == Some((dev, ino)) => Commit::No,
+        Ok(Some((_, _, len))) => Commit::Yes(len),
+    }
+}
+
+/// The snapshot's write, with the test hooks before and after its rename.
+fn write_snapshot(path: &Path, snap: &Snapshot) -> io::Result<u64> {
+    if FAIL_BEFORE_COMMIT.fires(path) {
+        return Err(io::Error::other(
+            "a test hook failed the write before its rename",
+        ));
+    }
+    let stored = snap.write_file_zstd(path, ZSTD_LEVEL)?;
+    if FAIL_AFTER_COMMIT.fires(path) {
+        return Err(io::Error::other(
+            "a test hook failed the write after its rename",
+        ));
+    }
+    Ok(stored)
+}
+
+/// Saves `snap` with its new disk, in place. First the sidecar, synced: the new disk ahead of
+/// the ones it named, so the snapshot in place, old or new, finds its own disk there. Then the
+/// snapshot's atomic rename: the commit. Then the sidecar, synced, names the new disk alone, and
+/// the older disks go. Before the commit a failure undoes the new disk; after it, a failure
+/// only warns. A failed write whose rename cannot be told keeps every file: each snapshot still
+/// finds its own disk.
 fn commit_with_disk(
     path: &Path,
     name: &str,
     snap: &Snapshot,
-    file: &Path,
-    new: SavedDisk,
+    disk: &NewDisk<'_>,
     prefix: &str,
     meta: impl FnOnce(u64, &[SavedDisk]) -> Value,
 ) -> io::Result<u64> {
     let json = sidecar(path);
     let old = read_meta(&json);
+    let new = SavedDisk::new(disk.file, disk.state);
     let mut disks = vec![new.clone()];
     if let Some(old) = &old {
         disks.extend(
@@ -418,20 +489,41 @@ fn commit_with_disk(
     let mut pending = old.clone().unwrap_or_default();
     let list = disks.iter().map(SavedDisk::to_json).collect();
     pending.insert(DATA_DISKS.into(), Value::Array(list));
-    disk::sync(file)?;
-    write_json_as(&json, &Value::Object(pending), true)?;
-    let stored = match snap.write_file_zstd(path, ZSTD_LEVEL) {
-        Ok(stored) => stored,
-        Err(e) => {
-            // The old snapshot finds its own entry; a first save had no sidecar.
-            if old.is_none() {
-                let _ = std::fs::remove_file(&json);
-            }
-            return Err(e);
+    // Not committed: the old snapshot finds its own entry; a first save had no sidecar.
+    let undo = |e: io::Error| {
+        (disk.undo)();
+        if old.is_none() {
+            let _ = std::fs::remove_file(&json);
         }
+        Err(e)
     };
-    // Committed: what follows cannot undo it.
-    if let Err(e) = write_json(&json, &meta(stored, std::slice::from_ref(&new))) {
+    let before = disk::sync(disk.file)
+        .and_then(|()| write_json_as(&json, &Value::Object(pending), true))
+        .and_then(|()| file_id(path));
+    let before = match before {
+        Ok(id) => id.map(|(dev, ino, _)| (dev, ino)),
+        Err(e) => return undo(e),
+    };
+    let stored = match write_snapshot(path, snap) {
+        Ok(stored) => stored,
+        Err(e) => match commit_after_error(before, file_id(path)) {
+            Commit::No => return undo(e),
+            Commit::Unknown => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("{e}; whether the save was committed is unknown, so its files stay"),
+                ));
+            }
+            Commit::Yes(stored) => {
+                tracing::warn!(
+                    "{prefix}: the save of {name} was committed, then its write failed: {e}"
+                );
+                stored
+            }
+        },
+    };
+    // Committed: what follows cannot undo it. The sidecar is now the only record of the disk.
+    if let Err(e) = write_json_as(&json, &meta(stored, std::slice::from_ref(&new)), true) {
         tracing::warn!(
             "{prefix}: the sidecar {} was not rewritten after the save: {e}",
             json.display()
@@ -677,6 +769,36 @@ mod tests {
             generation,
             stamp: Some(stamp.into()),
         }
+    }
+
+    #[test]
+    fn a_write_that_failed_is_committed_when_its_file_changed() {
+        let gone = || Err(io::Error::other("cannot look"));
+        assert_eq!(
+            commit_after_error(Some((1, 2)), Ok(Some((1, 2, 9)))),
+            Commit::No
+        );
+        assert_eq!(commit_after_error(None, Ok(None)), Commit::No);
+        assert_eq!(
+            commit_after_error(Some((1, 2)), Ok(Some((1, 3, 9)))),
+            Commit::Yes(9)
+        );
+        assert_eq!(
+            commit_after_error(None, Ok(Some((1, 3, 9)))),
+            Commit::Yes(9)
+        );
+        assert_eq!(commit_after_error(Some((1, 2)), gone()), Commit::Unknown);
+        let d = std::env::temp_dir().join(format!("wks-fileid-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (f, tmp) = (d.join("s"), d.join("t"));
+        assert_eq!(file_id(&f).unwrap(), None);
+        std::fs::write(&f, b"old").unwrap();
+        let before = file_id(&f).unwrap().map(|(dev, ino, _)| (dev, ino));
+        assert_eq!(commit_after_error(before, file_id(&f)), Commit::No);
+        std::fs::write(&tmp, b"new!").unwrap();
+        std::fs::rename(&tmp, &f).unwrap();
+        assert_eq!(commit_after_error(before, file_id(&f)), Commit::Yes(4));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

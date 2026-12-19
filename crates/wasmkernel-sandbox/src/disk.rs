@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -23,28 +23,47 @@ const SIZE_AT: std::ops::Range<usize> = 8..16;
 /// The most the gunzipped template may take; its real size is 656,664 bytes.
 const MAX_PLAIN: u64 = 16 << 20;
 
-/// Folders whose next copy fails, each once: a test hook. Empty unless a test arms it.
-pub struct FailClone(Mutex<Vec<PathBuf>>);
+/// A test hook: folders where the next step it guards fails, each once. Unarmed, a check is one
+/// atomic load.
+pub struct FailHook {
+    armed: AtomicUsize,
+    dirs: Mutex<Vec<PathBuf>>,
+}
 
 /// Makes the next disk copy into a folder fail (`testing::FAIL_DISK_CLONE`).
-pub static FAIL_DISK_CLONE: FailClone = FailClone(Mutex::new(Vec::new()));
+pub static FAIL_DISK_CLONE: FailHook = FailHook::new();
 
-impl FailClone {
-    /// The next copy to a path under `dir` fails, once.
-    pub fn arm(&self, dir: &Path) {
-        lock(&self.0).push(dir.to_path_buf());
+impl FailHook {
+    pub(crate) const fn new() -> FailHook {
+        FailHook {
+            armed: AtomicUsize::new(0),
+            dirs: Mutex::new(Vec::new()),
+        }
     }
 
-    /// True, once per arm, for a copy to `to` under an armed folder.
-    fn fires(&self, to: &Path) -> bool {
-        let mut armed = lock(&self.0);
-        match armed.iter().position(|dir| to.starts_with(dir)) {
-            Some(at) => {
-                armed.swap_remove(at);
-                true
-            }
-            None => false,
+    /// The next guarded step on a path under `dir` fails, once.
+    pub fn arm(&self, dir: &Path) {
+        lock(&self.dirs).push(dir.to_path_buf());
+        self.armed.fetch_add(1, Ordering::Release);
+    }
+
+    /// True while an arm for `dir` waits for its step.
+    pub fn armed(&self, dir: &Path) -> bool {
+        lock(&self.dirs).iter().any(|d| d == dir)
+    }
+
+    /// True, once per arm, for a step on `at` under an armed folder.
+    pub(crate) fn fires(&self, at: &Path) -> bool {
+        if self.armed.load(Ordering::Acquire) == 0 {
+            return false;
         }
+        let mut dirs = lock(&self.dirs);
+        let Some(i) = dirs.iter().position(|dir| at.starts_with(dir)) else {
+            return false;
+        };
+        dirs.swap_remove(i);
+        self.armed.fetch_sub(1, Ordering::Release);
+        true
     }
 }
 
@@ -352,11 +371,13 @@ mod tests {
         fs::write(&src, b"disk").unwrap();
         fs::write(sidecar(&src), b"{}").unwrap();
         FAIL_DISK_CLONE.arm(&d.join("sub"));
+        assert!(FAIL_DISK_CLONE.armed(&d.join("sub")));
         assert!(
             clone(&src, &d.join("other")).is_ok(),
             "a copy elsewhere fails"
         );
         assert!(clone(&src, &dst).is_err());
+        assert!(!FAIL_DISK_CLONE.armed(&d.join("sub")));
         assert!(!dst.exists());
         clone(&src, &dst).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"disk");

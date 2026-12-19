@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{disk, store};
 
-pub use crate::disk::{FAIL_DISK_CLONE, FailClone};
+pub use crate::disk::{FAIL_DISK_CLONE, FailHook};
+pub use crate::store::{FAIL_AFTER_COMMIT, FAIL_BEFORE_COMMIT};
 
 /// What the file takes on the host: its allocated blocks, not its length.
 pub fn allocated_bytes(path: &Path) -> io::Result<u64> {

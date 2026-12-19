@@ -595,3 +595,87 @@ fn a_failed_base_build_leaves_no_base_disk() {
     }
     assert!(live_disks(&dir).is_empty(), "{:?}", live_disks(&dir));
 }
+
+#[test]
+fn a_failed_commit_write_keeps_the_old_pair() {
+    let dir = TempDir::new();
+    {
+        let Some(sbs) = sandboxes(&dir) else { return };
+        let a = sbs.open("a").unwrap();
+        ok(&a, Cmd::new("echo v1 > /root/f").root());
+        a.save().unwrap();
+        let kept = saved_disks(&dir);
+        assert_eq!(kept.len(), 1);
+        testing::FAIL_BEFORE_COMMIT.arm(&dir.0);
+        ok(&a, Cmd::new("echo v2 > /root/f").root());
+        let e = a.save().unwrap_err();
+        assert!(
+            !testing::FAIL_BEFORE_COMMIT.armed(&dir.0),
+            "the hook did not fire"
+        );
+        assert!(
+            matches!(&e, Error::Other(t) if t.contains("before its rename")),
+            "{e}"
+        );
+        // The new disk is gone, and the old snapshot still pairs with the old disk.
+        assert_eq!(saved_disks(&dir), kept);
+        let paired = testing::saved_disk(&dir.0, "default", "a");
+        assert_eq!(paired.as_ref(), Some(&kept[0]));
+        sbs.shutdown();
+    }
+    let sbs = sandboxes(&dir).unwrap();
+    let a = sbs.open("a").unwrap();
+    assert_eq!(a.opened(), Some(Opened::Restored));
+    assert_eq!(read(&a, "/root/f"), "v1\n");
+}
+
+#[test]
+fn an_error_after_the_commit_keeps_the_new_pair() {
+    let dir = TempDir::new();
+    {
+        let Some(sbs) = sandboxes(&dir) else { return };
+        let a = sbs.open("a").unwrap();
+        ok(&a, Cmd::new("echo v1 > /root/f").root());
+        a.save().unwrap();
+        let old = saved_disks(&dir);
+        testing::FAIL_AFTER_COMMIT.arm(&dir.0);
+        ok(&a, Cmd::new("echo v2 > /root/f").root());
+        // The rename committed the save: the later error is a warning, and the save answers.
+        a.save().unwrap();
+        assert!(
+            !testing::FAIL_AFTER_COMMIT.armed(&dir.0),
+            "the hook did not fire"
+        );
+        let new = saved_disks(&dir);
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_ne!(new, old);
+        assert!(sidecar(&new[0]).is_file());
+        let paired = testing::saved_disk(&dir.0, "default", "a");
+        assert_eq!(paired.as_ref(), Some(&new[0]));
+        sbs.shutdown();
+    }
+    let sbs = sandboxes(&dir).unwrap();
+    let a = sbs.open("a").unwrap();
+    assert_eq!(a.opened(), Some(Opened::Restored));
+    assert_eq!(read(&a, "/root/f"), "v2\n");
+}
+
+#[test]
+fn a_woken_sandbox_suspends_and_wakes_again_with_its_disk() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes_with(&dir, suspending) else {
+        return;
+    };
+    let a = sbs.open("a").unwrap();
+    let limit = slack(Duration::from_secs(10));
+    let suspended = || eventually(limit, || a.state() == Ok(State::Suspended));
+    ok(&a, Cmd::new("echo one > /root/one").root());
+    assert!(suspended(), "not suspended within {limit:?}");
+    // The run wakes it on a copy of its saved disk; then it is suspended again.
+    ok(&a, Cmd::new("echo two > /root/two").root());
+    assert!(suspended(), "not suspended again within {limit:?}");
+    assert!(live_disks(&dir).is_empty(), "{:?}", live_disks(&dir));
+    assert_eq!(saved_disks(&dir).len(), 1, "{:?}", saved_disks(&dir));
+    assert_eq!(read(&a, "/root/one"), "one\n");
+    assert_eq!(read(&a, "/root/two"), "two\n");
+}
