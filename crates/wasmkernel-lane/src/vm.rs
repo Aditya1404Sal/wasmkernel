@@ -106,6 +106,31 @@ fn stage2(r: Rights) -> MapFlags {
     }
 }
 
+/// One stage-2 mapping: guest physical `[ipa, ipa + len)` with `flags`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stage2Map {
+    pub ipa: u64,
+    pub len: u64,
+    pub flags: MapFlags,
+}
+
+/// Everything stage 2 maps for a wasm memory of `len` bytes: the memory at IPA 0, then the
+/// host-only slots in `layout`'s order.
+pub(crate) fn stage2_maps(len: u64, layout: &HostLayout) -> Vec<Stage2Map> {
+    let memory = Stage2Map {
+        ipa: 0,
+        len,
+        flags: MapFlags::READ | MapFlags::WRITE | MapFlags::EXEC,
+    };
+    std::iter::once(memory)
+        .chain(layout.slots().into_iter().map(|s| Stage2Map {
+            ipa: s.ipa,
+            len: s.len,
+            flags: stage2(s.rights),
+        }))
+        .collect()
+}
+
 pub(crate) struct Vm {
     /// Dropped first: hv_vm_destroy before the region is unmapped.
     hvf: Hvf,
@@ -153,19 +178,14 @@ impl Vm {
         write_stub(&region, &layout)?;
         write_el1_tables(&region, &layout)?;
         let hvf = Hvf::create_vm(IPA_BITS)?;
+        let maps = stage2_maps(len as u64, &layout);
+        let (memory, slots) = maps.split_first().expect("the wasm memory comes first");
         // SAFETY: the caller keeps the memory alive and unreferenced (this function's contract).
-        unsafe {
-            hvf.map(
-                base,
-                0,
-                len,
-                MapFlags::READ | MapFlags::WRITE | MapFlags::EXEC,
-            )
-        }?;
-        for s in layout.slots() {
+        unsafe { hvf.map(base, memory.ipa, memory.len as usize, memory.flags) }?;
+        for s in slots {
             // SAFETY: the region lives in the Vm, which destroys the VM before unmapping it; the
             // host touches it only through raw pointers.
-            unsafe { hvf.map(region.at(s.ipa), s.ipa, s.len as usize, stage2(s.rights)) }?;
+            unsafe { hvf.map(region.at(s.ipa), s.ipa, s.len as usize, s.flags) }?;
         }
         Ok(Vm {
             hvf,
@@ -185,15 +205,13 @@ impl Vm {
     /// As `open`; no vCPU of this VM exists, and the old memory stays alive until this returns.
     pub(crate) unsafe fn remap(&self, base: *mut u8, len: usize) -> Result<(), Off> {
         check_memory(base, len)?;
+        // The wasm memory comes first.
+        let memory = stage2_maps(len as u64, &self.layout)[0];
         self.hvf.unmap(0, self.len.load(Ordering::Acquire) as usize);
         // SAFETY: as `open`.
         unsafe {
-            self.hvf.map(
-                base,
-                0,
-                len,
-                MapFlags::READ | MapFlags::WRITE | MapFlags::EXEC,
-            )
+            self.hvf
+                .map(base, memory.ipa, memory.len as usize, memory.flags)
         }?;
         self.base.store(base, Ordering::Release);
         self.len.store(len as u64, Ordering::Release);
@@ -418,12 +436,15 @@ fn write_stub(region: &Region, layout: &HostLayout) -> Result<(), Off> {
     Ok(())
 }
 
-/// TTBR1's four tables (L0..L3) in the tables slot: the stub pages read-only and executable at
-/// EL1, each data page read-write at EL1, nothing for EL0.
-fn write_el1_tables(region: &Region, layout: &HostLayout) -> Result<(), Off> {
+/// TTBR1's four tables (L0..L3) in the tables slot, as the (IPA, word) pairs to store in order:
+/// the `stub_pages` stub pages read-only and executable at EL1, each data page read-write at
+/// EL1, nothing for EL0.
+pub(crate) fn el1_table_words(
+    layout: &HostLayout,
+    stub_pages: u64,
+) -> Result<Vec<(u64, u64)>, Off> {
     let t = layout.tables().ipa;
     let index = |va: u64, level: u32| ((va >> (12 + 9 * (3 - level))) & 511) * 8;
-    let stub_pages = stub::code().len().div_ceil(PAGE as usize) as u64;
     let mut leaves: Vec<(u64, u64)> = (0..stub_pages)
         .map(|k| (layout.stub().ipa + k * PAGE, AP_EL1_RO | UXN))
         .collect();
@@ -442,18 +463,27 @@ fn write_el1_tables(region: &Region, layout: &HostLayout) -> Result<(), Off> {
         ));
     }
     let va = UPPER | HOST_IPA;
-    for level in 0..3 {
+    let tables = (0..3).map(|level| {
         let table = t + level as u64 * PAGE;
-        region.put_u64(
+        (
             table + index(va, level),
             (t + (level as u64 + 1) * PAGE) | TABLE_EL1_ONLY,
-        );
-    }
-    for (ipa, attrs) in leaves {
-        region.put_u64(
+        )
+    });
+    let leaves = leaves.into_iter().map(|(ipa, attrs)| {
+        (
             t + 3 * PAGE + index(UPPER | ipa, 3),
             ipa | attrs | DESC | AF | SH_INNER,
-        );
+        )
+    });
+    Ok(tables.chain(leaves).collect())
+}
+
+/// Stores TTBR1's tables for the real stub.
+fn write_el1_tables(region: &Region, layout: &HostLayout) -> Result<(), Off> {
+    let stub_pages = stub::code().len().div_ceil(PAGE as usize) as u64;
+    for (ipa, word) in el1_table_words(layout, stub_pages)? {
+        region.put_u64(ipa, word);
     }
     Ok(())
 }
