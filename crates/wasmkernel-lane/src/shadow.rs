@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::contract::AccessKind;
 use crate::guestmem::GuestView;
+use crate::layout::MAX_TLBI_PAGES;
 
 const PAGE: u64 = 4096;
 const PAGE_SHIFT: u32 = 12;
@@ -240,6 +241,54 @@ pub(crate) enum TlbOp {
     Asid,
     /// TLBI VMALLE1IS: every entry of the VM, global ones too, after the pool re-levels.
     Vm,
+}
+
+/// TLB operations owed to the stub, merged as Vm > Asid > Pages.
+pub(crate) fn merge(a: TlbOp, b: TlbOp) -> TlbOp {
+    match (a, b) {
+        (TlbOp::None, x) | (x, TlbOp::None) => x,
+        (TlbOp::Vm, _) | (_, TlbOp::Vm) => TlbOp::Vm,
+        (TlbOp::Asid, _) | (_, TlbOp::Asid) => TlbOp::Asid,
+        (TlbOp::Pages(mut p), TlbOp::Pages(q)) => {
+            p.extend(q);
+            if p.len() > MAX_TLBI_PAGES {
+                TlbOp::Asid
+            } else {
+                TlbOp::Pages(p)
+            }
+        }
+    }
+}
+
+/// What the host writes into the data page for a TLB operation, for the stub to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TlbWords {
+    pub vm_flush: u64,
+    pub asid_flush: u64,
+    pub tlbi_count: u64,
+    /// The first `tlbi_count` entries of `tlbi_pages`.
+    pub pages: Vec<u64>,
+}
+
+/// The data-page words for `op`; `merge` turns more than MAX_TLBI_PAGES into Asid.
+pub(crate) fn tlb_words(op: TlbOp) -> TlbWords {
+    let mut w = TlbWords {
+        vm_flush: 0,
+        asid_flush: 0,
+        tlbi_count: 0,
+        pages: Vec::new(),
+    };
+    match op {
+        TlbOp::None => {}
+        TlbOp::Vm => w.vm_flush = 1,
+        TlbOp::Asid => w.asid_flush = 1,
+        TlbOp::Pages(mut p) => {
+            p.truncate(MAX_TLBI_PAGES);
+            w.tlbi_count = p.len() as u64;
+            w.pages = p;
+        }
+    }
+    w
 }
 
 /// A shadow leaf that grants more than the kernel's leaf allows now, or maps another page.

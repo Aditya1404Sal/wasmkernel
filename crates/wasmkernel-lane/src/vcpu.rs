@@ -17,8 +17,8 @@ use crate::exits::{self, AbortKind, Decoded};
 use crate::features;
 use crate::guestmem::GuestView;
 use crate::hvf::Vcpu;
-use crate::layout::{DataPage, MAX_TLBI_PAGES, OFF_SP_EL0, OFF_V, OFF_X};
-use crate::shadow::{self, Fill, Shadow, TlbOp};
+use crate::layout::{DataPage, OFF_SP_EL0, OFF_V, OFF_X};
+use crate::shadow::{self, Fill, Shadow, TlbOp, merge};
 use crate::stub::{EXIT_HVC, FATAL_HVC, REASON_PREEMPT, REASON_SYNC};
 use crate::time::{self, TimeBase};
 
@@ -96,23 +96,6 @@ fn access(a: exits::AccessKind) -> AccessKind {
 /// CPU `index`'s TTBR0_EL1: its shadow root, and its own ASID, `index + 1`, in bits 48 and up.
 pub(crate) fn ttbr0(root_ipa: u64, index: u32) -> u64 {
     root_ipa | (u64::from(index) + 1) << 48
-}
-
-/// TLB operations owed to the stub, merged as Vm > Asid > Pages.
-fn merge(a: TlbOp, b: TlbOp) -> TlbOp {
-    match (a, b) {
-        (TlbOp::None, x) | (x, TlbOp::None) => x,
-        (TlbOp::Vm, _) | (_, TlbOp::Vm) => TlbOp::Vm,
-        (TlbOp::Asid, _) | (_, TlbOp::Asid) => TlbOp::Asid,
-        (TlbOp::Pages(mut p), TlbOp::Pages(q)) => {
-            p.extend(q);
-            if p.len() > MAX_TLBI_PAGES {
-                TlbOp::Asid
-            } else {
-                TlbOp::Pages(p)
-            }
-        }
-    }
 }
 
 pub(crate) struct Runner {
@@ -498,33 +481,29 @@ impl Runner {
             mem::replace(&mut self.pending, TlbOp::None),
             self.shadow.take_pending(),
         );
+        let pages_op = matches!(op, TlbOp::Pages(_));
+        let w = shadow::tlb_words(op);
         let d = self.data;
         // SAFETY: this CPU's data page, while its vCPU is stopped at a stub exit or not made yet.
-        let n = unsafe {
+        unsafe {
             // The stub arms CNTV_CVAL from it at every resume.
             (*d).cval = cval;
-            match op {
-                TlbOp::None => 0,
-                TlbOp::Vm => {
-                    (*d).vm_flush = 1;
-                    1
-                }
-                TlbOp::Asid => {
-                    (*d).asid_flush = 1;
-                    1
-                }
-                // `merge` turns more than MAX_TLBI_PAGES into Asid.
-                TlbOp::Pages(p) => {
-                    let n = p.len().min(MAX_TLBI_PAGES);
-                    for (i, va) in p.iter().take(n).enumerate() {
-                        (*d).tlbi_pages[i] = *va;
-                    }
-                    (*d).tlbi_count = n as u64;
-                    n as u64
-                }
+            if w.vm_flush != 0 {
+                (*d).vm_flush = w.vm_flush;
             }
-        };
-        slot.c.tlbi.fetch_add(n, Ordering::Relaxed);
+            if w.asid_flush != 0 {
+                (*d).asid_flush = w.asid_flush;
+            }
+            if pages_op {
+                for (i, va) in w.pages.iter().enumerate() {
+                    (*d).tlbi_pages[i] = *va;
+                }
+                (*d).tlbi_count = w.tlbi_count;
+            }
+        }
+        slot.c
+            .tlbi
+            .fetch_add(w.vm_flush + w.asid_flush + w.tlbi_count, Ordering::Relaxed);
         if pages.is_empty() {
             return;
         }
