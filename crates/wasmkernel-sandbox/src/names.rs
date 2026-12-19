@@ -5,8 +5,9 @@
 
 use crate::error::Error;
 
-/// 1 to 63 of `a-z 0-9 . _ -`, the first a letter or a digit.
-pub(crate) fn check_name(name: &str) -> Result<(), Error> {
+/// 1 to 63 of `a-z 0-9 . _ -`, the first a letter or a digit; else `InvalidName`. An embedder
+/// checks a name with it before it reserves the name.
+pub fn check_name(name: &str) -> Result<(), Error> {
     let ok = (1..=63).contains(&name.len())
         && name.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')

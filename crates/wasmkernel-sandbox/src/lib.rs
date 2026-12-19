@@ -129,6 +129,7 @@ pub use command::{Cmd, Exit, Limits, Output, Stream, Who};
 pub use config::{Config, HostLimits, Idle, IdleAction, Kernels, MapShare, Stats};
 pub use egress::{Egress, EgressRequest};
 pub use error::{Error, Limit};
+pub use names::check_name;
 pub use running::{Guard, OutputStream, Running};
 pub use wasmkernel::{CpuEngine, Download, KernelSet, PinnedSet, SET_Q, Snapshot};
 
