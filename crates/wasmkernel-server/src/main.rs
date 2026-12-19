@@ -3,11 +3,7 @@
 
 //! The wasmkernel sandbox service. For now it loads the config and prints a summary.
 
-// The service layers that use these arrive in later tasks.
-#[allow(dead_code)]
-mod config;
-#[allow(dead_code)]
-mod settings;
+use wasmkernel_server::config;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
