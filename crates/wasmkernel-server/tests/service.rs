@@ -355,3 +355,58 @@ fn an_idle_profile_closes_and_its_saved_sandbox_comes_back() {
     profiles.shutdown();
     assert!(profiles.peek(&key, "test-a").is_none());
 }
+
+#[test]
+fn a_recreated_name_starts_empty() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("x")).unwrap();
+    let n = t.svc.write_file(&a, "x", "/root/f", b"old\n".to_vec());
+    assert_eq!(n.unwrap(), 4);
+    t.svc.delete(&a, "x").unwrap();
+    let again = t.svc.create(&a, named("x")).unwrap();
+    assert!(!again.keep);
+    let e = t.svc.read_file(&a, "x", "/root/f").unwrap_err();
+    assert!(matches!(e, ServiceError::File(_)), "{e:?}");
+}
+
+#[test]
+fn a_leftover_saved_state_is_kept_not_taken() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    // A saved state of `x` in the profile a default create uses, with no registry entry: what a
+    // crash between a save and its entry, or a lost registry, leaves.
+    let key = ProfileKey {
+        template: "minimal".into(),
+        cpus: 2,
+        memory_mib: 512,
+        disk_mib: 1024,
+        kernel_set: t.cfg.kernel_set.clone(),
+        cpu_engine: CpuEngine::Default,
+    };
+    let planter = Profiles::new(
+        Arc::new(t.cfg.clone()),
+        Refusals::new(),
+        Arc::new(SystemClock),
+    );
+    let sb = planter.owner(&key, "test-a").unwrap().open("x").unwrap();
+    let out = sb.run(Cmd::new("echo old > /root/f").root(), Limits::default());
+    assert_eq!(out.unwrap().exit, Exit::Status(0));
+    sb.save().unwrap();
+    drop(sb);
+    planter.shutdown();
+
+    let e = t.svc.create(&a, named("x")).unwrap_err();
+    assert!(
+        matches!(&e, ServiceError::NameTaken(m) if m.contains("kept")),
+        "{e:?}"
+    );
+    let list = t.svc.list(&a).unwrap();
+    let shown: Vec<(&str, bool)> = list.iter().map(|v| (v.name.as_str(), v.keep)).collect();
+    assert_eq!(shown, [("x", true)]);
+    assert!(list[0].expires_at.is_none());
+    // It is the old sandbox, and it can be used and deleted like any kept one.
+    assert_eq!(t.run(&a, "x", "cat /root/f").stdout, b"old\n");
+    t.svc.delete(&a, "x").unwrap();
+    assert!(t.svc.list(&a).unwrap().is_empty());
+}

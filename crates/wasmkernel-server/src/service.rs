@@ -26,6 +26,8 @@ const MAX_FILE_BYTES: usize = 16 << 20;
 const MAX_HOST_LEN: usize = 253;
 /// Generated names tried before a create gives up.
 const NAME_TRIES: usize = 8;
+/// How long a call that restored a sandbox being deleted waits for that delete to end.
+const DELETE_WAIT: Duration = Duration::from_secs(5);
 
 /// Why an operation failed. Every text but `Internal`'s is for the agent and names no host path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,37 +208,47 @@ impl Service {
             .ok_or_else(|| ServiceError::Internal(format!("account {} names no plan", account.id)))
     }
 
-    /// A new sandbox with the granted settings; the name asked for, else a generated one.
+    /// A new sandbox with the granted settings; the name asked for, else a generated one. Only a
+    /// fresh start is a new sandbox: a leftover saved state of the name is registered as kept,
+    /// never deleted, and the create answers `NameTaken`.
     pub fn create(&self, account: &Account, req: Requested) -> Result<SandboxView, ServiceError> {
         let plan = self.plan(account)?;
         let granted = settings::grant(&req, plan, &self.cfg.templates)?;
         let key = ProfileKey::new(&granted, &self.cfg.kernel_set);
         let mut reservation = self.reserve(&account.id, req.name.as_deref())?;
         let name = reservation.name().to_string();
-        let started = self.with_owner(&key, &account.id, &name, |owner| {
-            let sb = owner.open(&name)?;
-            if granted.keep {
-                sb.save()?;
-            }
-            Ok(())
-        });
-        if let Err(e) = started {
-            // A failed start leaves nothing; a failed save leaves the started sandbox.
-            if granted.keep {
-                self.discard(&key, &account.id, &name);
-            }
-            return Err(e);
-        }
         let now = self.clock.now();
-        let entry = Entry {
+        let mut entry = Entry {
             account: account.id.clone(),
-            name,
-            profile: key,
+            name: name.clone(),
+            profile: key.clone(),
             kept: granted.keep,
             created_at: now,
             last_used: now,
             idle: granted.idle,
         };
+        let started = self.with_owner(&key, &account.id, &name, |owner| start_fresh(owner, &name));
+        let sandbox = match started? {
+            Started::Fresh(sandbox) => sandbox,
+            Started::Leftover => {
+                entry.kept = true;
+                reservation.commit(entry)?;
+                eprintln!(
+                    "wasmkernel-server: warning: account {} had a saved sandbox {name} with no \
+                     registry entry; it is registered as kept",
+                    account.id
+                );
+                return Err(ServiceError::NameTaken(format!(
+                    "a kept sandbox named {name} already exists"
+                )));
+            }
+        };
+        if granted.keep
+            && let Err(e) = sandbox.save()
+        {
+            self.discard(&key, &account.id, &name);
+            return Err(from_library(e, &name));
+        }
         self.commit(&mut reservation, &entry)?;
         Ok(self.view(entry, StateView::Running, plan))
     }
@@ -491,9 +503,14 @@ impl Service {
             return Err(ended());
         };
         if !self.registry.current(&account.id, name, id) {
-            // Deleted while this call restored it: what it started goes, unless the name is
-            // held again (a create of that name may have taken this machine).
-            if sandbox.opened().is_some() && !self.registry.held(&account.id, name) {
+            // Deleted while this call restored it: what it started goes, under a hold on the
+            // name, so no create of the name can take this machine meanwhile. A create that
+            // holds the name already closes a machine it finds.
+            if sandbox.opened().is_some()
+                && let Some(_hold) =
+                    self.registry
+                        .reserve_after_delete(&account.id, name, DELETE_WAIT)
+            {
                 let _ = sandbox.close();
             }
             return Err(not_found(name));
@@ -635,6 +652,39 @@ impl Service {
             .unwrap_or(0);
         Ok(snapshot + self.saved_disk_bytes(entry))
     }
+}
+
+/// What a create's start found under its name.
+enum Started {
+    Fresh(Sandbox),
+    /// A saved state with no entry. Its restored machine was closed; the state stays on disk.
+    Leftover,
+}
+
+/// Starts `name` fresh. A live machine under the name (a deleted or never-answered sandbox) is
+/// closed without a save and the start is made again; a saved state is a leftover.
+fn start_fresh(owner: &Owner, name: &str) -> Result<Started, LibError> {
+    let close = |sandbox: &Sandbox| match sandbox.close() {
+        Ok(()) | Err(LibError::NoSuchSandbox) => Ok(()),
+        Err(e) => Err(e),
+    };
+    let sandbox = owner.open(name)?;
+    match sandbox.opened() {
+        Some(Opened::Fresh) => return Ok(Started::Fresh(sandbox)),
+        Some(Opened::Restored) => {
+            close(&sandbox)?;
+            return Ok(Started::Leftover);
+        }
+        _ => close(&sandbox)?,
+    }
+    let again = owner.open(name)?;
+    if again.opened() == Some(Opened::Fresh) {
+        return Ok(Started::Fresh(again));
+    }
+    let _ = close(&again);
+    Err(LibError::Other(format!(
+        "{name} did not start fresh once a leftover machine was closed"
+    )))
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`, the library's rule for an env name.

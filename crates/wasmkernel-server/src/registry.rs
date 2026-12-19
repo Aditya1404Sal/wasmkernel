@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +81,8 @@ pub struct Registry {
     written: Mutex<u64>,
     /// False when an unreadable file could not be set aside: it is never written over.
     writable: bool,
+    /// Told when a delete ends (its entry goes, or the delete is cancelled).
+    deleted: Condvar,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -192,33 +194,66 @@ impl Registry {
             }),
             written: Mutex::new(0),
             writable,
+            deleted: Condvar::new(),
         }
     }
 
     /// Holds `name` for the account, or `NameTaken` when any entry, reservation or delete has it.
     pub fn reserve(&self, account: &str, name: &str) -> Result<Reservation<'_>, ServiceError> {
         let mut state = lock(&self.state);
-        let k = key(account, name);
-        if state.items.contains_key(&k) {
+        if state.items.contains_key(&key(account, name)) {
             return Err(ServiceError::NameTaken(format!("the name {name} is taken")));
         }
+        Ok(self.hold(&mut state, account, name))
+    }
+
+    /// Holds a free name; while a delete has it, waits up to `wait` for the delete to end. None
+    /// when another call holds the name, or the delete outlasts `wait`.
+    pub fn reserve_after_delete(
+        &self,
+        account: &str,
+        name: &str,
+        wait: Duration,
+    ) -> Option<Reservation<'_>> {
+        let deadline = Instant::now() + wait;
+        let k = key(account, name);
+        let mut state = lock(&self.state);
+        loop {
+            match state.items.get(&k) {
+                None => return Some(self.hold(&mut state, account, name)),
+                Some(item) if item.deleting => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    state = self
+                        .deleted
+                        .wait_timeout(state, left)
+                        .map_or_else(|e| e.into_inner().0, |(s, _)| s);
+                }
+                Some(_) => return None,
+            }
+        }
+    }
+
+    fn hold(&self, state: &mut State, account: &str, name: &str) -> Reservation<'_> {
         state.next_id += 1;
         let id = state.next_id;
         state.items.insert(
-            k,
+            key(account, name),
             Item {
                 id,
                 entry: None,
                 deleting: false,
             },
         );
-        Ok(Reservation {
+        Reservation {
             registry: self,
             account: account.to_string(),
             name: name.to_string(),
             id,
             done: false,
-        })
+        }
     }
 
     /// The entry and its id; none while it is reserved or being deleted.
@@ -233,14 +268,6 @@ impl Registry {
         lock(&self.state)
             .ready(account, name)
             .is_some_and(|i| i.id == id)
-    }
-
-    /// Whether a reservation or an entry that is not being deleted holds the name.
-    pub fn held(&self, account: &str, name: &str) -> bool {
-        lock(&self.state)
-            .items
-            .get(&key(account, name))
-            .is_some_and(|i| !i.deleting)
     }
 
     /// The account's entries by name.
@@ -333,6 +360,8 @@ impl Registry {
         {
             item.deleting = false;
         }
+        drop(state);
+        self.deleted.notify_all();
     }
 
     /// Removes the entry `id` and writes the file.
@@ -346,6 +375,7 @@ impl Registry {
             state.items.remove(&k);
             state.changed();
         }
+        self.deleted.notify_all();
         self.persist()
     }
 
@@ -570,12 +600,54 @@ mod tests {
             reg.reserve("a", "x"),
             Err(ServiceError::NameTaken(_))
         ));
-        assert!(!reg.held("a", "x"));
         reg.cancel_delete("a", "x", id);
-        assert!(reg.current("a", "x", id) && reg.held("a", "x"));
+        assert!(reg.current("a", "x", id));
         reg.begin_delete("a", "x", Some(id)).unwrap();
         reg.remove("a", "x", id).unwrap();
         assert!(reg.reserve("a", "x").is_ok());
+    }
+
+    #[test]
+    fn a_name_being_deleted_is_held_once_the_delete_ends() {
+        let t = Tmp::new("after-delete");
+        let reg = Registry::load(t.0.join("registry.json"));
+        let wait = Duration::from_secs(5);
+        // Free: held at once. Held by an entry or a reservation: none.
+        assert!(reg.reserve_after_delete("a", "free", wait).is_some());
+        let mut r = reg.reserve("a", "x").unwrap();
+        assert!(reg.reserve_after_delete("a", "x", wait).is_none());
+        let id = r.commit(entry("a", "x")).unwrap();
+        drop(r);
+        assert!(reg.reserve_after_delete("a", "x", wait).is_none());
+        // Being deleted: it waits for the delete's end.
+        reg.begin_delete("a", "x", Some(id)).unwrap();
+        let short = Duration::from_millis(50);
+        assert!(reg.reserve_after_delete("a", "x", short).is_none());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                reg.remove("a", "x", id).unwrap();
+            });
+            let hold = reg.reserve_after_delete("a", "x", wait);
+            assert!(hold.is_some());
+            assert!(matches!(
+                reg.reserve("a", "x"),
+                Err(ServiceError::NameTaken(_))
+            ));
+        });
+        // A cancelled delete gives the name back to its entry.
+        let mut r = reg.reserve("a", "y").unwrap();
+        let y = r.commit(entry("a", "y")).unwrap();
+        drop(r);
+        reg.begin_delete("a", "y", Some(y)).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                reg.cancel_delete("a", "y", y);
+            });
+            assert!(reg.reserve_after_delete("a", "y", wait).is_none());
+        });
+        assert!(reg.current("a", "y", y));
     }
 
     #[test]
