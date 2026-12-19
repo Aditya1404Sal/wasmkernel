@@ -343,7 +343,7 @@ impl Inner {
             return Idled::Suspended;
         };
         // The state is still in memory: the sandbox runs on from it.
-        match self.boot(owner, slot, snap) {
+        match self.boot(owner, slot, snap, None) {
             Ok(again) => {
                 runs_on(&format!("the suspend failed: {e}"));
                 Idled::Runs(Some(again))

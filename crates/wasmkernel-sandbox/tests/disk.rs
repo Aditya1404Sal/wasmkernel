@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! The data disk of the base and of each sandbox.
+
+mod common;
+
+use common::{TempDir, config, test_set};
+use wasmkernel_sandbox::{Cmd, Exit, Limits, Sandboxes};
+
+fn sandboxes(dir: &TempDir) -> Option<Sandboxes> {
+    let mut c = config(&test_set()?);
+    c.save_dir = Some(dir.0.clone());
+    c.data_disk_mib = Some(1024);
+    Some(Sandboxes::new(c).unwrap())
+}
+
+#[test]
+fn base_with_a_data_disk_puts_root_changes_on_it() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes(&dir) else { return };
+    let sb = sbs.open("a").unwrap();
+    let out = sb.run("kw-overlay status", Limits::default()).unwrap();
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("changes in /data/distros/"), "{text}");
+    // The base's disk and the sandbox's own clone, each with its sidecar.
+    for (folder, files) in [("base", 1), ("live", 1)] {
+        let mut disks = Vec::new();
+        let mut stack = vec![dir.0.join("v1").join(folder)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                match e.path().is_dir() {
+                    true => stack.push(e.path()),
+                    false => disks.push(e.file_name().to_string_lossy().into_owned()),
+                }
+            }
+        }
+        let n = |suffix: &str| disks.iter().filter(|f| f.ends_with(suffix)).count();
+        assert_eq!(
+            (n(".kwdisk"), n(".kwdisk.kwsnap")),
+            (files, files),
+            "{folder}: {disks:?}"
+        );
+    }
+}
+
+#[test]
+fn a_write_past_the_disk_size_fails() {
+    let dir = TempDir::new();
+    let Some(sbs) = sandboxes(&dir) else { return };
+    let sb = sbs.open("a").unwrap();
+    let cmd = Cmd::new("dd if=/dev/zero of=/root/big bs=1M count=1100").root();
+    let out = sb.run(cmd, Limits::default()).unwrap();
+    assert_ne!(out.exit, Exit::Status(0), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("No space left on device"), "{err}");
+}

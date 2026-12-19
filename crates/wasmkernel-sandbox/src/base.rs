@@ -3,18 +3,20 @@
 
 //! The base every sandbox starts from: its key, its one build per `Sandboxes`, its log (§6.9).
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use wasmkernel::{
-    Command, Control, End, Exit as MachineExit, KernelSet, Machine, Process, SessionError,
+    Command, Control, DataArg, End, Exit as MachineExit, KernelSet, Machine, Process, SessionError,
     Snapshot, StreamReader, User,
 };
 
 use crate::command::{READ_CHUNK, READS_PER_POLL, block_on_until, group_kill};
 use crate::config::Config;
+use crate::disk;
 use crate::egress;
 use crate::error::Error;
 use crate::maps::{self, Reservation};
@@ -46,14 +48,18 @@ pub(crate) fn guest_threads_max(max_tasks: u32) -> u32 {
 /// The base's name: SHA-256 hex of §6.9's text.
 pub(crate) fn base_key(cfg: &Config, set: &KernelSet) -> String {
     let text = format!(
-        "wasmkernel-sandbox base v2\nkernel {}\nimage {}\ncpus {}\nmemory-mib {}\nstate-dir {}\n\
-         threads-max {}\nprepare {}",
+        "wasmkernel-sandbox base v3\nkernel {}\nimage {}\ncpus {}\nmemory-mib {}\nstate-dir {}\n\
+         threads-max {}\ndata-disk-mib {}\ndata-template {}\nprepare {}",
         set.kernel_sha256(),
         set.image_sha256(),
         cfg.cpus,
         cfg.memory_mib,
         cfg.guest_state_dir,
         guest_threads_max(cfg.limits.max_tasks),
+        cfg.data_disk_mib
+            .map_or_else(|| "none".to_string(), |n| n.to_string()),
+        cfg.data_disk_mib
+            .map_or_else(|| "none".to_string(), |_| disk::template_sha256()),
         cfg.prepare
     );
     Sha256::digest(text.as_bytes())
@@ -154,12 +160,13 @@ fn end_text(end: &End) -> String {
 
 /// Boots the base, runs its three steps, and takes a stop snapshot with the caches dropped.
 /// Blocks for the boot and `prepare`, or until `control` is stopped. `covered`: the caller holds
-/// a map budget for its machine.
+/// a map budget for its machine. `disk`: where the base's data disk goes, when the config has one.
 pub(crate) fn build(
     cfg: &Config,
     set: &KernelSet,
     control: Arc<Control>,
     covered: bool,
+    disk: Option<&Path>,
 ) -> Result<Arc<Snapshot>, Error> {
     let prefix = cfg.log_prefix.as_str();
     let began = Instant::now();
@@ -172,8 +179,19 @@ pub(crate) fn build(
         true => None,
         false => Some(Reservation::take(maps::budget_of(cfg))?),
     };
-    let machine = Machine::start(
-        options(cfg, set, net, None),
+    let (data, template) = match (disk, cfg.data_disk_mib) {
+        (Some(file), Some(mib)) => {
+            let template = prepare_disk(file, mib)?;
+            let data = DataArg {
+                file: file.to_path_buf(),
+                template: Some(template.clone()),
+            };
+            (Some(data), Some(template))
+        }
+        _ => (None, None),
+    };
+    let started = Machine::start(
+        options(cfg, set, net, None, data),
         control,
         Box::new(RingWriter(ring.clone())),
         Box::new(LogLines::new("-", "base")),
@@ -183,7 +201,12 @@ pub(crate) fn build(
             "base: the boot failed: exit {}: {}",
             e.exit.code, e.exit.reason
         ))
-    })?;
+    });
+    // The machine has made its disk from the template by now, or the boot failed.
+    if let Some(template) = &template {
+        let _ = std::fs::remove_file(template);
+    }
+    let machine = started?;
     let made = make(cfg, &machine);
     machine.stop(MachineExit {
         code: 0,
@@ -200,6 +223,18 @@ pub(crate) fn build(
             last_line(&ring.text())
         ))),
     }
+}
+
+/// Clears an old base disk and writes the template for one of `mib` MiB beside it; its path.
+fn prepare_disk(file: &Path, mib: u32) -> Result<PathBuf, Error> {
+    let fail = |e: std::io::Error| Error::Other(format!("base: the data disk was not made: {e}"));
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    disk::remove(file);
+    let template = file.with_extension("kwsparse");
+    disk::make(&template, mib).map_err(fail)?;
+    Ok(template)
 }
 
 /// `install -d`, the silent `threads-max` and RCU writes, `prepare`, then the snapshot (C1).
@@ -235,6 +270,9 @@ fn make(cfg: &Config, machine: &Machine) -> Result<Arc<Snapshot>, String> {
             String::from_utf8_lossy(&written.stderr).trim_end()
         ));
     }
+    if cfg.data_disk_mib.is_some() {
+        remount_noinit(machine)?;
+    }
     if !cfg.prepare.is_empty() {
         run_prepare(cfg, machine)?;
     }
@@ -243,6 +281,27 @@ fn make(cfg: &Config, machine: &Machine) -> Result<Arc<Snapshot>, String> {
         Error::Other(text) => format!("base: {text}"),
         e => format!("base: the snapshot failed: {e}"),
     })
+}
+
+/// Stops ext4's lazy inode table zeroing on `/data`: it runs in the background after the guest
+/// grew the disk, and a snapshot taken while it writes fails. The tables lie in the image's holes,
+/// which read as zeros, so nothing is lost.
+fn remount_noinit(machine: &Machine) -> Result<(), String> {
+    let cmd = Command::new("mount")
+        .args(["-o", "remount,noinit_itable", "/data"])
+        .user(root())
+        .open_timeout(BASE_OPEN_TIMEOUT);
+    let done = machine
+        .exec(&cmd)
+        .map_err(|e| format!("base: remount noinit_itable: {e}"))?;
+    if done.status != End::Exited(0) {
+        return Err(format!(
+            "base: remount noinit_itable ended with {}: {}",
+            end_text(&done.status),
+            String::from_utf8_lossy(&done.stderr).trim_end()
+        ));
+    }
+    Ok(())
 }
 
 /// One stream of `prepare`, logged line by line as it comes; stderr keeps its tail.
@@ -401,8 +460,9 @@ mod tests {
             ..Config::default()
         };
         let text = format!(
-            "wasmkernel-sandbox base v2\nkernel {ka}\nimage {ia}\ncpus 2\nmemory-mib 512\n\
-             state-dir /run/wasmkernel-sandbox\nthreads-max 480\nprepare apk add x"
+            "wasmkernel-sandbox base v3\nkernel {ka}\nimage {ia}\ncpus 2\nmemory-mib 512\n\
+             state-dir /run/wasmkernel-sandbox\nthreads-max 480\ndata-disk-mib none\n\
+             data-template none\nprepare apk add x"
         );
         let hex: String = Sha256::digest(text.as_bytes())
             .iter()
@@ -416,7 +476,8 @@ mod tests {
         let other = KernelSet::new(&k, &ka, &i, &"c".repeat(64)).unwrap();
         assert_ne!(base_key(&cfg, &other), key, "image");
         type Edit = fn(&mut Config);
-        let edits: [(&str, Edit); 5] = [
+        let edits: [(&str, Edit); 6] = [
+            ("data-disk-mib", |c| c.data_disk_mib = Some(2048)),
             ("cpus", |c| c.cpus = 4),
             ("memory", |c| c.memory_mib = 1024),
             ("state-dir", |c| c.guest_state_dir = "/run/x".into()),

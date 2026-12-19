@@ -60,7 +60,7 @@ examples/
 | Crate | Depends on | Never |
 |---|---|---|
 | `wasmkernel` | wasmtime, libc, wasmkernel-lane, sha2, flate2, serde_json, ureq (rustls), mio, tungstenite, rustls, webpki-roots, zstd (optional) | tokio, async-std, smol, futures-executor, any wash or wasmcloud crate |
-| `wasmkernel-sandbox` | `wasmkernel` (feature `zstd`), `tracing` (features `std`, `log`), serde_json, sha2 | the same |
+| `wasmkernel-sandbox` | `wasmkernel` (feature `zstd`), `tracing` (features `std`, `log`), serde_json, sha2, flate2 | the same |
 | `wasmkernel-wit` | `wasmkernel-sandbox`, wasmtime (`component-model`, `component-model-async`), tokio (`rt`, `sync`) | any wash or wasmcloud crate |
 | `wasmkernel-server` | `wasmkernel-sandbox`, tokio (`rt-multi-thread`, `macros`, `signal`, `time`), axum, serde, serde_json, toml, sha2, getrandom | any wash or wasmcloud crate |
 | `wasmkernel-guest` | wit-bindgen 0.60 (`async-spawn`, `inter-task-wakeup`), futures | |

@@ -49,6 +49,9 @@ pub struct Config {
     /// What runs the guests' user code; not in the base's key. One VM serves a process: `Auto` falls back to
     /// kwemu while another sandbox holds it, and `Native` fails to open.
     pub cpu_engine: CpuEngine,
+    /// Some: every sandbox runs on a sparse ext4 data disk of this many MiB (1024 to 32768), a
+    /// copy-on-write clone of the base's, and its root changes go to `/data`. Needs `save_dir`.
+    pub data_disk_mib: Option<u32>,
 }
 
 impl Default for Config {
@@ -68,6 +71,7 @@ impl Default for Config {
             guest_state_dir: "/run/wasmkernel-sandbox".into(),
             log_prefix: "wasmkernel-sandbox".into(),
             cpu_engine: CpuEngine::Kwemu,
+            data_disk_mib: None,
         }
     }
 }
@@ -217,6 +221,14 @@ impl Config {
                 "must be absolute, of [A-Za-z0-9/._-]",
             ));
         }
+        if let Some(mib) = self.data_disk_mib {
+            if !(1024..=32768).contains(&mib) {
+                return Err(bad("data_disk_mib", "must be 1024 to 32768"));
+            }
+            if self.save_dir.is_none() {
+                return Err(bad("data_disk_mib", "needs save_dir"));
+            }
+        }
         Ok(())
     }
 }
@@ -284,6 +296,40 @@ mod tests {
         assert_eq!(c.maps, MapShare::Auto);
         assert_eq!(c.guest_state_dir, "/run/wasmkernel-sandbox");
         assert_eq!(c.log_prefix, "wasmkernel-sandbox");
+        assert_eq!(c.data_disk_mib, None);
+    }
+
+    #[test]
+    fn data_disk_needs_save_dir() {
+        let mut c = Config {
+            data_disk_mib: Some(1024),
+            ..Config::default()
+        };
+        let Err(Error::Config(t)) = c.check() else {
+            panic!("accepted")
+        };
+        assert_eq!(t, "data_disk_mib: needs save_dir");
+        c.save_dir = Some("/s".into());
+        assert!(c.check().is_ok());
+    }
+
+    #[test]
+    fn data_disk_must_be_1024_to_32768() {
+        let mut c = Config {
+            save_dir: Some("/s".into()),
+            ..Config::default()
+        };
+        for mib in [1023, 32769] {
+            c.data_disk_mib = Some(mib);
+            let Err(Error::Config(t)) = c.check() else {
+                panic!("{mib} accepted")
+            };
+            assert_eq!(t, "data_disk_mib: must be 1024 to 32768");
+        }
+        for mib in [1024, 32768] {
+            c.data_disk_mib = Some(mib);
+            assert!(c.check().is_ok(), "{mib}");
+        }
     }
 
     #[test]

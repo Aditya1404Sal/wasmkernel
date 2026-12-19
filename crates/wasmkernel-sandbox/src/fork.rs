@@ -46,7 +46,7 @@ impl Inner {
         let paused = began.elapsed();
         let began = Instant::now();
         // The snapshot moves into the child's options: the fork keeps no handle of it (step 6).
-        let booted = self.boot(owner, &slot, snap);
+        let booted = self.boot(owner, &slot, snap, None);
         let started = began.elapsed();
         drop(permit);
         let booted = booted
@@ -87,7 +87,7 @@ impl Inner {
         let (slot, inflight) = self.claim_new(owner, name)?;
         let booted = {
             let _permit = self.permits.acquire();
-            self.boot(owner, &slot, snap)
+            self.boot(owner, &slot, snap, None)
         };
         let booted = booted
             .map(|machine| (machine, Opened::Forked))

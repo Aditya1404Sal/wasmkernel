@@ -100,6 +100,7 @@
 mod base;
 mod command;
 mod config;
+mod disk;
 mod egress;
 mod error;
 mod fork;

@@ -27,6 +27,7 @@ pub(crate) const ZSTD_LEVEL: i32 = 3;
 /// The owner's labels, for operators; a sandbox name never starts with `_`, so no sidecar is it.
 const MARKER: &str = "_workload.json";
 const SNAPSHOT_SUFFIX: &str = ".kwsnap.zst";
+const DISK_SUFFIX: &str = ".kwdisk";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -56,6 +57,29 @@ impl Paths {
             .join("v1")
             .join("base")
             .join(format!("{key}{SNAPSHOT_SUFFIX}"))
+    }
+
+    /// The base's data disk; its sidecar is `<file>.kwsnap`.
+    pub(crate) fn base_disk(&self, key: &str) -> PathBuf {
+        self.root
+            .join("v1")
+            .join("base")
+            .join(format!("{key}{DISK_SUFFIX}"))
+    }
+
+    /// The running sandbox's data disk.
+    pub(crate) fn live_disk(&self, okey: &str, name: &str) -> PathBuf {
+        self.root
+            .join("v1")
+            .join("live")
+            .join(okey)
+            .join(format!("{name}{DISK_SUFFIX}"))
+    }
+
+    /// The saved sandbox's data disk.
+    #[allow(dead_code)]
+    pub(crate) fn saved_disk(&self, okey: &str, name: &str) -> PathBuf {
+        self.owner_dir(okey).join(format!("{name}{DISK_SUFFIX}"))
     }
 
     pub(crate) fn owner_dir(&self, okey: &str) -> PathBuf {

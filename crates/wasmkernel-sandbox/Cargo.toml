@@ -17,3 +17,4 @@ wasmkernel = { path = "../wasmkernel", features = ["zstd"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "log"] }
 serde_json = "1"
 sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

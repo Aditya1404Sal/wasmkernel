@@ -15,11 +15,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use wasmkernel::{Control, Exit as MachineExit, KernelSet, Machine, Snapshot};
+use wasmkernel::{Control, DataArg, Exit as MachineExit, KernelSet, Machine, Snapshot};
 
 use crate::base::{self, BaseCell};
 use crate::command::end_reason;
 use crate::config::{Config, Stats};
+use crate::disk;
 use crate::egress;
 use crate::error::{Error, Limit};
 use crate::keeper::Keeper;
@@ -277,7 +278,10 @@ impl Inner {
             let key = base::base_key(&self.config, &self.set);
             if let Some(paths) = &self.paths {
                 let file = paths.base(&key);
-                if file.is_file() {
+                // A base state made with a data disk restores only onto a copy of that disk.
+                let disk_kept =
+                    self.config.data_disk_mib.is_none() || disk::exists(&paths.base_disk(&key));
+                if file.is_file() && disk_kept {
                     match store::read_saved(&file) {
                         Ok(snap) => return Ok(Arc::new(snap)),
                         Err(e) => tracing::warn!(
@@ -298,7 +302,12 @@ impl Inner {
                 control
             };
             self.bases_built.fetch_add(1, Ordering::SeqCst);
-            let made = base::build(&self.config, &self.set, control, covered);
+            let disk = self
+                .paths
+                .as_ref()
+                .filter(|_| self.config.data_disk_mib.is_some())
+                .map(|paths| paths.base_disk(&key));
+            let made = base::build(&self.config, &self.set, control, covered, disk.as_deref());
             *lock(&self.building) = None;
             let made = made?;
             if let Some(paths) = &self.paths
@@ -532,6 +541,10 @@ impl Inner {
             None => Source::Base(self.base(true)?),
         };
         let _permit = self.permits.acquire();
+        let data = match (&source, &self.paths, self.config.data_disk_mib) {
+            (Source::Base(_), Some(paths), Some(_)) => Some(self.new_disk(paths, owner, slot)?),
+            _ => None,
+        };
         let (snap, opened) = match source {
             Source::Saved(file) => (Arc::new(store::read_saved(&file)?), Opened::Restored),
             Source::Base(base) => (base, Opened::Fresh),
@@ -542,7 +555,7 @@ impl Inner {
         if crate::testing::PANIC_BEFORE_BOOT.swap(false, Ordering::SeqCst) {
             panic!("a start that panics");
         }
-        let machine = self.boot(owner, slot, snap).map_err(|e| {
+        let machine = self.boot(owner, slot, snap, data).map_err(|e| {
             if opened == Opened::Restored {
                 return Error::RestoreFailed(format!("exit {}: {}", e.code, e.reason));
             }
@@ -556,16 +569,36 @@ impl Inner {
         Ok((machine, opened))
     }
 
+    /// The data disk of a new sandbox: a clone of the base's, in place of any leftover disk.
+    fn new_disk(&self, paths: &Paths, owner: &OwnerState, slot: &Slot) -> Result<DataArg, Error> {
+        let key = base::base_key(&self.config, &self.set);
+        let file = paths.live_disk(&owner.okey, slot.name());
+        let cloned = match file.parent() {
+            Some(dir) => std::fs::create_dir_all(dir),
+            None => Ok(()),
+        }
+        .and_then(|()| {
+            disk::remove(&file);
+            disk::clone(&paths.base_disk(&key), &file)
+        });
+        cloned.map_err(|e| Error::Other(format!("the data disk was not made: {e}")))?;
+        Ok(DataArg {
+            file,
+            template: None,
+        })
+    }
+
     /// A machine for `slot` that starts from `snap`; the caller holds a start permit.
     pub(crate) fn boot(
         &self,
         owner: &OwnerState,
         slot: &Slot,
         snap: Arc<Snapshot>,
+        data: Option<DataArg>,
     ) -> Result<Machine, MachineExit> {
         let net = egress::net(&self.config, &owner.key, slot.name());
         let (out, log) = slot.writers();
-        let opts = options(&self.config, &self.set, net, Some(snap));
+        let opts = options(&self.config, &self.set, net, Some(snap), data);
         Machine::start(opts, Control::new(), out, log).map_err(|e| e.exit)
     }
 
