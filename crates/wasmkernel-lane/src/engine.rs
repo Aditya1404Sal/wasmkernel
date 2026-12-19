@@ -348,12 +348,6 @@ impl LaneCpu {
         }
     }
 
-    pub fn reset(&mut self, _cpu: u64) {
-        if let Ok(r) = &mut self.runner {
-            r.reset(&self.lane);
-        }
-    }
-
     /// The vDSO's time map: 24 bytes at `dst` relating the counter to `clock_ns` (wasm_clock).
     /// 0, or -EFAULT when `dst..dst + 24` is outside the memory; any CPU's thread may call it.
     pub fn time_map(&mut self, dst: u64, clock_ns: &dyn Fn() -> u64) -> i32 {
@@ -473,10 +467,6 @@ mod unsupported {
         }
 
         pub(crate) fn flush(&mut self, _: &CpuSlot, _: u64, _: u64) {
-            match *self {}
-        }
-
-        pub(crate) fn reset(&mut self, _: &Lane) {
             match *self {}
         }
 

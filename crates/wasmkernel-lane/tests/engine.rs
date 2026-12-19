@@ -774,11 +774,11 @@ fn remap_maps_new_memory_in_place_of_the_old() {
     drop((k, k2));
 }
 
-/// While CPU 1's vCPU lives, CPU 0 made again (a reset) with a far later clock keeps the machine's
-/// offset, so both read one counter. Once both are made again the next map sets a new one, and a
-/// clock behind the counter then never steps it back.
+/// While CPU 1's vCPU lives, CPU 0 dropped and made again with a far later clock keeps the lane's
+/// offset, so both read one counter. Once no vCPU of the lane lives the next map sets a new one,
+/// and a clock behind the counter then never steps it back.
 #[test]
-fn a_new_offset_waits_for_every_cpu_to_be_made_again() {
+fn a_new_offset_waits_until_no_vcpu_of_the_lane_lives() {
     let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut k = MiniKernel::new(MEM_MIB);
     // SAFETY: the memory lives in `k`, dropped after the Lane below.
@@ -846,7 +846,7 @@ fn a_new_offset_waits_for_every_cpu_to_be_made_again() {
         let moved = read(&mut cpu0, &mut k);
         assert!(
             ns(moved).abs_diff(late()) < 1_000_000_000,
-            "every CPU made again: {moved}, the late clock {} ns",
+            "no vCPU lived: {moved}, the late clock {} ns",
             late()
         );
         drop(cpu0);
@@ -1420,7 +1420,8 @@ fn an_entry_after_a_long_syscall_costs_one_exit() {
     }
 }
 
-/// After every CPU's reset (a restore) the next map puts the counter on the restored clock.
+/// After the CPU is dropped and made again (the host's reset), no vCPU lives, so the next map puts
+/// the counter on the clock again: here one far ahead.
 #[test]
 fn after_reset_the_counter_follows_the_clock_again() {
     let Some(mut r) = rig() else { return };
@@ -1444,7 +1445,9 @@ fn after_reset_the_counter_follows_the_clock_again() {
             t0 <= ns + 42 && ns <= now + 42,
             "base {base}: {t0} <= {ns} <= {now}"
         );
-        r.cpu.reset(r.k.cpu_addr());
+        // CPU 0 goes, its vCPU and claim, before it is made again (an index outside claims nothing).
+        r.cpu = LaneCpu::new(r.lane.clone(), u32::MAX);
+        r.cpu = LaneCpu::new(r.lane.clone(), 0);
         r.k.regs_mut().pc = CODE;
     }
 }

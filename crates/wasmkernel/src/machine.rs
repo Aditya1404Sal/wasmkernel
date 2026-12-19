@@ -1219,8 +1219,11 @@ fn boot(
             lane = false;
         }
     }
-    let named = restore.is_some_and(|s| !load::data_holds(&bytes, s.fingerprint.as_bytes()));
-    let bytes = derive_smp(bytes, asked > 1 || lane || named, &log)?;
+    // The banner is read only when the CPU count and the lane leave the kernel open.
+    let smp = asked > 1
+        || lane
+        || restore.is_some_and(|s| !load::data_holds(&bytes, s.fingerprint.as_bytes()));
+    let bytes = derive_smp(bytes, smp, &log)?;
     let load::KernelFile {
         wasm,
         initrd: bundled_initrd,

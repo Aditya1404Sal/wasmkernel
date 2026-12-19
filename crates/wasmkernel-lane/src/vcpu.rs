@@ -189,15 +189,6 @@ impl Runner {
         slot.c.flushes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// kw_host_reset: drop this CPU's engine state; the vCPU is made again at the next run.
-    pub(crate) fn reset(&mut self, lane: &Lane) {
-        self.made = None;
-        if let Ok(fresh) = Runner::new(lane, self.index) {
-            let fatal = self.fatal.take();
-            *self = Runner { fatal, ..fresh };
-        }
-    }
-
     /// Test knobs for check mode: a too wide fill, a leaf a flush misses, the suspects.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn widen_next_fill(&mut self) {

@@ -539,10 +539,12 @@ smp.wasm`.
   it lands on: a lane save restores on kwemu and in Node, and a kwemu or
   Node save of the SMP kernel on the lane (a UP kernel's memory is not
   shared, so its saves stay on kwemu). `reset` drops the CPU's whole
-  `LaneCpu`, made again at its next call. The vtimer offset changes only
-  at a time map made while no vCPU of the machine exists: it puts the
-  counter on the machine clock (restored at a restore), and never moves
-  it back. A JIT reset keeps the machine's VM: once every CPU of the old
+  `LaneCpu` (its claim, engine state and vCPU), made again at its next
+  call. The vtimer offset changes only at a time map made while no vCPU
+  of the lane lives: it puts the counter on the machine clock, and within
+  one machine (its JIT resets, `reset`'s drops) never moves it back; a
+  restore opens a new lane, whose counter starts from the restored
+  clock. A JIT reset keeps the machine's VM: once every CPU of the old
   core has dropped its `LaneCpu`, `Lane::remap` maps the new memory in
   place of the old (it refuses while a `LaneCpu` exists), and the
   re-probe takes the lane again. A sandbox fork is a restore into a new
