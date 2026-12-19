@@ -21,7 +21,7 @@ use crate::registry::{Entry, Registry, Reservation};
 use crate::settings::{self, Requested, SettingsError};
 
 /// The library's cap on a file and on stdin (its default, which the profiles keep).
-const MAX_FILE_BYTES: usize = 16 << 20;
+pub const MAX_FILE_BYTES: usize = 16 << 20;
 /// A blocked host longer than a DNS name is cut to this.
 const MAX_HOST_LEN: usize = 253;
 /// Generated names tried before a create gives up.
@@ -202,6 +202,11 @@ impl Service {
         }
     }
 
+    /// The config the service runs on.
+    pub fn config(&self) -> &Arc<ServerConfig> {
+        &self.cfg
+    }
+
     fn plan(&self, account: &Account) -> Result<&Plan, ServiceError> {
         self.cfg
             .plan_of(account)
@@ -350,10 +355,16 @@ impl Service {
         let found = self.find(account, name)?;
         let mut reservation = self.reserve(&account.id, new_name.as_deref())?;
         let child = reservation.name().to_string();
-        found
-            .sandbox
-            .fork(&child)
-            .map_err(|e| self.failed(account, &found, e))?;
+        if let Err(e) = found.sandbox.fork(&child) {
+            // The library refuses a child name that is open or has a saved state with `Busy`
+            // naming the child; that is a taken name, not a busy parent.
+            return Err(match e {
+                LibError::Busy(why) if why.starts_with(&format!("{child} ")) => {
+                    ServiceError::NameTaken(format!("a sandbox named {child} already exists"))
+                }
+                e => self.failed(account, &found, e),
+            });
+        }
         self.used(account, &found);
         let now = self.clock.now();
         let entry = Entry {

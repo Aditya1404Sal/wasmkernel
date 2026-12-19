@@ -410,3 +410,33 @@ fn a_leftover_saved_state_is_kept_not_taken() {
     t.svc.delete(&a, "x").unwrap();
     assert!(t.svc.list(&a).unwrap().is_empty());
 }
+
+#[test]
+fn a_fork_onto_a_leftover_names_the_child() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    let key = ProfileKey {
+        template: "minimal".into(),
+        cpus: 2,
+        memory_mib: 512,
+        disk_mib: 1024,
+        kernel_set: t.cfg.kernel_set.clone(),
+        cpu_engine: CpuEngine::Default,
+    };
+    let planter = Profiles::new(
+        Arc::new(t.cfg.clone()),
+        Refusals::new(),
+        Arc::new(SystemClock),
+    );
+    let sb = planter.owner(&key, "test-a").unwrap().open("kid").unwrap();
+    sb.save().unwrap();
+    drop(sb);
+    planter.shutdown();
+
+    t.svc.create(&a, named("parent")).unwrap();
+    let e = t.svc.fork(&a, "parent", Some("kid".into())).unwrap_err();
+    assert!(
+        matches!(&e, ServiceError::NameTaken(m) if m.contains("kid")),
+        "{e:?}"
+    );
+}
