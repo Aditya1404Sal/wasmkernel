@@ -2358,3 +2358,83 @@ fn the_two_vcpus_flush_their_asid_on_switch() {
     println!("{remaps} remaps over {calls} calls: {d:?}");
     assert!(d.ring_on > 50 && d.ring_off > 50, "{d:?}");
 }
+
+/// TCR_EL1.EPD0: no TTBR0 walks.
+const EPD0: u64 = 1 << 7;
+
+/// A new CPU owes a flush of the whole VM: its first entry goes by exit with TTBR0 walks off
+/// (EPD0 read back before the entry), and the stub turns them on after the flush, so EL0 runs.
+#[test]
+fn an_entry_owing_a_vm_flush_starts_with_ttbr0_walks_off() {
+    for mode in [RingMode::Off, RingMode::On] {
+        let Some(mut r) = rig_with(rings(mode)) else {
+            return;
+        };
+        r.start(CODE, &getppid_loop());
+        r.syscall();
+        let p = r.cpu.test_vm_flush_probe();
+        assert_eq!(
+            (p.exit_entries, p.walks_off, p.ring_entries),
+            (1, 1, 0),
+            "{mode:?}: {p:?}"
+        );
+        let tcr = r.cpu.test_tcr().expect("the exit vCPU");
+        assert_eq!(tcr & EPD0, 0, "{mode:?}: TCR_EL1 0x{tcr:x}");
+        for _ in 0..100 {
+            r.k.serve(SYSCALL);
+            r.syscall();
+        }
+        assert_eq!(
+            r.cpu.test_vm_flush_probe(),
+            p,
+            "{mode:?}: later entries owe none"
+        );
+    }
+}
+
+/// `ldr x0, [x1]; svc` with a pool of six pages: loads from three 2 MiB regions beside the code's,
+/// then one in the next 1 GiB, which drops the tree and makes the code's fill re-level the pool.
+/// Under rings `on` the ring vCPU stops before that re-level, and the entry after it goes by exit
+/// with TTBR0 walks off; every load reads its page's value.
+#[test]
+fn a_re_level_under_rings_waits_for_the_ring_vcpu_to_stop() {
+    let o = LaneOptions {
+        pool_bytes: 6 * PAGE as usize,
+        ..rings(RingMode::On)
+    };
+    let Some(mut r) = rig_with(o) else { return };
+    r.start(CODE, &[a64::ldr_x(0, 1, 0), a64::svc(0), a64::b(-8)]);
+    let pages = [CODE + (2 << 20), CODE + (4 << 20), 1 << 30];
+    for (i, &va) in pages.iter().enumerate() {
+        r.k.map(va, pte::USER_R);
+        r.k.write_user(va, &(100 + i as u64).to_le_bytes());
+    }
+    let load = |r: &mut Rig, i: usize| {
+        r.k.regs_mut().x[1] = pages[i];
+        r.syscall();
+        assert_eq!(r.k.regs_mut().x[0], 100 + i as u64, "page {i}");
+        r.k.serve(SYSCALL);
+    };
+    load(&mut r, 0);
+    load(&mut r, 1);
+    let (p, before) = (r.cpu.test_vm_flush_probe(), r.lane.stats());
+    assert_eq!(p.relevels, 0, "{p:?}");
+    load(&mut r, 2);
+    let (q, d) = (r.cpu.test_vm_flush_probe(), delta(&r.lane.stats(), &before));
+    println!("re-level under rings: {q:?}, {d:?}");
+    assert_eq!((q.relevels, q.relevels_ring_live), (1, 0), "{q:?}");
+    assert_eq!(
+        (q.exit_entries - p.exit_entries, q.walks_off - p.walks_off),
+        (1, 1),
+        "{q:?}"
+    );
+    assert_eq!((q.ring_entries, d.ring_off), (0, 1), "{q:?}, {d:?}");
+    // Back in ring mode, with the code and the far page both mapped.
+    let before = r.lane.stats();
+    for _ in 0..10 {
+        load(&mut r, 2);
+    }
+    let d = delta(&r.lane.stats(), &before);
+    assert_eq!(r.cpu.test_vm_flush_probe(), q, "{d:?}");
+    assert!(r.cpu.test_in_ring_mode(), "{d:?}");
+}

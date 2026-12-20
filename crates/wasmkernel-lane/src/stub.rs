@@ -6,6 +6,7 @@
 
 use crate::layout::*;
 use crate::ring::{ANSWERED, IDLE, POSTED, WITHDRAWN};
+use crate::vm::TCR_EPD0;
 
 /// The stub's way out. Not 0: HVF answers an `hvc #0` whose w0 reads as an SMCCC CPU-service
 /// call (0xC1xxxxxx) itself, with no exit, and w0 holds EL0's SP there.
@@ -202,12 +203,18 @@ core::arch::global_asm!(
     // The first run starts here, with SP_EL1 at the top of the stack.
     "Lwk_entry:",
     "sub sp, sp, #{top}",
-    // The host's queued TLB operations: the whole VM, else this ASID, else pages.
+    // The host's queued TLB operations: the whole VM, else this ASID, else pages. The host enters
+    // owing the VM's with TTBR0 walks off (EPD0), and only data-page loads come before they go on.
     "Lwk_resume:",
     "dsb ishst",
     "ldr x0, [sp, #{vm_flush}]",
     "cbz x0, 1f",
     "tlbi vmalle1is",
+    "dsb ish",
+    "mrs x0, tcr_el1",
+    "bic x0, x0, #{epd0}",
+    "msr tcr_el1, x0",
+    "isb",
     "b 3f",
     "1:",
     "mrs x2, ttbr0_el1",
@@ -363,6 +370,7 @@ core::arch::global_asm!(
     tlbi_pages = const OFF_TLBI_PAGES,
     asid_flush = const OFF_ASID_FLUSH,
     vm_flush = const OFF_VM_FLUSH,
+    epd0 = const TCR_EPD0,
     ic_count = const OFF_ICACHE_COUNT,
     ic_ranges = const OFF_ICACHE_RANGES,
     cache_ops = const OFF_CACHE_OPS,
@@ -448,5 +456,34 @@ mod tests {
             .position(|&w| w == 0xD518_4003)
             .expect("msr spsr_el1, x3");
         assert_eq!(words[at - 2..at], [0x927b_e863, 0x9276_ec63]);
+    }
+
+    #[test]
+    fn the_stub_turns_ttbr0_walks_on_only_after_the_vm_flush() {
+        let words: Vec<u32> = (0..code().len() / 4).map(|i| word(4 * i)).collect();
+        let at = words
+            .iter()
+            .position(|&w| w == 0xD508_831F)
+            .expect("tlbi vmalle1is");
+        // dsb ish; mrs x0, tcr_el1; bic x0, x0, #EPD0; msr tcr_el1, x0; isb: its one TCR write.
+        assert_eq!(
+            words[at + 1..at + 6],
+            [
+                0xD503_3B9F,
+                0xD538_2040,
+                0x9278_F800,
+                0xD518_2040,
+                0xD503_3FDF
+            ]
+        );
+        assert_eq!(words.iter().filter(|&&w| w == 0xD518_2040).count(), 1);
+        // From the entry to the flush, loads and stores use SP (the data page, TTBR1), and no DC
+        // or IC names an address: with EPD0 = 1 a TTBR0 address would fault.
+        for &w in &words[entry_offset() / 4..at] {
+            if (w >> 25) & 0b101 == 0b100 {
+                assert_eq!((w >> 5) & 31, 31, "0x{w:08x} is not SP-relative");
+            }
+            assert_ne!(w & 0xFFF8_F000, 0xD508_7000, "0x{w:08x} is a DC or IC");
+        }
     }
 }

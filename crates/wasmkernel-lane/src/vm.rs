@@ -219,6 +219,11 @@ impl Vm {
         &self.host
     }
 
+    /// TCR_EL1 for an entry that owes a flush of the whole VM: no TTBR0 walk until the stub ran it.
+    pub(crate) fn tcr_walks_off(&self) -> u64 {
+        tcr(&self.host) | TCR_EPD0
+    }
+
     /// The wasm memory as stage 2 maps it now.
     pub(crate) fn view(&self) -> GuestView {
         let (base, len) = (
@@ -384,6 +389,9 @@ fn sctlr(h: &HostCpu) -> u64 {
     }
     v
 }
+
+/// TCR_EL1.EPD0: no TTBR0 walks.
+pub(crate) const TCR_EPD0: u64 = 1 << 7;
 
 /// T0SZ = T1SZ = 16, 4 KiB granules, inner shareable write-back walks for both halves, IPS 36
 /// bits, AS with 16-bit ASIDs, TBI0 = 1, HA = HD = 0, E0PD1 with FEAT_E0PD.

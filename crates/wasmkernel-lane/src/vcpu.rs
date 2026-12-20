@@ -12,6 +12,8 @@ use crate::backend::{Backend, RawExit, SysReg};
 use crate::check::Check;
 use crate::codegen::{self, CodePages};
 use crate::contract::{self, AccessKind, EMULATE, Event};
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::engine::VmFlushProbe;
 use crate::engine::{CpuSlot, IN, Lane, OUT, RingMode};
 use crate::exits::{self, AbortKind, Decoded};
 use crate::features;
@@ -22,6 +24,8 @@ use crate::ring::{self, Actor, Busy, IDLE, Move, POSTED, RingThread, Seat, WITHD
 use crate::shadow::{self, Fill, Shadow, TlbOp, merge};
 use crate::stub::{EXIT_HVC, FATAL_HVC, REASON_PREEMPT, REASON_RING_FATAL, REASON_SYNC};
 use crate::time::{self, TimeBase};
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::vm::TCR_EPD0;
 
 /// ESR's class for a trapped MSR, MRS or system instruction.
 const EC_SYSREG: u64 = 0x18;
@@ -140,6 +144,8 @@ pub(crate) struct Runner {
     /// kw_regs as last read, so its padding goes back unchanged.
     regs: [u8; REGS_LEN],
     fatal: Option<String>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    probe: VmFlushProbe,
 }
 
 impl Runner {
@@ -177,6 +183,8 @@ impl Runner {
             after_fault: None,
             regs: [0; REGS_LEN],
             fatal: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            probe: VmFlushProbe::default(),
         })
     }
 
@@ -229,6 +237,19 @@ impl Runner {
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn in_ring_mode(&self) -> bool {
         self.mode == Mode::Ring
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn vm_flush_probe(&self) -> VmFlushProbe {
+        self.probe
+    }
+
+    /// The exit vCPU's TCR_EL1, read on its thread.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn tcr(&self) -> Option<u64> {
+        self.made
+            .as_ref()
+            .and_then(|m| m.v.get(SysReg::TcrEl1).ok())
     }
 
     fn switch(&mut self, pgd: u64) {
@@ -320,7 +341,7 @@ impl Runner {
                 if let Some(pc) = self.load_regs(&m, regs)? {
                     break (Event::Fault as u32, AccessKind::Exec as u32, pc, 0);
                 }
-                self.fill_after_fault(&m, slot, regs, pgd);
+                self.fill_after_fault(lane, &m, slot, regs, pgd)?;
             }
             // (4): the runner's half of the Dekker pair with the kicker.
             slot.state.store(IN, Ordering::SeqCst);
@@ -339,7 +360,19 @@ impl Runner {
             // SAFETY: as in `prepare_entry`; the stub arms CNTV_CVAL from it at every resume.
             unsafe { (*self.data).cval = cval };
             // (5): the exit vCPU runs here; in ring mode the answer lets the ring vCPU go on.
+            // SAFETY: as in `prepare_entry`.
+            let owes_vm = unsafe { (*self.data).vm_flush != 0 };
+            // Only an exit entry turns TTBR0 walks off: one owing the VM's flush leaves the ring.
+            if self.mode == Mode::Ring && owes_vm {
+                slot.state.store(OUT, Ordering::SeqCst);
+                self.leave_ring(lane, slot)?;
+                continue;
+            }
             let ring = self.mode == Mode::Ring;
+            #[cfg(any(test, feature = "test-hooks"))]
+            if ring && owes_vm {
+                self.probe.ring_entries += 1;
+            }
             let entered = match self.mode {
                 Mode::Exit => self.enter(lane, slot).map(Some),
                 Mode::Ring => self.answer(),
@@ -463,17 +496,44 @@ impl Runner {
     }
 
     /// After a FAULT, the next run with the same regs maps the page if the kernel fixed it.
-    fn fill_after_fault(&mut self, m: &GuestView, slot: &CpuSlot, regs: u64, pgd: u64) {
+    fn fill_after_fault(
+        &mut self,
+        lane: &Lane,
+        m: &GuestView,
+        slot: &CpuSlot,
+        regs: u64,
+        pgd: u64,
+    ) -> Result<(), String> {
         if let Some((r, va, a)) = self.after_fault.take()
             && r == regs
         {
-            self.fill(m, slot, pgd, va, a);
+            self.fill(lane, m, slot, pgd, va, a)?;
         }
+        Ok(())
     }
 
     /// Maps `va` for `a` if the kernel's tables allow it; false for a refusal.
-    fn fill(&mut self, m: &GuestView, slot: &CpuSlot, pgd: u64, va: u64, a: AccessKind) -> bool {
+    fn fill(
+        &mut self,
+        lane: &Lane,
+        m: &GuestView,
+        slot: &CpuSlot,
+        pgd: u64,
+        va: u64,
+        a: AccessKind,
+    ) -> Result<bool, String> {
+        let relevel = self.shadow.would_relevel(va);
+        // A re-level gives pages a new level under the ring vCPU's walks: it stops first.
+        if relevel && self.mode == Mode::Ring {
+            self.leave_ring(lane, slot)?;
+        }
         let got = self.shadow.fill(m, pgd, va, a);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if relevel && !matches!(got, Fill::Fault(_)) {
+            self.probe.relevels += 1;
+            let live = matches!(&self.ring, Some(Ok(r)) if !r.is_parked());
+            self.probe.relevels_ring_live += u32::from(live);
+        }
         slot.c
             .batch_filled
             .fetch_add(self.shadow.take_batched(), Ordering::Relaxed);
@@ -495,10 +555,10 @@ impl Runner {
                     self.code.push(va);
                 }
             }
-            Fill::Fault(_) => return false,
+            Fill::Fault(_) => return Ok(false),
         }
         slot.c.fills.fetch_add(1, Ordering::Relaxed);
-        true
+        Ok(true)
     }
 
     /// Makes the vCPU on this thread at the first run (L1), on the machine's vtimer offset,
@@ -607,8 +667,23 @@ impl Runner {
     /// Runs the exit vCPU until it leaves through the stub.
     fn enter(&mut self, lane: &Lane, slot: &CpuSlot) -> Result<RawExit, String> {
         let offset = self.offset();
+        // SAFETY: this CPU's data page, while no vCPU of the CPU runs (the ring vCPU parked).
+        let owes_vm = unsafe { (*self.data).vm_flush != 0 };
         let v = self.vcpu(lane)?;
-        run_to_stub_exit(lane, slot, v, offset)
+        // Stale walks may read a leaf table as a table above it: no TTBR0 walk until the flush ran.
+        if owes_vm {
+            v.set(SysReg::TcrEl1, lane.vm.tcr_walks_off())
+                .map_err(|e| format!("set TCR_EL1: {e}"))?;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        let walks_off = owes_vm.then(|| v.get(SysReg::TcrEl1).is_ok_and(|t| t & TCR_EPD0 != 0));
+        let exit = run_to_stub_exit(lane, slot, v, offset);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(off) = walks_off {
+            self.probe.exit_entries += 1;
+            self.probe.walks_off += u32::from(off);
+        }
+        exit
     }
 
     /// Ring mode's (5): answers the posted event (or hands the parked ring vCPU the CPU), then
@@ -661,10 +736,8 @@ impl Runner {
                 let Some(Ok(ring)) = &self.ring else {
                     return Err("ring mode without a ring thread".into());
                 };
-                let state = ring.state();
                 let gap = self.returned.map_or(0, |t| t.elapsed().as_nanos() as u64);
-                let mut st = state.load(Ordering::Acquire);
-                let leave = st == WITHDRAWN
+                let leave = ring.state().load(Ordering::Acquire) == WITHDRAWN
                     || flip
                     || match lane.rings_mode {
                         RingMode::On => false,
@@ -674,20 +747,7 @@ impl Runner {
                 if !leave {
                     return Ok(());
                 }
-                // Recall a posted event; a withdraw that came first is the stub's.
-                if st == POSTED {
-                    st = match ring::advance(state, POSTED, Actor::Kernel, Move::Withdraw) {
-                        Ok(_) => WITHDRAWN,
-                        Err(WITHDRAWN) => {
-                            slot.c.withdrawn.fetch_add(1, Ordering::Relaxed);
-                            WITHDRAWN
-                        }
-                        Err(s) => return Err(format!("ring: recall lost to state {s}")),
-                    };
-                } else if st == WITHDRAWN {
-                    slot.c.withdrawn.fetch_add(1, Ordering::Relaxed);
-                }
-                self.stop_ring(lane, slot, st)
+                self.leave_ring(lane, slot)
             }
             Mode::Exit => {
                 let (go, capped) = match (flip, lane.rings_mode) {
@@ -701,6 +761,29 @@ impl Runner {
                 Ok(())
             }
         }
+    }
+
+    /// Ring to exit mode now: a posted event is recalled (a withdraw that came first is the
+    /// stub's) and stays in the save area for the exit vCPU.
+    fn leave_ring(&mut self, lane: &Lane, slot: &CpuSlot) -> Result<(), String> {
+        let Some(Ok(ring)) = &self.ring else {
+            return Err("ring mode without a ring thread".into());
+        };
+        let state = ring.state();
+        let mut st = state.load(Ordering::Acquire);
+        if st == POSTED {
+            st = match ring::advance(state, POSTED, Actor::Kernel, Move::Withdraw) {
+                Ok(_) => WITHDRAWN,
+                Err(WITHDRAWN) => {
+                    slot.c.withdrawn.fetch_add(1, Ordering::Relaxed);
+                    WITHDRAWN
+                }
+                Err(s) => return Err(format!("ring: recall lost to state {s}")),
+            };
+        } else if st == WITHDRAWN {
+            slot.c.withdrawn.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stop_ring(lane, slot, st)
     }
 
     /// Exit to ring mode, if a seat under the cap (`capped`) and the ring thread are there. The
@@ -827,7 +910,7 @@ impl Runner {
                 kind: AbortKind::Translation | AbortKind::Permission,
             } => {
                 let a = access(a);
-                if self.fill(m, slot, pgd, far, a) {
+                if self.fill(lane, m, slot, pgd, far, a)? {
                     count(&c.exits_fill);
                     return Ok(Next::Again);
                 }

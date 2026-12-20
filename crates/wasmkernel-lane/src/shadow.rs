@@ -695,6 +695,19 @@ impl Shadow {
         Some(page)
     }
 
+    /// Whether a fill of `va` that reaches `leaf_table` re-levels the pool (its choice, unmade).
+    pub(crate) fn would_relevel(&self, va: u64) -> bool {
+        if self.fits(self.missing(va)) {
+            return false;
+        }
+        if !self.free.iter().all(Vec::is_empty) {
+            return true;
+        }
+        // Dropping the tree frees each used page at its level, and `va` then lacks every table.
+        let fresh = self.used.iter().filter(|u| u.is_empty()).count();
+        fresh > self.pages - self.next
+    }
+
     /// How many tables `va` lacks on its way to a leaf table.
     fn missing(&self, va: u64) -> usize {
         let mut page = 0;
@@ -1609,8 +1622,10 @@ mod tests {
         assert_eq!(s.clear_all(), TlbOp::Asid);
         // The first far path takes the one free table of levels 2 and 1; the second finds none
         // while 12 leaf tables are free.
+        assert!(!s.would_relevel(far(0)));
         assert_eq!(s.fill(&m, pgd, far(0), Read), Fill::Mapped { exec: false });
         assert_eq!(s.take_pending(), TlbOp::None);
+        assert!(s.would_relevel(far(1)));
         assert_eq!(s.fill(&m, pgd, far(1), Read), Fill::Mapped { exec: false });
         assert_eq!(s.take_pending(), TlbOp::Vm);
         assert_eq!(s.take_pending(), TlbOp::None);
@@ -2150,10 +2165,18 @@ mod tests {
                 }
                 let m = mem.view(t.len);
                 let (va, a) = (pick_va(&mut rng, &t), pick_access(&mut rng));
+                let told = s.would_relevel(va);
                 let f = s.fill(&m, t.pgd, va, a);
                 let theirs = reference(&mem, t.len, t.pgd, va, a);
                 fills += 1;
-                match s.take_pending() {
+                let op = s.take_pending();
+                // Told exactly, but for a fill the kernel's tables refuse before any table is made.
+                let relevelled = op == TlbOp::Vm;
+                assert!(
+                    told == relevelled || told && matches!(f, Fill::Fault(_)),
+                    "va 0x{va:x}: told {told}, {op:?} after {f:?}"
+                );
+                match op {
                     TlbOp::Asid => drops += 1,
                     TlbOp::Vm => {
                         relevels += 1;

@@ -60,6 +60,8 @@ mod vm;
 #[cfg(test)]
 mod wall;
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub use engine::VmFlushProbe;
 pub use engine::{Kicker, Lane, LaneCpu, LaneOptions, RUN_FATAL, RingMode, Stats};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use features::HostCpu;

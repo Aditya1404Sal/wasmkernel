@@ -79,6 +79,20 @@ impl Default for LaneOptions {
     }
 }
 
+/// One CPU's entries that owed a flush of the whole VM, and its re-levels (tests only).
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmFlushProbe {
+    /// Entries by exit that owed it, and those of them that started with TCR_EL1.EPD0 set.
+    pub exit_entries: u32,
+    pub walks_off: u32,
+    /// Ring answers and hands that owed it.
+    pub ring_entries: u32,
+    /// Fills that re-levelled the pool, and those of them made while the ring vCPU could run.
+    pub relevels: u32,
+    pub relevels_ring_live: u32,
+}
+
 /// Declares `Stats` and the per-CPU atomic `Counters` with the same fields.
 macro_rules! counters {
     ($($(#[$doc:meta])* $name:ident,)*) => {
@@ -460,6 +474,20 @@ impl LaneCpu {
         self.runner.as_ref().map_or(0, |r| r.check_suspects())
     }
 
+    /// This CPU's entries that owed a flush of the whole VM, and its re-levels, so far.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_vm_flush_probe(&self) -> VmFlushProbe {
+        self.runner
+            .as_ref()
+            .map_or(VmFlushProbe::default(), |r| r.vm_flush_probe())
+    }
+
+    /// The exit vCPU's TCR_EL1 now, once `run` made it (on this thread).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_tcr(&self) -> Option<u64> {
+        self.runner.as_ref().ok().and_then(|r| r.tcr())
+    }
+
     /// Why `run` returned `RUN_FATAL`, for `[host] fatal: native lane: WHY`.
     pub fn fatal(&self) -> Option<&str> {
         match &self.runner {
@@ -569,6 +597,16 @@ mod unsupported {
 
         #[cfg(any(test, feature = "test-hooks"))]
         pub(crate) fn check_suspects(&self) -> usize {
+            match *self {}
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        pub(crate) fn vm_flush_probe(&self) -> super::VmFlushProbe {
+            match *self {}
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        pub(crate) fn tcr(&self) -> Option<u64> {
             match *self {}
         }
 
