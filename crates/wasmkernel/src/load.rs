@@ -127,31 +127,40 @@ pub(crate) fn read_kernel_file(wasm: Vec<u8>) -> Result<KernelFile, LoadError> {
     })
 }
 
+/// The first section `id` of the module; None for bad bytes or no such section.
+fn section(wasm: &[u8], id: u8) -> Option<&[u8]> {
+    if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
+        return None;
+    }
+    let mut pos = 8;
+    while pos < wasm.len() {
+        let this = wasm[pos];
+        pos += 1;
+        let size = leb_u32(wasm, &mut pos).ok()?;
+        let end = pos
+            .checked_add(size as usize)
+            .filter(|&e| e <= wasm.len())?;
+        if this == id {
+            return Some(&wasm[pos..end]);
+        }
+        pos = end;
+    }
+    None
+}
+
 /// Whether `text` lies in the module's data section (a snapshot's fingerprint, the kernel's
 /// banner), not in a custom section; true for empty `text`, false for bad bytes.
 pub(crate) fn data_holds(wasm: &[u8], text: &[u8]) -> bool {
     if text.is_empty() {
         return true;
     }
-    if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
-        return false;
-    }
-    let mut pos = 8;
-    while pos < wasm.len() {
-        let id = wasm[pos];
-        pos += 1;
-        let Ok(size) = leb_u32(wasm, &mut pos) else {
-            return false;
-        };
-        let Some(end) = pos.checked_add(size as usize).filter(|&e| e <= wasm.len()) else {
-            return false;
-        };
-        if id == 11 {
-            return wasm[pos..end].windows(text.len()).any(|w| w == text);
-        }
-        pos = end;
-    }
-    false
+    section(wasm, 11).is_some_and(|d| d.windows(text.len()).any(|w| w == text))
+}
+
+/// Whether the code section holds the bytes of `atomic.fence` (0xFE 0x03 0x00). False proves a
+/// module without fences; true can also be an immediate's bytes.
+pub(crate) fn code_may_fence(wasm: &[u8]) -> bool {
+    section(wasm, 10).is_some_and(|c| c.windows(3).any(|w| w == [0xfe, 0x03, 0x00]))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,6 +521,30 @@ mod tests {
             let _ = data_holds(&k[..n], b"Linux");
         }
         assert!(!data_holds(b"hello world", b"hello"));
+    }
+    /// Only the code section counts: the fence's bytes in data are not a fence.
+    #[test]
+    fn code_may_fence_reads_the_code_section_only() {
+        let fenced = wat::parse_str(
+            r#"(module (import "env" "memory" (memory 1 2 shared))
+                 (func (export "f") atomic.fence))"#,
+        )
+        .unwrap();
+        assert!(code_may_fence(&fenced));
+        let bare = wat::parse_str(
+            r#"(module (import "env" "memory" (memory 1 2 shared))
+                 (func (export "f") nop)
+                 (data (i32.const 64) "\fe\03\00"))"#,
+        )
+        .unwrap();
+        assert!(!code_may_fence(&bare));
+        let mut with_custom = bare.clone();
+        with_custom.extend(&module_with(&[("unkernel.note", b"\xfe\x03\x00")])[8..]);
+        assert!(!code_may_fence(&with_custom));
+        for n in 0..fenced.len() {
+            let _ = code_may_fence(&fenced[..n]);
+        }
+        assert!(!code_may_fence(b"hello world"));
     }
     #[test]
     fn initrd_fit_rule() {

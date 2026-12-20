@@ -1310,6 +1310,12 @@ fn boot(
     }
     let kind = load::kernel_kind(&wasm).map_err(|e| cannot(&e))?;
     let cpus = granted.unwrap_or_else(|| smp::cpu_count(asked, kind, &log));
+    // A build that dropped the fences leaves smp_mb() and the like ordering nothing between CPUs.
+    if cpus > 1 && !load::code_may_fence(&wasm) {
+        log(&format!(
+            "[host] warning: the kernel {path} has no atomic.fence, so its memory barriers order nothing across its {cpus} CPUs (see kernel/README.md)"
+        ));
+    }
     let t = Instant::now();
     let engine = wasmtime::Engine::new(&engine::config())
         .map_err(|e| format!("cannot set up wasmtime: {e:#}"))?;
