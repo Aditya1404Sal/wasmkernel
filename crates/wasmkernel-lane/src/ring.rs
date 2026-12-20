@@ -174,7 +174,7 @@ mod thread {
     pub(crate) fn word(data: *mut DataPage) -> &'static AtomicU64 {
         // SAFETY: the data page lives with the VM, which outlives every user of the word (the
         // Runner and the ring thread hold the Lane); the word is only accessed atomically, by the
-        // host here and by the stub's LDAR, STLR, CASAL and STR.
+        // host here and by the stub's LDAR, STLR, LDAXR/STLXR and STR.
         unsafe { AtomicU64::from_ptr(&raw mut (*data).ring_state) }
     }
 

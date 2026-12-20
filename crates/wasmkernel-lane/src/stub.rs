@@ -179,12 +179,16 @@ core::arch::global_asm!(
     "mrs x4, cntvct_el0",
     "cmp x4, x3",
     "b.lo 1b",
-    // Withdraw: POSTED -> WITHDRAWN, unless an answer or a recall moved the word first.
-    "mov x0, #{posted}",
-    "mov x4, #{withdrawn}",
-    "casal x0, x4, [x2]",
+    // Withdraw: POSTED -> WITHDRAWN, unless an answer or a recall moved the word first. An
+    // exclusive pair, as CAS is ARMv8.1 (LSE); Lwk_resume's CLREX drops the monitor.
+    "13:",
+    "ldaxr x0, [x2]",
     "cmp x0, #{posted}",
-    "b.eq Lwk_hvc",
+    "b.ne 2f",
+    "mov x4, #{withdrawn}",
+    "stlxr w5, x4, [x2]",
+    "cbnz w5, 13b",
+    "b Lwk_hvc",
     "2:",
     // ANSWERED: take it (-> IDLE) and resume; WITHDRAWN (recalled): exit, and the save area
     // stays as posted.
