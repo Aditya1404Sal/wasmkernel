@@ -388,6 +388,23 @@ info: 'Wall.fill_old_walks' depends on axioms: [propext,
 #print axioms Wall.fill_old_walks
 
 /--
+info: 'Wall.clears_old_walks' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound,
+ Wall.l1_inside._native.bv_decide.ax_1_42,
+ Wall.l1_shape._native.bv_decide.ax_1_42,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_12,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_17,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_22,
+ Wall.Shadow.desc_low._native.bv_decide.ax_1_6,
+ Wall.Shadow.leaf_shape._native.bv_decide.ax_1_7,
+ Wall.Shadow.page_base._native.bv_decide.ax_1_5,
+ Wall.Shadow.page_eq_of_index._native.bv_decide.ax_1_7]
+-/
+#guard_msgs in
+#print axioms Wall.clears_old_walks
+
+/--
 info: 'Wall.l3_no_stale' depends on axioms: [propext,
  Classical.choice,
  Quot.sound,

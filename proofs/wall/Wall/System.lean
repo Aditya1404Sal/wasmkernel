@@ -2127,7 +2127,7 @@ theorem clearAll_host {len : Word} {s s' : Shadow.State} {op : TlbOp} (hinv : Sh
     (∀ p l, s.HasLevel p l → s'.HasLevel p l ∨ s'.relevelled = true) ∧
     (s.dropped = true → s'.dropped = true) ∧ (s.relevelled = true → s'.relevelled = true) ∧
     ∀ va, s'.leafOf va = none := by
-  obtain ⟨hinv', hlev⟩ := inv_clearAll hinv hc
+  obtain ⟨hinv', hlev, -⟩ := inv_clearAll hinv hc
   obtain ⟨hcl, hct, hdr, hrl⟩ := coverage_clearAll hinv hc
   have hs' : s' = (Shadow.clearAll s).1 := by rw [hc]
   obtain ⟨-, -, -, -, hipa, hpages, -⟩ := Shadow.clearAll_spec hinv.core

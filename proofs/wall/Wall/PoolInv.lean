@@ -23,7 +23,9 @@ The invariant has two parts:
   in them. A page loses its level only at a re-level, which queues a flush of the whole VM
   (`inv_fill`); the fill that re-levels makes pages 1 to 3 again, at the levels they had, and
   writes no page that lost its level (`fill_frame`), so walks cached before the re-level keep
-  reading well-formed tables until that flush runs (`fill_old_levels`).
+  reading well-formed tables after that fill (`fill_old_levels`) and across the range clears and
+  clears of the whole tree after it (`clears_old_walks`). A second fill before that flush runs can
+  write those pages; nothing here covers it.
 
 `Wall/Coverage.lean` builds on this: what each operation removes from the walks, and the TLB
 operation it queues for that.
@@ -2385,28 +2387,33 @@ example : Shadow.Inv 0x10000
     (Shadow.fill (fun _ => none) 0x10000 0 0x1000 .read (Shadow.new 4 0x4000_0000)).1 :=
   (inv_fill (fun _ => none) 0 0x1000 .read inv_new_four (Prod.eta _).symm).1
 
-/-- A range clear keeps the invariant and every page's level, and writes no page at or past
-`next`, so pages that lost their level at a re-level keep their words across it. -/
+/-- A range clear keeps the invariant, every page's level and `next`, and writes no page at or
+past `next`, so pages that lost their level at a re-level keep their words across it. -/
 theorem inv_clearRange {len : Word} {s s' : State} {op : TlbOp} (b e : Word)
     (hinv : Shadow.Inv len s) (hc : Shadow.clearRange b e s = (s', op)) :
     Shadow.Inv len s' ∧ (∀ p level, s'.HasLevel p level ↔ s.HasLevel p level) ∧
-      Shadow.Frame s s' := by
+      s'.next = s.next ∧ Shadow.Frame s s' := by
   have h := clearRange_spec b e hinv hc
-  exact ⟨h.1, fun p level => h.2.1.hasLevel p level, h.2.2.1⟩
+  exact ⟨h.1, fun p level => h.2.1.hasLevel p level, h.2.1.2.2.1, h.2.2.1⟩
 
 example : Shadow.Inv 0x10000 (Shadow.clearRange 0 0x2000 (Shadow.new 4 0x4000_0000)).1 :=
   (inv_clearRange 0 0x2000 inv_new_four (Prod.eta _).symm).1
 
-/-- A clear of the whole tree keeps the invariant and every page's level. -/
+/-- A clear of the whole tree keeps the invariant, every page's level and `next`, and writes no
+page at or past `next` (it zeroes only the root), so pages that lost their level at a re-level
+keep their words across it. -/
 theorem inv_clearAll {len : Word} {s s' : State} {op : TlbOp} (hinv : Shadow.Inv len s)
     (hc : Shadow.clearAll s = (s', op)) :
-    Shadow.Inv len s' ∧ ∀ p level, s'.HasLevel p level ↔ s.HasLevel p level := by
+    Shadow.Inv len s' ∧ (∀ p level, s'.HasLevel p level ↔ s.HasLevel p level) ∧
+      s'.next = s.next ∧ Shadow.Frame s s' := by
   have hs' : s' = (clearAll s).1 := by rw [hc]
   subst hs'
-  obtain ⟨hca, hlev, hnext, -⟩ := clearAll_spec hinv.core
+  obtain ⟨hca, hlev, hnext, hsame, -⟩ := clearAll_spec hinv.core
   have hfp := hinv.1.firstPath
+  have hpos := hinv.1.shape.nextPos
   refine ⟨hca.inv ⟨by rw [hnext]; exact hfp.1, fun p hp hp3 hpn => (hlev p _).mpr
-    (hfp.2 p hp hp3 (by rw [← hnext]; exact hpn))⟩, hlev⟩
+    (hfp.2 p hp hp3 (by rw [← hnext]; exact hpn))⟩, hlev, hnext,
+    fun p hp i => hsame p i (by omega)⟩
 
 example : Shadow.Inv 0x10000 (Shadow.clearAll (Shadow.new 4 0x4000_0000)).1 :=
   (inv_clearAll inv_new_four (Prod.eta _).symm).1
@@ -2488,12 +2495,12 @@ theorem inv_hw_words {len : Word} {s : State} (hinv : Shadow.Inv len s) {p level
 example : ROOT ≤ ROOT :=
   (inv_hw_words inv_new_four (Or.inl ⟨rfl, rfl⟩) (i := 0) (by decide)).1
 
-/-- Walks cached before a fill, a re-level's fill too, keep reading well-formed tables until the
-flush of the VM the re-level queues: each page with a level before the fill keeps it, or lost it
-and lies at or past the new `next`, where the fill writes nothing. Taking those old levels with
-the new ones, every word read at its level is still a table descriptor of a page with the next
-level inside the pool, or a non-global page descriptor without the Contiguous bit inside the
-memory of `len` bytes, or invalid. -/
+/-- Walks cached before a fill, a re-level's fill too, keep reading well-formed tables right after
+that fill: each page with a level before the fill keeps it, or lost it and lies at or past the new
+`next`, where the fill writes nothing. Taking those old levels with the new ones, every word read
+at its level is still a table descriptor of a page with the next level inside the pool, or a
+non-global page descriptor without the Contiguous bit inside the memory of `len` bytes, or
+invalid. -/
 theorem fill_old_levels {len : Word} {s s' : State} {r : Fill} (mem : Word → Option Word)
     (pgd va : Word) (a : Access) (hinv : Shadow.Inv len s)
     (hf : Shadow.fill mem len pgd va a s = (s', r)) :
