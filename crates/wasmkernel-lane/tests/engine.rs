@@ -16,9 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::a64::{self, sr};
-use common::minikernel::{KW_SLICE, KwRegs, MiniKernel, PAGE, Served, pte};
+use common::minikernel::{KW_SLICE, KwCpu, KwRegs, MiniKernel, PAGE, Served, pte};
 use wasmkernel_lane::contract::{AccessKind, EMULATE, Event};
-use wasmkernel_lane::{HostCpu, Lane, LaneCpu, LaneOptions, Off, Stats};
+use wasmkernel_lane::{HostCpu, Lane, LaneCpu, LaneOptions, Off, RingMode, Stats};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -59,8 +59,31 @@ struct Rig {
     _g: MutexGuard<'static, ()>,
 }
 
+/// A Rig in the environment's ring mode (`test_rings`).
 fn rig() -> Option<Rig> {
-    rig_with(LaneOptions::default())
+    rig_with(LaneOptions {
+        rings: test_rings(),
+        ..LaneOptions::default()
+    })
+}
+
+/// The engine tests' ring mode: `WASMKERNEL_TEST_LANE_RINGS` (auto, off or on), else auto, so
+/// the suite runs in each mode.
+fn test_rings() -> RingMode {
+    match env::var("WASMKERNEL_TEST_LANE_RINGS").as_deref() {
+        Ok("off") => RingMode::Off,
+        Ok("on") => RingMode::On,
+        Ok("auto") | Err(_) => RingMode::Auto,
+        Ok(v) => panic!("WASMKERNEL_TEST_LANE_RINGS={v}: auto, off or on"),
+    }
+}
+
+/// Exit mode whatever the environment says: for tests of exits themselves.
+fn exits_only() -> LaneOptions {
+    LaneOptions {
+        rings: RingMode::Off,
+        ..LaneOptions::default()
+    }
 }
 
 /// A Rig with options; the check-mode sweep turns check mode on.
@@ -192,7 +215,23 @@ fn delta(after: &Stats, before: &Stats) -> Stats {
         bad_tables: after.bad_tables - before.bad_tables,
         check_mismatches: after.check_mismatches - before.check_mismatches,
         check_stale: after.check_stale - before.check_stale,
+        ring_on: after.ring_on - before.ring_on,
+        ring_off: after.ring_off - before.ring_off,
+        events_ring: after.events_ring - before.events_ring,
+        events_exit: after.events_exit - before.events_exit,
+        withdrawn: after.withdrawn - before.withdrawn,
+        ring_thread_ns: after.ring_thread_ns - before.ring_thread_ns,
     }
+}
+
+/// `n` events came back, each by one exit or through the ring, and no other exit (a deadline, a
+/// kick) happened: in exit mode, `exits == n`.
+fn assert_events(d: &Stats, n: u64, what: &str) {
+    assert_eq!(
+        (d.exits, d.events_exit + d.events_ring),
+        (d.events_exit, n),
+        "{what}: {d:?}"
+    );
 }
 
 /// `x0 = 0; x8 = getppid; svc; if x0 == 0 brk #1; repeat`: x0 must come back answered.
@@ -277,10 +316,7 @@ fn first_touch_faults_then_fills() {
     assert_eq!(r.run(), SYSCALL);
     let d = delta(&r.lane.stats(), &before);
     assert_eq!(r.k.regs_mut().x[0], 0x1234_5678_9abc_def0);
-    assert_eq!(
-        d.exits, 1,
-        "filled before entry, so only the SVC exits: {d:?}"
-    );
+    assert_events(&d, 1, "filled before entry, so only the SVC comes back");
     assert!(d.fills >= 1, "{d:?}");
 }
 
@@ -671,11 +707,7 @@ fn wfi_and_wfe_do_not_exit() {
     r.syscall();
     assert_eq!(r.k.regs_mut().pc, CODE + 24);
     let d = delta(&r.lane.stats(), &before);
-    assert_eq!(
-        d.exits,
-        d.exits_fill + 1,
-        "only fills and the SVC exit: {d:?}"
-    );
+    assert_events(&d, d.exits_fill + 1, "only fills and the SVC come back");
 }
 
 #[test]
@@ -1109,7 +1141,9 @@ fn a_kick_from_another_thread_returns_interrupt() {
 #[test]
 fn a_kick_never_loses_the_word() {
     const ROUNDS: u64 = 100_000;
-    let Some(mut r) = rig() else { return };
+    let Some(mut r) = rig_with(exits_only()) else {
+        return;
+    };
     r.start(CODE, &[a64::b(0)]);
     // The code page is mapped before the rounds start.
     r.k.cpu_mut().budget = 1_000_000;
@@ -1240,10 +1274,10 @@ fn the_counter_reads_with_no_trap_and_tracks_the_clock() {
         let now = clock();
         assert_eq!(ev, SYSCALL, "round {round}: {}", r.describe(ev));
         let d = delta(&r.lane.stats(), &before);
-        assert_eq!(
-            d.exits,
+        assert_events(
+            &d,
             d.exits_fill + 1,
-            "round {round}: 10^4 counter reads, no exit: {d:?}"
+            &format!("round {round}: 10^4 counter reads, no exit"),
         );
         let regs = r.k.regs_mut();
         let (cnt, frq) = (regs.x[0], regs.x[1]);
@@ -1406,7 +1440,9 @@ fn el0_cannot_touch_the_slice_timer() {
 /// After a system call longer than the slice's rest, the old deadline must not end the new entry.
 #[test]
 fn an_entry_after_a_long_syscall_costs_one_exit() {
-    let Some(mut r) = rig() else { return };
+    let Some(mut r) = rig_with(exits_only()) else {
+        return;
+    };
     r.start(CODE, &[a64::svc(0), a64::b(-4)]);
     r.syscall();
     for i in 0..20 {
@@ -1478,6 +1514,7 @@ fn host_cpu() -> Option<HostCpu> {
 fn with_host(h: HostCpu) -> LaneOptions {
     LaneOptions {
         test_host_cpu: Some(h),
+        rings: test_rings(),
         ..LaneOptions::default()
     }
 }
@@ -1555,7 +1592,7 @@ fn el0_cache_maintenance_runs_without_exits() {
         let ev = r.run_alone();
         assert_eq!(ev, SYSCALL, "round {n}: {}", r.describe(ev));
         let d = delta(&r.lane.stats(), &before);
-        assert_eq!(d.exits, 1, "round {n}: only the SVC exits: {d:?}");
+        assert_events(&d, 1, &format!("round {n}: only the SVC comes back"));
         assert_eq!(
             r.k.regs_mut().x[0],
             u64::from(n),
@@ -1578,7 +1615,7 @@ fn ctr_reads(r: &mut Rig) -> [u64; 3] {
     let ev = r.run_alone();
     assert_eq!(ev, SYSCALL, "{}", r.describe(ev));
     let d = delta(&r.lane.stats(), &before);
-    assert_eq!(d.exits, d.exits_fill + 1, "the stub answers: {d:?}");
+    assert_events(&d, d.exits_fill + 1, "the stub answers");
     let got = *r.k.regs_mut();
     let mut rest = got;
     for d in [0, 17, 30] {
@@ -1774,9 +1811,13 @@ fn a_too_wide_fill_is_confirmed_at_once() {
 fn check_on() -> LaneOptions {
     LaneOptions {
         check: true,
+        rings: test_rings(),
         ..LaneOptions::default()
     }
 }
+
+/// `load_loop`'s SVC.
+const LOAD_SVC: u64 = CODE + 20;
 
 /// `x1 = DATA; ldr x0, [x1]; svc; b back to the load`.
 fn load_loop() -> Vec<u32> {
@@ -1965,4 +2006,355 @@ fn check_mode_is_clean_over_the_engine_tests() {
         println!("check mode: {name}: {} runs", SWEEP_RUNS.get() - before);
     }
     println!("check mode: {} runs in all, no mismatch", SWEEP_RUNS.get());
+}
+
+// Polled rings: a busy CPU's events through the state word in its data page.
+
+/// Options with the rings in `mode`.
+fn rings(mode: RingMode) -> LaneOptions {
+    LaneOptions {
+        rings: mode,
+        ..LaneOptions::default()
+    }
+}
+
+/// getppid 10^4 times with every CPU in ring mode: each SVC reaches the host as a post, with
+/// (almost) no exit; only a deadline still exits.
+#[test]
+fn the_ring_answers_a_syscall_without_an_exit() {
+    let Some(mut r) = rig_with(rings(RingMode::On)) else {
+        return;
+    };
+    r.start(CODE, &getppid_loop());
+    // The code page's fill and the ring vCPU's first run.
+    r.syscall();
+    r.k.serve(SYSCALL);
+    let before = r.lane.stats();
+    for i in 0..10_000 {
+        r.syscall();
+        assert_eq!(r.k.regs_mut().x[8], 173, "call {i}");
+        assert_eq!(r.k.serve(SYSCALL), Served::Continue);
+    }
+    let d = delta(&r.lane.stats(), &before);
+    println!("10^4 getppid with rings on: {d:?}");
+    assert_eq!(d.exits_syscall, 10_000, "{d:?}");
+    // A post withdrawn (this thread was away 200 µs) sends one event back by exit.
+    assert_eq!(
+        (d.events_exit, d.ring_off),
+        (d.withdrawn, d.withdrawn),
+        "{d:?}"
+    );
+    assert!(d.events_ring + d.events_exit >= 10_000, "{d:?}");
+    assert!(
+        d.exits * 100 <= d.events_ring,
+        "exits are under 1% of the events: {d:?}"
+    );
+}
+
+/// The getppid round trip (an answer to the next event, as `guest_ns` counts it) with every CPU
+/// in ring mode against exit mode: the ring's median is under half the exit's. Prints both, and
+/// `run`'s wall time; a timing test, so it wants a quiet machine.
+#[test]
+fn a_ring_round_trip_is_under_half_an_exit() {
+    const CALLS: usize = 100_000;
+    let mut medians = Vec::new();
+    for mode in [RingMode::Off, RingMode::On] {
+        let Some(mut r) = rig_with(rings(mode)) else {
+            return;
+        };
+        r.start(CODE, &[a64::movz(8, 173, 0), a64::svc(0), a64::b(-8)]);
+        for _ in 0..1000 {
+            r.syscall();
+            r.k.serve(SYSCALL);
+        }
+        let (mut trip, mut wall) = (Vec::with_capacity(CALLS), Vec::with_capacity(CALLS));
+        while trip.len() < CALLS {
+            r.k.cpu_mut().budget = 1_000_000_000;
+            let before = r.lane.stats().guest_ns;
+            let t = Instant::now();
+            let ev = r.run();
+            let took = t.elapsed().as_nanos() as u64;
+            assert_eq!(ev, SYSCALL, "{mode:?}: {}", r.describe(ev));
+            trip.push(r.lane.stats().guest_ns - before);
+            wall.push(took);
+            r.k.serve(SYSCALL);
+        }
+        assert_eq!(r.cpu.test_in_ring_mode(), mode == RingMode::On);
+        let (t, t99, _) = spread(&mut trip);
+        let (w, w99, _) = spread(&mut wall);
+        println!(
+            "getppid over 10^5 calls, {mode:?}: round trip median {t} ns (p99 {t99}), run's wall time median {w} ns (p99 {w99})"
+        );
+        medians.push(t);
+    }
+    let [exit, ring] = medians[..] else { return };
+    println!(
+        "ring {ring} ns against exit {exit} ns: {:.2}",
+        ring as f64 / exit as f64
+    );
+    assert!(2 * ring < exit, "ring {ring} ns, exit {exit} ns");
+}
+
+/// `x19` counts; each SVC posts it in x0, and the guest stops (BRK) unless the answer is x19 + 1.
+fn counting_loop() -> Vec<u32> {
+    vec![
+        a64::add_imm(19, 19, 1),
+        a64::add_imm(0, 19, 0),
+        a64::movz(8, 500, 0),
+        a64::svc(0),
+        a64::add_imm(20, 19, 1),
+        a64::eor(1, 0, 20),
+        a64::cbnz(1, 8),
+        a64::b(-28),
+        a64::brk(7),
+    ]
+}
+
+/// The answer and the stub's withdraw race: a spin budget of 5 µs against an answer that comes
+/// 0 to 8 µs after the harness's own delay (10^6 events), then a budget of one counter tick, which
+/// withdraws most posts before the CPU's thread sees them (10^5). Every event reaches the host
+/// once and is answered once.
+#[test]
+fn the_withdraw_race_never_loses_or_doubles_an_event() {
+    for (spin_ns, events, wait_ns) in [(5_000, 1_000_000u64, 8_000), (1, 100_000, 1_000)] {
+        let o = LaneOptions {
+            test_ring_spin_ns: Some(spin_ns),
+            ..rings(RingMode::On)
+        };
+        let Some(mut r) = rig_with(o) else { return };
+        r.start(CODE, &counting_loop());
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = 1;
+        while next <= events {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let t = Instant::now();
+            let wait = Duration::from_nanos(rng % wait_ns);
+            while t.elapsed() < wait {
+                std::hint::spin_loop();
+            }
+            r.k.cpu_mut().budget = 1_000_000_000;
+            let ev = r.run();
+            match ev {
+                SYSCALL => {
+                    let (nr, n) = (r.k.regs_mut().x[8], r.k.regs_mut().x[0]);
+                    assert_eq!(nr, 500, "{}", r.describe(ev));
+                    assert_eq!(n, next, "spin {spin_ns} ns, event {next}: lost or doubled");
+                    r.k.regs_mut().x[0] = n + 1;
+                    next += 1;
+                }
+                // A deadline: the guest's slice is long, so only a late one.
+                BUDGET | INTERRUPT => {
+                    r.k.serve(ev);
+                }
+                _ => panic!("spin {spin_ns} ns, event {next}: {}", r.describe(ev)),
+            }
+        }
+        let s = r.lane.stats();
+        println!("spin {spin_ns} ns, {events} events: {s:?}");
+        assert_eq!(s.exits_syscall, events, "{s:?}");
+        assert!(
+            s.withdrawn > events / 100 && s.events_ring > events / 100,
+            "both sides won often: {s:?}"
+        );
+    }
+}
+
+/// `auto`: 64 events within 1 ms of guest time switch a CPU to ring mode; a slice spent computing
+/// (BUDGET after fewer than 4 events) and a long wait between runs each switch it back.
+#[test]
+fn auto_switches_on_for_a_busy_cpu_and_off_for_a_computing_one() {
+    let Some(mut r) = rig_with(rings(RingMode::Auto)) else {
+        return;
+    };
+    let spin = CODE + PAGE;
+    r.start(CODE, &getppid_loop());
+    r.k.load_code(spin, &[a64::b(0)]);
+    let busy = |r: &mut Rig| {
+        for _ in 0..200 {
+            r.syscall();
+            r.k.serve(SYSCALL);
+        }
+    };
+    busy(&mut r);
+    let s = r.lane.stats();
+    assert!(r.cpu.test_in_ring_mode(), "busy: {s:?}");
+    assert_eq!((s.ring_on, s.ring_off), (1, 0), "{s:?}");
+    assert!(s.events_exit >= 64, "the rule counted exits first: {s:?}");
+    // Computing: the first slice still holds SVCs, the second none, and the third run starts in
+    // exit mode.
+    r.k.regs_mut().pc = spin;
+    for _ in 0..3 {
+        r.k.cpu_mut().budget = KW_SLICE;
+        assert_eq!(r.run(), BUDGET, "{}", r.describe(BUDGET));
+    }
+    let s = r.lane.stats();
+    assert!(!r.cpu.test_in_ring_mode(), "computing: {s:?}");
+    assert_eq!((s.ring_on, s.ring_off), (1, 1), "{s:?}");
+    // Busy again, then a wait of 1 ms between runs.
+    r.k.regs_mut().pc = CODE;
+    busy(&mut r);
+    assert!(r.cpu.test_in_ring_mode());
+    thread::sleep(Duration::from_millis(1));
+    r.syscall();
+    let s = r.lane.stats();
+    assert!(!r.cpu.test_in_ring_mode(), "after a wait: {s:?}");
+    assert_eq!((s.ring_on, s.ring_off), (2, 2), "{s:?}");
+}
+
+/// Two busy CPUs under a cap of 1: one runs in ring mode, the other stays in exit mode and its
+/// events come back by exit.
+#[test]
+fn the_cap_keeps_extra_cpus_in_exit_mode() {
+    const CALLS: usize = 20_000;
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut k = MiniKernel::new(MEM_MIB);
+    let o = LaneOptions {
+        test_ring_cap: Some(1),
+        ..rings(RingMode::Auto)
+    };
+    // SAFETY: the memory lives in `k`, dropped after the Lane below.
+    let lane = match unsafe { Lane::open(k.base(), k.mem_len(), 2, o) } {
+        Ok(lane) => lane,
+        Err(off) => {
+            println!("skipped: no usable hypervisor ({off})");
+            return;
+        }
+    };
+    k.load_code(CODE, &getppid_loop());
+    k.regs_mut().pc = CODE;
+    // CPU 1's kw_cpu and kw_regs: a page of their own, the same tables and code, no word.
+    let page = k.alloc_page();
+    let (cpu1, regs1) = (page, page + 0x800);
+    let (pgd, base) = (k.cpu_mut().pgd, k.base() as usize);
+    // SAFETY: a free page of `k`'s memory, written before any CPU runs; both structs fit in it.
+    unsafe {
+        let c = (base as *mut u8).add(cpu1 as usize).cast::<KwCpu>();
+        (*c).pgd = pgd;
+        (*c).budget = KW_SLICE;
+        (*(base as *mut u8).add(regs1 as usize).cast::<KwRegs>()).pc = CODE;
+    }
+    let mut cpu0 = LaneCpu::new(lane.clone(), 0);
+    let in_ring = thread::scope(|s| {
+        let other = s.spawn(|| {
+            let mut cpu = LaneCpu::new(lane.clone(), 1);
+            for i in 0..CALLS {
+                // SAFETY: the Lane maps `k`'s memory, which holds CPU 1's structs.
+                let ev = unsafe { cpu.run(cpu1, regs1) };
+                // SAFETY: CPU 1's structs, which only this thread touches, between its runs.
+                unsafe {
+                    let c = (base as *mut u8).add(cpu1 as usize).cast::<KwCpu>();
+                    let regs = (base as *mut u8).add(regs1 as usize).cast::<KwRegs>();
+                    match ev {
+                        SYSCALL => (*regs).x[0] = 1,
+                        BUDGET => (*c).budget = KW_SLICE,
+                        _ => panic!("CPU 1, call {i}: event {ev:#x}: {:?}", cpu.fatal()),
+                    }
+                }
+            }
+            cpu.test_in_ring_mode()
+        });
+        let mut n = 0;
+        while n < CALLS {
+            // SAFETY: the Lane maps `k`'s memory, which holds CPU 0's structs.
+            let ev = unsafe { cpu0.run(k.cpu_addr(), k.regs_addr()) };
+            assert!(
+                ev == SYSCALL || ev == BUDGET,
+                "CPU 0: {ev:#x}: {:?}",
+                cpu0.fatal()
+            );
+            n += usize::from(ev == SYSCALL);
+            k.serve(ev);
+        }
+        [
+            cpu0.test_in_ring_mode(),
+            other.join().expect("CPU 1's thread"),
+        ]
+    });
+    let s = lane.stats();
+    println!("two busy CPUs, cap 1: in ring mode {in_ring:?}: {s:?}");
+    assert_eq!(in_ring.iter().filter(|&&r| r).count(), 1, "{s:?}");
+    assert!(
+        s.events_exit > CALLS as u64 / 2 && s.events_ring > CALLS as u64 / 2,
+        "one CPU's events by exit, the other's by ring: {s:?}"
+    );
+    drop(cpu0);
+    drop(lane);
+    drop(k);
+}
+
+/// `x1 = DATA; ldr x0, [x1]; svc` with modes flipping every slice: each switch costs one local
+/// ASID flush that the newly active vCPU ran (counted in `tlbi`); then the kernel points DATA at a
+/// new page with a new value at each slice's end (the next run switches vCPUs) and every 50
+/// calls, and the guest never reads through a mapping removed while the other vCPU was active.
+#[test]
+fn the_two_vcpus_flush_their_asid_on_switch() {
+    let o = LaneOptions {
+        test_flip_every_slices: Some(1),
+        ..rings(RingMode::On)
+    };
+    let Some(mut r) = rig_with(o) else { return };
+    r.start(CODE, &load_loop());
+    r.k.map(DATA, pte::USER_RW);
+    r.k.write_user(DATA, &1u64.to_le_bytes());
+    r.syscall();
+    r.k.serve(SYSCALL);
+    // Switches alone: one TLBI each.
+    let before = r.lane.stats();
+    for _ in 0..200_000 {
+        r.syscall();
+        r.k.serve(SYSCALL);
+        let d = delta(&r.lane.stats(), &before);
+        if d.ring_on + d.ring_off >= 200 {
+            break;
+        }
+    }
+    // The run after the last switch ran its flush.
+    r.syscall();
+    r.k.serve(SYSCALL);
+    let d = delta(&r.lane.stats(), &before);
+    println!("switches only: {d:?}");
+    assert!(d.ring_on + d.ring_off >= 200, "{d:?}");
+    assert_eq!(d.tlbi, d.ring_on + d.ring_off, "{d:?}");
+    // Remaps at switch points and between them.
+    let (mut want, mut calls, mut remaps) = (1u64, 0u64, 0u64);
+    let remap = |r: &mut Rig, want: &mut u64| {
+        *want += 1;
+        let old = r.k.pte(DATA);
+        r.k.map(DATA, pte::USER_RW);
+        r.k.write_user(DATA, &want.to_le_bytes());
+        assert_ne!(r.k.pte(DATA), old);
+        r.cpu.flush(r.k.cpu_addr(), DATA, DATA + PAGE);
+    };
+    let before = r.lane.stats();
+    while remaps < 1000 {
+        let ev = r.run();
+        match ev {
+            SYSCALL => {
+                let got = r.k.regs_mut().x[0];
+                let s = r.lane.stats();
+                assert_eq!(got, want, "call {calls}: a removed mapping was used: {s:?}");
+                calls += 1;
+                r.k.serve(SYSCALL);
+                if calls.is_multiple_of(50) {
+                    remap(&mut r, &mut want);
+                    remaps += 1;
+                }
+            }
+            // Unless the slice ended between the load and the SVC, which then brings the value
+            // loaded before.
+            BUDGET => {
+                r.k.serve(BUDGET);
+                if r.k.regs_mut().pc != LOAD_SVC {
+                    remap(&mut r, &mut want);
+                    remaps += 1;
+                }
+            }
+            _ => panic!("{}", r.describe(ev)),
+        }
+    }
+    let d = delta(&r.lane.stats(), &before);
+    println!("{remaps} remaps over {calls} calls: {d:?}");
+    assert!(d.ring_on > 50 && d.ring_off > 50, "{d:?}");
 }

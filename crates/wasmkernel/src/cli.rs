@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use wasmkernel::{
     CpuEngine, DataArg, Distro, ForwardSpec, HostDir, Initrd, MountOptions, MountSpec, Net,
-    NetBackendKind, Options, Shm, Snapshot, Swap, Vsock, WasiOptions, disk_of, is_name,
+    NetBackendKind, Options, RingMode, Shm, Snapshot, Swap, Vsock, WasiOptions, disk_of, is_name,
     normalize_mount_path,
 };
 
@@ -25,7 +25,7 @@ pub(crate) const USAGE: &str = r#"Usage: wasmkernel [kernel.wasm | --kernel kern
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--shm] [--wasi]
        [--cpus N] [--no-jit] [--stats] [--jit-budget N] [--no-jit-reset]
        [--cpu-engine kwemu|auto|native] [--lane-check]
-       [--restore FILE] [--help]
+       [--lane-rings auto|off|on] [--restore FILE] [--help]
 
 Boots the unkernel kernel (Linux as one wasm module) on wasmtime, on one CPU by default,
 with the console on stdio. With no arguments it boots Alpine; Ctrl-] quits.
@@ -139,8 +139,11 @@ takes the kernel its snapshot names, so such a save restores from the same
 bundle on any engine. When the lane cannot run, native ends the start with exit 1 and
 "native lane: WHY"; auto runs kwemu instead, with "[host] native lane: off
 (WHY); kwemu runs user code". --lane-check compares the lane's shadow tables
-with the kernel's page tables at every entry (slow; for tests). --stats adds
-a "[host] lane:" line.
+with the kernel's page tables at every entry (slow; for tests). --lane-rings
+picks how the lane's CPUs reach the kernel: auto (the default) moves a CPU
+with many events to a polled ring, which takes a second host core, and back
+when it computes or waits; off keeps every CPU on exits; on keeps every CPU
+on rings (tests, measurements). --stats adds a "[host] lane:" line.
 
 Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
 the text is typed into the console (\n = Enter, ^C = Ctrl-C, {N} = pause N
@@ -243,8 +246,9 @@ Where this host differs from js/cli.ts:
 - A one-CPU --restore from a bundle takes the SMP kernel the snapshot's
   banner names, on every engine including kwemu; js/cli.ts picks the UP
   kernel there and refuses (it needs --kernel smp.wasm).
-- --cpu-engine and --lane-check are this host's (js/cli.ts runs user code
-  on kwemu); --lane-check without --cpu-engine auto or native exits 255.
+- --cpu-engine, --lane-check and --lane-rings are this host's (js/cli.ts
+  runs user code on kwemu); --lane-check or --lane-rings without
+  --cpu-engine auto or native exits 255.
 - At the JIT budget the host restarts the kernel's code from a copy of its
   memory (js/cli.ts has no budget: V8 collects JIT code); --no-jit-reset
   runs later code on the interpreter instead.
@@ -553,7 +557,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut shm, mut wasi, mut aslr) = (false, false, false);
     let (mut cpus, mut restore) = (None, None);
     let (mut zram, mut zswap) = (None, None);
-    let (mut cpu_engine, mut lane_check) = (None, false);
+    let (mut cpu_engine, mut lane_check, mut lane_rings) = (None, false, None);
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut rest = args.iter().enumerate();
     while let Some((i, a)) = rest.next() {
@@ -708,6 +712,15 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                 once(&mut cpu_engine, e, a)?;
             }
             "--lane-check" => lane_check = true,
+            "--lane-rings" => {
+                let m = match value("auto|off|on")? {
+                    "auto" => RingMode::Auto,
+                    "off" => RingMode::Off,
+                    "on" => RingMode::On,
+                    _ => return Err("--lane-rings auto|off|on".into()),
+                };
+                once(&mut lane_rings, m, a)?;
+            }
             _ => return Err(format!("unknown flag {a} (see --help)")),
         }
     }
@@ -725,6 +738,9 @@ fn parse(args: &[String]) -> Result<Cli, String> {
     let cpu_engine = cpu_engine.unwrap_or_default();
     if lane_check && cpu_engine == CpuEngine::Kwemu {
         return Err("--lane-check needs --cpu-engine auto or native".into());
+    }
+    if lane_rings.is_some() && cpu_engine == CpuEngine::Kwemu {
+        return Err("--lane-rings needs --cpu-engine auto or native".into());
     }
     if no_vsock && !forwards.is_empty() {
         return Err("--forward needs vsock (kwtty connects in the guest); drop --no-vsock".into());
@@ -771,6 +787,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         cpus: cpus.unwrap_or(defaults.cpus),
         cpu_engine,
         lane_check,
+        lane_rings: lane_rings.unwrap_or_default(),
         distro,
         distro_is_default,
         disks,
@@ -916,7 +933,7 @@ mod tests {
     use std::net::SocketAddr;
     use wasmkernel::{
         ChannelLimits, CpuEngine, DataArg, DiskArg, Distro, ForwardSpec, Initrd, Net,
-        NetBackendKind, Shm, WasiOptions,
+        NetBackendKind, RingMode, Shm, WasiOptions,
     };
 
     fn p(a: &[&str]) -> Parsed {
@@ -1299,6 +1316,51 @@ mod tests {
             refused(&["k", "--cpu-engine=auto"]),
             "unknown flag --cpu-engine=auto (see --help)"
         );
+    }
+
+    #[test]
+    fn lane_rings_flag_parses() {
+        let rings = |a: &[&str]| match p(a) {
+            Parsed::Run(c) => c.opts.lane_rings,
+            _ => panic!("{a:?} was refused"),
+        };
+        assert_eq!(rings(&["k", "--cpu-engine", "native"]), RingMode::Auto);
+        for (v, m) in [
+            ("auto", RingMode::Auto),
+            ("off", RingMode::Off),
+            ("on", RingMode::On),
+        ] {
+            assert_eq!(rings(&["k", "--cpu-engine", "auto", "--lane-rings", v]), m);
+            assert_eq!(
+                rings(&["k", "--lane-rings", v, "--cpu-engine", "native"]),
+                m
+            );
+        }
+        for bad in ["x", "", "On", "yes"] {
+            assert_eq!(
+                refused(&["k", "--cpu-engine", "native", "--lane-rings", bad]),
+                "--lane-rings auto|off|on"
+            );
+        }
+        assert_eq!(
+            refused(&[
+                "k",
+                "--cpu-engine",
+                "native",
+                "--lane-rings",
+                "on",
+                "--lane-rings",
+                "off"
+            ]),
+            "--lane-rings is given twice"
+        );
+        // Rings with kwemu would be ignored: refused, as --lane-check.
+        for a in [
+            &["k", "--lane-rings", "on"][..],
+            &["k", "--cpu-engine", "kwemu", "--lane-rings", "off"],
+        ] {
+            assert_eq!(refused(a), "--lane-rings needs --cpu-engine auto or native");
+        }
     }
 
     #[test]
@@ -1819,12 +1881,17 @@ mod tests {
         }
         // The native lane's flags: in the flag list at the top and explained below it.
         let synopsis = USAGE.split("\n\n").next().unwrap_or_default();
-        for s in ["[--cpu-engine kwemu|auto|native]", "[--lane-check]"] {
+        for s in [
+            "[--cpu-engine kwemu|auto|native]",
+            "[--lane-check]",
+            "[--lane-rings auto|off|on]",
+        ] {
             assert!(synopsis.contains(s), "{s}: {synopsis}");
         }
         for s in [
             "--cpu-engine picks what runs the guest's user code",
             "--lane-check compares",
+            "--lane-rings picks how the lane's CPUs reach the kernel",
             "[host] lane:",
             "hypervisor entitlement",
         ] {

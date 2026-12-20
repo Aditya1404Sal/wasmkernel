@@ -5,21 +5,22 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{mem, ptr};
 
 use crate::backend::{Backend, RawExit, SysReg};
 use crate::check::Check;
 use crate::codegen::{self, CodePages};
 use crate::contract::{self, AccessKind, EMULATE, Event};
-use crate::engine::{CpuSlot, IN, Lane, OUT};
+use crate::engine::{CpuSlot, IN, Lane, OUT, RingMode};
 use crate::exits::{self, AbortKind, Decoded};
 use crate::features;
 use crate::guestmem::GuestView;
-use crate::hvf::Vcpu;
-use crate::layout::{DataPage, OFF_SP_EL0, OFF_V, OFF_X};
+use crate::hvf::{HvfExit, Vcpu};
+use crate::layout::{DataPage, MAX_ICACHE_RANGES, MAX_TLBI_PAGES, OFF_SP_EL0, OFF_V, OFF_X};
+use crate::ring::{self, Actor, Busy, IDLE, Move, POSTED, RingThread, Seat, WITHDRAWN};
 use crate::shadow::{self, Fill, Shadow, TlbOp, merge};
-use crate::stub::{EXIT_HVC, FATAL_HVC, REASON_PREEMPT, REASON_SYNC};
+use crate::stub::{EXIT_HVC, FATAL_HVC, REASON_PREEMPT, REASON_RING_FATAL, REASON_SYNC};
 use crate::time::{self, TimeBase};
 
 /// ESR's class for a trapped MSR, MRS or system instruction.
@@ -98,10 +99,33 @@ pub(crate) fn ttbr0(root_ipa: u64, index: u32) -> u64 {
     root_ipa | (u64::from(index) + 1) << 48
 }
 
+/// How this CPU's events reach the kernel thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Each event is an exit of the CPU's own vCPU, on this thread.
+    Exit,
+    /// The ring vCPU posts events in the data page; this thread answers them inside `run`.
+    Ring,
+}
+
 pub(crate) struct Runner {
     index: u32,
     data: *mut DataPage,
     shadow: Shadow,
+    mode: Mode,
+    /// A seat under the cap, held in ring mode under `auto`.
+    seat: Option<Seat>,
+    /// The ring vCPU's thread, made at the first switch into ring mode and kept; it goes before
+    /// the exit vCPU. Err: it could not be made, so the CPU stays in exit mode.
+    ring: Option<Result<RingThread, String>>,
+    /// The switch rule's memory, this CPU's guest time and when its last run returned.
+    busy: Busy,
+    guest_total: u64,
+    returned: Option<Instant>,
+    /// BUDGET returns since the last flip of the test knob.
+    slices: u32,
+    /// A switch asked the stub for a local ASID flush; counted in `tlbi` once the stub ran it.
+    flush_owed: bool,
     /// Made at the first `run` on this thread (L1).
     made: Option<Made>,
     /// The address space the shadow mirrors.
@@ -136,6 +160,14 @@ impl Runner {
             index,
             data,
             shadow,
+            mode: Mode::Exit,
+            seat: None,
+            ring: None,
+            busy: Busy::new(),
+            guest_total: 0,
+            returned: None,
+            slices: 0,
+            flush_owed: false,
             made: None,
             pgd: None,
             // An earlier owner of this pool and ASID may have left walks behind, of any level.
@@ -193,6 +225,12 @@ impl Runner {
         self.check.as_ref().map_or(0, Check::suspects)
     }
 
+    /// The CPU's events come through the ring now.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn in_ring_mode(&self) -> bool {
+        self.mode == Mode::Ring
+    }
+
     fn switch(&mut self, pgd: u64) {
         let op = self.shadow.clear_all();
         if let Some(c) = &mut self.check {
@@ -204,7 +242,13 @@ impl Runner {
     }
 
     /// kw_run on the hardware. Every address the kernel passed is checked against the memory.
-    pub(crate) fn run(&mut self, lane: &Lane, slot: &CpuSlot, cpu: u64, regs: u64) -> Option<u32> {
+    pub(crate) fn run(
+        &mut self,
+        lane: &Arc<Lane>,
+        slot: &CpuSlot,
+        cpu: u64,
+        regs: u64,
+    ) -> Option<u32> {
         if self.fatal.is_some() {
             return None;
         }
@@ -216,8 +260,15 @@ impl Runner {
         slot.c
             .exit_ns
             .fetch_add(total.saturating_sub(guest), Ordering::Relaxed);
+        self.returned = Some(Instant::now());
         match out {
-            Ok(ev) => Some(ev),
+            Ok(ev) => {
+                if ev == Event::Budget as u32 {
+                    self.busy.slice_end();
+                    self.slices = self.slices.saturating_add(1);
+                }
+                Some(ev)
+            }
             Err(why) => {
                 self.fatal = Some(why);
                 None
@@ -227,7 +278,7 @@ impl Runner {
 
     fn run_steps(
         &mut self,
-        lane: &Lane,
+        lane: &Arc<Lane>,
         slot: &CpuSlot,
         cpu: u64,
         regs: u64,
@@ -242,6 +293,8 @@ impl Runner {
         }
         // Made (and its data page zeroed) before anything is written there.
         self.vcpu(lane)?;
+        // The switch rule's turn: the vCPU side waits for this run's answer, or withdrew.
+        self.pick_mode(lane, slot)?;
         let word = |off: usize| m.load_u64(cpu + off as u64).unwrap_or(0);
         let pgd = word(contract::cpu::PGD);
         if self.pgd != Some(pgd) {
@@ -277,20 +330,39 @@ impl Runner {
                 raised?;
                 break (Event::Interrupt as u32, 0, 0, 0);
             }
-            // The slice deadline and the charge share one start.
+            self.prepare_entry(slot);
+            // The slice deadline and the charge share one start, after the host's own work.
             let start = time::host_ticks();
             let cval = time::counter_now(self.offset())
                 .saturating_add(tb.ns_to_ticks_ceil(budget))
                 .max(1);
-            self.prepare_entry(slot, cval);
-            // (5)
-            let entered = self.enter(lane, slot);
+            // SAFETY: as in `prepare_entry`; the stub arms CNTV_CVAL from it at every resume.
+            unsafe { (*self.data).cval = cval };
+            // (5): the exit vCPU runs here; in ring mode the answer lets the ring vCPU go on.
+            let ring = self.mode == Mode::Ring;
+            let entered = match self.mode {
+                Mode::Exit => self.enter(lane, slot).map(Some),
+                Mode::Ring => self.answer(),
+            };
             // (6)
             slot.state.store(OUT, Ordering::SeqCst);
-            let exit = entered?;
+            // None: the vCPU side withdrew before the answer, which runs in exit mode instead.
+            let Some(exit) = entered? else {
+                slot.c.withdrawn.fetch_add(1, Ordering::Relaxed);
+                self.stop_ring(lane, slot, WITHDRAWN)?;
+                continue;
+            };
             let ns = tb.ticks_to_ns(time::host_ticks().wrapping_sub(start));
             *guest += ns;
+            self.guest_total = self.guest_total.wrapping_add(ns);
             self.charge(&m, cpu, ns);
+            self.busy.event(self.guest_total);
+            let way = if ring {
+                &slot.c.events_ring
+            } else {
+                &slot.c.events_exit
+            };
+            way.fetch_add(1, Ordering::Relaxed);
             // (7)
             match self.decode(lane, slot, &m, exit, regs, pgd)? {
                 Next::Again => continue,
@@ -467,117 +539,233 @@ impl Runner {
         self.made.as_ref().map_or(0, |m| m.live.offset)
     }
 
-    /// Writes the slice deadline, the owed TLB operations and code ranges into the data page.
-    /// Only here, with the vCPU at a stub exit (or new), does the host write the page.
-    fn prepare_entry(&mut self, slot: &CpuSlot, cval: u64) {
+    /// Writes the owed TLB operations and code ranges into the data page (the caller adds the
+    /// deadline). Only then, with no vCPU of the CPU past a stub exit or a post, does the host
+    /// write the page. Orders an answer left unrun (the vCPU side withdrew first) are merged.
+    fn prepare_entry(&mut self, slot: &CpuSlot) {
+        let d = self.data;
+        // SAFETY: this CPU's data page, while no vCPU of the CPU runs past a stub exit or a post.
+        let (left, left_ic) = unsafe {
+            (
+                orders_left(d),
+                ((*d).icache_count as usize).min(MAX_ICACHE_RANGES),
+            )
+        };
+        let left_n = tlbi_count(&left);
         let shadow = &self.shadow;
-        let (pages, rest) = self.code.take(|va| shadow.leaf(va).is_some());
+        let (pages, rest) = self
+            .code
+            .take(MAX_ICACHE_RANGES - left_ic, |va| shadow.leaf(va).is_some());
         // Code pages past what the stub cleans per entry lose their leaves: they fault and come back.
         for va in rest {
             let op = self.shadow.clear_range(va, va + PAGE);
             self.pending = merge(mem::replace(&mut self.pending, TlbOp::None), op);
         }
         let op = merge(
-            mem::replace(&mut self.pending, TlbOp::None),
-            self.shadow.take_pending(),
+            left,
+            merge(
+                mem::replace(&mut self.pending, TlbOp::None),
+                self.shadow.take_pending(),
+            ),
         );
-        let pages_op = matches!(op, TlbOp::Pages(_));
         let w = shadow::tlb_words(op);
-        let d = self.data;
-        // SAFETY: this CPU's data page, while its vCPU is stopped at a stub exit or not made yet.
+        // SAFETY: as above.
         unsafe {
-            // The stub arms CNTV_CVAL from it at every resume.
-            (*d).cval = cval;
-            if w.vm_flush != 0 {
-                (*d).vm_flush = w.vm_flush;
+            // Orders left unrun are in `op`, so every word is written again.
+            (*d).vm_flush = w.vm_flush;
+            (*d).asid_flush = w.asid_flush;
+            for (i, va) in w.pages.iter().enumerate() {
+                (*d).tlbi_pages[i] = *va;
             }
-            if w.asid_flush != 0 {
-                (*d).asid_flush = w.asid_flush;
-            }
-            if pages_op {
-                for (i, va) in w.pages.iter().enumerate() {
-                    (*d).tlbi_pages[i] = *va;
-                }
-                (*d).tlbi_count = w.tlbi_count;
-            }
+            (*d).tlbi_count = w.tlbi_count;
         }
+        let n = w.vm_flush + w.asid_flush + w.tlbi_count;
         slot.c
             .tlbi
-            .fetch_add(w.vm_flush + w.asid_flush + w.tlbi_count, Ordering::Relaxed);
+            .fetch_add(n.saturating_sub(left_n), Ordering::Relaxed);
         if pages.is_empty() {
             return;
         }
-        // SAFETY: as above; `take` returns at most MAX_ICACHE_RANGES pages.
+        // SAFETY: as above; `take` returns at most the room after the ranges left.
         unsafe {
             for (i, &va) in pages.iter().enumerate() {
-                (*d).icache_ranges[i] = [va, PAGE];
+                (*d).icache_ranges[left_ic + i] = [va, PAGE];
             }
-            (*d).icache_count = pages.len() as u64;
+            (*d).icache_count = (left_ic + pages.len()) as u64;
         }
         slot.c
             .icache_pages
             .fetch_add(pages.len() as u64, Ordering::Relaxed);
     }
 
-    /// Runs the vCPU until it leaves through the stub. A deadline or a kick (maybe late: never an
-    /// error) stops it anywhere; the virtual IRQ then brings exact registers by PREEMPT.
+    /// Runs the exit vCPU until it leaves through the stub.
     fn enter(&mut self, lane: &Lane, slot: &CpuSlot) -> Result<RawExit, String> {
-        let hvf = lane.vm.hvf();
         let offset = self.offset();
         let v = self.vcpu(lane)?;
-        let hv =
-            |what: &str, r: Result<(), crate::hvf::HvError>| r.map_err(|e| format!("{what}: {e}"));
-        // Some while a PREEMPT exit is owed: the watchdog's deadline and how often it fired.
-        let mut owed: Option<(u64, u32)> = None;
-        loop {
-            if owed.is_some() {
-                // The IRQ lasts one run (hv_vcpu_set_pending_interrupt's header says so): assert
-                // it before each until PREEMPT.
-                hv("hv_vcpu_set_pending_interrupt", v.set_pending_irq(true))?;
+        run_to_stub_exit(lane, slot, v, offset)
+    }
+
+    /// Ring mode's (5): answers the posted event (or hands the parked ring vCPU the CPU), then
+    /// spins until the next post. None: the vCPU side withdrew the event before this answer.
+    fn answer(&mut self) -> Result<Option<RawExit>, String> {
+        let Some(Ok(ring)) = &mut self.ring else {
+            return Err("ring mode without a ring thread".into());
+        };
+        let state = ring.state();
+        match state.load(Ordering::Acquire) {
+            IDLE => {
+                ring::advance(state, IDLE, Actor::Kernel, Move::Hand)
+                    .map_err(|s| format!("ring: hand from state {s}"))?;
+                ring.start();
             }
-            let exit = hvf.run(v);
-            slot.c.exits.fetch_add(1, Ordering::Relaxed);
-            match exit {
-                RawExit::Canceled | RawExit::Vtimer => {
-                    if exit == RawExit::Canceled {
-                        slot.c.exits_kick.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let now = time::counter_now(offset);
-                    let wd = now.saturating_add(time::timebase().ns_to_ticks_ceil(WATCHDOG_NS));
-                    match &mut owed {
-                        None => owed = Some((wd, 0)),
-                        // The watchdog fired: the vCPU did not take the IRQ (a broken stub).
-                        Some((deadline, fired)) if exit == RawExit::Vtimer => {
-                            *fired += 1;
-                            if *fired == WATCHDOG_FIRINGS {
-                                return Err(format!(
-                                    "the vCPU did not take the interrupt in {} ms after a deadline or kick (stub stuck at EL1?)",
-                                    u64::from(WATCHDOG_FIRINGS) * WATCHDOG_NS / 1_000_000
-                                ));
-                            }
-                            *deadline = wd;
+            POSTED => match ring::advance(state, POSTED, Actor::Kernel, Move::Answer) {
+                Ok(_) => {}
+                Err(WITHDRAWN) => return Ok(None),
+                Err(s) => return Err(format!("ring: answer lost to state {s}")),
+            },
+            WITHDRAWN => return Ok(None),
+            s => return Err(format!("ring: state {s} at an answer")),
+        }
+        // The ring vCPU runs user code: its next event comes as a post (or a fatal). A post
+        // withdrawn before this thread saw it is still that event; the next run leaves ring mode.
+        let mut n = 0u32;
+        loop {
+            if matches!(state.load(Ordering::Acquire), POSTED | WITHDRAWN) {
+                return Ok(Some(RawExit::Hvc(EXIT_HVC)));
+            }
+            n = n.wrapping_add(1);
+            if n.is_multiple_of(4096) && (ring.is_parked() || !ring.alive()) {
+                if matches!(state.load(Ordering::Acquire), POSTED | WITHDRAWN) {
+                    continue;
+                }
+                return Err(ring.fatal());
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// The switch rule at the start of a run: the vCPU side holds no answer it could use yet.
+    fn pick_mode(&mut self, lane: &Arc<Lane>, slot: &CpuSlot) -> Result<(), String> {
+        let flip = lane.flip_every.is_some_and(|n| self.slices >= n.max(1));
+        if flip {
+            self.slices = 0;
+        }
+        match self.mode {
+            Mode::Ring => {
+                let Some(Ok(ring)) = &self.ring else {
+                    return Err("ring mode without a ring thread".into());
+                };
+                let state = ring.state();
+                let gap = self.returned.map_or(0, |t| t.elapsed().as_nanos() as u64);
+                let mut st = state.load(Ordering::Acquire);
+                let leave = st == WITHDRAWN
+                    || flip
+                    || match lane.rings_mode {
+                        RingMode::On => false,
+                        RingMode::Off => true,
+                        RingMode::Auto => self.busy.wants_exit(gap),
+                    };
+                if !leave {
+                    return Ok(());
+                }
+                // Recall a posted event; a withdraw that came first is the stub's.
+                if st == POSTED {
+                    st = match ring::advance(state, POSTED, Actor::Kernel, Move::Withdraw) {
+                        Ok(_) => WITHDRAWN,
+                        Err(WITHDRAWN) => {
+                            slot.c.withdrawn.fetch_add(1, Ordering::Relaxed);
+                            WITHDRAWN
                         }
-                        // Kicks never move it. A stub stopped before its CVAL write puts the slice
-                        // deadline over it once: the bound is the later one + 3 * WATCHDOG_NS.
-                        Some(_) => {}
-                    }
-                    let deadline = owed.map_or(wd, |(d, _)| d);
-                    // HVF masks the timer at each VTIMER exit until the host unmasks it: re-arm,
-                    // then unmask.
-                    hv("set CNTV_CVAL_EL0", v.set(SysReg::CntvCvalEl0, deadline))?;
-                    hv("set CNTV_CTL_EL0", v.set(SysReg::CntvCtlEl0, 1))?;
-                    hv("hv_vcpu_set_vtimer_mask", v.set_vtimer_mask(false))?;
+                        Err(s) => return Err(format!("ring: recall lost to state {s}")),
+                    };
+                } else if st == WITHDRAWN {
+                    slot.c.withdrawn.fetch_add(1, Ordering::Relaxed);
                 }
-                // EL0 PMU access traps to the hypervisor here; the stub takes it to EMULATE, so
-                // kwemu answers it as on any host.
-                RawExit::Exception(esr) if (esr >> 26) & 0x3f == EC_SYSREG => {
-                    if !lane.vm.inject_el0_sync(v, esr)? {
-                        return Ok(exit);
-                    }
+                self.stop_ring(lane, slot, st)
+            }
+            Mode::Exit => {
+                let (go, capped) = match (flip, lane.rings_mode) {
+                    (true, _) | (_, RingMode::On) => (true, false),
+                    (_, RingMode::Off) => (false, false),
+                    (_, RingMode::Auto) => (self.busy.wants_ring(self.guest_total), true),
+                };
+                if go {
+                    self.start_ring(lane, slot, capped);
                 }
-                _ => return Ok(exit),
+                Ok(())
             }
         }
+    }
+
+    /// Exit to ring mode, if a seat under the cap (`capped`) and the ring thread are there. The
+    /// exit vCPU is stopped and the word IDLE, so the page is this thread's.
+    fn start_ring(&mut self, lane: &Arc<Lane>, slot: &CpuSlot, capped: bool) {
+        let seat = match capped {
+            true => match Seat::take(lane, lane.ring_cap) {
+                Some(s) => Some(s),
+                None => return,
+            },
+            false => None,
+        };
+        if self.ring.is_none() {
+            let asid = u64::from(self.index) + 1;
+            let ttbr0 = self.shadow.root_ipa() | asid << 48;
+            let spin = Duration::from_nanos(lane.ring_spin_ns);
+            // Both spinning threads run at the highest QoS (the ring thread sets its own).
+            ring::interactive();
+            self.ring = Some(RingThread::spawn(lane, self.index, ttbr0, spin));
+        }
+        let Some(Ok(ring)) = &self.ring else {
+            return;
+        };
+        let kick = ring.kick();
+        let ticks = time::timebase().ns_to_ticks_ceil(lane.ring_spin_ns).max(1);
+        // SAFETY: this CPU's data page, while no vCPU of the CPU runs (exit vCPU at a stub exit,
+        // ring vCPU parked).
+        unsafe {
+            (*self.data).ring_spin = ticks;
+            (*self.data).local_flush = 1;
+        }
+        self.flush_owed = true;
+        aim_kicks(slot, Some(kick));
+        self.seat = seat;
+        self.mode = Mode::Ring;
+        self.busy.clear();
+        slot.c.ring_on.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Ring to exit mode. `st` is the word: IDLE (never handed) or WITHDRAWN, which this thread
+    /// reclaims once the ring vCPU stopped; the save area holds the exact state.
+    fn stop_ring(&mut self, lane: &Lane, slot: &CpuSlot, st: u64) -> Result<(), String> {
+        let Some(Ok(ring)) = &self.ring else {
+            return Err("ring mode without a ring thread".into());
+        };
+        match st {
+            WITHDRAWN => {
+                ring.wait_parked()?;
+                ring::advance(ring.state(), WITHDRAWN, Actor::Kernel, Move::Reclaim)
+                    .map_err(|s| format!("ring: reclaim from state {s}"))?;
+            }
+            IDLE if ring.is_parked() => {}
+            s => {
+                return Err(format!(
+                    "ring: leave with state {s} and the ring vCPU running"
+                ));
+            }
+        }
+        // SAFETY: this CPU's data page, while no vCPU of the CPU runs (ring vCPU parked).
+        unsafe {
+            (*self.data).ring_spin = 0;
+            (*self.data).local_flush = 1;
+        }
+        self.flush_owed = true;
+        let kick = self.made.as_ref().map(|m| lane.vm.hvf().exit_handle(&m.v));
+        aim_kicks(slot, kick);
+        self.seat = None;
+        self.mode = Mode::Exit;
+        self.busy.clear();
+        slot.c.ring_off.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Step (7): the stub's exit as an event, or back to (1).
@@ -592,39 +780,32 @@ impl Runner {
     ) -> Step {
         let c = &slot.c;
         let d = self.data;
-        match exit {
-            RawExit::Hvc(EXIT_HVC) => {}
-            RawExit::Hvc(FATAL_HVC) => {
-                let v = self.vcpu(lane)?;
-                let get = |r| v.get(r).unwrap_or(u64::MAX);
-                return Err(format!(
-                    "exception in the EL1 stub: ESR 0x{:x}, ELR 0x{:x}, FAR 0x{:x}",
-                    get(SysReg::EsrEl1),
-                    get(SysReg::ElrEl1),
-                    get(SysReg::FarEl1)
-                ));
-            }
-            RawExit::Exception(syndrome) => {
-                return Err(format!("vCPU exception exit, syndrome 0x{syndrome:x}"));
-            }
-            RawExit::Other { reason, syndrome } => {
-                return Err(format!(
-                    "vCPU exit reason {reason}, syndrome 0x{syndrome:x}"
-                ));
-            }
-            other => return Err(format!("unexpected vCPU exit {other:?}")),
+        if exit != RawExit::Hvc(EXIT_HVC) {
+            let v = self.vcpu(lane)?;
+            return Err(exit_error(exit, v));
         }
-        // SAFETY: this CPU's data page, read while its vCPU is stopped at a stub exit.
-        let (reason, esr, far, elr) = unsafe {
+        // SAFETY: this CPU's data page, read while its vCPU is stopped at a stub exit or the vCPU
+        // side waits on its post (hostile values: decoded only).
+        let (reason, esr, far, elr, flushed) = unsafe {
             let r = (*d).reason;
             (*d).reason = 0;
-            (r, (*d).esr, (*d).far, (*d).elr)
+            (r, (*d).esr, (*d).far, (*d).elr, (*d).local_flush == 0)
         };
+        if self.flush_owed && flushed {
+            self.flush_owed = false;
+            c.tlbi.fetch_add(1, Ordering::Relaxed);
+        }
         match reason {
             REASON_SYNC => {}
             REASON_PREEMPT => {
                 c.exits_preempt.fetch_add(1, Ordering::Relaxed);
                 return Ok(Next::Preempted);
+            }
+            REASON_RING_FATAL if self.mode == Mode::Ring => {
+                return Err(match &self.ring {
+                    Some(Ok(r)) => r.fatal(),
+                    _ => "ring mode without a ring thread".into(),
+                });
             }
             r => return Err(format!("stub exit with reason {r}")),
         }
@@ -676,6 +857,137 @@ impl Runner {
             }
             Decoded::Fatal(why) => return Err(format!("{why}: ESR 0x{esr:x}")),
         })
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        // No kick reaches the ring vCPU once its thread destroys it; the exit vCPU goes after.
+        if let Some(m) = &self.made
+            && let Some(c) = m.live.cpus.get(self.index as usize)
+        {
+            aim_kicks(c, None);
+        }
+        self.ring = None;
+    }
+}
+
+/// Runs `v` (CPU `slot`'s exit or ring vCPU, made with vtimer `offset`) until it leaves through
+/// the stub. A deadline or a kick (maybe late: never an error) stops it anywhere; the virtual IRQ
+/// then brings exact registers by PREEMPT.
+pub(crate) fn run_to_stub_exit(
+    lane: &Lane,
+    slot: &CpuSlot,
+    v: &mut Vcpu,
+    offset: u64,
+) -> Result<RawExit, String> {
+    let hvf = lane.vm.hvf();
+    let hv = |what: &str, r: Result<(), crate::hvf::HvError>| r.map_err(|e| format!("{what}: {e}"));
+    // Some while a PREEMPT exit is owed: the watchdog's deadline and how often it fired.
+    let mut owed: Option<(u64, u32)> = None;
+    loop {
+        if owed.is_some() {
+            // The IRQ lasts one run (hv_vcpu_set_pending_interrupt's header says so): assert
+            // it before each until PREEMPT.
+            hv("hv_vcpu_set_pending_interrupt", v.set_pending_irq(true))?;
+        }
+        let exit = hvf.run(v);
+        slot.c.exits.fetch_add(1, Ordering::Relaxed);
+        match exit {
+            RawExit::Canceled | RawExit::Vtimer => {
+                if exit == RawExit::Canceled {
+                    slot.c.exits_kick.fetch_add(1, Ordering::Relaxed);
+                }
+                let now = time::counter_now(offset);
+                let wd = now.saturating_add(time::timebase().ns_to_ticks_ceil(WATCHDOG_NS));
+                match &mut owed {
+                    None => owed = Some((wd, 0)),
+                    // The watchdog fired: the vCPU did not take the IRQ (a broken stub).
+                    Some((deadline, fired)) if exit == RawExit::Vtimer => {
+                        *fired += 1;
+                        if *fired == WATCHDOG_FIRINGS {
+                            return Err(format!(
+                                "the vCPU did not take the interrupt in {} ms after a deadline or kick (stub stuck at EL1?)",
+                                u64::from(WATCHDOG_FIRINGS) * WATCHDOG_NS / 1_000_000
+                            ));
+                        }
+                        *deadline = wd;
+                    }
+                    // Kicks never move it. A stub stopped before its CVAL write puts the slice
+                    // deadline over it once: the bound is the later one + 3 * WATCHDOG_NS.
+                    Some(_) => {}
+                }
+                let deadline = owed.map_or(wd, |(d, _)| d);
+                // HVF masks the timer at each VTIMER exit until the host unmasks it: re-arm,
+                // then unmask.
+                hv("set CNTV_CVAL_EL0", v.set(SysReg::CntvCvalEl0, deadline))?;
+                hv("set CNTV_CTL_EL0", v.set(SysReg::CntvCtlEl0, 1))?;
+                hv("hv_vcpu_set_vtimer_mask", v.set_vtimer_mask(false))?;
+            }
+            // EL0 PMU access traps to the hypervisor here; the stub takes it to EMULATE, so
+            // kwemu answers it as on any host.
+            RawExit::Exception(esr) if (esr >> 26) & 0x3f == EC_SYSREG => {
+                if !lane.vm.inject_el0_sync(v, esr)? {
+                    return Ok(exit);
+                }
+            }
+            _ => return Ok(exit),
+        }
+    }
+}
+
+/// Why an exit other than the stub's way out ends the machine.
+pub(crate) fn exit_error(exit: RawExit, v: &Vcpu) -> String {
+    match exit {
+        RawExit::Hvc(FATAL_HVC) => {
+            let get = |r| v.get(r).unwrap_or(u64::MAX);
+            format!(
+                "exception in the EL1 stub: ESR 0x{:x}, ELR 0x{:x}, FAR 0x{:x}",
+                get(SysReg::EsrEl1),
+                get(SysReg::ElrEl1),
+                get(SysReg::FarEl1)
+            )
+        }
+        RawExit::Exception(syndrome) => format!("vCPU exception exit, syndrome 0x{syndrome:x}"),
+        RawExit::Other { reason, syndrome } => {
+            format!("vCPU exit reason {reason}, syndrome 0x{syndrome:x}")
+        }
+        other => format!("unexpected vCPU exit {other:?}"),
+    }
+}
+
+/// Kicks of CPU `slot` go to `to`, the vCPU about to be the active one (set while OUT).
+fn aim_kicks(slot: &CpuSlot, to: Option<HvfExit>) {
+    *slot.exit.lock().unwrap_or_else(PoisonError::into_inner) = to;
+}
+
+/// The TLB orders in the data page the stub has not run yet.
+///
+/// # Safety
+/// `d` is this CPU's data page, and no vCPU of the CPU runs past a stub exit or a post.
+unsafe fn orders_left(d: *mut DataPage) -> TlbOp {
+    // SAFETY: the caller's.
+    unsafe {
+        let n = (*d).tlbi_count as usize;
+        if (*d).vm_flush != 0 {
+            TlbOp::Vm
+        } else if (*d).asid_flush != 0 || n > MAX_TLBI_PAGES {
+            TlbOp::Asid
+        } else if n == 0 {
+            TlbOp::None
+        } else {
+            let pages = (*d).tlbi_pages;
+            TlbOp::Pages(pages[..n].to_vec())
+        }
+    }
+}
+
+/// The invalidations the stub runs for `op`.
+fn tlbi_count(op: &TlbOp) -> u64 {
+    match op {
+        TlbOp::None => 0,
+        TlbOp::Vm | TlbOp::Asid => 1,
+        TlbOp::Pages(p) => p.len() as u64,
     }
 }
 

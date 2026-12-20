@@ -46,15 +46,20 @@ impl CodePages {
         }
     }
 
-    /// The queued pages still `mapped` (the stub may touch only those): up to `MAX_ICACHE_RANGES`
-    /// to clean at this entry, then the rest, whose leaves the caller must clear.
-    pub(crate) fn take(&mut self, mapped: impl Fn(u64) -> bool) -> (Vec<u64>, Vec<u64>) {
+    /// The queued pages still `mapped` (the stub may touch only those): up to `room` (at most
+    /// `MAX_ICACHE_RANGES`) to clean at this entry, then the rest, whose leaves the caller must
+    /// clear.
+    pub(crate) fn take(
+        &mut self,
+        room: usize,
+        mapped: impl Fn(u64) -> bool,
+    ) -> (Vec<u64>, Vec<u64>) {
         let mut clean = std::mem::take(&mut self.pages);
         clean.sort_unstable();
         clean.dedup();
         // A page flushed since its fill needs nothing.
         clean.retain(|&va| mapped(va));
-        let rest = clean.split_off(clean.len().min(MAX_ICACHE_RANGES));
+        let rest = clean.split_off(clean.len().min(room.min(MAX_ICACHE_RANGES)));
         (clean, rest)
     }
 }
@@ -89,9 +94,19 @@ mod tests {
             c.push(n * PAGE);
         }
         c.push(3 * PAGE);
-        let (clean, rest) = c.take(|va| va != 5 * PAGE);
+        let (clean, rest) = c.take(MAX_ICACHE_RANGES, |va| va != 5 * PAGE);
         assert_eq!(clean, [0, 1, 2, 3, 4, 6, 7, 8].map(|n| n * PAGE));
         assert_eq!(rest, [9, 10, 11].map(|n| n * PAGE));
-        assert_eq!(c.take(|_| true), (vec![], vec![]), "nothing waits");
+        assert_eq!(
+            c.take(MAX_ICACHE_RANGES, |_| true),
+            (vec![], vec![]),
+            "nothing waits"
+        );
+        // Ranges an earlier entry left take room: the rest waits for its leaves to come back.
+        for n in 0..4 {
+            c.push(n * PAGE);
+        }
+        let (clean, rest) = c.take(3, |_| true);
+        assert_eq!((clean.len(), rest.len()), (3, 1));
     }
 }

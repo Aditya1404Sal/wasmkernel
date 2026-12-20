@@ -28,6 +28,8 @@ zstd = { version = "0.13", default-features = false, optional = true }
 [dev-dependencies]
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "threads", "wat"] }
 wat = "1"
+# The lane's test knobs (the ring-mode flip) for the lane's machine tests.
+wasmkernel-lane = { path = "../wasmkernel-lane", features = ["test-hooks"] }
 
 [features]
 # Zstd-compressed snapshot files (`Snapshot::write_file_zstd`).

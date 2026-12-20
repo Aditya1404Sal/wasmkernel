@@ -556,6 +556,18 @@ smp.wasm`.
   with the kernel's page tables at every entry and checks each new leaf a
   fill writes against its PTE; `--stats` adds `[host] lane: exits N
   (...), fills N, ...`, with the check's counts when on.
+- Polled rings (`--lane-rings auto|off|on`, needs `auto` or `native`;
+  `Options::lane_rings`). A CPU in ring mode has a second vCPU on its own
+  ring thread (L1), made at its first switch and kept; the stub posts each
+  synchronous event in the data page's state word and spins up to 200 µs
+  for the answer, which the CPU's thread gives inside `run`; a post with no
+  answer by then is withdrawn and answered in exit mode, and the ring
+  thread parks. `auto` switches a CPU on at 64 events in 1 ms of guest
+  time and off after a slice with fewer than 4 events or 200 µs between an
+  event and the next `run`, for at most max(1, host CPUs / 2 - 1) CPUs of
+  the machine at once; `off` keeps exits; `on` keeps every CPU on rings.
+  `--stats` adds `ring on N, ring off N, ring events N, exit events N,
+  withdrawn N, ring thread T s` to the lane line.
 - Signing: Hypervisor.framework needs the `com.apple.security.hypervisor`
   entitlement. A plain `cargo build` binary gets "no hypervisor
   entitlement"; sign it with `scripts/macos-sign-run.sh` (the cargo runner
@@ -2841,7 +2853,7 @@ The `rust` blocks of `README.md` and `crates/wasmkernel-sandbox/README.md` are d
 
 The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root) and the lane's tests on a kernel set without lane support (`has no lane support`: set Q on macOS; set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL` runs them). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set Q's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
 
-On every host the lane's tests (`lanetest.rs`) that run there need `WASMKERNEL_TEST_SET_Q` (without it `set_r_with_the_lane_off_equals_set_q` prints a skip line). On an arm64 Mac they need set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL`, and two folders, or they print `skipped: set NAME`: `WASMKERNEL_TEST_LANE_GUESTS` (the lane's test guests, built as below) and `WASMKERNEL_TEST_SET_Q` (set Q's folder, which the run of set R with the lane off is compared against). `WASMKERNEL_TEST_STRESS_SECS` shortens `shootdown_stress_for_five_minutes` (300 s) while iterating; the check runs it whole. The crossing tests also need `WASMKERNEL_TEST_NODE` (a node binary) with `UNKERNEL_DIR` (Node's CLI restores a save made on the lane) and `WASMKERNEL_TEST_LANE_SNAPSHOTS` (a folder with Node's `smp1-console.kwsnap` and `smp2-console.kwsnap`: set R's `smp.wasm` on 1 and 2 CPUs, base.cpio's shell with `X=kept`, as Node's console saves of `UNKERNEL_TEST_NODE_SNAPSHOTS`). The sandbox's `a_sandbox_fork_falls_back_while_the_vm_is_held` needs `WASMKERNEL_TEST_SET` to be set R; with set Q it prints `has no lane support`.
+On every host the lane's tests (`lanetest.rs`) that run there need `WASMKERNEL_TEST_SET_Q` (without it `set_r_with_the_lane_off_equals_set_q` prints a skip line). On an arm64 Mac they need set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL`, and two folders, or they print `skipped: set NAME`: `WASMKERNEL_TEST_LANE_GUESTS` (the lane's test guests, built as below) and `WASMKERNEL_TEST_SET_Q` (set Q's folder, which the run of set R with the lane off is compared against). `WASMKERNEL_TEST_STRESS_SECS` shortens `shootdown_stress_for_five_minutes` and `shootdown_stress_while_modes_flip` (300 s) while iterating; the check runs them whole. `WASMKERNEL_TEST_LANE_RINGS` (`auto`, the default, `off` or `on`) sets the lane's ring mode for the machine tests and the lane crate's engine tests that ask for none, so each suite runs in every mode. The crossing tests also need `WASMKERNEL_TEST_NODE` (a node binary) with `UNKERNEL_DIR` (Node's CLI restores a save made on the lane) and `WASMKERNEL_TEST_LANE_SNAPSHOTS` (a folder with Node's `smp1-console.kwsnap` and `smp2-console.kwsnap`: set R's `smp.wasm` on 1 and 2 CPUs, base.cpio's shell with `X=kept`, as Node's console saves of `UNKERNEL_TEST_NODE_SNAPSHOTS`). The sandbox's `a_sandbox_fork_falls_back_while_the_vm_is_held` needs `WASMKERNEL_TEST_SET` to be set R; with set Q it prints `has no lane support`.
 
 The lane's suites alone, under the CPU lock (the first needs the variables above; the lane crate's engine tests run on an arm64 Mac only):
 

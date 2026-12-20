@@ -5,6 +5,7 @@
 //! It holds no wasmtime types: memory is a base and a length, `cpu` and `regs` linear addresses.
 
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -13,6 +14,7 @@ use crate::backend::ExitHandle;
 use crate::contract::WKCPU_VERSION;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::features::HostCpu;
+use crate::ring;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use crate::{hvf::HvfExit as CpuExit, vcpu::Runner, vm::Vm};
@@ -25,12 +27,15 @@ pub const RUN_FATAL: u32 = u32::MAX;
 const EFAULT: i32 = 14;
 const EINVAL: i32 = 22;
 
-/// When a CPU polls a ring instead of exiting.
+/// When a CPU's events pass through a polled ring instead of exits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RingMode {
+    /// Busy CPUs, by the switch rule, up to the cap.
     #[default]
     Auto,
+    /// Exits only.
     Off,
+    /// Every CPU, whatever the rule and the cap (tests, measurements).
     On,
 }
 
@@ -44,6 +49,15 @@ pub struct LaneOptions {
     /// Stands in for the host CPU's probe (tests only).
     #[cfg(any(test, feature = "test-hooks"))]
     pub test_host_cpu: Option<HostCpu>,
+    /// Flip each CPU between exit and ring mode every this many slices (tests only).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub test_flip_every_slices: Option<u32>,
+    /// How long a posted event waits for its answer before it is withdrawn (tests only).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub test_ring_spin_ns: Option<u64>,
+    /// The cap on CPUs in ring mode under `Auto` (tests only).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub test_ring_cap: Option<u32>,
 }
 
 impl Default for LaneOptions {
@@ -54,6 +68,12 @@ impl Default for LaneOptions {
             pool_bytes: 32 << 20,
             #[cfg(any(test, feature = "test-hooks"))]
             test_host_cpu: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_flip_every_slices: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_ring_spin_ns: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_ring_cap: None,
         }
     }
 }
@@ -67,7 +87,7 @@ macro_rules! counters {
             $($(#[$doc])* pub $name: u64,)*
         }
 
-        /// One CPU's counters; only its own thread adds to them.
+        /// One CPU's counters; its thread and its ring thread add to them.
         #[derive(Default)]
         pub(crate) struct Counters {
             $(pub(crate) $name: AtomicU64,)*
@@ -117,6 +137,16 @@ counters! {
     /// Check-mode suspects no flush covered for 1 s, each counted once: a flush the kernel
     /// defers makes a suspect, not a mismatch.
     check_stale,
+    /// Switches into ring mode and back to exit mode.
+    ring_on,
+    ring_off,
+    /// Events (stub posts and exits) that reached the CPU's thread through the ring, and by exits.
+    events_ring,
+    events_exit,
+    /// Posted events withdrawn because no answer came within the stub's spin.
+    withdrawn,
+    /// Time the ring threads held a core: from each hand-over until the ring vCPU stopped.
+    ring_thread_ns,
 }
 
 /// The vCPU may run: a kicker must force it out.
@@ -158,6 +188,34 @@ pub struct Lane {
     /// Why a `remap` failed: every later run ends the machine.
     broken: Mutex<Option<String>>,
     is_broken: AtomicBool,
+    /// `LaneOptions::rings`, the cap under `Auto` and the seats taken under it.
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code, reason = "no backend on this host yet")
+    )]
+    pub(crate) rings_mode: RingMode,
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code, reason = "no backend on this host yet")
+    )]
+    pub(crate) ring_cap: u32,
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code, reason = "no backend on this host yet")
+    )]
+    pub(crate) rings: AtomicU32,
+    /// The stub's (and ring thread's) wait for an answer.
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code, reason = "no backend on this host yet")
+    )]
+    pub(crate) ring_spin_ns: u64,
+    /// `LaneOptions::test_flip_every_slices`.
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code, reason = "no backend on this host yet")
+    )]
+    pub(crate) flip_every: Option<u32>,
 }
 
 impl Lane {
@@ -186,10 +244,16 @@ impl Lane {
         cpus: u32,
         o: LaneOptions,
     ) -> Result<Arc<Lane>, Off> {
+        let cap = ring::cap(std::thread::available_parallelism().map_or(1, NonZeroUsize::get));
         #[cfg(any(test, feature = "test-hooks"))]
-        let host = o.test_host_cpu;
+        let (host, ring_cap, ring_spin_ns, flip_every) = (
+            o.test_host_cpu,
+            o.test_ring_cap.unwrap_or(cap),
+            o.test_ring_spin_ns.unwrap_or(ring::SPIN_NS),
+            o.test_flip_every_slices,
+        );
         #[cfg(not(any(test, feature = "test-hooks")))]
-        let host = None;
+        let (host, ring_cap, ring_spin_ns, flip_every) = (None, cap, ring::SPIN_NS, None);
         // SAFETY: the caller's contract is `Vm::open`'s.
         let vm = unsafe { Vm::open(base, len, cpus, o.pool_bytes, host) }?;
         Ok(Arc::new(Lane {
@@ -199,6 +263,11 @@ impl Lane {
             check: o.check,
             broken: Mutex::new(None),
             is_broken: AtomicBool::new(false),
+            rings_mode: o.rings,
+            ring_cap,
+            rings: AtomicU32::new(0),
+            ring_spin_ns,
+            flip_every,
         }))
     }
 
@@ -336,6 +405,12 @@ impl LaneCpu {
         r.run(&self.lane, slot, cpu, regs).unwrap_or(RUN_FATAL)
     }
 
+    /// This CPU's events come through the ring now.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_in_ring_mode(&self) -> bool {
+        self.runner.as_ref().is_ok_and(|r| r.in_ring_mode())
+    }
+
     pub fn set_pgd(&mut self, _cpu: u64, pgd: u64) {
         if let Ok(r) = &mut self.runner {
             r.set_pgd(&self.lane.cpus[self.index as usize], pgd);
@@ -408,6 +483,8 @@ impl Drop for LaneCpu {
 /// Hosts without a lane backend yet: `open` says why, and nothing else can be reached.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 mod unsupported {
+    use std::sync::Arc;
+
     use super::{CpuSlot, Lane, Off};
     use crate::backend::ExitHandle;
     use crate::features::HostCpu;
@@ -458,7 +535,12 @@ mod unsupported {
             match lane.vm {}
         }
 
-        pub(crate) fn run(&mut self, _: &Lane, _: &CpuSlot, _: u64, _: u64) -> Option<u32> {
+        pub(crate) fn run(&mut self, _: &Arc<Lane>, _: &CpuSlot, _: u64, _: u64) -> Option<u32> {
+            match *self {}
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        pub(crate) fn in_ring_mode(&self) -> bool {
             match *self {}
         }
 

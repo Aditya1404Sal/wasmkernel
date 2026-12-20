@@ -19,6 +19,7 @@ use crate::smpsnaptest::{assert_stopped_after_the_snapshot, ended, ready, sh, st
 use crate::snapshot::Snapshot;
 use crate::testdir::{SMP_BOOT, TempDir};
 use crate::vsock::Vsock;
+use wasmkernel_lane::RingMode;
 
 /// Set R's bundle (the kind of file the CLI boots) with base-test's shell on `cpus` CPUs, the
 /// CLI's vsock device and `--stats`, on `engine`; with `restore`, its CPU count.
@@ -143,6 +144,37 @@ fn a_lane_snapshot_restores_on_kwemu_and_back() {
         let s = restored(opts, cpus, &back);
         kwtest_after(&s, true, &back);
         assert_lane_ran(&end(s), &back);
+    }
+}
+
+/// A save made with every CPU in ring mode (a ring vCPU waiting on its post) restores on kwemu
+/// and on the lane in ring mode, at 1 and 2 CPUs; kwtest passes on the lane after the restore.
+#[test]
+fn a_snapshot_taken_in_ring_mode_restores_on_both_engines() {
+    let _lane = lane_lock();
+    for cpus in [1, 2] {
+        let dir = TempDir::new();
+        let rings = |o: Options| Options {
+            lane_rings: RingMode::On,
+            ..o
+        };
+        let Some(opts) = bundle(&dir, cpus, CpuEngine::Native, None) else {
+            return;
+        };
+        let what = format!("{cpus} CPU(s), rings on");
+        let (snap, log) = save_kept(&shell(rings(opts), cpus, &format!("{what}, saved")));
+        assert_lane_ran(&log, &format!("{what}, saved"));
+        assert!(lane_count(&log, "ring events") > 0, "{what}: {log}");
+        let kwemu = format!("{what}, restored on kwemu");
+        let opts = bundle(&dir, cpus, CpuEngine::Kwemu, Some(snap.clone())).unwrap();
+        end(restored(opts, cpus, &kwemu));
+        let lane = format!("{what}, restored on the lane");
+        let opts = bundle(&dir, cpus, CpuEngine::Native, Some(snap)).unwrap();
+        let s = restored(rings(opts), cpus, &lane);
+        kwtest_after(&s, true, &lane);
+        let log = end(s);
+        assert_lane_ran(&log, &lane);
+        assert!(lane_count(&log, "ring events") > 0, "{lane}: {log}");
     }
 }
 

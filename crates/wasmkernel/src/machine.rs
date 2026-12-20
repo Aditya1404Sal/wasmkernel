@@ -32,7 +32,7 @@ use crate::vsock::{Vsock, VsockDevice, VsockDeviceStats, VsockShared};
 use crate::wasi::WasiState;
 use crate::wasiexec::WasiCore;
 use crate::{commands, engine, images, kpatch, kwsparse, load, mounts, netroutes};
-use wasmkernel_lane::{Kicker, Lane, Off, Stats};
+use wasmkernel_lane::{Kicker, Lane, Off, RingMode, Stats};
 
 /// The command line without `Options::append`, unless the bundle's initramfs is used and the
 /// bundle has a command line, or there are disks and no initramfs.
@@ -189,12 +189,18 @@ pub struct Options {
     pub cpu_engine: CpuEngine,
     /// The lane compares its shadow tables with the kernel's at every entry (slow; tests).
     pub lane_check: bool,
+    /// How the lane's CPUs reach the kernel: polled rings for busy CPUs (`Auto`), exits only, or
+    /// rings only.
+    pub lane_rings: RingMode,
     /// That CPU's next `sched_yield` once every CPU runs panics with "test panic".
     #[cfg(test)]
     pub(crate) panic_on_yield: Option<u32>,
     /// The lane's shadow pool per vCPU (`LaneOptions::pool_bytes`); None: the lane's default.
     #[cfg(test)]
     pub(crate) lane_pool_bytes: Option<usize>,
+    /// `LaneOptions::test_flip_every_slices`.
+    #[cfg(test)]
+    pub(crate) lane_flip_every_slices: Option<u32>,
 }
 
 impl Options {
@@ -244,12 +250,27 @@ impl Default for Options {
             max_tasks: None,
             cpu_engine: CpuEngine::Kwemu,
             lane_check: false,
+            lane_rings: lane_rings_default(),
             #[cfg(test)]
             panic_on_yield: None,
             #[cfg(test)]
             lane_pool_bytes: None,
+            #[cfg(test)]
+            lane_flip_every_slices: None,
         }
     }
+}
+
+/// `Auto`; tests take `WASMKERNEL_TEST_LANE_RINGS` (auto, off or on), so a suite runs in each mode.
+fn lane_rings_default() -> RingMode {
+    #[cfg(test)]
+    match std::env::var("WASMKERNEL_TEST_LANE_RINGS").as_deref() {
+        Ok("off") => return RingMode::Off,
+        Ok("on") => return RingMode::On,
+        Ok("auto") | Err(_) => {}
+        Ok(v) => panic!("WASMKERNEL_TEST_LANE_RINGS={v}: auto, off or on"),
+    }
+    RingMode::Auto
 }
 
 /// What all CPUs share: the console, the clock, the exit (first exit wins), the host's log.
@@ -266,9 +287,10 @@ pub(crate) struct Shared {
     pub left_running: Arc<AtomicU32>,
     /// The start failed because the restore does not fit this machine.
     restore_refused: AtomicBool,
-    /// `Options::cpu_engine` and `Options::lane_check`.
+    /// `Options::cpu_engine`, `Options::lane_check` and `Options::lane_rings`.
     pub cpu_engine: CpuEngine,
     pub lane_check: bool,
+    pub lane_rings: RingMode,
     /// The native lane: opened at CPU 0's probe, let go at the machine's end.
     lane: Mutex<LaneSlot>,
     exit: Mutex<Option<Exit>>,
@@ -279,6 +301,9 @@ pub(crate) struct Shared {
     /// `Options::lane_pool_bytes`.
     #[cfg(test)]
     pub lane_pool_bytes: Option<usize>,
+    /// `Options::lane_flip_every_slices`.
+    #[cfg(test)]
+    pub lane_flip_every_slices: Option<u32>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -301,6 +326,7 @@ impl Shared {
             restore_refused: AtomicBool::new(false),
             cpu_engine: CpuEngine::Kwemu,
             lane_check: false,
+            lane_rings: RingMode::Auto,
             lane: Mutex::new(LaneSlot::Unasked),
             exit: Mutex::new(None),
             log: Mutex::new(log),
@@ -308,6 +334,8 @@ impl Shared {
             panic_on_yield: None,
             #[cfg(test)]
             lane_pool_bytes: None,
+            #[cfg(test)]
+            lane_flip_every_slices: None,
         }
     }
 
@@ -411,12 +439,14 @@ pub(crate) fn run_machine(
         live: LiveTasks::new(opts.max_tasks),
         cpu_engine: opts.cpu_engine,
         lane_check: opts.lane_check,
+        lane_rings: opts.lane_rings,
         ..Shared::new(control.clone(), out, log)
     };
     #[cfg(test)]
     let shared = Shared {
         panic_on_yield: opts.panic_on_yield,
         lane_pool_bytes: opts.lane_pool_bytes,
+        lane_flip_every_slices: opts.lane_flip_every_slices,
         ..shared
     };
     let shared = Arc::new(shared);
@@ -673,13 +703,15 @@ pub(crate) fn lane_on_line(cpus: u32) -> String {
     format!("[host] native lane: on ({backend}, {cpus} CPU{s})")
 }
 
-/// The lane line of `--stats`; check mode adds its confirmed mismatches and stale leaves.
+/// The lane line of `--stats`, with the rings' switches, events, withdraws and thread time; check
+/// mode adds its confirmed mismatches and stale leaves.
 pub(crate) fn lane_line(s: &Stats, check: bool) -> String {
     let secs = |ns: u64| to_fixed(ns, 1_000_000_000, 3);
     let mut line = format!(
         "[host] lane: exits {} (syscall {}, fault {}, fill {}, emulate {}, preempt {}, kick {}, \
          other {}), fills {}, batch-filled {}, flushes {}, TLBI {}, icache pages {}, guest time \
-         {} s, exit time {} s",
+         {} s, exit time {} s, ring on {}, ring off {}, ring events {}, exit events {}, \
+         withdrawn {}, ring thread {} s",
         s.exits,
         s.exits_syscall,
         s.exits_fault,
@@ -694,7 +726,13 @@ pub(crate) fn lane_line(s: &Stats, check: bool) -> String {
         s.tlbi,
         s.icache_pages,
         secs(s.guest_ns),
-        secs(s.exit_ns)
+        secs(s.exit_ns),
+        s.ring_on,
+        s.ring_off,
+        s.events_ring,
+        s.events_exit,
+        s.withdrawn,
+        secs(s.ring_thread_ns)
     );
     if check {
         let (m, stale) = (s.check_mismatches, s.check_stale);
@@ -1720,8 +1758,10 @@ pub(crate) mod tests {
             max_tasks: None,
             cpu_engine: CpuEngine::Kwemu,
             lane_check: false,
+            lane_rings: lane_rings_default(),
             panic_on_yield: None,
             lane_pool_bytes: None,
+            lane_flip_every_slices: None,
         }
     }
 

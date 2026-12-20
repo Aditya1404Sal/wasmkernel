@@ -10,7 +10,7 @@ pub(crate) const MAX_TLBI_PAGES: usize = 32;
 /// Pending icache-clean ranges per entry.
 pub(crate) const MAX_ICACHE_RANGES: usize = 8;
 /// The stub's stack inside the data page.
-pub(crate) const STACK_BYTES: usize = 2792;
+pub(crate) const STACK_BYTES: usize = 2784;
 /// `cache_ops` bits: the maintenance the stub runs over each icache range.
 pub(crate) const CACHE_DC_CVAU: u64 = 1 << 0;
 pub(crate) const CACHE_IC_IVAU: u64 = 1 << 1;
@@ -31,6 +31,10 @@ pub(crate) struct DataPage {
     pub v: [u128; 32],
     /// Why the stub left EL0.
     pub reason: u64,
+    /// The ring's state word (`ring.rs`), in the reason's cache line.
+    pub ring_state: u64,
+    /// The stub's spin for an answer, in counter ticks; 0: exit mode, the stub never posts.
+    pub ring_spin: u64,
     /// TLBI-by-page operand count; above `MAX_TLBI_PAGES` the stub flushes by ASID.
     pub tlbi_count: u64,
     pub tlbi_pages: [u64; MAX_TLBI_PAGES],
@@ -42,8 +46,8 @@ pub(crate) struct DataPage {
     /// Slice deadline for CNTV_CVAL.
     pub cval: u64,
     pub ctr_el0: u64,
-    pub ring_state: u64,
-    pub ring_seq: u64,
+    /// TLBI ASIDE1 on this core before the next ERET: this vCPU of the CPU becomes the active one.
+    pub local_flush: u64,
     /// TLBI VMALLE1IS before anything else: a re-levelled pool's pages changed table level.
     pub vm_flush: u64,
     /// `CACHE_*` bits, set with the vCPU from the host's CTR_EL0.
@@ -62,16 +66,18 @@ pub(crate) const OFF_FPSR: usize = offset_of!(DataPage, fpsr);
 pub(crate) const OFF_TPIDR_EL0: usize = offset_of!(DataPage, tpidr_el0);
 pub(crate) const OFF_V: usize = offset_of!(DataPage, v);
 pub(crate) const OFF_REASON: usize = offset_of!(DataPage, reason);
+pub(crate) const OFF_RING_STATE: usize = offset_of!(DataPage, ring_state);
+pub(crate) const OFF_RING_SPIN: usize = offset_of!(DataPage, ring_spin);
 pub(crate) const OFF_TLBI_COUNT: usize = offset_of!(DataPage, tlbi_count);
 pub(crate) const OFF_TLBI_PAGES: usize = offset_of!(DataPage, tlbi_pages);
 pub(crate) const OFF_ASID_FLUSH: usize = offset_of!(DataPage, asid_flush);
 pub(crate) const OFF_ICACHE_COUNT: usize = offset_of!(DataPage, icache_count);
 pub(crate) const OFF_ICACHE_RANGES: usize = offset_of!(DataPage, icache_ranges);
+#[cfg(test)]
 pub(crate) const OFF_TTBR0: usize = offset_of!(DataPage, ttbr0);
 pub(crate) const OFF_CVAL: usize = offset_of!(DataPage, cval);
 pub(crate) const OFF_CTR_EL0: usize = offset_of!(DataPage, ctr_el0);
-pub(crate) const OFF_RING_STATE: usize = offset_of!(DataPage, ring_state);
-pub(crate) const OFF_RING_SEQ: usize = offset_of!(DataPage, ring_seq);
+pub(crate) const OFF_LOCAL_FLUSH: usize = offset_of!(DataPage, local_flush);
 pub(crate) const OFF_VM_FLUSH: usize = offset_of!(DataPage, vm_flush);
 pub(crate) const OFF_CACHE_OPS: usize = offset_of!(DataPage, cache_ops);
 pub(crate) const OFF_STACK: usize = offset_of!(DataPage, stack);
@@ -81,6 +87,7 @@ pub(crate) const UNIT: u64 = 16 * 1024;
 /// Start of the host-only region in the VM's IPA space.
 pub(crate) const HOST_IPA: u64 = 1 << 32;
 /// The VM's IPA size is 36 bits.
+#[cfg(test)]
 pub(crate) const IPA_LIMIT: u64 = 1 << 36;
 /// Most vCPUs one VM holds (tests/facts.rs prints this Mac's `hv_vm_get_max_vcpu_count`).
 pub(crate) const MAX_VCPUS: usize = 64;
@@ -192,19 +199,22 @@ mod tests {
         assert_eq!(OFF_TPIDR_EL0, 304);
         assert_eq!(OFF_V, 320);
         assert_eq!(OFF_REASON, 832);
-        assert_eq!(OFF_TLBI_COUNT, 840);
-        assert_eq!(OFF_TLBI_PAGES, 848);
-        assert_eq!(OFF_ASID_FLUSH, 1104);
-        assert_eq!(OFF_ICACHE_COUNT, 1112);
-        assert_eq!(OFF_ICACHE_RANGES, 1120);
-        assert_eq!(OFF_TTBR0, 1248);
-        assert_eq!(OFF_CVAL, 1256);
-        assert_eq!(OFF_CTR_EL0, 1264);
-        assert_eq!(OFF_RING_STATE, 1272);
-        assert_eq!(OFF_RING_SEQ, 1280);
-        assert_eq!(OFF_VM_FLUSH, 1288);
-        assert_eq!(OFF_CACHE_OPS, 1296);
-        assert_eq!(OFF_STACK, 1304);
+        assert_eq!(OFF_RING_STATE, 840);
+        assert_eq!(OFF_RING_SPIN, 848);
+        // The state word shares the reason's 64-byte line.
+        assert_eq!(OFF_REASON / 64, OFF_RING_STATE / 64);
+        assert_eq!(OFF_TLBI_COUNT, 856);
+        assert_eq!(OFF_TLBI_PAGES, 864);
+        assert_eq!(OFF_ASID_FLUSH, 1120);
+        assert_eq!(OFF_ICACHE_COUNT, 1128);
+        assert_eq!(OFF_ICACHE_RANGES, 1136);
+        assert_eq!(OFF_TTBR0, 1264);
+        assert_eq!(OFF_CVAL, 1272);
+        assert_eq!(OFF_CTR_EL0, 1280);
+        assert_eq!(OFF_LOCAL_FLUSH, 1288);
+        assert_eq!(OFF_VM_FLUSH, 1296);
+        assert_eq!(OFF_CACHE_OPS, 1304);
+        assert_eq!(OFF_STACK, 1312);
         assert_eq!(OFF_STACK + STACK_BYTES, 4096);
         assert_eq!(align_of::<DataPage>(), 16);
     }

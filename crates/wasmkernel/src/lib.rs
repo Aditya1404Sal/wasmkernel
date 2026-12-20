@@ -137,6 +137,7 @@ pub use vsock::{ForwardSpec, Vsock};
 pub use vsockapi::{VsockClose, VsockListener, VsockStats, VsockStream};
 pub use vsockhost::{VsockCode, VsockError};
 pub use wasiexec::{WasiOptions, WasiServer, WasiStats};
+pub use wasmkernel_lane::RingMode;
 pub use ws::{
     GuestWebSocket, WebSocketClose, WebSocketCode, WebSocketError, WebSocketOptions, WsMessage,
 };

@@ -5,6 +5,7 @@
 //! into an exit. It holds no policy and is copied into the host-only region's stub page.
 
 use crate::layout::*;
+use crate::ring::{ANSWERED, IDLE, POSTED, WITHDRAWN};
 
 /// The stub's way out. Not 0: HVF answers an `hvc #0` whose w0 reads as an SMCCC CPU-service
 /// call (0xC1xxxxxx) itself, with no exit, and w0 holds EL0's SP there.
@@ -12,10 +13,14 @@ pub(crate) const EXIT_HVC: u16 = 2;
 /// `reason` values the stub writes before `hvc #EXIT_HVC`.
 pub(crate) const REASON_SYNC: u64 = 1;
 pub(crate) const REASON_PREEMPT: u64 = 2;
+/// The ring thread's, never the stub's: it posts why the machine must end (`ring.rs`).
+pub(crate) const REASON_RING_FATAL: u64 = 3;
 /// An EL1 exception (or an EL0 FIQ, SError, AArch32 one) exits with `hvc #FATAL_HVC` and touches
 /// no memory, so a broken stub mapping cannot loop.
 pub(crate) const FATAL_HVC: u16 = 1;
 const _: () = assert!(EXIT_HVC != 0 && EXIT_HVC != FATAL_HVC);
+// Take stores xzr; the ring's moves the stub makes are ring::step's.
+const _: () = assert!(IDLE == 0 && POSTED < 4096 && ANSWERED < 4096 && WITHDRAWN < 4096);
 /// The lower-EL AArch64 synchronous vector's offset from VBAR_EL1 (Arm ARM D1.10.2).
 pub(crate) const EL0_SYNC_VECTOR: u64 = 0x400;
 
@@ -155,6 +160,39 @@ core::arch::global_asm!(
     "str x1, [sp, #{reason}]",
     // A deadline left armed would end the next entry before the stub arms its own.
     "msr cntv_ctl_el0, xzr",
+    // Ring mode (a spin budget): post a synchronous event and spin for its answer. An IRQ (a
+    // deadline or a kick) always exits; the ring thread posts it.
+    "cmp x1, #{sync}",
+    "b.ne Lwk_hvc",
+    "ldr x3, [sp, #{ring_spin}]",
+    "cbz x3, Lwk_hvc",
+    // Post: IDLE -> POSTED, the save area released with it.
+    "add x2, sp, #{ring_state}",
+    "mov x0, #{posted}",
+    "stlr x0, [x2]",
+    "mrs x4, cntvct_el0",
+    "add x3, x3, x4",
+    "1:",
+    "ldar x0, [x2]",
+    "cmp x0, #{posted}",
+    "b.ne 2f",
+    "mrs x4, cntvct_el0",
+    "cmp x4, x3",
+    "b.lo 1b",
+    // Withdraw: POSTED -> WITHDRAWN, unless an answer or a recall moved the word first.
+    "mov x0, #{posted}",
+    "mov x4, #{withdrawn}",
+    "casal x0, x4, [x2]",
+    "cmp x0, #{posted}",
+    "b.eq Lwk_hvc",
+    "2:",
+    // ANSWERED: take it (-> IDLE) and resume; WITHDRAWN (recalled): exit, and the save area
+    // stays as posted.
+    "cmp x0, #{answered}",
+    "b.ne Lwk_hvc",
+    "str xzr, [x2]",
+    "b Lwk_resume",
+    "Lwk_hvc:",
     "hvc #{exit}",
     "b Lwk_resume",
     // The first run starts here, with SP_EL1 at the top of the stack.
@@ -188,6 +226,14 @@ core::arch::global_asm!(
     "4:",
     "tlbi aside1is, x2",
     "3:",
+    // The CPU's other vCPU ran last: entries it left on this core go.
+    "ldr x0, [sp, #{local_flush}]",
+    "cbz x0, 12f",
+    "mrs x2, ttbr0_el1",
+    "and x2, x2, #0xffff000000000000",
+    "tlbi aside1, x2",
+    "str xzr, [sp, #{local_flush}]",
+    "12:",
     "str xzr, [sp, #{vm_flush}]",
     "str xzr, [sp, #{asid_flush}]",
     "str xzr, [sp, #{tlbi_count}]",
@@ -303,6 +349,12 @@ core::arch::global_asm!(
     tpidr = const OFF_TPIDR_EL0,
     v = const OFF_V,
     reason = const OFF_REASON,
+    ring_state = const OFF_RING_STATE,
+    ring_spin = const OFF_RING_SPIN,
+    local_flush = const OFF_LOCAL_FLUSH,
+    posted = const POSTED,
+    answered = const ANSWERED,
+    withdrawn = const WITHDRAWN,
     tlbi_count = const OFF_TLBI_COUNT,
     tlbi_pages = const OFF_TLBI_PAGES,
     asid_flush = const OFF_ASID_FLUSH,

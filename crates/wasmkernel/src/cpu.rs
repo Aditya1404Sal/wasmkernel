@@ -461,11 +461,13 @@ fn probe(h: &mut HostState) -> wasmtime::Result<i32> {
             let (base, len) = lane_memory(memory);
             let o = LaneOptions {
                 check: shared.lane_check,
+                rings: shared.lane_rings,
                 ..LaneOptions::default()
             };
             #[cfg(test)]
             let o = LaneOptions {
                 pool_bytes: shared.lane_pool_bytes.unwrap_or(o.pool_bytes),
+                test_flip_every_slices: shared.lane_flip_every_slices,
                 ..o
             };
             // SAFETY: the slot and every CPU's lane keep the memory alive past the Lane, and the

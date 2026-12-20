@@ -276,10 +276,17 @@ fn the_stats_line_has_lane_counters() {
         bad_tables: 0,
         check_mismatches: 0,
         check_stale: 0,
+        ring_on: 3,
+        ring_off: 2,
+        events_ring: 900,
+        events_exit: 11,
+        withdrawn: 1,
+        ring_thread_ns: 1_200_000,
     };
     let want = "[host] lane: exits 30 (syscall 10, fault 2, fill 9, emulate 3, preempt 4, kick 1, \
                 other 1), fills 40, batch-filled 500, flushes 6, TLBI 7, icache pages 8, guest \
-                time 1.234 s, exit time 0.002 s";
+                time 1.234 s, exit time 0.002 s, ring on 3, ring off 2, ring events 900, exit \
+                events 11, withdrawn 1, ring thread 0.001 s";
     assert_eq!(machine::lane_line(&s, false), want);
     let s = Stats {
         check_mismatches: 1,
@@ -300,7 +307,7 @@ mod hvf {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use wasmkernel_lane::Off;
+    use wasmkernel_lane::{Off, RingMode};
 
     use super::{KWTEST, Row, assert_summary, rows, set_r, verdicts};
     use crate::api::{Command, Machine};
@@ -524,6 +531,44 @@ mod hvf {
                         a.text, b.text
                     );
                 }
+            }
+        }
+    }
+
+    /// kwtest and abitest pass with every CPU in ring mode at 1, 2 and 4 CPUs (a row fails only
+    /// as EXCUSED says), and most of their events came through the rings.
+    #[test]
+    fn kwtest_and_abitest_pass_with_rings_on() {
+        let _lane = lane_lock();
+        if !set_r() {
+            return;
+        }
+        for cpus in [1, 2, 4] {
+            for prog in ["kwtest", "abitest"] {
+                let what = format!("{prog} on {cpus} CPU(s), rings on");
+                let append = format!("console=hvc0 rdinit=/usr/bin/{prog}");
+                let Some(r) =
+                    run_real_smp_with(cpus, "base-test.cpio", &append, 900, "gave up", |o| {
+                        o.cpu_engine = CpuEngine::Native;
+                        o.lane_rings = RingMode::On;
+                        o.stats = true;
+                    })
+                else {
+                    return;
+                };
+                assert!(r.out.contains(KERNEL_ON), "{what}: {r:?}");
+                let bad: Vec<_> = rows(&r.out)
+                    .into_iter()
+                    .filter(|row| !row.ok && excused_alone(row.text).is_none())
+                    .collect();
+                assert!(bad.is_empty(), "{what}: {bad:#?}\n{r:?}");
+                assert_summary(&r, prog, &what);
+                let (ring, exit) = (
+                    lane_count(&r.log, "ring events"),
+                    lane_count(&r.log, "exit events"),
+                );
+                eprintln!("{what}: {ring} events by ring, {exit} by exit");
+                assert!(ring > exit, "{what}: {}", r.log);
             }
         }
     }
@@ -983,6 +1028,77 @@ mod hvf {
         );
         let log = g.end();
         assert_no_mismatch(&log, "4 CPUs");
+    }
+
+    /// The shootdown stress with check mode while every CPU flips between exit and ring mode
+    /// every 3 slices: no stale read, no mismatch. `WASMKERNEL_TEST_STRESS_SECS` shortens it.
+    #[test]
+    fn shootdown_stress_while_modes_flip() {
+        let _lane = lane_lock();
+        let secs: u64 = std::env::var("WASMKERNEL_TEST_STRESS_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        let flip = |o: &mut Options| {
+            o.lane_check = true;
+            o.lane_rings = RingMode::Auto;
+            o.lane_flip_every_slices = Some(3);
+        };
+        let Some(g) = Guests::start(4, CpuEngine::Native, flip) else {
+            return;
+        };
+        let s = secs.to_string();
+        let out = g.guest("stress", &[&s], secs + 300, 0);
+        assert!(
+            out.contains(&format!("stress: {secs} s on 4 CPUs")),
+            "{out}"
+        );
+        assert!(
+            out.contains("stale reads 0, reads in a gone window 0, bad children 0"),
+            "{out}"
+        );
+        let log = g.end();
+        assert_no_mismatch(&log, "4 CPUs, modes flipping");
+        let (on, off) = (lane_count(&log, "ring on"), lane_count(&log, "ring off"));
+        eprintln!("4 CPUs, modes flipping: {on} switches on, {off} off");
+        assert!(on > 100 && off > 100, "{log}");
+    }
+
+    /// A shell that sleeps 1 s ten times under `auto`: the ring threads hold a core for under 5%
+    /// of the machine's time, since a ring thread parks once its post is withdrawn.
+    #[test]
+    fn a_sleeping_guest_parks_the_ring_thread() {
+        let _lane = lane_lock();
+        let sleeps = r#"console=hvc0 rdinit=/bin/sh -- -c "for i in 0 1 2 3 4 5 6 7 8 9; do sleep 1; done; poweroff -f""#;
+        if !set_r() {
+            return;
+        }
+        let t = Instant::now();
+        let Some(r) = run_real_smp_with(1, "base.cpio", sleeps, 300, "gave up", |o| {
+            o.cpu_engine = CpuEngine::Native;
+            o.lane_rings = RingMode::Auto;
+            o.stats = true;
+        }) else {
+            return;
+        };
+        let wall = t.elapsed();
+        assert_eq!(r.exit.code, 0, "{r:?}");
+        let line = r.log.lines().find(|l| l.starts_with("[host] lane: exits "));
+        let line = line.unwrap_or_else(|| panic!("no lane line: {r:?}"));
+        let ring_s: f64 = line
+            .split("ring thread ")
+            .nth(1)
+            .and_then(|t| t.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no ring thread time: {line}"));
+        let share = ring_s / wall.as_secs_f64();
+        eprintln!(
+            "10 sleeps: ring thread {ring_s} s of {:.3} s ({:.2}%): {line}",
+            wall.as_secs_f64(),
+            share * 100.0
+        );
+        assert!(wall >= Duration::from_secs(10), "{r:?}");
+        assert!(share < 0.05, "{line}");
     }
 
     /// CPUs 1 and 2 run an instruction the lane gives to kwemu (mrs midr_el1) hot while CPU 0
