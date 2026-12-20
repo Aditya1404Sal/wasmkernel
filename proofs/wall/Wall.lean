@@ -12,3 +12,5 @@ import Wall.Tlb
 import Wall.Shadow
 import Wall.Hw
 import Wall.Stub
+import Wall.PoolInv
+import Wall.Coverage
