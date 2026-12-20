@@ -545,17 +545,24 @@ impl Runner {
     fn prepare_entry(&mut self, slot: &CpuSlot) {
         let d = self.data;
         // SAFETY: this CPU's data page, while no vCPU of the CPU runs past a stub exit or a post.
-        let (left, left_ic) = unsafe {
+        let (left, left_code) = unsafe {
+            let n = ((*d).icache_count as usize).min(MAX_ICACHE_RANGES);
+            let ranges = (*d).icache_ranges;
+            (*d).icache_count = 0;
             (
                 orders_left(d),
-                ((*d).icache_count as usize).min(MAX_ICACHE_RANGES),
+                ranges[..n].iter().map(|r| r[0]).collect::<Vec<_>>(),
             )
         };
+        // Left code pages queue again: the stub may touch only pages still mapped.
+        for &va in &left_code {
+            self.code.push(va);
+        }
         let left_n = tlbi_count(&left);
         let shadow = &self.shadow;
         let (pages, rest) = self
             .code
-            .take(MAX_ICACHE_RANGES - left_ic, |va| shadow.leaf(va).is_some());
+            .take(MAX_ICACHE_RANGES, |va| shadow.leaf(va).is_some());
         // Code pages past what the stub cleans per entry lose their leaves: they fault and come back.
         for va in rest {
             let op = self.shadow.clear_range(va, va + PAGE);
@@ -586,16 +593,15 @@ impl Runner {
         if pages.is_empty() {
             return;
         }
-        // SAFETY: as above; `take` returns at most the room after the ranges left.
+        // SAFETY: as above; `take` returns at most MAX_ICACHE_RANGES.
         unsafe {
             for (i, &va) in pages.iter().enumerate() {
-                (*d).icache_ranges[left_ic + i] = [va, PAGE];
+                (*d).icache_ranges[i] = [va, PAGE];
             }
-            (*d).icache_count = (left_ic + pages.len()) as u64;
+            (*d).icache_count = pages.len() as u64;
         }
-        slot.c
-            .icache_pages
-            .fetch_add(pages.len() as u64, Ordering::Relaxed);
+        let new = pages.iter().filter(|va| !left_code.contains(va)).count();
+        slot.c.icache_pages.fetch_add(new as u64, Ordering::Relaxed);
     }
 
     /// Runs the exit vCPU until it leaves through the stub.
