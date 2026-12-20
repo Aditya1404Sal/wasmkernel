@@ -340,3 +340,49 @@ info: 'Wall.coverage_clearAll' depends on axioms: [propext,
 /-- info: 'Wall.words_widens' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Wall.words_widens
+
+/--
+info: 'Wall.walks_in_pool' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound,
+ Wall.l1_inside._native.bv_decide.ax_1_42,
+ Wall.l1_shape._native.bv_decide.ax_1_42,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_12,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_17,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_22,
+ Wall.Shadow.desc_low._native.bv_decide.ax_1_6,
+ Wall.Shadow.leaf_shape._native.bv_decide.ax_1_7]
+-/
+#guard_msgs in
+#print axioms Wall.walks_in_pool
+
+/--
+info: 'Wall.walks_from_root' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound,
+ Wall.l1_inside._native.bv_decide.ax_1_42,
+ Wall.l1_shape._native.bv_decide.ax_1_42,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_12,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_17,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_22,
+ Wall.Shadow.desc_low._native.bv_decide.ax_1_6,
+ Wall.Shadow.leaf_shape._native.bv_decide.ax_1_7]
+-/
+#guard_msgs in
+#print axioms Wall.walks_from_root
+
+/--
+info: 'Wall.fill_old_walks' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound,
+ Wall.l1_inside._native.bv_decide.ax_1_42,
+ Wall.l1_shape._native.bv_decide.ax_1_42,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_12,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_17,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_22,
+ Wall.Shadow.desc_low._native.bv_decide.ax_1_6,
+ Wall.Shadow.leaf_shape._native.bv_decide.ax_1_7,
+ Wall.Shadow.page_eq_of_index._native.bv_decide.ax_1_7]
+-/
+#guard_msgs in
+#print axioms Wall.fill_old_walks
