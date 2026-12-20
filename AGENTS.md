@@ -51,6 +51,8 @@ examples/
   native-agent/       its own [workspace], path dependencies
   wasm-agent/         a guest component, its own [workspace]
   wasm-host/          a plain wasmtime host, its own [workspace]
+integrations/
+  golem-compute/      the Golem tool `compute` (calls wasmkernel-server), its own [workspace], golem.yaml
 ```
 
 - One `wasmtime = "=48.0.10"` in `[workspace.dependencies]` is the exact pin (R7) for every crate.
