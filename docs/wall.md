@@ -99,7 +99,9 @@ T0SZ = T1SZ = 16, EPD0 = EPD1 = 0, inner shareable write-back walks for both hal
 for both, A1 = 0, IPS from 36 to 48 bits, AS set exactly when the CPU has 16-bit ASIDs, TBI0 = 1,
 HA = HD = 0, HPD0 = HPD1 = 0 and DS = 0; in SCTLR_EL1, M = 1, C = 1, WXN = 0 and EE = 0. These are
 the registers the lane writes. Others it cannot write also bear on AP and UXN; they are assumed
-(item 3a below).
+(item 3a below). One write differs from these values: an entry that owes a flush of the whole VM
+(a CPU's first, and the first after a re-level) starts with EPD0 = 1 (`Vm::tcr_walks_off`), so no
+TTBR0 walk runs on stale walk caches before the flush; the stub sets EPD0 back to 0 after it.
 
 Layer 3, taking access away (`shadow.rs`: `Shadow` with its fills, clears, drop for room and
 re-level; `merge` and `tlb_words`):
@@ -221,7 +223,8 @@ The proofs and the tests rest on these:
    TGE = 1, EL0's accesses would no longer go through the stage 1 the lane sets), and no EL2
    control changes what AP and UXN mean. The lane neither writes nor checks HCR_EL2.
 3. The EL1 stub does what its specification in the model says: it runs the queued TLB operation,
-   then `dsb ish`, before it returns to EL0; it only ever returns to EL0t (never to EL1 with a
+   then `dsb ish`, before it returns to EL0; after a flush of the whole VM it clears EPD0 only
+   then, and touches no TTBR0 address before; it only ever returns to EL0t (never to EL1 with a
    guest-chosen state); it never writes EL0 addresses; it is the only EL1 code.
 
    3a. System registers the lane does not write keep values that leave AP and UXN with the meaning
