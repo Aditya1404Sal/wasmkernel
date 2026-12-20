@@ -83,8 +83,9 @@ walk <case> <len> <pgd> <va> <n> <a1> <w1> ... <an> <wn> <leaf_entry> <walk> <kw
   addresses `a1` to `an`, in address order. kwemu reads it with unaligned loads.
 - `leaf_entry` is `none`, or `<table>/<e>`: the leaf table and the last-level entry.
 - `walk` is written like `kernel_leaf` in `leaf.txt`.
-- `kwemu` is `trap` (a load left the memory), `fault`, or the leaf entry it ends on. The test checks
-  that an entry the lane finds is where kwemu's walk ends (`l1_walk_agrees` in `Wall/Layer1.lean`).
+- `kwemu` is `trap` (a load left the memory; see `Wall/Kwemu.lean` for the 32-bit kernel), `fault`,
+  or the leaf entry it ends on. The test checks that an entry the lane finds is where kwemu's walk
+  ends (`l1_walk_agrees` in `Wall/Layer1.lean`).
 - Named cases, one per way `leaf_entry` refuses and one leaf it finds, in a 16 KiB memory with tables
   in pages 1 to 3: `found`, `va-high` (a bit above 47), `root-wraps` (`pgd + 8 * index` wraps past
   2^64; kwemu reads address 8), `root-unaligned` (`pgd` 4; kwemu reads the root entry at byte 12),

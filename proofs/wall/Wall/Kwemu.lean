@@ -8,8 +8,12 @@ kwemu's page-table walk and access rules: `Cpu.translate` in unkernel's `src/emu
 d972500 (lines 576-625), the reference for what the kernel's tables give an address.
 
 kwemu reads the tables straight out of the wasm memory at `phys_base +% table +% idx * 8`, with a
-wrapping add and an unaligned 8-byte load. kwemu is built for wasm64, so a load traps exactly when
-its 8 bytes leave the memory.
+wrapping add and an unaligned 8-byte load. In the model a load traps exactly when its 8 bytes leave
+the memory, as in the wasm64 build of the kernel. wasmkernel runs the lowered build (unkernel's
+`kernel/build.sh lower`, Binaryen's `--memory64-lowering`), which wraps memory addresses to 32 bits:
+there a load at 2^32 or above may read the memory at its address modulo 2^32 instead of trapping.
+Below 2^32 the two agree. So `.trap` stands for a read that leaves the memory; the lane refuses such
+a walk either way, and agreement with kwemu is claimed only for reads inside the memory.
 
 Assumption: `phys_base = 0`. The kernel sets it so, and the lane relies on it: the lane maps physical
 address `pa` at wasm address `pa` and never reads `phys_base`.
@@ -54,7 +58,7 @@ def allows (e : Word) (a : Access) : Bool :=
     | .exec => X ||| U ||| A
   e &&& need == need && e &&& (W ||| R) != W
 
-/-- What a walk ends in: a leaf PTE, a page fault, or a trap of the wasm load. -/
+/-- What a walk ends in: a leaf PTE, a page fault, or a trap: a load that left the memory. -/
 inductive Walk
   | leaf (e : Word)
   | fault

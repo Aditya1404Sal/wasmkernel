@@ -343,13 +343,17 @@ theorem kernelLeaf_of_kwEnd (len e : Word) (h : kwEnd e = .fault) :
 /-- L1.d Walk, over every memory content: the `len` bytes from address 0, with any word at each
 byte address.
 
-1. Safety. An entry the lane's walk finds is the one kwemu's walk ends on: kwemu does not trap,
-   and gives that leaf, or a fault when the entry is not one.
+1. Safety. An entry the lane's walk finds is the one kwemu's walk ends on: none of kwemu's loads
+   leaves the memory, and it gives that leaf, or a fault when the entry is not one.
 2. The lane reads only 8-aligned words inside `[0, len)`: no other word changes its answer.
 3. It refuses every address with a bit above 47.
 4. Agreement. When the root entry's address `pgd + 8 * idx3` is 8-aligned and does not wrap,
-   kwemu traps, or both find the same leaf entry, or both refuse. Outside that, the lane refuses
-   at the root where kwemu reads an unaligned or wrapped address: the lane is stricter. -/
+   a load of kwemu's walk leaves the memory (`.trap`), or both find the same leaf entry, or both
+   refuse. Outside that, the lane refuses at the root where kwemu reads an unaligned or wrapped
+   address: the lane is stricter.
+
+`.trap` is a load that leaves the memory. The deployed 32-bit kernel traps there or, at 2^32 and
+above, may read the address modulo 2^32 (`Wall/Kwemu.lean`); the lane refuses in both cases. -/
 theorem l1_walk_agrees (len : Word) (word : Word → Word) (pgd va : Word) :
     (∀ t e, Lane.leafEntry (memOf len word) pgd va = some (t, e) →
       Kwemu.walk (memOf len word) pgd va =
