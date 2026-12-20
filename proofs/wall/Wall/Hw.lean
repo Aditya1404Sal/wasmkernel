@@ -3,6 +3,7 @@
 
 import Wall.Arm
 import Wall.Fence
+import Std.Tactic.BVDecide
 
 /-!
 What the CPU may keep in its TLBs and walk caches for the lane's EL1&0 translation regime, what EL0
@@ -10,25 +11,34 @@ may use of it, and what the three TLB maintenance instructions the stub issues t
 from the Arm Architecture Reference Manual for A-profile (DDI 0487), chapter "The AArch64 Virtual
 Memory System Architecture" (sections "Translation table descriptor formats", "Translation table
 walks", "Address tagging", "Translation Lookaside Buffers (TLBs)" and "TLB maintenance
-requirements"), and chapter "The A64 System Instruction Class" (section "A64 System instructions for
-TLB maintenance"), for the configuration the lane uses: TTBR0_EL1 with T0SZ = 16 and a 4 KiB granule
-(walks start at level 0; four levels; 48-bit addresses), TBI0 = 1, DS = 0, and the ASID from
-TTBR0_EL1.
+requirements"), chapter "The A64 System Instruction Class" (section "A64 System instructions for
+TLB maintenance"), and the TTBR0_EL1 register description, for the configuration the lane uses:
+TTBR0_EL1 with T0SZ = 16 and a 4 KiB granule (walks start at level 0; four levels; 48-bit
+addresses), TBI0 = 1, DS = 0, and the ASID from TTBR0_EL1.
 
 The model gives the CPU at least the freedom Arm gives it, so that what the model says no TLB
 holds, no TLB holds:
 
-- The CPU may add, at any time while the vCPU runs, any entry a walk of the current table words
-  allows, starting from the root or from a walk entry it already holds (`Fill`). It may also cache
-  entries Arm forbids it to cache (descriptors with AF = 0, or with an output address too large),
-  which only adds entries.
+- The CPU may add, at any time while the VM's EL1&0 regime is in context, any entry a walk of the
+  current table words allows, starting at the root or below a walk entry it already holds
+  (`Fill`). It may also cache entries Arm forbids it to cache (descriptors with AF = 0, or with an
+  output address too large), which only adds entries.
 - No entry leaves the model's cache on its own. A real TLB may evict any entry at any time; that
   only takes translations away.
 - A TLBI removes only what Arm says it removes (`apply`).
 
-One cache stands for every TLB and walk cache of the inner shareable domain that holds entries of
-this VM (the current VMID): the stub issues only the inner shareable forms, which reach all of them,
-and Hypervisor.framework may run a vCPU on any core of that domain.
+One cache stands for every TLB and walk cache that can hold entries of this VM, on every core of
+the inner shareable domain, for every vCPU of the VM. Arm ARM (DDI 0487), "Translation Lookaside
+Buffers (TLBs)" ("TLB matching"): an entry belongs to the PE that cached it and is matched by the
+VMID, the ASID (unless the entry is global) and the address; nothing in it names a vCPU, so every
+vCPU of the VM that later runs on that PE may use it. The TTBR0_EL1 description (CnP, bit 0, with
+FEAT_TTCNP): with CnP = 0, as in every TTBR0 value the lane writes (`Fence.ttbr0`; bits 11:0 are
+clear, `l2_ttbr_roots`), a PE uses only the entries it cached itself; but Hypervisor.framework may
+run any vCPU on any PE, so over time every PE's entries can reach every vCPU. The stub issues only
+the inner shareable TLBIs, which act on the entries of every PE. A cache per vCPU would rest on an
+assumption about how Hypervisor.framework flushes a PE between two vCPUs of the same VM, which is
+not verified, and it would let the CPU do less than it can. In this one cache a global leaf entry
+(nG = 0) cached under one vCPU's ASID is usable at once by every vCPU.
 
 Levels are Arm's: 0 is the root and 3 the last level. (The shadow, after kwemu, numbers the root 3
 and the last level 0: Arm's level `k` is the shadow's level `3 - k`.) `pool a` is the 64-bit word
@@ -93,7 +103,12 @@ bit 55 clear gives a Translation fault at level 0) and "Address tagging". -/
 def inRange (va : Word) : Bool := (va >>> 48) &&& 0xff == 0
 
 /-- The part of `va`'s page number that an entry for a table of `level` stands for: VA[55:39] at
-level 0, VA[55:30] at level 1, VA[55:21] at level 2 and VA[55:12] (the page) at level 3. -/
+level 0, VA[55:30] at level 1, VA[55:21] at level 2 and VA[55:12] (the page) at level 3.
+
+Arm ARM (DDI 0487), "Translation table walks" (with the 4 KiB granule, level 0 resolves VA[47:39],
+level 1 VA[38:30], level 2 VA[29:21] and level 3 VA[20:12], so a descriptor read at a level serves
+every address that agrees with the walked one in the bits above that level's) and the TLBI VAE1IS
+description (an entry from a level above the final one is matched by those address bits). -/
 def prefixAt (va : Word) (level : Nat) : Word := page va >>> (9 * (3 - level))
 
 /-- The index of `va` in a table of `level`: VA[47:39], VA[38:30], VA[29:21] or VA[20:12].
@@ -102,7 +117,13 @@ Arm ARM (DDI 0487), "Translation table walks" (4 KiB granule: 9 bits of the addr
 level, 8-byte descriptors). -/
 def index (va : Word) (level : Nat) : Word := prefixAt va level &&& 511
 
-/-- The descriptor the walker reads for `va` in the table at `table` of `level`. -/
+/-- The descriptor the walker reads for `va` in the table at `table` of `level`: the word at the
+table's address plus `va`'s index times 8.
+
+Arm ARM (DDI 0487), "Translation table walks" (the descriptor address is the table's base address
+with the level's index of the input address, in 8-byte steps) and "Single-copy atomicity" (the
+walker reads each aligned 64-bit descriptor with one single-copy atomic read, so `pool` gives one
+whole word per address). -/
 def read (pool : Word → Option Word) (va : Word) (level : Nat) (table : Word) : Option Word :=
   pool (table + index va level * 8)
 
@@ -122,17 +143,56 @@ model lets the CPU use one wherever the words hold one. -/
 def isLeaf (level : Nat) (d : Word) : Bool :=
   (level == 3 && d &&& 0b11 == 0b11) || ((level == 1 || level == 2) && d &&& 0b11 == 0b01)
 
-/-- Whether a leaf descriptor is global (nG = 0). -/
+/-- Whether a leaf descriptor is global: nG, bit 11, clear.
+
+Arm ARM (DDI 0487), "Translation table descriptor formats" (nG in the lower attributes of block and
+page descriptors) and "Translation Lookaside Buffers (TLBs)" ("Global and process-specific
+translation table entries": a global entry matches every ASID). -/
 def global (d : Word) : Bool := d &&& NG == 0
 
 /-- How many low bits of the page number one cached entry for a leaf `d` found at `level` spans:
 none for a page, 9 for a level 2 block, 18 for a level 1 block, and 4 more with the Contiguous bit
-(`CONTIGUOUS`). -/
+(`CONTIGUOUS`).
+
+Arm ARM (DDI 0487), "Translation table descriptor formats" (with the 4 KiB granule a level 2 block
+maps 2 MiB and a level 1 block 1 GiB) and "The Contiguous bit" (the bit makes one entry cover 16
+adjacent, aligned descriptors of the same level). -/
 def span (level : Nat) (d : Word) : Nat :=
   9 * (3 - level) + (if d &&& CONTIGUOUS != 0 then 4 else 0)
 
-/-- A leaf entry: the CPU may translate page `vpn` with descriptor `desc`, for ASID `asid` (and
-for every ASID if `desc` is global).
+/-- The output address a cached entry for leaf `d`, found at `level`, gives page `vpn`: `d`'s
+output address with its low `span level d` page-number bits taken from `vpn`.
+
+Arm ARM (DDI 0487), "Translation table descriptor formats" (a level 1 block holds OA[47:30] and a
+level 2 block OA[47:21]; an address in the block translates to that base plus its offset in the
+block) and "The Contiguous bit" (one entry translates the whole aligned group: the group's base
+plus the address's offset in the group). A misprogrammed group, whose descriptors disagree, has
+CONSTRAINED UNPREDICTABLE results that this does not list; the lane writes no Contiguous bit. -/
+def outputAddr (level : Nat) (d vpn : Word) : Word :=
+  let low : Word := (((1 <<< span level d) - 1) <<< 12) &&& ADDR
+  (d &&& ADDR &&& ~~~low) ||| ((vpn <<< 12) &&& low)
+
+/-- The page descriptor a cached entry for leaf `d`, found at `level`, gives page `vpn`: `d`'s
+attributes, the page's output address (`outputAddr`), bits 1:0 = 0b11 and the Contiguous bit clear.
+For a page descriptor without the Contiguous bit this is `d` itself (`asPage_page`).
+
+Arm ARM (DDI 0487), "Translation table descriptor formats": block and page descriptors carry the
+same attribute fields (the lower attributes, bits 11:2, with AP and nG, and the upper attributes,
+bits 63:50, with UXN); they differ in bits 1:0 and in where the output address ends. So the
+translation of one page through a block or a contiguous entry is that of this page descriptor. -/
+def asPage (level : Nat) (d vpn : Word) : Word :=
+  (d &&& ~~~(ADDR ||| 0b11 ||| CONTIGUOUS)) ||| outputAddr level d vpn ||| 0b11
+
+/-- What EL0 may do through a leaf `d`, a page or a block: what `Arm.el0Page` gives a page
+descriptor with `d`'s attributes (`Arm.el0Page` alone gives a block, bits 1:0 = 0b01, nothing).
+
+Arm ARM (DDI 0487), "Translation table descriptor formats" (as `asPage`) and "Memory access
+control" (AP and UXN mean the same in a block and in a page descriptor). -/
+def el0Rights (d : Word) : Arm.Rights := Arm.el0Page (d ||| 0b11)
+
+/-- A leaf entry: the CPU may translate page `vpn` through leaf descriptor `desc`, read at `level`
+(3 for a page, 1 or 2 for a block), for ASID `asid` (and for every ASID if `desc` is global). The
+page descriptor it gives the page is `asPage level desc vpn`.
 
 Arm ARM (DDI 0487), "Translation Lookaside Buffers (TLBs)": a TLB entry holds the translation of a
 walk that ended in a block or page descriptor, tagged with the VMID and, for a non-global entry,
@@ -141,6 +201,7 @@ keeps one entry per page of it, which matches no address the one entry would not
 structure LeafEntry where
   asid : Word
   vpn : Word
+  level : Nat
   desc : Word
   deriving DecidableEq, Repr
 
@@ -166,7 +227,12 @@ process-specific translation table entries"). -/
 def LeafEntry.usable (e : LeafEntry) (asid va : Word) : Bool :=
   e.vpn == page va && (e.asid == asid || global e.desc)
 
-/-- Whether a walk for `va` with `asid` may start below walk entry `w`. -/
+/-- Whether a walk for `va` with `asid` may start below walk entry `w`: same ASID, and `va` agrees
+with the walked address in the bits above `w`'s level.
+
+Arm ARM (DDI 0487), the TLBI ASIDE1IS and TLBI VAE1IS descriptions (an entry "from a level of
+lookup above the final level" is one of the ASID's entries and serves the addresses of its range)
+and "Translation Lookaside Buffers (TLBs)" ("TLB matching"). -/
 def WalkEntry.covers (w : WalkEntry) (asid va : Word) : Bool :=
   w.asid == asid && w.vaPrefix == prefixAt va w.level
 
@@ -179,55 +245,74 @@ structure Cache where
 def Cache.empty : Cache := ⟨[], []⟩
 
 /-- `Walks pool va k t k' t'`: from the table at `t` of level `k`, the walk for `va` follows valid
-table descriptors down to the table at `t'` of level `k'`. -/
+table descriptors down to the table at `t'` of level `k'`.
+
+Arm ARM (DDI 0487), "Translation table walks" (a walk reads one descriptor per level; a table
+descriptor gives the address of the next level's table, bits 47:12) and "Translation table
+descriptor formats" (`isTable`). -/
 inductive Walks (pool : Word → Option Word) (va : Word) : Nat → Word → Nat → Word → Prop
   | here (k : Nat) (t : Word) : Walks pool va k t k t
   | down (k : Nat) (t td : Word) (k' : Nat) (t' : Word) :
       read pool va k t = some td → isTable k td = true →
       Walks pool va (k + 1) (td &&& ADDR) k' t' → Walks pool va k t k' t'
 
-/-- Where a walk for `va` with `asid` may start: at the root, at level 0, or below a walk entry the
-CPU holds for `asid` and `va`. -/
+/-- Where a walk for `va` with `asid` may start: at level 0, in the table whose address is the BADDR
+field of the TTBR0_EL1 value `root`, or below a walk entry the CPU holds for `asid` and `va`.
+
+Arm ARM (DDI 0487), the TTBR0_EL1 description (BADDR, bits 47:1, is the level 0 table's address;
+with a 4 KiB level 0 table, BADDR[11:1] are RES0 and taken as zero here, and the lane's values have
+them zero; CnP is bit 0 and the ASID bits 63:48, neither part of the address), "Translation table
+walks" (with T0SZ = 16 and the 4 KiB granule the walk starts at level 0) and "Translation Lookaside
+Buffers (TLBs)" (a cached walk entry lets a walk start below the root). -/
 inductive Start (c : Cache) (root asid va : Word) : Nat → Word → Prop
-  | root : Start c root asid va 0 root
+  | root : Start c root asid va 0 (root &&& ADDR)
   | cached (w : WalkEntry) : w ∈ c.walks → w.covers asid va = true →
       Start c root asid va (w.level + 1) w.table
 
-/-- `Fetch c pool root asid va d`: EL0, running with TTBR0_EL1 = `root` and `asid`, may translate
-`va` with descriptor `d`: from a leaf entry the CPU holds, or by a walk that starts at the root or
-below a walk entry the CPU holds and reads the table words as they are now.
+/-- `Fetch c pool root asid va d`: EL0, running with the TTBR0_EL1 value `root` and `asid`, may
+translate `va` with page descriptor `d`: from a leaf entry the CPU holds, or by a walk that starts
+at the root or below a walk entry the CPU holds and reads the table words as they are now.
+
+`d` is the page descriptor the translation gives `va`'s page (`asPage`): bits 1:0 = 0b11, the
+page's output address (`outputAddr`) and the leaf's attributes, for a page, a block or a contiguous
+entry alike. So `Arm.el0Page d` is what EL0 may do through it (`el0Page_asPage`), and `d &&& ADDR`
+is its output address; the table descriptors on the way can only take EL0 rights away
+(`Arm.el0Table`).
 
 Arm ARM (DDI 0487), "Translation Lookaside Buffers (TLBs)" and "Translation table walks". When more
 than one entry matches `va`, `Fetch` relates `va` to each of them; what else Arm allows then (a TLB
 conflict abort, and CONSTRAINED UNPREDICTABLE results for a change made without break-before-make)
-is not modelled. `d` is the leaf descriptor itself: the table descriptors on the way can only take
-EL0 rights away (`Arm.el0Table`), so for a page descriptor `d`, `Arm.el0Page d` bounds what EL0 can
-do through it. -/
+is not modelled. -/
 inductive Fetch (c : Cache) (pool : Word → Option Word) (root asid va : Word) : Word → Prop
   | hit (e : LeafEntry) : inRange va = true → e ∈ c.leaves → e.usable asid va = true →
-      Fetch c pool root asid va e.desc
+      Fetch c pool root asid va (asPage e.level e.desc e.vpn)
   | walk (k : Nat) (t : Word) (k' : Nat) (t' d : Word) : inRange va = true →
       Start c root asid va k t → Walks pool va k t k' t' →
-      read pool va k' t' = some d → isLeaf k' d = true → Fetch c pool root asid va d
+      read pool va k' t' = some d → isLeaf k' d = true →
+      Fetch c pool root asid va (asPage k' d (page va))
 
-/-- `Fill c pool root asid c'`: while the vCPU runs with TTBR0_EL1 = `root` and `asid`, the CPU may
-turn cache `c` into `c'` by adding entries, one at a time, each from a walk of the words as they
-are (for any address, from any start the CPU holds, entries added before included): a walk entry
-for a valid table descriptor the walk reads, or a leaf entry for the block or page descriptor it
-ends in, for any page that descriptor's entry covers.
+/-- `Fill c pool root asid c'`: while the VM's EL1&0 regime is in context with the TTBR0_EL1 value
+`root` and `asid` (the vCPU runs, at EL0 or in the stub at EL1), the CPU may turn cache `c` into
+`c'` by adding entries, one at a time, each from a walk of the words as they are (for any address,
+from any start the CPU holds, entries added before included): a walk entry for a valid table
+descriptor the walk reads, or a leaf entry for the block or page descriptor it ends in, for any page
+that descriptor's entry covers.
 
 Arm ARM (DDI 0487), "Translation Lookaside Buffers (TLBs)" (the CPU may walk and cache at any time,
-speculatively too) and "TLB maintenance requirements" (a translation table entry that gives a
-Translation fault, an Address size fault or an Access flag fault is never held in a TLB): an entry
-is added only for a descriptor that is valid at its level (`isTable`, `isLeaf`). Invalid entries are
-never cached, so a newly stored valid descriptor needs no TLBI to be seen, only the barriers. -/
+speculatively too), "Out-of-context translation regimes" (a PE makes no walk and caches no entry for
+a translation regime that is not in context: while the vCPU is stopped the PE runs the host, the
+VM's EL1&0 regime is out of context, and nothing is filled for it) and "TLB maintenance
+requirements" (a translation table entry that gives a Translation fault, an Address size fault or
+an Access flag fault is never held in a TLB): an entry is added only for a descriptor that is valid
+at its level (`isTable`, `isLeaf`). Invalid entries are never cached, so a newly stored valid
+descriptor needs no TLBI to be seen, only the barriers. -/
 inductive Fill (c : Cache) (pool : Word → Option Word) (root asid : Word) : Cache → Prop
   | refl : Fill c pool root asid c
   | leaf (c₁ : Cache) (va : Word) (k : Nat) (t : Word) (k' : Nat) (t' d vpn : Word) :
       Fill c pool root asid c₁ → inRange va = true → Start c₁ root asid va k t →
       Walks pool va k t k' t' → read pool va k' t' = some d → isLeaf k' d = true →
       vpn >>> span k' d = page va >>> span k' d →
-      Fill c pool root asid { c₁ with leaves := ⟨asid, vpn, d⟩ :: c₁.leaves }
+      Fill c pool root asid { c₁ with leaves := ⟨asid, vpn, k', d⟩ :: c₁.leaves }
   | table (c₁ : Cache) (va : Word) (k : Nat) (t : Word) (k' : Nat) (t' td : Word) :
       Fill c pool root asid c₁ → inRange va = true → Start c₁ root asid va k t →
       Walks pool va k t k' t' → read pool va k' t' = some td → isTable k' td = true →
@@ -272,6 +357,42 @@ def Cache.NoPage (c : Cache) (asid va : Word) : Prop :=
 def Cache.Sub (c' c : Cache) : Prop :=
   (∀ e ∈ c'.leaves, e ∈ c.leaves) ∧ ∀ w ∈ c'.walks, w ∈ c.walks
 
+/-! The page descriptor of a `Fetch` result. -/
+
+/-- EL0's rights through the page descriptor a leaf gives a page are those of the leaf, whatever
+its level and page. -/
+theorem el0Page_asPage (level : Nat) (d vpn : Word) :
+    Arm.el0Page (asPage level d vpn) = el0Rights d := by
+  simp only [asPage, outputAddr, el0Rights]
+  generalize ((1 : Word) <<< span level d) = x
+  simp only [Arm.el0Page, ADDR, CONTIGUOUS, Arm.Rights.mk.injEq]
+  bv_decide
+
+/-- A page descriptor without the Contiguous bit gives its page itself. -/
+theorem asPage_page (d vpn : Word) (h3 : d &&& 0b11 = 0b11) (hc : d &&& CONTIGUOUS = 0) :
+    asPage 3 d vpn = d := by
+  have hs : span 3 d = 0 := by simp [span, hc]
+  simp only [asPage, outputAddr, hs]
+  simp only [ADDR, CONTIGUOUS] at hc ⊢
+  revert h3 hc
+  bv_decide
+
+/-- `Fetch.hit` with the result written as any word equal to it. -/
+theorem Fetch.hit_eq {c : Cache} {pool : Word → Option Word} {root asid va d : Word}
+    (e : LeafEntry) (hr : inRange va = true) (he : e ∈ c.leaves) (hu : e.usable asid va = true)
+    (hd : asPage e.level e.desc e.vpn = d) : Fetch c pool root asid va d := by
+  subst hd
+  exact .hit e hr he hu
+
+/-- `Fetch.walk` with the result written as any word equal to it. -/
+theorem Fetch.walk_eq {c : Cache} {pool : Word → Option Word} {root asid va d : Word}
+    (k : Nat) (t : Word) (k' : Nat) (t' l : Word) (hr : inRange va = true)
+    (hs : Start c root asid va k t) (hw : Walks pool va k t k' t')
+    (hl : read pool va k' t' = some l) (hleaf : isLeaf k' l = true)
+    (hd : asPage k' l (page va) = d) : Fetch c pool root asid va d := by
+  subst hd
+  exact .walk k t k' t' l hr hs hw hl hleaf
+
 end Hw
 
 /-! The three TLBIs. -/
@@ -281,8 +402,9 @@ included. -/
 theorem hw_vmall_empties (c : Hw.Cache) : Hw.apply .vmalle1is c = Hw.Cache.empty := rfl
 
 /-- A cache that holds a leaf entry and a walk entry. -/
-example : Hw.apply .vmalle1is ⟨[⟨1, 0, 0x0060_0000_0000_1f43⟩], [⟨1, 2, 0, 0x1_0000_3000⟩]⟩ =
-    Hw.Cache.empty :=
+example :
+    Hw.apply .vmalle1is ⟨[⟨1, 0, 3, 0x0060_0000_0000_1f43⟩], [⟨1, 2, 0, 0x1_0000_3000⟩]⟩ =
+      Hw.Cache.empty :=
   hw_vmall_empties _
 
 /-- TLBI ASIDE1IS for `asid` leaves no walk entry of `asid` and no leaf entry of `asid` but global
@@ -298,9 +420,9 @@ theorem hw_asid_removes (asid : Word) (c : Hw.Cache) :
 keeps CPU 1's leaf entry and a global leaf entry (the shadow's leaf with nG cleared). -/
 example :
     Hw.apply (.aside1is (BitVec.ofNat 64 (Fence.asid 0)))
-        ⟨[⟨1, 0, 0x0060_0000_0000_1f43⟩, ⟨2, 0, 0x0060_0000_0000_1f43⟩,
-          ⟨1, 0, 0x0060_0000_0000_1743⟩], [⟨1, 2, 0, 0x1_0000_3000⟩]⟩ =
-      ⟨[⟨2, 0, 0x0060_0000_0000_1f43⟩, ⟨1, 0, 0x0060_0000_0000_1743⟩], []⟩ := by
+        ⟨[⟨1, 0, 3, 0x0060_0000_0000_1f43⟩, ⟨2, 0, 3, 0x0060_0000_0000_1f43⟩,
+          ⟨1, 0, 3, 0x0060_0000_0000_1743⟩], [⟨1, 2, 0, 0x1_0000_3000⟩]⟩ =
+      ⟨[⟨2, 0, 3, 0x0060_0000_0000_1f43⟩, ⟨1, 0, 3, 0x0060_0000_0000_1743⟩], []⟩ := by
   decide
 
 /-- TLBI VAE1IS for `asid` and `va` leaves nothing EL0 with `asid` could use for `va`: no leaf
@@ -317,9 +439,10 @@ theorem hw_va_removes (asid va : Word) (c : Hw.Cache) :
 walk entry whose range holds it, and keeps the leaf entry of page 1 and a walk entry of ASID 2. -/
 example :
     Hw.apply (.vae1is 1 0)
-        ⟨[⟨1, 0, 0x0060_0000_0000_1f43⟩, ⟨1, 1, 0x0060_0000_0000_2f43⟩,
-          ⟨2, 0, 0x0060_0000_0000_1743⟩], [⟨1, 2, 0, 0x1_0000_3000⟩, ⟨2, 2, 0, 0x1_0000_3000⟩]⟩ =
-      ⟨[⟨1, 1, 0x0060_0000_0000_2f43⟩], [⟨2, 2, 0, 0x1_0000_3000⟩]⟩ := by
+        ⟨[⟨1, 0, 3, 0x0060_0000_0000_1f43⟩, ⟨1, 1, 3, 0x0060_0000_0000_2f43⟩,
+          ⟨2, 0, 3, 0x0060_0000_0000_1743⟩],
+          [⟨1, 2, 0, 0x1_0000_3000⟩, ⟨2, 2, 0, 0x1_0000_3000⟩]⟩ =
+      ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], [⟨2, 2, 0, 0x1_0000_3000⟩]⟩ := by
   decide
 
 namespace Hw
@@ -384,89 +507,118 @@ theorem run_vae1is_noPage (asid : Word) :
     · exact run_vae1is_noPage asid vs _ v h
 
 /-- A cache that holds no leaf entry EL0 with `asid` could use for `va` and no walk entry whose
-range holds `va` leaves EL0 only a walk from the root: every `Fetch` of `va` is one. -/
+range holds `va` leaves EL0 only a walk from the root: every `Fetch` of `va` is the page
+descriptor of a leaf that such a walk reaches. -/
 theorem fetch_from_root {c : Cache} {pool : Word → Option Word} {root asid va d : Word}
     (hl : ∀ e ∈ c.leaves, e.usable asid va = false) (hw : ∀ w ∈ c.walks, w.covers asid va = false)
     (h : Fetch c pool root asid va d) :
-    ∃ k t, Walks pool va 0 root k t ∧ read pool va k t = some d ∧ isLeaf k d = true := by
+    ∃ k t l, Walks pool va 0 (root &&& ADDR) k t ∧ read pool va k t = some l ∧
+      isLeaf k l = true ∧ d = asPage k l (page va) := by
   cases h with
   | hit e _ he hu => simp [hl e he] at hu
-  | walk k t k' t' d _ hs hws hr hleaf =>
+  | walk k t k' t' l _ hs hws hr hleaf =>
     cases hs with
-    | root => exact ⟨k', t', hws, hr, hleaf⟩
+    | root => exact ⟨k', t', l, hws, hr, hleaf, rfl⟩
     | cached w hw' hc => simp [hw w hw'] at hc
 
 end Hw
 
 /-- After TLBI VAE1IS for `asid` and `va`, EL0 with `asid` translates `va` only by a walk from the
-root, of the table words as they are: no leaf entry and no walk entry from before is left for it. -/
+root (the BADDR of the TTBR0_EL1 value), of the table words as they are: no leaf entry and no walk
+entry from before is left for it, and what EL0 uses is the page descriptor of the leaf that walk
+reaches. -/
 theorem hw_va_fresh (pool : Word → Option Word) (root asid va d : Word) (c : Hw.Cache)
     (h : Hw.Fetch (Hw.apply (.vae1is asid va) c) pool root asid va d) :
-    ∃ k t, Hw.Walks pool va 0 root k t ∧ Hw.read pool va k t = some d ∧ Hw.isLeaf k d = true :=
+    ∃ k t l, Hw.Walks pool va 0 (root &&& Hw.ADDR) k t ∧ Hw.read pool va k t = some l ∧
+      Hw.isLeaf k l = true ∧ d = Hw.asPage k l (Hw.page va) :=
   Hw.fetch_from_root (hw_va_removes asid va c).1 (hw_va_removes asid va c).2 h
 
-/-! Examples: the model's walks and fills on a small pool. -/
+/-! Examples: the model's walks and fills on a pool of CPU 2 of 4. -/
 
 namespace Hw
+
+/-- CPU 2 of 4: its TTBR0_EL1 value (`Fence.ttbr0`), its ASID and its pool's IPA. -/
+private def root2 : Word := Fence.ttbr0 4 2
+private def asid2 : Word := BitVec.ofNat 64 (Fence.asid 2)
+private def pool2 : Word := BitVec.ofNat 64 (Fence.poolSlot 4 2).ipa
+
+/-- The walk starts at the pool's first page: TTBR0_EL1's BADDR is the pool's IPA, the ASID sits in
+bits 63:48, and CnP (bit 0) is clear. -/
+example : root2 &&& ADDR = pool2 ∧ root2 >>> 48 = asid2 ∧ root2 &&& 1 = 0 := by
+  decide
 
 /-- The shadow leaf of layer 1's examples (PTE `0x4d7`): page 0x1000, EL0 read and write, no EL0
 execute. -/
 private def leaf1 : Word := 0x0060_0000_0000_1f43
 
-/-- A pool at IPA 2^32 whose pages 0 to 3 make the walk of address 0: page 0 (the root) links
-page 1, page 1 links page 2, page 2 links page 3 (`Fence.poolTableDesc`), and page 3 holds `leaf1`.
-Every other word is 0. -/
+/-- A pool whose pages 0 to 3 make the walk of address 0: page 0 (the root) links page 1, page 1
+links page 2, page 2 links page 3 (`Fence.poolTableDesc`), and page 3 holds `leaf1`. Every other
+word is 0. -/
 private def pool4 (a : Word) : Option Word :=
-  if a = 0x1_0000_0000 then some (Fence.poolTableDesc 0x1_0000_0000 1)
-  else if a = 0x1_0000_1000 then some (Fence.poolTableDesc 0x1_0000_0000 2)
-  else if a = 0x1_0000_2000 then some (Fence.poolTableDesc 0x1_0000_0000 3)
-  else if a = 0x1_0000_3000 then some leaf1
+  if a = pool2 then some (Fence.poolTableDesc pool2 1)
+  else if a = pool2 + 0x1000 then some (Fence.poolTableDesc pool2 2)
+  else if a = pool2 + 0x2000 then some (Fence.poolTableDesc pool2 3)
+  else if a = pool2 + 0x3000 then some leaf1
   else some 0
 
-/-- The walk of address 0 in `pool4`, from the root to page 3. -/
+/-- The walk of address 0 in `pool4`, from the BADDR of CPU 2's TTBR0_EL1 value to page 3. -/
 private theorem walks4 :
-    Walks pool4 0 0 0x1_0000_0000 3 (Fence.poolTableDesc 0x1_0000_0000 3 &&& ADDR) :=
-  .down 0 _ (Fence.poolTableDesc 0x1_0000_0000 1) 3 _ (by decide) (by decide) <|
-    .down 1 _ (Fence.poolTableDesc 0x1_0000_0000 2) 3 _ (by decide) (by decide) <|
-      .down 2 _ (Fence.poolTableDesc 0x1_0000_0000 3) 3 _ (by decide) (by decide) <|
+    Walks pool4 0 0 (root2 &&& ADDR) 3 (Fence.poolTableDesc pool2 3 &&& ADDR) :=
+  .down 0 _ (Fence.poolTableDesc pool2 1) 3 _ (by decide) (by decide) <|
+    .down 1 _ (Fence.poolTableDesc pool2 2) 3 _ (by decide) (by decide) <|
+      .down 2 _ (Fence.poolTableDesc pool2 3) 3 _ (by decide) (by decide) <|
         .here 3 _
 
-/-- EL0 with ASID 1 may translate address 0 with `leaf1`, by a walk from the root; Arm's rules give
-EL0 read and write through it, and the pool's table descriptors take no EL0 right away. -/
-example : Fetch .empty pool4 0x1_0000_0000 1 0 leaf1 ∧ Arm.el0Page leaf1 = ⟨true, true, false⟩ ∧
-    Arm.el0Table (Fence.poolTableDesc 0x1_0000_0000 1) = false :=
-  ⟨.walk 0 _ 3 _ _ (by decide) .root walks4 (by decide) (by decide), by decide, by decide⟩
+/-- EL0 of CPU 2 may translate address 0 with `leaf1`, by a walk from its TTBR0_EL1 value; Arm's
+rules give EL0 read and write through it, and the pool's table descriptors take no EL0 right
+away. -/
+example : Fetch .empty pool4 root2 asid2 0 leaf1 ∧ Arm.el0Page leaf1 = ⟨true, true, false⟩ ∧
+    Arm.el0Table (Fence.poolTableDesc pool2 1) = false :=
+  ⟨.walk_eq 0 _ 3 _ leaf1 (by decide) .root walks4 (by decide) (by decide) (by decide),
+    by decide, by decide⟩
 
 /-- Once the CPU has cached the leaf entry, it translates address 0 with `leaf1` even if the table
 words now give nothing. -/
 example :
-    ∃ c, Fill .empty pool4 0x1_0000_0000 1 c ∧ Fetch c (fun _ => some 0) 0x1_0000_0000 1 0 leaf1 :=
+    ∃ c, Fill .empty pool4 root2 asid2 c ∧ Fetch c (fun _ => some 0) root2 asid2 0 leaf1 :=
   ⟨_, .leaf _ 0 0 _ 3 _ leaf1 (page 0) .refl (by decide) .root walks4 (by decide) (by decide) rfl,
-    .hit ⟨1, page 0, leaf1⟩ (by decide) (by decide) (by decide)⟩
+    .hit_eq ⟨asid2, page 0, 3, leaf1⟩ (by decide) (by decide) (by decide) (by decide)⟩
+
+/-- A level 2 block with EL0 read and write, mapping 2 MiB at 0x20_0000, and a contiguous page at
+0x1_0000. `Arm.el0Page` reads the block (bits 1:0 = 0b01) as giving nothing; the entries a CPU
+caches give page 5 of the block the page descriptor at 0x20_5000 with the block's rights, and page
+0x13 of the contiguous group the page at 0x1_3000. -/
+example : Arm.el0Page 0x0060_0000_0020_0f41 = ⟨false, false, false⟩ ∧
+    asPage 2 0x0060_0000_0020_0f41 5 = 0x0060_0000_0020_5f43 ∧
+    Arm.el0Page (asPage 2 0x0060_0000_0020_0f41 5) = ⟨true, true, false⟩ ∧
+    el0Rights 0x0060_0000_0020_0f41 = ⟨true, true, false⟩ ∧
+    asPage 3 0x0070_0000_0001_0f43 0x13 = 0x0060_0000_0001_3f43 := by
+  decide
 
 /-- A cache that holds the walk entry for page 2 of `pool4` (the level 2 descriptor, which links the
 leaf table) and nothing else. -/
-private def staleCache : Cache := ⟨[], [⟨1, 2, 0, 0x1_0000_3000⟩]⟩
+private def staleCache : Cache := ⟨[], [⟨asid2, 2, 0, pool2 + 0x3000⟩]⟩
 
 /-- The table words after the root entry was cleared: page 3 still holds `leaf1`, but the root
 links nothing. -/
 private def cleared (a : Word) : Option Word :=
-  if a = 0x1_0000_3000 then some leaf1 else some 0
+  if a = pool2 + 0x3000 then some leaf1 else some 0
 
 /-- A walk entry the CPU holds still links the leaf table after the root dropped it: EL0 can
 translate address 0 with the old leaf through it. -/
-example : Fetch staleCache cleared 0x1_0000_0000 1 0 leaf1 :=
-  .walk 3 0x1_0000_3000 3 _ _ (by decide) (.cached ⟨1, 2, 0, 0x1_0000_3000⟩ (by decide) (by decide))
-    (.here 3 _) (by decide) (by decide)
+example : Fetch staleCache cleared root2 asid2 0 leaf1 :=
+  .walk_eq 3 (pool2 + 0x3000) 3 _ leaf1 (by decide)
+    (.cached ⟨asid2, 2, 0, pool2 + 0x3000⟩ (by decide) (by decide)) (.here 3 _) (by decide)
+    (by decide) (by decide)
 
 /-- After TLBI VAE1IS for the page, it cannot. -/
-example : ¬ Fetch (apply (.vae1is 1 0) staleCache) cleared 0x1_0000_0000 1 0 leaf1 := by
+example : ¬ Fetch (apply (.vae1is asid2 0) staleCache) cleared root2 asid2 0 leaf1 := by
   intro h
-  obtain ⟨k, t, hw, hr, _⟩ := hw_va_fresh _ _ _ _ _ _ h
+  obtain ⟨k, t, l, hw, _, hl, _⟩ := hw_va_fresh _ _ _ _ _ _ h
   cases hw with
-  | here => exact absurd hr (by decide)
+  | here => simp [isLeaf] at hl
   | down _ _ td _ _ hrd htd _ =>
-    have h0 : read cleared 0 0 0x1_0000_0000 = some 0 := by decide
+    have h0 : read cleared 0 0 (root2 &&& ADDR) = some 0 := by decide
     rw [h0] at hrd
     cases hrd
     exact absurd htd (by decide)

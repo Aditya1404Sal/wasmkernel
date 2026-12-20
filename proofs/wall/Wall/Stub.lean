@@ -76,9 +76,9 @@ example :
     Stub.entry (Tlb.words (.pages [0x5000, 0x6000])) (BitVec.ofNat 64 (Fence.asid 0)) =
         [.vae1is 1 0x5000, .vae1is 1 0x6000] ∧
       Hw.run (Stub.entry (Tlb.words (.pages [0x5000, 0x6000])) 1)
-          ⟨[⟨1, 5, 0x0060_0000_0000_1f43⟩, ⟨1, 6, 0x0060_0000_0000_2f43⟩,
-            ⟨1, 7, 0x0060_0000_0000_3f43⟩], []⟩ =
-        ⟨[⟨1, 7, 0x0060_0000_0000_3f43⟩], []⟩ := by
+          ⟨[⟨1, 5, 3, 0x0060_0000_0000_1f43⟩, ⟨1, 6, 3, 0x0060_0000_0000_2f43⟩,
+            ⟨1, 7, 3, 0x0060_0000_0000_3f43⟩], []⟩ =
+        ⟨[⟨1, 7, 3, 0x0060_0000_0000_3f43⟩], []⟩ := by
   decide
 
 /-- Words with more than `MAX_PAGES` pages, which `Tlb.words` never gives, make the stub flush by
@@ -109,18 +109,19 @@ page 1 stays. -/
 example :
     ¬ (TlbOp.pages (List.replicate 32 0 ++ [0x1000])).Removed 1
         (Hw.run (Stub.entry (Tlb.words (.pages (List.replicate 32 0 ++ [0x1000]))) 1)
-          ⟨[⟨1, 1, 0x0060_0000_0000_2f43⟩], []⟩) := by
+          ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩) := by
   have hops : Stub.entry (Tlb.words (.pages (List.replicate 32 0 ++ [0x1000]))) 1 =
       List.replicate 32 (.vae1is 1 0) := by
     decide +kernel
-  have hkeep : ∀ n, Hw.run (List.replicate n (.vae1is 1 0)) ⟨[⟨1, 1, 0x0060_0000_0000_2f43⟩], []⟩ =
-      ⟨[⟨1, 1, 0x0060_0000_0000_2f43⟩], []⟩ := by
+  have hkeep : ∀ n,
+      Hw.run (List.replicate n (.vae1is 1 0)) ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩ =
+        ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩ := by
     intro n
     induction n with
     | zero => rfl
     | succ n ih =>
-      have h1 : Hw.apply (.vae1is 1 0) ⟨[⟨1, 1, 0x0060_0000_0000_2f43⟩], []⟩ =
-          ⟨[⟨1, 1, 0x0060_0000_0000_2f43⟩], []⟩ := by
+      have h1 : Hw.apply (.vae1is 1 0) ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩ =
+          ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩ := by
         decide
       rw [List.replicate_succ, Hw.run_cons, h1, ih]
   rw [hops, hkeep]
