@@ -2250,7 +2250,6 @@ pub(crate) mod tests {
               (import "unkernel" "wasm_cpu_start" (func $start (param i32 i64) (result i32)))
               (import "unkernel" "wasm_init_flag" (func $flag (result i64)))
               (import "unkernel" "wasm_stack_drop" (func $drop (param i64)))
-              (func $fence atomic.fence)
               (table (export "__indirect_function_table") 1 funcref)
               (global (export "wasm_host_irqs") i32 (i32.const 1024))
               (global (export "__wasm_init_memory_flag") i32 (i32.const 2048))
@@ -2320,7 +2319,8 @@ pub(crate) mod tests {
                 (loop $idle
                   (drop (memory.atomic.wait32 (i32.const 1088) (i32.const 0) (i64.const -1)))
                   (drop (call $yield))
-                  (br $idle))))"#
+                  (br $idle)))
+              (func $fence atomic.fence))"#
         )
     }
 
