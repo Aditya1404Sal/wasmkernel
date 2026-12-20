@@ -340,6 +340,18 @@ theorem kernelLeaf_of_kwEnd (len e : Word) (h : kwEnd e = .fault) :
     bv_decide
   · rfl
 
+/-- A shadow leaf comes from a PTE kwemu's walk ends on: V set, and R, W or X set. -/
+theorem leafAttr_valid (len e d : Word) (hd : Lane.leafAttr (Lane.kernelLeaf len e) = some d) :
+    (e &&& Kwemu.V != 0 && e &&& (Kwemu.R ||| Kwemu.W ||| Kwemu.X) != 0) = true := by
+  cases hb : (e &&& Kwemu.V != 0 && e &&& (Kwemu.R ||| Kwemu.W ||| Kwemu.X) != 0)
+  · have h : kwEnd e = .fault := by
+      unfold kwEnd
+      rw [hb]
+      rfl
+    rw [kernelLeaf_of_kwEnd len e h] at hd
+    simp [Lane.leafAttr] at hd
+  · rfl
+
 /-- L1.d Walk, over every memory content: the `len` bytes from address 0, with any word at each
 byte address.
 

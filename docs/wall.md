@@ -36,12 +36,13 @@ untagged address, where kwemu refuses it. The inner wall is therefore stated on 
 (bits 55 to 0). A tagged address gets the same page with the same rights as its untagged address,
 never more.
 
-How far this is proven today: one translation (layer 1) and the fixed fence around the sandbox
-(layer 2) are proven. Taking access away (layer 3: the shadow pool over time, its flushes, and the
-legal TLB statement) is not proven. Of layer 3, the pool invariant is tested on every pool state
-of the replayed traces; that flushes cover every change, and the legal TLB statement, are neither
-proven nor tested yet. The outer wall's half about the lane's own code and data rests on layer 3
-too; the next section says which part rests on what and what each part's status is.
+How far this is proven today: one translation (layer 1), the fixed fence around the sandbox
+(layer 2) and taking access away (layer 3: the shadow pool over time, its flushes, what the CPU may
+cache, and the legal TLB statement) are proven, for exit mode. Exit mode is the mode this tree
+runs: the host changes a CPU's shadow only while that CPU's vCPU is stopped. Ring mode, the polled
+rings, is not built in this tree yet; when it lands it is tested, proof to come. The proofs are
+about a Lean model of the code; the next sections say which part of the walls rests on what, which
+parts of the code are tied to the model by tests, and which are read from the code.
 
 ### Known differences from kwemu
 
@@ -104,28 +105,46 @@ the registers the lane writes. Others it cannot write also bear on AP and UXN; t
 TTBR0 walk runs on stale walk caches before the flush; the stub sets EPD0 back to 0 after it.
 
 Layer 3, taking access away (`shadow.rs`: `Shadow` with its fills, clears, drop for room and
-re-level; `merge` and `tlb_words`):
+re-level, `merge` and `tlb_words`; `vcpu.rs`: `Runner`'s flushes, `set_pgd`, the flush of the VM a
+new CPU starts with and `prepare_entry`; the EL1 stub's TLB orders, as the specification
+`Stub.entry`; what Arm lets the CPU cache, as `Wall/Hw.lean` models it):
 
-| Claim | Status | File |
+| Claim | Theorem | File |
 |---|---|---|
-| The pool invariant: every word reachable from the shadow's root (the pool's first page, the top level) is zero, or above the last level a table descriptor of the form `table_desc` builds that links a pool page past the root, or at the last level a leaf of the form `leaf_attr` builds whose page lies wholly inside the memory; and no pool page is linked twice. | tested on every pool state of the replayed traces, not proven | `src/wall.rs` (`Run::check_reachable`) |
-| Flush coverage: every change that removes or changes a valid entry queues a TLB operation that covers it. | neither proven nor tested yet | `Wall/Shadow.lean`, `Wall/Tlb.lean` (the exact model, no theorem yet) |
-| The legal TLB statement. | neither proven nor tested yet | as above |
-| The code these are to be proven on: `Shadow` (fills, clears, drop for room, re-level), `merge` and `tlb_words`. | tested against the model by replayed traces | `Wall/Shadow.lean`, `Wall/Tlb.lean` |
-| `Runner`'s TLB bookkeeping (its flushes, `set_pgd`, the flush of the VM a new or reset CPU starts with, `prepare_entry` writing the data page) and the EL1 stub. | not modelled yet | none |
+| The pool invariant. Every word of a table in the shadow is zero, or above the last level a table descriptor `table_desc` builds that links a used pool page of the next level, or at the last level a leaf `leaf_attr` builds whose page lies wholly inside the memory; each page past the root has at most one level and keeps it until a re-level, and no page is linked twice. A new shadow has it over any old words in its pool (`Shadow::new` zeroes only the root), and every fill, range clear, clear of everything and taking of the pending operation keeps it. | `inv_new`, `inv_fill`, `inv_clearRange`, `inv_clearAll`, `inv_takePending` | `Wall/PoolInv.lean` |
+| What the CPU reads in the pool. Read with Arm's rules at its level, every word of a page with a level is a table descriptor of a pool page with the next level, a page descriptor at the last level that is not global, has no Contiguous bit and lies inside the memory, or invalid: no block and no global leaf. Every index the model reads or writes the pool at lies inside it. | `inv_hw_words`, `pool_access_inside` | `Wall/PoolInv.lean` |
+| Walks stay in the pool. A walk of the pool from TTBR0's base, or from any page with a level, reaches only pool pages with the level it expects and ends in no block, no Contiguous and no global leaf. Walks cached before a fill, a re-levelling one too, still read such pages until the flush of the VM a re-level queues: a fill writes no page at or past its new `next`, and range clears keep those pages too. | `walks_in_pool`, `walks_from_root`, `fill_old_walks`, `fill_old_levels`, `fill_frame` | `Wall/PoolWalk.lean`, `Wall/PoolInv.lean` |
+| The TLB orders. TLBI VMALLE1IS empties the TLBs; TLBI ASIDE1IS leaves no entry of the ASID but global leaves; TLBI VAE1IS leaves nothing the ASID could use for the address, walk-cache entries included, so EL0 then translates it only by a new walk from the root. | `hw_vmall_empties`, `hw_asid_removes`, `hw_va_removes`, `hw_va_fresh` | `Wall/Hw.lean` |
+| The stub. Its TLB orders for the data-page words remove everything the words ask, and for the words `tlb_words` gives an operation, everything the operation asks, whatever its page count. | `stub_entry_covers`, `stub_entry_covers_op` | `Wall/Stub.lean` |
+| Flush coverage. Every fill, range clear and clear of everything that removes or changes a leaf, or a table of a walk, returns or leaves pending an operation that covers it: the page, a flush by ASID, or a flush of the VM after a re-level. `merge` and `tlb_words` only widen an operation, and `tlb_words` turns a page list longer than 32 pages into a flush by ASID. | `coverage_fill`, `coverage_clearRange`, `coverage_clearAll`, `merge_widens`, `words_widens` | `Wall/Coverage.lean` |
+| No stale access. While a CPU's vCPU runs, every page descriptor the CPU may translate a user address with, from a TLB entry or by a walk from TTBR0's base or from a cached walk entry, is the shadow's current leaf for the address's untagged form; where the shadow has none, the access faults. | `l3_no_stale` | `Wall/Layer3.lean` |
+| Remap and reset. A CPU made anew (at a reset, and after a remap, which needs every CPU of the lane gone) has no leaf and owes a flush of the VM, over any old pool words and whatever the TLBs still hold. While it is stopped every step keeps that flush owed; at the next entry the stub runs it, so when EL0 runs the CPU holds only entries filled after the flush. | `l3_remap_reset` | `Wall/Layer3.lean` |
+| The legal TLB statement. Every access EL0 makes, at its untagged address, was allowed to the same page by kwemu's walk of the kernel's tables as some earlier fill read them, and since that fill this CPU had no flush of that page, no flush of everything, no switch of address space and no reset. | `l3_legal_tlb` | `Wall/Layer3.lean` |
+| Ring mode, the polled rings: the CPU may walk the pool between any two of the host's stores, and a CPU's two vCPUs share one ASID. | not built in this tree yet; when it lands, tested, proof to come | none |
 
-Tested against the model means: on every replayed trace, a real `Shadow` makes the same choices as
-the model and leaves the same words in its pool, and `merge` and `tlb_words` give what the model
-gives (next section). The pool invariant is checked on the real pool's words at the start of every
-trace and after every operation that can change them, so it also holds on the model's states along
-those traces; no theorem covers other states yet. The layer-3 claims are to be stated and proven on
-that model; none is proven yet.
+`l3_no_stale`, `l3_remap_reset` and `l3_legal_tlb` are proven on a model of one CPU over time
+(`Wall/System.lean`): the kernel's
+memory, the CPU's shadow, the operation it owes (`Runner`'s pending operation merged with what the
+shadow leaves pending), what its TLBs and walk caches hold, whether its vCPU runs, and a history of
+its fills, flushes, switches, resets and EL0's accesses. While the vCPU is stopped the host fills,
+reading each table word of the kernel's at some moment during the fill; flushes a range or
+everything; switches address space; clears code pages before an entry; or makes the CPU anew. The
+kernel may write its memory at any time. An entry runs the stub's TLB orders for the owed operation
+while the CPU may fill before each of them and after the last, then EL0 runs. While EL0 runs, the
+CPU may fill at any time from the pool as it is, and EL0 accesses memory through anything the CPU
+may translate with; an exit stops the vCPU. Other CPUs, and the EL1 half through TTBR1, may add
+entries this CPU's EL0 can never use, and any entry may leave the TLBs at any time. Every state
+reached from a new CPU keeps one invariant (`Sys.Good`), and the three theorems follow from it.
 
-The stub flushes at most 32 pages one by one (`tlb_words` keeps the first 32 of a page list). Every
-page list the lane queues today has at most 32 pages: `clear_range` gives at most 32 pages or a
-flush by ASID, an upgrade gives one page, `clear_all` gives nothing or a flush by ASID, and `merge`
-turns two lists longer than 32 pages together into a flush by ASID. This holds by inspection of
-those producers; it is to be proven with layer 3.
+The layer-3 model of `Shadow`, `merge` and `tlb_words` is tested against the code: on every
+replayed trace a real `Shadow` makes the same choices as the model and leaves the same words in its
+pool, and `merge` and `tlb_words` give what the model gives (next section). The pool invariant is
+also checked on the real pool's words at the start of every trace and after every operation that
+can change them. `Runner`'s bookkeeping and the stub are modelled as read from the code (below).
+
+The stub flushes at most 32 pages one by one. `tlb_words` turns a longer page list into a flush by
+ASID, and `merge` turns two page lists longer than 32 pages together into one (`words_widens`,
+`merge_widens`).
 
 How the walls rest on these:
 
@@ -142,17 +161,19 @@ How the walls rest on these:
   EL0's TTBR1 accesses before any walk). TTBR0 is the CPU's shadow root in its own read-only pool
   (`l2_ttbr_roots`, `l2_stage2_rights`); every leaf the lane builds ends at or below 2^32, since
   `check_memory` refuses a memory over 4 GiB (`l1_below_host`, `l2_ttbr0_inside`), and every table
-  descriptor it builds links its own pool (`l2_ttbr0_inside`). That every word reachable from the
-  root is one of these, each linked page at one level only, over every sequence of fills, clears,
-  drops and re-levels, is layer 3's pool invariant: tested on every pool state of the replayed
-  traces, not proven. A walk the CPU has cached may still link a page the root no longer reaches;
-  that the queued flush removes it before EL0 runs again is flush coverage, neither proven nor
-  tested yet.
+  descriptor it builds links its own pool (`l2_ttbr0_inside`). That every word the CPU reads in
+  the pool at its level is one of these, over every sequence of fills, clears, drops and re-levels,
+  is layer 3's pool invariant (`inv_fill` and the others, `inv_hw_words`); that every walk the CPU
+  makes, from the root or from a cached walk entry, reads only such words is `walks_in_pool` with
+  the invariant behind `l3_no_stale`: a cached walk entry links a pool page with the level the
+  walk expects there, or a flush of the VM is owed, which the stub runs before EL0 does.
 - The inner wall, for one translation: the lane never grants more than kwemu (the first part of
   `l1_walk_agrees`, `l1_rights`, `l1_inside`), and grants what kwemu grants up to the known
-  differences (`l1_progress`, the last part of `l1_walk_agrees`). Taking a page away, and the legal
-  TLB statement, are layer 3; they also assume the stub runs the queued flush (item 3 below) and the
-  kernel flushes (item 7 below).
+  differences (`l1_progress`, the last part of `l1_walk_agrees`). Over time: `l3_no_stale` and
+  `l3_legal_tlb`, which use layer 1, say that EL0 translates only with the shadow's current leaves
+  and that each access was allowed by kwemu's walk with no flush or switch since. They assume the
+  stub runs the queued flush (item 3 below) and, for the inner wall, the kernel flushes (item 7
+  below).
 
 Choices in the model:
 
@@ -161,10 +182,16 @@ Choices in the model:
   grants holds also for the lane's real settings (HA = HD = 0). `l1_progress` is the other way
   round, a lower bound on what the CPU grants; it holds for the real settings because every leaf
   the lane builds has AF = 1 and no DBM (`l1_shape`).
-- The model starts each trace from an all-zero pool. `Shadow::new` zeroes only the root (a fresh
-  pool slot is zeroed memory, but after a CPU reset the old pages keep their words), so no trace
-  starts from a used pool. The pool invariant is stated on the words reachable from the root,
-  which do not depend on what the other pages hold.
+- The replayed traces start from an all-zero pool. The proofs start a CPU from any old words in
+  its pool (`inv_new`, `Sys.State.fresh`): `Shadow::new` zeroes only the root, and after a CPU reset
+  the old pages keep their words.
+- The system model is one CPU. Other CPUs' entries carry other ASIDs (`l2_asids`) and only
+  non-global leaves, and the EL1 half's entries come from TTBR1, which gives EL0 nothing; the model
+  lets such entries appear at any time as entries this CPU's EL0 cannot use. An address whose bits
+  55 to 48 are not zero is translated through TTBR1 (T0SZ = T1SZ = 16, TBI0 = 1, `l2_registers`),
+  where EL0 has no right (`l2_ttbr1_no_el0`).
+- A fill reads each table word of the kernel's at some moment during the fill, maybe a different
+  moment for each word; the kernel may write its memory between them.
 - The test knob `widen_next`, which exists only in test builds (`cfg(test)` or the `test-hooks`
   feature) and widens one fill on purpose, is not in the model of `fill`: the proofs cover builds
   without it.
@@ -181,8 +208,9 @@ the real functions, so `cargo test` needs no Lean. `lake exe wall-vectors --chec
 files in memory and fails if they differ from the committed ones. The `wall_` tests run in the
 default `cargo test`; none is ignored or gated by an environment variable or a feature. The tests in
 `src/wall.rs` have no platform gate: they run wherever the crate's tests run. The tests in
-`src/vm.rs` run on arm64 macOS only, like the rest of that module, through the cargo runner
-`scripts/macos-sign-run.sh`. File formats and case ids are in `proofs/wall/vectors/README.md`.
+`src/vm.rs` and `src/vcpu.rs` run on arm64 macOS only, like the rest of those modules, through the
+cargo runner `scripts/macos-sign-run.sh`. File formats and case ids are in
+`proofs/wall/vectors/README.md`.
 
 | Vector file | Rust test | What it checks against the code | Hosts |
 |---|---|---|---|
@@ -196,6 +224,12 @@ default `cargo test`; none is ignored or gated by an environment variable or a f
 | `fence.txt` | `wall_ttbr_vectors` (`src/vm.rs`) | `ttbr0` for every CPU of every layout, and the TTBR0_EL1 and TTBR1_EL1 entries of the register list. | arm64 macOS |
 | `tlbops.txt` | `wall_tlbop_vectors` (`src/wall.rs`) | `merge` for every pair of 44 small operations (none, a flush by ASID, a flush of the VM, page lists of 0 to 40 pages) and the data-page words `tlb_words` gives the stub for each. | every host |
 | `traces.txt` | `wall_trace_vectors` (`src/wall.rs`) | A real `Shadow` against the exact model: 326 traces (6 made by hand, one per path of the pool, and 320 random) of operations (`fill`, writes to the kernel's tables, `clear_range`, `clear_all`, `take_pending`, `take_batched`; 34,766 at the time of writing), comparing what each call returns and, after it, a hash of every word of the pool; and the pool invariant on the words reachable from the root, at the start of each trace and after each operation but a write to the kernel's tables. | every host |
+
+One more `wall_` test checks, with no vector file, what layer 3 assumes of a remap:
+`wall_remap_needs_every_cpu_gone` (`src/vcpu.rs`, arm64 macOS). It remaps the lane
+while a CPU of it exists and checks that the lane breaks, for that CPU and for a CPU made after;
+and on a new lane, that a CPU made after a remap, with no CPU left, enters with `vm_flush` = 1 in
+its data page, the flush of the VM that `l3_remap_reset` starts from.
 
 The trace test also asserts that the traces reach the paths that matter, counting from what the
 code returns and from the memory each fill reads: at least 50 `take_pending` results of each of a
@@ -222,8 +256,9 @@ The proofs and the tests rest on these:
    addresses would be VM addresses and reach every slot stage 2 maps), HCR_EL2.TGE = 0 (with
    TGE = 1, EL0's accesses would no longer go through the stage 1 the lane sets), and no EL2
    control changes what AP and UXN mean. The lane neither writes nor checks HCR_EL2.
-3. The EL1 stub does what its specification in the model says: it runs the queued TLB operation,
-   then `dsb ish`, before it returns to EL0; after a flush of the whole VM it clears EPD0 only
+3. The EL1 stub does what its specification in the model says: before EL0 runs after every exit,
+   it runs the queued TLB operation, then `dsb ish` (its WFI and WFE path returns to EL0 without an
+   exit, and the host has queued nothing since); after a flush of the whole VM it clears EPD0 only
    then, and touches no TTBR0 address before; it only ever returns to EL0t (never to EL1 with a
    guest-chosen state); it never writes EL0 addresses; it is the only EL1 code.
 
@@ -241,7 +276,8 @@ The proofs and the tests rest on these:
    and ID_AA64MMFR3_EL1 = 0 fit. It is not confirmed against the manual, so the plain assumption
    stands.
 
-   3b. Only the host writes a CPU's shadow pool, and only while that CPU's vCPU is stopped.
+   3b. In exit mode, only the host writes a CPU's shadow pool, and only while that CPU's vCPU is
+   stopped.
 
    3c. The Lean text of Arm's rules (EL0 permissions, walks, TLB, walk caches, TLBI) is a faithful
    reading of the Arm Architecture Reference Manual. Nothing tests it; it rests on review against
@@ -251,6 +287,19 @@ The proofs and the tests rest on these:
    faithful reading of it. kwemu is not in this repository, so no test checks this; it rests on
    review against that source. A functional cross-check: the lane's machine tests run kwtest, the
    guest test program that passes on kwemu, on the lane.
+
+   3e. With two TLB entries for one address, the CPU translates with one of them or raises a TLB
+   conflict abort; it does not combine them. The lane's upgrade writes a new leaf over a valid one
+   without break-before-make, while the vCPU is stopped; `l3_no_stale` shows that every entry EL0
+   can use gives the shadow's current leaf, so such entries agree.
+
+   3f. Hypervisor.framework's own returns to EL0 without the stub (after a kick, a cancelled run or
+   a virtual timer) change nothing EL0 can use: the host changes no shadow word and no data-page
+   word on them, so nothing is queued that the stub has not run.
+
+   3g. For ring mode only, until its proof: at most one fill that changes the shadow between a
+   re-level and the next entry. Exit mode keeps this too (read from `vcpu.rs`); its proof does not
+   need it.
 4. The host Rust code outside the modelled functions is memory-safe and checks every guest address
    through `GuestView` (tested by the existing suites, not proven).
 5. wasmtime isolates the guest kernel's wasm, as it does without the lane.
@@ -259,7 +308,7 @@ The proofs and the tests rest on these:
 7. For the inner wall only: the guest kernel flushes after it removes or narrows a mapping, as Linux
    does on real hardware.
 
-Also read from the code, and neither proven nor tested:
+Also read from the code, and not proven; tested only where an item says so:
 
 - `Vm::open` maps exactly the list `stage2_maps` gives, and `Vm::remap` maps its first entry, the
   memory, in place of the old one (the list itself is tested).
@@ -269,6 +318,11 @@ Also read from the code, and neither proven nor tested:
   words are tested for that page count among others).
 - `prepare_entry` writes the words `tlb_words` returns into the CPU's data page (`tlb_words` itself
   is tested).
+- `Runner`'s TLB bookkeeping, as the system model (`Sys.Step`) has it: `Runner::new` starts with a
+  pending flush of the VM; `flush` and `set_pgd` merge what `clear_range` and `clear_all` return into
+  the pending operation; `fill` merges an upgrade's page; `prepare_entry` runs its code-page range
+  clears, then gives the stub the pending operation merged with what `take_pending` returns. Only
+  the first, for a CPU made after a remap, is checked, by the remap test above.
 - Each CPU's shadow is made over that CPU's own pool slot (`Runner::new`), and the vCPU's TTBR0 is
   built from that shadow's root. (That a new `Shadow`'s root is its pool's first page is asserted
   for every trace.)
@@ -289,9 +343,10 @@ Also read from the code, and neither proven nor tested:
   not proven here.
 - No proof that the guest kernel itself is correct. The outer wall does not need it; the inner wall
   is stated relative to the kernel's tables and flushes, as on real hardware.
-- No layer 3 proof yet (above), and nothing about the polled-ring mode, which is not built in this
-  tree: everything here is for the mode in which the host writes a CPU's pool only while its vCPU is
-  stopped.
+- No proof for ring mode, the polled rings, which is not built in this tree yet: layer 3 is proven
+  for exit mode, in which the host writes a CPU's pool only while its vCPU is stopped. Ring mode
+  lets the CPU walk the pool between any two of the host's stores and has a CPU's two vCPUs share
+  one ASID; when it lands it is tested, proof to come.
 
 ## The axioms
 
@@ -324,6 +379,32 @@ starting with `Wall.`:
 | `l2_ttbr0_inside` | `l1_below_host._native.bv_decide.ax_1_5`, `l1_inside._native.bv_decide.ax_1_42`, `table_desc_oa._native.bv_decide.ax_1_11` and `ax_1_5` (a helper in `Wall/Layer2.lean`) |
 | `l2_registers` | none |
 | `l2_asids` | none |
+| `hw_vmall_empties` | none |
+| `hw_asid_removes` | none |
+| `hw_va_removes` | none |
+| `hw_va_fresh` | none |
+| `stub_entry_covers` | none |
+| `stub_entry_covers_op` | none |
+| `inv_new` | `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6` |
+| `inv_fill` | `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7` |
+| `inv_clearRange` | `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.page_base._native.bv_decide.ax_1_5` |
+| `inv_clearAll` | `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6` |
+| `inv_takePending` | `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6` |
+| `fill_frame` | `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7` |
+| `inv_hw_words` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7` |
+| `fill_old_levels` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7` |
+| `pool_access_inside` | `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22 |
+| `coverage_fill` | `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7` |
+| `coverage_clearRange` | `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.page_base._native.bv_decide.ax_1_5` |
+| `coverage_clearAll` | `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22 |
+| `merge_widens` | none |
+| `words_widens` | none |
+| `walks_in_pool` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7` |
+| `walks_from_root` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7` |
+| `fill_old_walks` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7` |
+| `l3_no_stale` | `covers_hits._native.bv_decide.ax_1_7`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
+| `l3_remap_reset` | none |
+| `l3_legal_tlb` | `covers_hits._native.bv_decide.ax_1_7`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
 
 ## How to re-run
 
@@ -336,4 +417,5 @@ starting with `Wall.`:
    exits 0 if each matches the committed one (1, naming the first file and line that differ,
    otherwise). `lake exe wall-vectors --dump <file> <case-id>` prints one case in full.
 4. From the repository root: `cargo test -p wasmkernel-lane wall_` replays every vector file against
-   the Rust code (no Lean needed). On arm64 macOS it includes the `src/vm.rs` tests.
+   the Rust code (no Lean needed). On arm64 macOS it includes the `src/vm.rs` tests and the remap
+   test in `src/vcpu.rs`.

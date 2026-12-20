@@ -66,7 +66,7 @@ theorem coverage_clearRange {len : Word} {s s' : State} {op : TlbOp} (b e : Word
     (∀ va' d, s.leafOf va' = some d → s'.leafOf va' = some d ∨ op.Covers va') ∧
     (∀ va' n, n ≤ ROOT → s'.tableAt va' n = s.tableAt va' n) ∧
     s'.dropped = s.dropped ∧ s'.relevelled = s.relevelled := by
-  obtain ⟨-, hpo, htab, hleaf⟩ := clearRange_spec b e hinv hc
+  obtain ⟨-, hpo, -, -, htab, hleaf⟩ := clearRange_spec b e hinv hc
   refine ⟨fun va' d hd => ?_, htab, hpo.2.2.2.2.2.1, hpo.2.2.2.2.2.2⟩
   rcases hleaf va' d hd with h | ⟨ps, rfl, hm⟩ | rfl
   · exact Or.inl h

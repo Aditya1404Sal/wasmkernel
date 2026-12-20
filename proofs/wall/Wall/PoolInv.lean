@@ -356,7 +356,7 @@ theorem listed_ge₂ {s : State} {k k' : Nat} (hk : k < LEVELS) (hk' : k' < LEVE
   rcases levels_cases hk with rfl | rfl | rfl <;> rcases levels_cases hk' with rfl | rfl | rfl <;>
     first | omega | exact absurd rfl hne
 
-/-- The facts about the lists that the invariant gives. -/
+/-- What the invariant says about the lists. -/
 structure Lists (s : State) : Prop where
   shape : s.Shape
   listed : ∀ p, s.listed p = if 0 < p ∧ p < s.next then 1 else 0
@@ -2032,6 +2032,10 @@ structure Good (len : Word) (s0 : State) (st : State × Cleared) : Prop where
   size : st.2.pages.size = min st.2.n TLBI_PAGES
   cover : ∀ va d, s0.leafOf va = some d →
     st.1.leafOf va = some d ∨ va &&& ~~~(Lane.PAGE - 1) ∈ st.2.pages.toList ∨ TLBI_PAGES < st.2.n
+  /-- Every word is as it was or 0: `clear_in` stores only zeroes. -/
+  zero : ∀ p j, st.1.load p j = s0.load p j ∨ st.1.load p j = 0
+  /-- No page at or past `next` is written. -/
+  frame : ∀ p, s0.next ≤ p → ∀ j, st.1.load p j = s0.load p j
 
 theorem Good.tableAt {len : Word} {s0 : State} {st : State × Cleared} (hc0 : Core len s0)
     (hg : Good len s0 st) (va : Word) (n : Nat) (hn : n ≤ ROOT) :
@@ -2065,8 +2069,18 @@ theorem Good.clear {len : Word} {s0 : State} {u : State} {c : Cleared} (hc0 : Co
     refine tableAt_eq_of_tables (s' := u.store page i 0) hcu rfl rfl (fun p k j hp hk => ?_) va'
       n' hn
     rw [hld, ite_eq_right (fun h => hne p k ((hsu.live p k).mp hp) hk h.1.symm)]
+  have hpn : page < s0.next := hc0.lists.live_lt hpp.1
   refine ⟨core_store_leaf hcu hpl hi (Or.inl rfl), hsu.store _ _ _,
-    fun p k j hp hk => ?_, ?_, fun va d hd => ?_⟩
+    fun p k j hp hk => ?_, ?_, fun va d hd => ?_, fun q j => ?_, fun q hq j => ?_⟩
+  rotate_left 3
+  · show (u.store page i 0).load q j = _ ∨ (u.store page i 0).load q j = 0
+    rw [hld]
+    split
+    · exact Or.inr rfl
+    · exact hg.zero q j
+  · show (u.store page i 0).load q j = _
+    rw [hld, ite_eq_right (fun h => by have := h.1; omega)]
+    exact hg.frame q hq j
   · show (u.store page i 0).load p j = _
     rw [hld, ite_eq_right (fun h => hne p k hp hk h.1.symm)]
     exact htu p k j hp hk
@@ -2127,6 +2141,39 @@ theorem Good.clear {len : Word} {s0 : State} {u : State} {c : Cleared} (hc0 : Co
       rw [Cleared.leaf_n]
       exact Nat.lt_succ_of_lt h
 
+/-- The child a table of a page-number prefix links is the table of the longer prefix. -/
+theorem PrefixPage.child {len : Word} {s0 : State} (hc0 : Core len s0) {l page vpn i ch : Nat}
+    (hpp : PrefixPage s0 (l + 1) page vpn) (hl : l + 1 ≤ ROOT) (hi512 : i < ENTRIES)
+    (hch : s0.child (s0.load page i) = some ch) :
+    PrefixPage s0 l ch (vpn + (i <<< (9 * (l + 1)))) := by
+  have hlp0 : s0.Live page (l + 1) := hpp.1
+  have hchu := (hc0.link hlp0 (Nat.succ_pos l) hi512 hch).2.1
+  have hP : 0 < 2 ^ (9 * (l + 1)) := Nat.two_pow_pos _
+  have e9 : 9 * (l + 1 + 1) = 9 * (l + 1) + 9 := by omega
+  have h2 := hpp.2.1
+  rw [e9, Nat.pow_add, show (2 : Nat) ^ 9 = 512 from rfl] at h2
+  refine ⟨Or.inr hchu, ?_, ?_⟩
+  · have hvP : vpn % 2 ^ (9 * (l + 1)) = 0 := by
+      have := Nat.mod_mod_of_dvd vpn (Nat.dvd_mul_right (2 ^ (9 * (l + 1))) 512)
+      rw [h2, Nat.zero_mod] at this
+      exact this.symm
+    rw [Nat.shiftLeft_eq, Nat.add_mul_mod_self_right, hvP]
+  · intro va hva hva'
+    have e : ROOT - l = ROOT - (l + 1) + 1 := by omega
+    rw [e, State.tableAt_succ] at hva'
+    obtain ⟨q, hq, hqch⟩ := bind_some_iff.mp hva'
+    have hlq := State.tableAt_live' hc0 va (by omega) hq
+    rw [show ROOT - (ROOT - (l + 1)) = l + 1 by omega] at hlq hqch
+    obtain ⟨hqp, hidx⟩ := hc0.linkedOnce q _ page _ _ _ ch hlq.1 hlq.2 hlp0
+      (Nat.succ_pos l) (index_lt _ _) hi512 hqch hch
+    rw [hqp] at hq
+    have hpre := hpp.2.2 va hva hq
+    rw [e9, Nat.pow_add, show (2 : Nat) ^ 9 = 512 from rfl] at hpre
+    have hix := index_pn va (l + 1)
+    rw [hidx] at hix
+    rw [Nat.shiftLeft_eq]
+    exact prefix_step _ vpn i _ hP h2 hpre hix.symm
+
 theorem clearIn_good {len : Word} {s0 : State} (hc0 : Core len s0) :
     ∀ (l page vpn : Nat) (st : State × Cleared), l ≤ ROOT → PrefixPage s0 l page vpn →
       Good len s0 st → Good len s0 (clearIn l page vpn st) := by
@@ -2160,33 +2207,7 @@ theorem clearIn_good {len : Word} {s0 : State} (hc0 : Core len s0) :
           have hlp0 : s0.Live page (l + 1) := hpp.1
           have hd0 : u.load page i = s0.load page i := hg'.tables page _ i hlp0 (Nat.succ_pos l)
           rw [hd0, State.child_congr hg'.same.1 hg'.same.2.1] at hch
-          have hchu := (hc0.link hlp0 (Nat.succ_pos l) hi512 hch).2.1
-          have hP : 0 < 2 ^ (9 * (l + 1)) := Nat.two_pow_pos _
-          have e9 : 9 * (l + 1 + 1) = 9 * (l + 1) + 9 := by omega
-          have h2 := hpp.2.1
-          rw [e9, Nat.pow_add, show (2 : Nat) ^ 9 = 512 from rfl] at h2
-          refine ih ch _ (u, c') (by omega) ⟨Or.inr hchu, ?_, ?_⟩ hg'
-          · have hvP : vpn % 2 ^ (9 * (l + 1)) = 0 := by
-              have := Nat.mod_mod_of_dvd vpn (Nat.dvd_mul_right (2 ^ (9 * (l + 1))) 512)
-              rw [h2, Nat.zero_mod] at this
-              exact this.symm
-            rw [Nat.shiftLeft_eq, Nat.add_mul_mod_self_right, hvP]
-          · intro va hva hva'
-            have e : ROOT - l = ROOT - (l + 1) + 1 := by omega
-            rw [e, State.tableAt_succ] at hva'
-            obtain ⟨q, hq, hqch⟩ := bind_some_iff.mp hva'
-            have hlq := State.tableAt_live' hc0 va (by omega) hq
-            rw [show ROOT - (ROOT - (l + 1)) = l + 1 by omega] at hlq hqch
-            obtain ⟨hqp, hidx⟩ := hc0.linkedOnce q _ page _ _ _ ch hlq.1 hlq.2 hlp0
-              (Nat.succ_pos l) (index_lt _ _) hi512 hqch hch
-            rw [hqp] at hq
-            have hpre := hpp.2.2 va hva hq
-            rw [e9, Nat.pow_add, show (2 : Nat) ^ 9 = 512 from rfl] at hpre
-            have hix := index_pn va (l + 1)
-            rw [hidx] at hix
-            rw [Nat.shiftLeft_eq]
-            exact prefix_step _ vpn i _ hP h2 hpre
-              hix.symm
+          exact ih ch _ (u, c') (by omega) (hpp.child hc0 hl hi512 hch) hg'
         · exact hg'
 
 /-- `clear_range` does nothing, or runs `clear_in` from the root with an empty `Cleared`. -/
@@ -2206,7 +2227,8 @@ theorem clearRange_cases (b e : Word) (s : State) :
 it removes, which the operation it returns covers. -/
 theorem clearRange_spec {len : Word} {s s' : State} {op : TlbOp} (b e : Word)
     (hinv : Inv len s) (hc : clearRange b e s = (s', op)) :
-    Inv len s' ∧ PoolOnly s s' ∧ (∀ va' n, n ≤ ROOT → s'.tableAt va' n = s.tableAt va' n) ∧
+    Inv len s' ∧ PoolOnly s s' ∧ Frame s s' ∧ (∀ p j, s'.load p j = s.load p j ∨ s'.load p j = 0) ∧
+    (∀ va' n, n ≤ ROOT → s'.tableAt va' n = s.tableAt va' n) ∧
     ∀ va' d, s.leafOf va' = some d → s'.leafOf va' = some d ∨
       (∃ ps, op = .pages ps ∧ va' &&& ~~~(Lane.PAGE - 1) ∈ ps) ∨ op = .asid := by
   have hc0 := hinv.core
@@ -2214,14 +2236,16 @@ theorem clearRange_spec {len : Word} {s s' : State} {op : TlbOp} (b e : Word)
   · rw [h0] at hc
     simp only [Prod.mk.injEq] at hc
     obtain ⟨rfl, rfl⟩ := hc
-    exact ⟨hinv, PoolOnly.refl s, fun _ _ _ => rfl, fun _ _ h => Or.inl h⟩
+    exact ⟨hinv, PoolOnly.refl s, Frame.refl s, fun _ _ => Or.inl rfl, fun _ _ _ => rfl,
+      fun _ _ h => Or.inl h⟩
   have hpp0 : PrefixPage s ROOT 0 0 := by
     refine ⟨Or.inl ⟨rfl, rfl⟩, Nat.zero_mod _, fun va hva _ => ?_⟩
     rw [Nat.zero_div, Nat.div_div_eq_div_mul,
       show 4096 * 2 ^ (9 * (ROOT + 1)) = 2 ^ 48 from rfl]
     exact Nat.div_eq_of_lt (va_lt hva)
   have hg := clearIn_good hc0 ROOT 0 0 (s, c0) (Nat.le_refl _) hpp0
-    ⟨hc0, PoolOnly.refl s, fun _ _ _ _ _ => rfl, by simp [hp0, hn0], fun _ _ h => Or.inl h⟩
+    ⟨hc0, PoolOnly.refl s, fun _ _ _ _ _ => rfl, by simp [hp0, hn0], fun _ _ h => Or.inl h,
+      fun _ _ => Or.inl rfl, fun _ _ _ => rfl⟩
   rw [h1] at hc
   generalize clearIn ROOT 0 0 (s, c0) = r at hg hc
   obtain ⟨st1, c⟩ := r
@@ -2235,6 +2259,7 @@ theorem clearRange_spec {len : Word} {s s' : State} {op : TlbOp} (b e : Word)
   have hcov : ∀ va d, s.leafOf va = some d → st1.leafOf va = some d ∨
       va &&& ~~~(Lane.PAGE - 1) ∈ c.pages.toList ∨ TLBI_PAGES < c.n := hg.cover
   refine ⟨hgc.inv (hgs.firstPath hinv.1.firstPath), hgs,
+    fun p hp j => hg.frame p (by rw [← hgs.2.2.1]; exact hp) j, hg.zero,
     fun va' n hn => tableAt_eq_of_tables hc0 hgs.1 hgs.2.1 hgt va' n hn, fun va' d hd => ?_⟩
   have hcases : 0 < c.n → TLBI_PAGES < c.n ∨ op = .pages c.pages.toList := by
     intro hn
@@ -2360,12 +2385,14 @@ example : Shadow.Inv 0x10000
     (Shadow.fill (fun _ => none) 0x10000 0 0x1000 .read (Shadow.new 4 0x4000_0000)).1 :=
   (inv_fill (fun _ => none) 0 0x1000 .read inv_new_four (Prod.eta _).symm).1
 
-/-- A range clear keeps the invariant and every page's level. -/
+/-- A range clear keeps the invariant and every page's level, and writes no page at or past
+`next`, so pages that lost their level at a re-level keep their words across it. -/
 theorem inv_clearRange {len : Word} {s s' : State} {op : TlbOp} (b e : Word)
     (hinv : Shadow.Inv len s) (hc : Shadow.clearRange b e s = (s', op)) :
-    Shadow.Inv len s' ∧ ∀ p level, s'.HasLevel p level ↔ s.HasLevel p level := by
+    Shadow.Inv len s' ∧ (∀ p level, s'.HasLevel p level ↔ s.HasLevel p level) ∧
+      Shadow.Frame s s' := by
   have h := clearRange_spec b e hinv hc
-  exact ⟨h.1, fun p level => h.2.1.hasLevel p level⟩
+  exact ⟨h.1, fun p level => h.2.1.hasLevel p level, h.2.2.1⟩
 
 example : Shadow.Inv 0x10000 (Shadow.clearRange 0 0x2000 (Shadow.new 4 0x4000_0000)).1 :=
   (inv_clearRange 0 0x2000 inv_new_four (Prod.eta _).symm).1
