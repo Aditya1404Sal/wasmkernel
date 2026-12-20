@@ -35,6 +35,8 @@ pub struct Call {
     pub body: Vec<u8>,
     /// How long the tool waits for the whole answer.
     pub deadline_ms: u64,
+    /// The `Idempotency-Key` of a call that changes state; `None` for a read.
+    pub idempotency_key: Option<String>,
 }
 
 /// The settings of `create`, in the order of the API's body.
@@ -127,17 +129,21 @@ pub fn list() -> Call {
     call(Method::Get, "/v1/sandboxes".into(), DEADLINE_MS)
 }
 
-pub fn create(c: &Create) -> Call {
+pub fn create(c: &Create, key: String) -> Call {
     let target = "/v1/sandboxes".into();
-    call(Method::Post, target, CREATE_DEADLINE_MS).json(create_body(c))
+    call(Method::Post, target, CREATE_DEADLINE_MS)
+        .json(create_body(c))
+        .keyed(key)
 }
 
-pub fn run(name: &str, r: &Run) -> Call {
+pub fn run(name: &str, r: &Run, key: String) -> Call {
     let deadline = r
         .timeout_ms
         .unwrap_or(DEFAULT_RUN_LIMIT_MS)
         .saturating_add(RUN_SLACK_MS);
-    call(Method::Post, sandbox_target(name, "/run"), deadline).json(run_body(r))
+    call(Method::Post, sandbox_target(name, "/run"), deadline)
+        .json(run_body(r))
+        .keyed(key)
 }
 
 /// `content` is base64 when `base64` is set; whitespace in it is skipped.
@@ -146,6 +152,7 @@ pub fn write_file(
     path: &str,
     content: &str,
     base64: bool,
+    key: String,
 ) -> Result<Call, ComputeError> {
     let bytes = if base64 {
         let packed: String = content.split_ascii_whitespace().collect();
@@ -158,7 +165,7 @@ pub fn write_file(
     Ok(Call {
         content_type: Some("application/octet-stream"),
         body: bytes,
-        ..call(Method::Put, files_target(name, path), DEADLINE_MS)
+        ..call(Method::Put, files_target(name, path), DEADLINE_MS).keyed(key)
     })
 }
 
@@ -166,7 +173,7 @@ pub fn read_file(name: &str, path: &str) -> Call {
     call(Method::Get, files_target(name, path), DEADLINE_MS)
 }
 
-pub fn fork(name: &str, new_name: Option<&str>) -> Call {
+pub fn fork(name: &str, new_name: Option<&str>, key: String) -> Call {
     #[derive(Serialize)]
     struct ForkBody<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,14 +186,15 @@ pub fn fork(name: &str, new_name: Option<&str>) -> Call {
         CREATE_DEADLINE_MS,
     )
     .json(body)
+    .keyed(key)
 }
 
-pub fn keep(name: &str) -> Call {
-    call(Method::Post, sandbox_target(name, "/keep"), DEADLINE_MS)
+pub fn keep(name: &str, key: String) -> Call {
+    call(Method::Post, sandbox_target(name, "/keep"), DEADLINE_MS).keyed(key)
 }
 
-pub fn delete(name: &str) -> Call {
-    call(Method::Delete, sandbox_target(name, ""), DEADLINE_MS)
+pub fn delete(name: &str, key: String) -> Call {
+    call(Method::Delete, sandbox_target(name, ""), DEADLINE_MS).keyed(key)
 }
 
 fn call(method: Method, target: String, deadline_ms: u64) -> Call {
@@ -196,6 +204,7 @@ fn call(method: Method, target: String, deadline_ms: u64) -> Call {
         content_type: None,
         body: Vec::new(),
         deadline_ms,
+        idempotency_key: None,
     }
 }
 
@@ -204,6 +213,13 @@ impl Call {
         Call {
             content_type: Some(JSON),
             body,
+            ..self
+        }
+    }
+
+    fn keyed(self, key: String) -> Call {
+        Call {
+            idempotency_key: Some(key),
             ..self
         }
     }
@@ -617,12 +633,14 @@ mod tests {
 
     #[test]
     fn calls_carry_their_targets_and_bodies() {
+        let k = || "k".to_string();
         let r = run(
             "demo",
             &Run {
                 script: "true".into(),
                 ..Run::default()
             },
+            k(),
         );
         assert_eq!(
             (r.method, r.target.as_str(), r.content_type, r.deadline_ms),
@@ -638,14 +656,14 @@ mod tests {
             timeout_ms: Some(600_000),
             ..Run::default()
         };
-        assert_eq!(run("demo", &long).deadline_ms, 630_000);
-        let c = create(&Create::default());
+        assert_eq!(run("demo", &long, k()).deadline_ms, 630_000);
+        let c = create(&Create::default(), k());
         assert_eq!(
             (c.target.as_str(), c.deadline_ms),
             ("/v1/sandboxes", 660_000)
         );
 
-        let w = write_file("demo", "/tmp/a b?.txt", "aG\nkK", true).unwrap();
+        let w = write_file("demo", "/tmp/a b?.txt", "aG\nkK", true, k()).unwrap();
         assert_eq!(
             (
                 w.method,
@@ -661,27 +679,32 @@ mod tests {
             )
         );
         assert_eq!(
-            write_file("demo", "/a", "plain", false).unwrap().body,
+            write_file("demo", "/a", "plain", false, k()).unwrap().body,
             b"plain"
         );
         assert!(matches!(
-            write_file("demo", "/a", "not base64!", true),
+            write_file("demo", "/a", "not base64!", true, k()),
             Err(ComputeError::OutOfRange(_))
         ));
         assert_eq!(read_file("demo", "/etc/os-release").method, Method::Get);
 
-        let f = fork("a/b", None);
+        let f = fork("a/b", None, k());
         assert_eq!(
             (f.target.as_str(), f.body.as_slice(), f.deadline_ms),
             ("/v1/sandboxes/a%2Fb/fork", &b"{}"[..], 660_000)
         );
-        assert_eq!(fork("a", Some("b")).body, br#"{"new_name":"b"}"#);
-        let k = keep("demo");
+        assert_eq!(fork("a", Some("b"), k()).body, br#"{"new_name":"b"}"#);
+        let kept = keep("demo", k());
         assert_eq!(
-            (k.method, k.target.as_str(), k.content_type, k.body.len()),
+            (
+                kept.method,
+                kept.target.as_str(),
+                kept.content_type,
+                kept.body.len()
+            ),
             (Method::Post, "/v1/sandboxes/demo/keep", None, 0)
         );
-        let d = delete("demo");
+        let d = delete("demo", k());
         assert_eq!(
             (d.method, d.target.as_str()),
             (Method::Delete, "/v1/sandboxes/demo")

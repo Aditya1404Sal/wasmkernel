@@ -31,12 +31,15 @@ Every command takes the account's key as the secret `--api-key` and an optional 
 Each command records its result with Golem's durability, so a replay returns it without calling
 the server again; the key is revealed only when the call runs. At the Golem version the acceptance
 ran on (b1031f68), the agent's oplog records the request with its `authorization` header, so
-anyone who can read the oplog can read the key. Golem adds an `idempotency-key` header to every
-outgoing request, but that key comes from the call's place in the oplog: when Golem dies while a
-call is in flight, the call runs again after the restart under a new key. The acceptance saw a
-`run` run twice and a `create` make two sandboxes, and the agent got the second answer. The
-server's error kinds become `ComputeError` cases: setting and name errors are usage errors
-(exit 2), the rest runtime errors (exit 1).
+anyone who can read the oplog can read the key. The server's error kinds become `ComputeError`
+cases: setting and name errors are usage errors (exit 2), the rest runtime errors (exit 1).
+
+Idempotency: `create`, `run`, `write-file`, `fork`, `keep` and `delete` take a key from Golem
+(`generate_idempotency_key`, which the oplog records) before their durable block and send it as
+`Idempotency-Key`; `list` and `read-file` send none. Golem adds no key of its own when the
+request has one. In the acceptance, Golem was killed during a `run` and during a `create`: after
+the restart each call was sent again with the same key, the server ran it once, and the agent got
+the first answer.
 
 ## Acceptance
 

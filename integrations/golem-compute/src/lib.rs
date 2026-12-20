@@ -472,7 +472,7 @@ impl Compute for ComputeImpl {
             idle_minutes,
             keep,
         );
-        let call = api::create(&settings);
+        let call = api::create(&settings, idempotency_key());
         durable(
             "create",
             DurableFunctionType::WriteRemote,
@@ -515,6 +515,7 @@ impl Compute for ComputeImpl {
                 timeout_ms,
                 as_user,
             },
+            idempotency_key(),
         );
         durable("run", DurableFunctionType::WriteRemote, &input, || async {
             api::run_output(&send(&api_key, server.as_deref(), call).await?)
@@ -539,7 +540,7 @@ impl Compute for ComputeImpl {
             content.len() as u64,
             base64,
         );
-        let call = api::write_file(&name, &path, &content, base64)?;
+        let call = api::write_file(&name, &path, &content, base64, idempotency_key())?;
         durable(
             "write-file",
             DurableFunctionType::WriteRemote,
@@ -579,7 +580,7 @@ impl Compute for ComputeImpl {
         new_name: Option<String>,
     ) -> Result<SandboxView, ComputeError> {
         let input = (server.clone(), name.clone(), new_name.clone());
-        let call = api::fork(&name, new_name.as_deref());
+        let call = api::fork(&name, new_name.as_deref(), idempotency_key());
         durable("fork", DurableFunctionType::WriteRemote, &input, || async {
             api::sandbox(&send(&api_key, server.as_deref(), call).await?)
         })
@@ -593,7 +594,7 @@ impl Compute for ComputeImpl {
         name: String,
     ) -> Result<u64, ComputeError> {
         let input = (server.clone(), name.clone());
-        let call = api::keep(&name);
+        let call = api::keep(&name, idempotency_key());
         durable("keep", DurableFunctionType::WriteRemote, &input, || async {
             api::saved_bytes(&send(&api_key, server.as_deref(), call).await?)
         })
@@ -607,7 +608,7 @@ impl Compute for ComputeImpl {
         name: String,
     ) -> Result<(), ComputeError> {
         let input = (server.clone(), name.clone());
-        let call = api::delete(&name);
+        let call = api::delete(&name, idempotency_key());
         durable(
             "delete",
             DurableFunctionType::WriteRemote,
@@ -630,6 +631,12 @@ impl Compute for ComputeImpl {
     }
 }
 
+/// A new key for a call that changes state. Golem records it in the oplog, so a recovery gets
+/// the same key; it is taken before the durable block, whose body runs again after a crash.
+fn idempotency_key() -> String {
+    golem_rust::generate_idempotency_key().to_string()
+}
+
 /// Runs `body` once and records its result, so a replay returns it without calling again.
 async fn durable<T, In, Fut>(
     command: &'static str,
@@ -650,36 +657,20 @@ where
 
 /// Sends `call` with the account's key: the answer's body, or the error the server named. The
 /// key is revealed only here, inside the durable body, so a replay does not reveal it again.
-/// The tool sets no idempotency key: Golem adds one to every outgoing request.
 async fn send(
     api_key: &GuestSecretHandle,
     server: Option<&str>,
     call: api::Call,
 ) -> Result<Vec<u8>, ComputeError> {
     let base = api::base_url(server)?;
-    let uri = Uri::try_from(format!("{base}{}", call.target))
-        .map_err(|e| ComputeError::OutOfRange(format!("bad --server URL {base:?}: {e}")))?;
     let mut bearer =
         HeaderValue::try_from(format!("Bearer {}", reveal_key(api_key)?)).map_err(|_| {
             ComputeError::Unauthorized("the key has bytes an HTTP header cannot carry".into())
         })?;
     bearer.set_sensitive(true);
-    let mut request = Request::builder()
-        .method(match call.method {
-            api::Method::Get => client::Method::GET,
-            api::Method::Post => client::Method::POST,
-            api::Method::Put => client::Method::PUT,
-            api::Method::Delete => client::Method::DELETE,
-        })
-        .uri(uri)
-        .header(header::AUTHORIZATION, bearer);
-    if let Some(content_type) = call.content_type {
-        request = request.header(header::CONTENT_TYPE, content_type);
-    }
-    let mut request = request
-        .body(call.body)
-        .map_err(|e| ComputeError::Transport(format!("cannot build the request: {e}")))?;
-    let timeout_ns = call.deadline_ms.saturating_mul(1_000_000);
+    let deadline_ms = call.deadline_ms;
+    let mut request = request(&base, call, bearer)?;
+    let timeout_ns = deadline_ms.saturating_mul(1_000_000);
     request
         .extensions_mut()
         .insert(client::RequestOptionsExtension(timeouts(timeout_ns)?));
@@ -693,7 +684,7 @@ async fn send(
     let late = || {
         ComputeError::Timeout(format!(
             "no answer from {base} within {} s",
-            call.deadline_ms / 1000
+            deadline_ms / 1000
         ))
     };
     match within(deadline, exchange).await {
@@ -702,6 +693,35 @@ async fn send(
         Some(Err(e)) if timed_out(&e) || monotonic_clock::now() >= deadline => Err(late()),
         Some(Err(e)) => Err(ComputeError::Transport(format!("calling {base}: {e}"))),
     }
+}
+
+/// The HTTP request of `call`. A call that changes state carries its own `Idempotency-Key`, so
+/// Golem adds none of its own.
+fn request(
+    base: &str,
+    call: api::Call,
+    bearer: HeaderValue,
+) -> Result<Request<Vec<u8>>, ComputeError> {
+    let uri = Uri::try_from(format!("{base}{}", call.target))
+        .map_err(|e| ComputeError::OutOfRange(format!("bad --server URL {base:?}: {e}")))?;
+    let mut request = Request::builder()
+        .method(match call.method {
+            api::Method::Get => client::Method::GET,
+            api::Method::Post => client::Method::POST,
+            api::Method::Put => client::Method::PUT,
+            api::Method::Delete => client::Method::DELETE,
+        })
+        .uri(uri)
+        .header(header::AUTHORIZATION, bearer);
+    if let Some(content_type) = call.content_type {
+        request = request.header(header::CONTENT_TYPE, content_type);
+    }
+    if let Some(key) = call.idempotency_key {
+        request = request.header("idempotency-key", key);
+    }
+    request
+        .body(call.body)
+        .map_err(|e| ComputeError::Transport(format!("cannot build the request: {e}")))
 }
 
 /// The host's own connect, first-byte and between-bytes timeouts, so a long run is not cut by
@@ -788,6 +808,38 @@ mod tests {
             .iter()
             .map(|i| &tool.commands.nodes[i.0 as usize])
             .collect()
+    }
+
+    #[test]
+    fn changing_calls_carry_their_idempotency_key_and_reads_none() {
+        let key_of = |call: api::Call| {
+            let req = request("http://h:1", call, HeaderValue::from_static("Bearer k")).unwrap();
+            assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer k");
+            req.headers()
+                .get("idempotency-key")
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        let k = || "7f1c2a9e-0000-4000-8000-000000000001".to_string();
+        let script = api::Run {
+            script: "true".into(),
+            ..api::Run::default()
+        };
+        let changing = [
+            api::create(&api::Create::default(), k()),
+            api::run("a", &script, k()),
+            api::write_file("a", "/f", "x", false, k()).unwrap(),
+            api::fork("a", None, k()),
+            api::keep("a", k()),
+            api::delete("a", k()),
+        ];
+        for call in changing {
+            let target = call.target.clone();
+            assert_eq!(key_of(call), Some(k()), "{target}");
+        }
+        for call in [api::list(), api::read_file("a", "/f")] {
+            let target = call.target.clone();
+            assert_eq!(key_of(call), None, "{target}");
+        }
     }
 
     #[test]
