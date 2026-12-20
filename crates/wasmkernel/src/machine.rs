@@ -2233,7 +2233,8 @@ pub(crate) mod tests {
     /// so CPU 0's is `wasm_host_irqs`). `_start` runs `cpu0`; `kw_secondary_entry(idle)` runs
     /// `secondary`, then waits on CPU 1's word and yields, until the machine ends.
     /// `ret_from_fork` switches back to its parent and dies. Text: "idle=" at 256, "\n" at 261,
-    /// "line from cpu 0\n" at 262, "line from cpu 1\n" at 278, "no stop bit\n" at 294.
+    /// "line from cpu 0\n" at 262, "line from cpu 1\n" at 278, "no stop bit\n" at 294. It holds an
+    /// `atomic.fence`, as a real SMP kernel does, so the host does not warn about it.
     pub(crate) fn smp_kernel(cpu0: &str, secondary: &str) -> String {
         format!(
             r#"(module
@@ -2249,6 +2250,7 @@ pub(crate) mod tests {
               (import "unkernel" "wasm_cpu_start" (func $start (param i32 i64) (result i32)))
               (import "unkernel" "wasm_init_flag" (func $flag (result i64)))
               (import "unkernel" "wasm_stack_drop" (func $drop (param i64)))
+              (func $fence atomic.fence)
               (table (export "__indirect_function_table") 1 funcref)
               (global (export "wasm_host_irqs") i32 (i32.const 1024))
               (global (export "__wasm_init_memory_flag") i32 (i32.const 2048))
