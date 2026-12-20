@@ -338,15 +338,9 @@ mod hvf {
             "an STXR to another address in the LDXR's 64-byte granule is CONSTRAINED UNPREDICTABLE: \
              this CPU lets it pass (as arm64 Linux on it), kwemu fails it",
         ),
-        (
-            JIT_HOT,
-            "the loops end in a few ms natively, so a thread can take fewer than 3 SIGUSR2; \
-             a bad result still fails",
-        ),
     ];
 
     const STXR: &str = "stxr status";
-    const JIT_HOT: &str = "jit: hot() and fphot() on ";
 
     /// Whether `lane` (and `kwemu`, given) differ only where the EXCUSED row `prefix` says.
     fn keeps(prefix: &str, kwemu: Option<&str>, lane: &str) -> bool {
@@ -357,16 +351,6 @@ mod hvf {
                 .collect()
         };
         match prefix {
-            // kwtest fails this row on a bad result, a thread it could not make (which counts 0
-            // signals) or under 3 signals per thread: only a short count of 1 or 2 is excused.
-            JIT_HOT => {
-                let signals = lane
-                    .split(" at least ")
-                    .nth(1)
-                    .and_then(|t| t.split(' ').next())
-                    .and_then(|n| n.parse::<u32>().ok());
-                lane.contains(": 0 bad; ") && signals.is_some_and(|n| (1..3).contains(&n))
-            }
             // s1 s2 s3 s4 s5 mem[3] mem[4]: only the STXR to mem[4] (s4) and mem[4] differ.
             STXR => {
                 let l = fields(lane);
@@ -400,20 +384,15 @@ mod hvf {
 
     #[test]
     fn an_excused_row_still_checks_what_its_reason_does_not_name() {
+        // kwtest's jit row waits for its signals, so no count of them is excused.
         let jit = |bad: u32, sigs: u32| {
             format!(
-                "jit: hot() and fphot() on 2 CPUs at once, 3 times each: {bad} bad; at least \
-                 {sigs} signals per thread, 7 ms"
+                "jit: hot() and fphot() on 2 CPUs at once, at least 3 times each: {bad} bad; \
+                 at least {sigs} signals per thread, 7 ms"
             )
         };
         let kw = jit(0, 20);
-        for sigs in [1, 2] {
-            assert!(excused(&kw, &jit(0, sigs)).is_some(), "{sigs}");
-            assert!(excused_alone(&jit(0, sigs)).is_some(), "{sigs}");
-        }
-        // A bad result, or a row that fails with enough signals (a thread not made, a run
-        // missing) or with none (a thread not made counts 0), is never excused.
-        for (bad, sigs) in [(1, 2), (10, 2), (0, 5), (0, 0)] {
+        for (bad, sigs) in [(0, 1), (0, 2), (1, 2), (0, 0)] {
             assert_eq!(excused(&kw, &jit(bad, sigs)), None, "{bad} bad, {sigs}");
             assert_eq!(excused_alone(&jit(bad, sigs)), None, "{bad} bad, {sigs}");
         }

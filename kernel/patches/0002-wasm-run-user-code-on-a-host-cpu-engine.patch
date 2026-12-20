@@ -1,16 +1,99 @@
-From 1dcbe1b11e6a077daff31276c55e024ffea14b3b Mon Sep 17 00:00:00 2001
+From 5d93074f9895a3ad357e22c23f47ede0a1e68694 Mon Sep 17 00:00:00 2001
 From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
 Date: Thu, 17 Dec 2026 15:49:22 +0530
 Subject: [PATCH] kernel: run user code on a host cpu engine when the host
  offers one
 
 A host may run arm64 user code on the real CPU in a hardware VM, through the import module wasmkernel:cpu. The new Linux patch adds a shim that forwards kwemu's kw_run, kw_set_pgd, TLB flushes and host reset to that engine once a probe on CPU 0 (at boot and first after a restore) finds it. A host without the engine answers the probe with -ENODEV, as Node does for any unknown wasm_driver_*_init, so the kernel keeps kwemu's code paths there and runs as before.
+
+kwtest runs its JIT rows on the real CPU there too. Its own __clear_cache has the DSB ISH after IC IVAU that Zig 0.16's compiler_rt version leaves out, without which a rewritten instruction could still run stale on a real CPU. The hot() and fphot() row goes on past its 3 rounds until each thread took 3 signals (for 2 s at most), since natively a round ends in a few milliseconds.
 ---
+ guest/src/test/kwtest.c                       |  41 +-
  kernel/patches/linux/series                   |   1 +
- ...m-run-user-code-on-a-host-cpu-engine.patch | 546 ++++++++++++++++++
- 2 files changed, 547 insertions(+)
+ ...m-run-user-code-on-a-host-cpu-engine.patch | 556 ++++++++++++++++++
+ 3 files changed, 592 insertions(+), 6 deletions(-)
  create mode 100644 kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch
 
+diff --git a/guest/src/test/kwtest.c b/guest/src/test/kwtest.c
+index 357e629..a8ab515 100644
+--- a/guest/src/test/kwtest.c
++++ b/guest/src/test/kwtest.c
+@@ -255,6 +255,31 @@ static void on_trap(int sig, siginfo_t *si, void *uc)
+ 	siglongjmp(trap_jmp, 1);
+ }
+ 
++/*
++ * __builtin___clear_cache() calls this: Zig 0.16's compiler_rt version has
++ * no DSB ISH after its IC IVAU loop, so on a real CPU (the native lane) a
++ * rewritten instruction could still run stale. LLVM compiler-rt's sequence.
++ */
++void __clear_cache(void *start, void *end)
++{
++	uint64_t ctr, s = (uint64_t)(uintptr_t)start, e = (uint64_t)(uintptr_t)end, a, line;
++
++	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++	if (!(ctr >> 28 & 1)) {
++		line = 4ULL << (ctr >> 16 & 15);
++		for (a = s & ~(line - 1); a < e; a += line)
++			__asm__ volatile("dc cvau, %0" :: "r"(a) : "memory");
++	}
++	__asm__ volatile("dsb ish" ::: "memory");
++	if (!(ctr >> 29 & 1)) {
++		line = 4ULL << (ctr & 15);
++		for (a = s & ~(line - 1); a < e; a += line)
++			__asm__ volatile("ic ivau, %0" :: "r"(a) : "memory");
++		__asm__ volatile("dsb ish" ::: "memory");
++	}
++	__asm__ volatile("isb" ::: "memory");
++}
++
+ /*
+  * Run n instruction words (ending in ret) as long f(x0, x1); 0 when they
+  * returned, else the signal (SIGILL, SIGTRAP, ...) they raised, with
+@@ -5201,10 +5226,12 @@ struct js_hot {
+ static void *js_hot_fn(void *arg)
+ {
+ 	struct js_hot *h = arg;
++	long t0 = mv_now_ms();
+ 
+ 	if (mv_setaff(0, 1UL << h->cpu) || mv_cpu() != h->cpu)
+ 		h->bad++;
+-	for (int r = 0; r < 3; r++) {
++	/* 3 rounds, then on until 3 signals came (for 2 s at most): on a real CPU a round takes ms. */
++	for (int r = 0; r < 3 || (js_sigs < 3 && mv_now_ms() - t0 < 2000); r++) {
+ 		h->bad += hot(HOT_SEED) != HOT_EXPECT;
+ 		h->bad += fphot(HOT_SEED) != FPHOT_EXPECT;
+ 		h->runs++;
+@@ -5216,7 +5243,8 @@ static void *js_hot_fn(void *arg)
+ 
+ static void js_hot_check(void)
+ {
+-	int n = mv.online > JS_MAXT ? JS_MAXT : mv.online, i, made = 0, bad = 0, runs = 0, minsigs = 1 << 30, left;
++	int n = mv.online > JS_MAXT ? JS_MAXT : mv.online, i, made = 0, bad = 0, minruns = 1 << 30;
++	int minsigs = 1 << 30, left;
+ 	struct js_hot h[JS_MAXT];
+ 	struct sigaction sa = { .sa_handler = js_on_usr2 };
+ 	long t0 = mv_now_ms();
+@@ -5239,14 +5267,15 @@ static void js_hot_check(void)
+ 	for (i = 0; i < n; i++) {
+ 		pthread_join(h[i].th, NULL);
+ 		bad += h[i].bad;
+-		runs += h[i].runs;
++		if (h[i].runs < minruns)
++			minruns = h[i].runs;
+ 		if (h[i].sigs < minsigs)
+ 			minsigs = h[i].sigs;
+ 	}
+ 	signal(SIGUSR2, SIG_DFL);
+-	CHECK(made == n && !bad && runs == 3 * n && minsigs >= 3,
+-	      "jit: hot() and fphot() on %d CPUs at once, 3 times each: %d bad; at least %d signals per thread, %ld ms",
+-	      n, bad, minsigs, mv_now_ms() - t0);
++	CHECK(made == n && !bad && minruns >= 3 && minsigs >= 3,
++	      "jit: hot() and fphot() on %d CPUs at once, at least %d times each: %d bad; at least %d signals per thread, %ld ms",
++	      n, minruns, bad, minsigs, mv_now_ms() - t0);
+ }
+ 
+ static struct {
 diff --git a/kernel/patches/linux/series b/kernel/patches/linux/series
 index d7747f7..48d63d1 100644
 --- a/kernel/patches/linux/series
@@ -22,10 +105,10 @@ index d7747f7..48d63d1 100644
 +wasm-run-user-code-on-a-host-cpu-engine.patch
 diff --git a/kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch b/kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch
 new file mode 100644
-index 0000000..6132451
+index 0000000..674d535
 --- /dev/null
 +++ b/kernel/patches/linux/wasm-run-user-code-on-a-host-cpu-engine.patch
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,556 @@
 +From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 +From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
 +Date: Thu, 17 Dec 2026 15:19:51 +0530
@@ -39,8 +122,9 @@ index 0000000..6132451
 +kwemu's TLB so stays exact for the instructions the engine hands back
 +(EMULATE), which kwemu runs one at a time on the same page tables.
 +Native stores and IC IVAU never reach kwemu's decoded-block cache, so
-+before each such step kwemu alone flushes the page of the pc, and its
-+blocks there are checked against memory again.
++before each such step, and before a ptrace single step (a budget of 1,
++which runs on kwemu too), kwemu alone flushes the page of the pc, and
++its blocks there are checked against memory again.
 +
 +CPU 0 probes at the end of kw_cpu_setup() and first in __kw_resume(), so
 +a restored snapshot takes the engine of the host it lands on; the other
@@ -57,16 +141,16 @@ index 0000000..6132451
 +compiles, and a flush_all seen around an EMULATE step is forwarded to
 +the engine as a full flush.
 +---
-+ arch/wasm/include/asm/wkcpu.h |  83 ++++++++++++++++++++++++++++
++ arch/wasm/include/asm/wkcpu.h |  82 +++++++++++++++++++++++++
 + arch/wasm/kernel/irq.c        |   4 ++
 + arch/wasm/kernel/park.c       |   8 ++-
 + arch/wasm/kernel/smp.c        |   3 +-
 + arch/wasm/kernel/traps.c      |   3 +-
 + arch/wasm/mm/Makefile         |   1 +
 + arch/wasm/mm/fault.c          |   9 +--
-+ arch/wasm/mm/tlb.c            |  49 +++++++++--------
-+ arch/wasm/mm/wkcpu.c          | 100 ++++++++++++++++++++++++++++++++++
-+ 9 files changed, 229 insertions(+), 31 deletions(-)
++ arch/wasm/mm/tlb.c            |  49 ++++++++-------
++ arch/wasm/mm/wkcpu.c          | 110 ++++++++++++++++++++++++++++++++++
++ 9 files changed, 238 insertions(+), 31 deletions(-)
 + create mode 100644 arch/wasm/include/asm/wkcpu.h
 + create mode 100644 arch/wasm/mm/wkcpu.c
 +
@@ -74,11 +158,11 @@ index 0000000..6132451
 +new file mode 100644
 +--- /dev/null
 ++++ b/arch/wasm/include/asm/wkcpu.h
-+@@ -0,0 +1,83 @@
++@@ -0,0 +1,82 @@
 ++/* SPDX-License-Identifier: GPL-2.0-only */
 ++/*
 ++ * The native lane: user code on a host CPU engine (import module
-++ * "wasmkernel:cpu"; source of truth: wasmkernel's wit/cpu.wit). kwemu stays
+++ * "wasmkernel:cpu", version 1: the functions declared below). kwemu stays
 ++ * the fallback: with kw_lane 0 each kwx_* wrapper is kwemu's call alone.
 ++ */
 ++
@@ -122,8 +206,7 @@ index 0000000..6132451
 ++
 ++static inline u32 kwx_run(struct kw_cpu *cpu, struct kw_regs *regs)
 ++{
-++	/* A ptrace step (a budget of 1) runs on kwemu. */
-++	if (!kw_lane || cpu->budget == 1)
+++	if (!kw_lane)
 ++		return kw_run(cpu, regs);
 ++	return kw_lane_run(cpu, regs);
 ++}
@@ -471,7 +554,7 @@ index 0000000..6132451
 +new file mode 100644
 +--- /dev/null
 ++++ b/arch/wasm/mm/wkcpu.c
-+@@ -0,0 +1,100 @@
++@@ -0,0 +1,110 @@
 ++// SPDX-License-Identifier: GPL-2.0-only
 ++/*
 ++ * The native lane's shim (asm/wkcpu.h): the probe that turns it on, and
@@ -544,30 +627,40 @@ index 0000000..6132451
 ++	pr_info("wkcpu: native lane on (version %d)\n", WKCPU_VERSION);
 ++}
 ++
+++/*
+++ * One instruction on kwemu. Native stores and IC IVAU never reach kwemu's
+++ * decoded blocks: re-check pc's 4 KiB page in kwemu alone (not forwarded).
+++ */
+++static u32 kw_lane_step(struct kw_cpu *cpu, struct kw_regs *regs)
+++{
+++	u64 page = regs->pc & ~0xfffULL;
+++	bool flush = READ_ONCE(cpu->flush_all);
+++	u32 ev;
+++
+++	kw_flush_tlb_range(cpu, page, page + 0x1000);
+++	ev = kw_run(cpu, regs);
+++	/* A flush left to kwemu's compile end reaches the engine too. */
+++	if (flush || READ_ONCE(cpu->flush_all))
+++		wkcpu_flush(kwx_addr(cpu), 0, 0);
+++	return ev;
+++}
+++
 ++u32 kw_lane_run(struct kw_cpu *cpu, struct kw_regs *regs)
 ++{
+++	/* A ptrace step (a budget of 1) runs on kwemu, charged as kwemu charges it. */
+++	if (cpu->budget == 1)
+++		return kw_lane_step(cpu, regs);
 ++	for (;;) {
 ++		u32 ev = wkcpu_run(kwx_addr(cpu), kwx_addr(regs));
-++		u64 budget, page;
-++		bool flush;
+++		u64 budget;
 ++
 ++		if (ev != WKCPU_EMULATE)
 ++			return ev;
 ++		/* One instruction on kwemu, its cost not charged. */
 ++		budget = cpu->budget;
-++		flush = READ_ONCE(cpu->flush_all);
-++		/*
-++		 * Native stores and IC IVAU never reach kwemu's decoded blocks:
-++		 * re-check pc's 4 KiB page in kwemu alone (not forwarded).
-++		 */
-++		page = regs->pc & ~0xfffULL;
-++		kw_flush_tlb_range(cpu, page, page + 0x1000);
 ++		cpu->budget = 1;
-++		ev = kw_run(cpu, regs);
+++		ev = kw_lane_step(cpu, regs);
 ++		cpu->budget = budget;
-++		/* A flush left to kwemu's compile end reaches the engine too. */
-++		if (flush || READ_ONCE(cpu->flush_all))
-++			wkcpu_flush(kwx_addr(cpu), 0, 0);
 ++		if (ev != KW_EV_BUDGET)
 ++			return ev;
 ++	}

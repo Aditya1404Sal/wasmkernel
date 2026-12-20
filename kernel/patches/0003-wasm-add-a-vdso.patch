@@ -1,4 +1,4 @@
-From 5c0e2f4fd9e549a37ca7ef02db03656fd619318c Mon Sep 17 00:00:00 2001
+From 3c104d9080af1baef765b2707cf6fa6c40f6e6a7 Mon Sep 17 00:00:00 2001
 From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
 Date: Thu, 17 Dec 2026 16:17:38 +0530
 Subject: [PATCH] kernel: add a vdso whose clocks read the hardware counter on
@@ -10,8 +10,8 @@ On a host cpu engine every system call leaves the hardware VM, so clock_gettime 
  guest/src/test/kwtest.c                    | 166 +++-
  kernel/build.sh                            |   4 +-
  kernel/patches/linux/series                |   1 +
- kernel/patches/linux/wasm-add-a-vdso.patch | 848 +++++++++++++++++++++
- 5 files changed, 1014 insertions(+), 15 deletions(-)
+ kernel/patches/linux/wasm-add-a-vdso.patch | 849 +++++++++++++++++++++
+ 5 files changed, 1015 insertions(+), 15 deletions(-)
  create mode 100644 kernel/patches/linux/wasm-add-a-vdso.patch
 
 diff --git a/guest/src/test/abitest.c b/guest/src/test/abitest.c
@@ -50,10 +50,10 @@ index 6a6ce5f..350498b 100644
  	      "personality(PER_LINUX32) = -EINVAL");
  	check(sys(NR_mmap, 0, 4096, 3, 0x22, -1, 1) == -22, "mmap with an unaligned offset: -EINVAL");
 diff --git a/guest/src/test/kwtest.c b/guest/src/test/kwtest.c
-index 357e629..ddd7779 100644
+index a8ab515..3d460a4 100644
 --- a/guest/src/test/kwtest.c
 +++ b/guest/src/test/kwtest.c
-@@ -332,22 +332,168 @@ static void on_sigpage(int sig, siginfo_t *si, void *uc)
+@@ -357,22 +357,168 @@ static void on_sigpage(int sig, siginfo_t *si, void *uc)
  	fr_lr = (unsigned long)__builtin_return_address(0);
  }
  
@@ -226,7 +226,7 @@ index 357e629..ddd7779 100644
  static void isa_checks(void)
  {
  	char feats[512] = "", cmdline[1024] = "", mask[256] = "-", line[256];
-@@ -437,10 +583,10 @@ static void isa_checks(void)
+@@ -462,10 +608,10 @@ static void isa_checks(void)
  		CHECK(isar0 == want_isar0 && (!(hwcap & (1UL << 21)) || (hwcap & (1UL << 6))),
  		      "ID_AA64ISAR0_EL1 %#lx matches AT_HWCAP (want %#lx); SHA512 only with SHA2", isar0, want_isar0);
  	}
@@ -239,7 +239,7 @@ index 357e629..ddd7779 100644
  	      getauxval(AT_HWCAP2), getauxval(29), getauxval(AT_SYSINFO_EHDR),
  	      getauxval(AT_PLATFORM) ? (char *)getauxval(AT_PLATFORM) : "-", getauxval(51));
  
-@@ -574,7 +720,7 @@ static void isa_checks(void)
+@@ -599,7 +745,7 @@ static void isa_checks(void)
  	 */
  	unsigned long sp_start = 0, sp_end = 0;
  	struct k_sigaction_ ksa = { on_sigpage, SA_SIGINFO, NULL, 0 }, kold;
@@ -248,7 +248,7 @@ index 357e629..ddd7779 100644
  	fr_ran = 0;
  	fr_lr = 0;
  	syscall(SYS_rt_sigaction, SIGUSR2, &ksa, &kold, 8);
-@@ -589,13 +735,14 @@ static void isa_checks(void)
+@@ -614,13 +760,14 @@ static void isa_checks(void)
  	      "signal return: without SA_RESTORER to [sigpage] %#lx (lr %#lx), with it (musl) to %#lx",
  	      sp_start, lr_sigpage, fr_lr);
  
@@ -265,7 +265,7 @@ index 357e629..ddd7779 100644
  }
  
  /*
-@@ -5626,6 +5773,7 @@ int main(int argc, char **argv)
+@@ -5655,6 +5802,7 @@ int main(int argc, char **argv)
  		mkdir("/proc", 0555);
  		mount("proc", "/proc", "proc", 0, NULL);
  		wait_cpus();
@@ -301,10 +301,10 @@ index 48d63d1..2f31c1a 100644
 +wasm-add-a-vdso.patch
 diff --git a/kernel/patches/linux/wasm-add-a-vdso.patch b/kernel/patches/linux/wasm-add-a-vdso.patch
 new file mode 100644
-index 0000000..cba207b
+index 0000000..fda83d0
 --- /dev/null
 +++ b/kernel/patches/linux/wasm-add-a-vdso.patch
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,849 @@
 +From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 +From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
 +Date: Thu, 17 Dec 2026 16:17:14 +0530
@@ -348,7 +348,7 @@ index 0000000..cba207b
 + arch/wasm/include/asm/vdso/clocksource.h  |   9 ++
 + arch/wasm/include/asm/vdso/gettimeofday.h |  97 +++++++++++++++
 + arch/wasm/include/asm/vdso/processor.h    |  19 +++
-+ arch/wasm/include/asm/vdso/time_data.h    |  18 +++
++ arch/wasm/include/asm/vdso/time_data.h    |  19 +++
 + arch/wasm/include/asm/vdso/vsyscall.h     |  23 ++++
 + arch/wasm/kernel/Makefile                 |   1 +
 + arch/wasm/kernel/time.c                   |   2 +
@@ -360,7 +360,7 @@ index 0000000..cba207b
 + arch/wasm/kernel/vdso/vgettimeofday.c     |  24 ++++
 + arch/wasm/mm/sigpage.c                    |  13 +-
 + arch/wasm/mm/wkcpu.c                      |  12 +-
-+ 20 files changed, 588 insertions(+), 8 deletions(-)
++ 20 files changed, 589 insertions(+), 8 deletions(-)
 + create mode 100644 arch/wasm/include/asm/clocksource.h
 + create mode 100644 arch/wasm/include/asm/vdso.h
 + create mode 100644 arch/wasm/include/asm/vdso/clocksource.h
@@ -608,7 +608,7 @@ index 0000000..cba207b
 +new file mode 100644
 +--- /dev/null
 ++++ b/arch/wasm/include/asm/vdso/time_data.h
-+@@ -0,0 +1,18 @@
++@@ -0,0 +1,19 @@
 ++/* SPDX-License-Identifier: GPL-2.0-only */
 ++#ifndef __ASM_VDSO_TIME_DATA_H
 ++#define __ASM_VDSO_TIME_DATA_H
@@ -616,8 +616,9 @@ index 0000000..cba207b
 ++#include <linux/types.h>
 ++
 ++/*
-++ * The time map the host writes (wasmkernel's wit/cpu.wit, time-map): CNTVCT_EL0
-++ * read counter when wasm_clock read ns; later ns + ((CNTVCT_EL0 - counter) * mult >> shift).
+++ * The time map the host writes (import "time-map" of module "wasmkernel:cpu",
+++ * version 1, asm/wkcpu.h): CNTVCT_EL0 read counter when wasm_clock read ns;
+++ * later ns + ((CNTVCT_EL0 - counter) * mult >> shift).
 ++ */
 ++struct arch_vdso_time_data {
 ++	u64 counter;
@@ -1150,6 +1151,6 @@ index 0000000..cba207b
 ++	kw_vdso_probed();
 ++}
 ++
-+ u32 kw_lane_run(struct kw_cpu *cpu, struct kw_regs *regs)
-+ {
-+ 	for (;;) {
++ /*
++  * One instruction on kwemu. Native stores and IC IVAU never reach kwemu's
++  * decoded blocks: re-check pc's 4 KiB page in kwemu alone (not forwarded).
