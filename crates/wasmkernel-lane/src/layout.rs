@@ -87,6 +87,18 @@ pub(crate) const MAX_VCPUS: usize = 64;
 /// Shadow pool reserved per vCPU.
 pub(crate) const POOL_LEN: u64 = 32 << 20;
 
+/// The length check stage 2 and the shadow need of the wasm memory; `Err` says why not.
+pub(crate) fn memory_len(len: u64) -> Result<(), &'static str> {
+    if len == 0 || !len.is_multiple_of(UNIT) {
+        return Err("is not a whole number of 16 KiB units");
+    }
+    // Shadow leaves map below `len`, so they never reach the host-only region.
+    if len > HOST_IPA {
+        return Err("is larger than 4 GiB");
+    }
+    Ok(())
+}
+
 /// What the guest's stage 2 grants on a slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rights {

@@ -62,12 +62,12 @@ private theorem slot_above_host (cpus : Nat) : ∀ s ∈ slots cpus, HOST_IPA �
     ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨c, _, rfl, _⟩ | ⟨c, _, rfl, _⟩ <;>
     simp only [stubSlot, tablesSlot, dataSlot, poolSlot] <;> omega
 
-/-- L2.a Stage 2, the map. For 1 to 64 CPUs and a wasm memory the lane accepts (`check_memory`:
+/-- L2.a Stage 2, the map. For 1 to 64 CPUs and a wasm memory the lane accepts (`memoryOk`:
 a whole number of 16 KiB units, at most 4 GiB): every mapping stage 2 makes is 16 KiB aligned and
 not empty; the host-only slots start at or above 2^32 and end at or below 2^36; and no two mappings
 share a byte, the memory `[0, len)` included. -/
 theorem l2_stage2_disjoint (len cpus : Nat) (hcpus : 1 ≤ cpus ∧ cpus ≤ MAX_VCPUS)
-    (hlen : 0 < len ∧ len ≤ HOST_IPA ∧ len % UNIT = 0) :
+    (hlen : memoryOk len) :
     (∀ s ∈ stage2 len cpus, s.ipa % UNIT = 0 ∧ s.len % UNIT = 0 ∧ 0 < s.len) ∧
     (∀ s ∈ slots cpus, HOST_IPA ≤ s.ipa ∧ s.ipa + s.len ≤ IPA_LIMIT) ∧
     (stage2 len cpus).Pairwise Slot.apart := by

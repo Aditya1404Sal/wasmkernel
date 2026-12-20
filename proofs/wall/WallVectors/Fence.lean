@@ -6,7 +6,8 @@ import Wall.Fence
 
 /-!
 `fence.txt`: for every CPU count 1 to 64, the stage-2 map list and the TTBR1 table words the model
-gives; for every combination of host features, the TCR_EL1 and SCTLR_EL1 values.
+gives; for every combination of host features, the TCR_EL1 and SCTLR_EL1 values; for a list of
+memory lengths around the edges, whether `memoryOk` accepts them.
 -/
 
 namespace Wall.Vectors.Fence
@@ -62,6 +63,12 @@ def features : List Features :=
   (List.range 16).map fun i =>
     { asid16 := i &&& 8 != 0, e0pd := i &&& 4 != 0, pan := i &&& 2 != 0, dze := i &&& 1 != 0 }
 
+/-- Memory lengths around each edge of `memoryOk`: empty, not whole 16 KiB units, 4 GiB. -/
+def memoryLens : List Nat :=
+  [0, PAGE, 2 * PAGE, 3 * PAGE, UNIT, UNIT + PAGE, 2 * UNIT, 2 ^ 29, 2 ^ 30,
+   HOST_IPA - UNIT, HOST_IPA - PAGE, HOST_IPA, HOST_IPA + PAGE, HOST_IPA + UNIT, 2 ^ 33,
+   IPA_LIMIT, 2 ^ 63, 2 ^ 64 - UNIT, 2 ^ 64 - PAGE]
+
 /-- One case: what its line says, and its `--dump` text. -/
 inductive Case
   | stage2 (cpus len : Nat)
@@ -71,6 +78,7 @@ inductive Case
   | regs (f : Features)
   | ttbr (cpus : Nat)
   | ttbr0 (cpus cpu : Nat)
+  | memory (len : Nat)
 
 def cases : Array Case :=
   let stage2s := stage2Cases.map fun (c, len) => Case.stage2 c len
@@ -81,12 +89,13 @@ def cases : Array Case :=
     (List.range (el1TableWords c k).length).map (Case.el1Word c k)
   let ttbrs := cpuCounts.map Case.ttbr
   let roots := fullCpus.flatMap fun c => (List.range c).map (Case.ttbr0 c)
-  (stage2s ++ maps ++ el1s ++ words ++ features.map Case.regs ++ ttbrs ++ roots).toArray
+  (stage2s ++ maps ++ el1s ++ words ++ features.map Case.regs ++ ttbrs ++ roots ++
+    memoryLens.map Case.memory).toArray
 
 /-- `stage2 <cpus> <len> <n> <hash>`, `stage2-map <cpus> <len> <i> <ipa> <size> <flags>`,
 `el1 <cpus> <stub-pages> <n> <hash>`, `el1-word <cpus> <stub-pages> <i> <ipa> <word>`,
 `regs <asid16> <e0pd> <pan> <dze> <tcr> <sctlr>`, `ttbr <cpus> <ttbr1> <hash>`,
-`ttbr0 <cpus> <cpu> <ttbr0>`. -/
+`ttbr0 <cpus> <cpu> <ttbr0>`, `memory <len> <ok>`. -/
 def caseLine : Case → String
   | .stage2 c len =>
     let m := stage2 len c
@@ -106,6 +115,7 @@ def caseLine : Case → String
       hex64 (sctlr f)]
   | .ttbr c => " ".intercalate ["ttbr", toString c, hex64 ttbr1, hex64 (ttbrHash c)]
   | .ttbr0 c i => " ".intercalate ["ttbr0", toString c, toString i, hex64 (ttbr0 c i)]
+  | .memory len => " ".intercalate ["memory", nat64 len, bit (decide (memoryOk len))]
 
 /-- Cases start on line 2, after the header. -/
 def firstLine : Nat := 2
@@ -160,6 +170,9 @@ def dumpCase : Case → List String
   | .ttbr c => s!"TTBR1 {hex64 ttbr1}; TTBR0 of each of {c} CPUs (base, ASID):" ::
     (List.range c).map (ttbr0Text c)
   | .ttbr0 c i => [s!"TTBR0 of CPU {i} of {c}:", ttbr0Text c i]
+  | .memory len => [s!"a memory of {len} bytes: memoryOk {bit (decide (memoryOk len))}",
+    s!"  not empty {bit (decide (0 < len))}, at most 4 GiB {bit (decide (len ≤ HOST_IPA))}, " ++
+      s!"whole 16 KiB units {bit (decide (len % UNIT = 0))}"]
 
 def dump (id : String) : Except String String := do
   let some line := id.toNat? | throw s!"fence.txt: case ids are line numbers, not {id}"

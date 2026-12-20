@@ -28,6 +28,10 @@ def POOL_LEN : Nat := 32 * 2 ^ 20
 /-- `MAX_VCPUS`. -/
 def MAX_VCPUS : Nat := 64
 
+/-- The wasm memory lengths the lane accepts (`memory_len`): not empty, a whole number of 16 KiB
+units, at most 4 GiB. -/
+abbrev memoryOk (len : Nat) : Prop := 0 < len ∧ len ≤ HOST_IPA ∧ len % UNIT = 0
+
 /-- Stage-2 rights of one mapping (`MapFlags`). -/
 structure Flags where
   read : Bool

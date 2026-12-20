@@ -14,7 +14,7 @@ use crate::backend::{Backend, MapFlags, SysReg};
 use crate::features::HostCpu;
 use crate::guestmem::GuestView;
 use crate::hvf::{Hvf, Vcpu};
-use crate::layout::{DataPage, HOST_IPA, HostLayout, POOL_LEN, Rights, Slot, UNIT};
+use crate::layout::{DataPage, HOST_IPA, HostLayout, POOL_LEN, Rights, Slot, UNIT, memory_len};
 use crate::stub;
 use crate::time::TimeBase;
 
@@ -88,14 +88,7 @@ fn check_memory(base: *mut u8, len: usize) -> Result<(), Off> {
     if base.is_null() || !base.addr().is_multiple_of(UNIT as usize) {
         return fail("is not 16 KiB aligned");
     }
-    if len == 0 || !(len as u64).is_multiple_of(UNIT) {
-        return fail("is not a whole number of 16 KiB units");
-    }
-    // Shadow leaves map below `len`, so they never reach the host-only region.
-    if len as u64 > HOST_IPA {
-        return fail("is larger than 4 GiB");
-    }
-    Ok(())
+    memory_len(len as u64).or_else(fail)
 }
 
 fn stage2(r: Rights) -> MapFlags {
@@ -544,6 +537,12 @@ mod tests {
         )));
         assert!(failed(open(m.0, MEM - 4096, 1, MIN_POOL)));
         assert!(failed(open(m.0, 0, 1, MIN_POOL)));
+        let too_long = open(m.0, (HOST_IPA + UNIT) as usize, 1, MIN_POOL);
+        assert!(
+            matches!(&too_long, Some(Off::Failed(why)) if why.ends_with("larger than 4 GiB")),
+            "{too_long:?}"
+        );
+        assert!(check_memory(m.0, HOST_IPA as usize).is_ok());
         assert!(failed(open(ptr::null_mut(), MEM, 1, MIN_POOL)));
         assert!(failed(open(m.0, MEM, 0, MIN_POOL)));
         assert!(failed(open(m.0, MEM, 65, MIN_POOL)));
@@ -704,7 +703,7 @@ mod tests {
                     );
                     words += 1;
                 }
-                ["regs", ..] | ["ttbr", ..] | ["ttbr0", ..] => {}
+                ["regs", ..] | ["ttbr", ..] | ["ttbr0", ..] | ["memory", ..] => {}
                 _ => panic!("fence.txt:{line}: not a fence case: {fields:?}"),
             }
         }

@@ -104,10 +104,10 @@ walk <case> <len> <pgd> <va> <n> <a1> <w1> ... <an> <wn> <leaf_entry> <walk> <kw
 
 The outer fence (`Wall/Fence.lean`): for every CPU count from 1 to 64, what stage 2 maps, the
 words the lane stores for TTBR1, and the TTBR0 and TTBR1 values; for every combination of the host
-features the two registers depend on, the TCR_EL1 and SCTLR_EL1 values. Tests:
-`wall_fence_vectors`, `wall_register_vectors` and `wall_ttbr_vectors` in
-`crates/wasmkernel-lane/src/vm.rs`, on arm64 macOS only; `wall_slot_vectors` in `src/wall.rs`
-checks `HostLayout`'s slots against the stage-2 lines on every host.
+features the two registers depend on, the TCR_EL1 and SCTLR_EL1 values; which memory lengths the
+lane accepts. Tests: `wall_fence_vectors`, `wall_register_vectors` and `wall_ttbr_vectors` in
+`crates/wasmkernel-lane/src/vm.rs`, on arm64 macOS only; `wall_slot_vectors` and
+`wall_memory_vectors` in `src/wall.rs`, on every host.
 
 ```text
 stage2 <cpus> <len> <n> <hash>
@@ -117,6 +117,7 @@ el1-word <cpus> <stub-pages> <i> <ipa> <word>
 regs <asid16> <e0pd> <pan> <dze> <tcr> <sctlr>
 ttbr <cpus> <ttbr1> <hash>
 ttbr0 <cpus> <cpu> <ttbr0>
+memory <len> <ok>
 ```
 
 - `stage2`: `stage2_maps(len, &HostLayout::new(cpus))` has `n` maps, and `hash` is FNV-1a 64 (as in
@@ -139,9 +140,16 @@ ttbr0 <cpus> <cpu> <ttbr0>
   the TTBR0 of each CPU, CPU 0 first: `ttbr0(root, cpu)` in vcpu.rs with the root at the CPU's
   pool slot, which the register list must also set as TTBR0_EL1.
 - `ttbr0`: one CPU's TTBR0 in full, for every CPU of the layouts of 1 and 64 CPUs.
+- `memory`: `ok` is `1` when `memoryOk` holds for `len` (not empty, a whole number of 16 KiB units,
+  at most 4 GiB), the memory `l2_stage2_disjoint` assumes. `wall_memory_vectors` checks
+  `memory_len` in `layout.rs`, the length part of `check_memory`, against it. The 19 lengths sit
+  around each edge: 0, 4, 8 and 12 KiB, 16 and 20 KiB, 32 KiB, 512 MiB, 1 GiB, 4 GiB less 16 KiB,
+  less 4 KiB, 4 GiB, 4 GiB plus 4 KiB and plus 16 KiB, 8 GiB, 64 GiB, 2^63, 2^64 less 16 KiB and
+  less 4 KiB.
 - Case id: the line number. `--dump` prints the whole list of a `stage2` or `el1` case (TTBR1 words
-  with their table level), every CPU's TTBR0 with its base and ASID for a `ttbr` case, and for a
-  `regs` case every field `tcrOk` and `sctlrOk` read.
+  with their table level), every CPU's TTBR0 with its base and ASID for a `ttbr` case, every
+  field `tcrOk` and `sctlrOk` read for a `regs` case, and each part of `memoryOk` for a `memory`
+  case.
 
 ## `tlbops.txt`
 

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract::AccessKind;
 use crate::guestmem::GuestView;
-use crate::layout::{HostLayout, MAX_VCPUS, Rights};
+use crate::layout::{HostLayout, MAX_VCPUS, Rights, memory_len};
 use crate::shadow::{
     Fill, Shadow, TlbOp, Walk, judge, kernel_leaf, leaf_attr, leaf_entry, merge, outside_memory,
     tlb_words, walk,
@@ -357,6 +357,26 @@ fn wall_slot_vectors() {
     assert_eq!(maps, (2 + 2) + (2 + 2 * MAX_VCPUS), "fence.txt: slot lines");
 }
 
+/// `memory_len`, the length part of `check_memory` in vm.rs, against the memory lengths
+/// `l2_stage2_disjoint` assumes (`memory` lines of `fence.txt`).
+#[test]
+fn wall_memory_vectors() {
+    let (mut accepted, mut refused) = (0, 0);
+    for (line, fields) in vector_lines(FENCE) {
+        if let ["memory", len, ok] = fields.as_slice() {
+            let found = memory_len(hex(len));
+            assert_eq!(found.is_ok(), flag(ok), "fence.txt:{line}: {found:?}");
+            if found.is_ok() {
+                accepted += 1;
+            } else {
+                refused += 1;
+            }
+        }
+    }
+    // 16 KiB, 32 KiB, 512 MiB, 1 GiB, 4 GiB - 16 KiB and 4 GiB; the other lengths are refused.
+    assert_eq!((accepted, refused), (6, 13), "fence.txt: memory lines");
+}
+
 /// The page lists of `tlbops.txt`: a left operand's page `i` is `TLB_LEFT + i * 4096`, a right
 /// operand's `TLB_RIGHT + i * 4096`, so a merge that reorders or drops a page changes the hash.
 const TLB_LEFT: u64 = 0x0000_7000_0000_0000;
@@ -531,6 +551,12 @@ fn tlb_text(op: &TlbOp) -> String {
     }
 }
 
+// The shadow's descriptor forms, written out here rather than taken from `shadow`: a table
+// descriptor is `TABLE` and a page address, a leaf `LEAF_FORM` with AP, UXN and a page address.
+const TABLE: u64 = 0b11;
+const OA: u64 = ((1 << 48) - 1) & !0xfff;
+const LEAF_FORM: u64 = 0x0020_0000_0000_0f03;
+
 /// One trace being replayed: its pool, the real `Shadow` over it, and its memory.
 struct Run {
     id: usize,
@@ -541,9 +567,71 @@ struct Run {
     pool: Mem,
     pool_ipa: u64,
     mem: Mem,
+    /// Pool states whose reachable words were checked, and those of them with a leaf.
+    states: usize,
+    with_leaf: usize,
 }
 
 impl Run {
+    /// Word `i` of pool page `page`.
+    fn pool_word(&self, page: u64, i: u64) -> u64 {
+        assert!(page < self.pool.len / 4096 && i < 512);
+        // SAFETY: an aligned word inside the pool buffer; the Shadow is idle between operations.
+        unsafe {
+            self.pool
+                .base
+                .add((page * 4096 + i * 8) as usize)
+                .cast::<u64>()
+                .read()
+        }
+    }
+
+    /// The pool invariant on the words reachable from the root (page 0, level 3): above level 0
+    /// an entry is 0 or a table descriptor of a pool page past the root, no page reached twice;
+    /// at level 0 an entry is 0 or a leaf of the lane's form whose page lies inside the memory.
+    fn check_reachable(&mut self, line: usize) {
+        let pages = self.pool.len / 4096;
+        let mut reached = vec![false; pages as usize];
+        reached[0] = true;
+        let mut tables = vec![(0, 3)];
+        let mut leaf = false;
+        while let Some((page, level)) = tables.pop() {
+            for i in 0..512 {
+                let d = self.pool_word(page, i);
+                if d == 0 {
+                    continue;
+                }
+                let bad = if level == 0 {
+                    leaf = true;
+                    (d & !(OA | AP | UXN) != LEAF_FORM || (d & OA) + 4096 > self.mem.len)
+                        .then_some("not a leaf of the memory")
+                } else {
+                    let child = (d & OA)
+                        .checked_sub(self.pool_ipa)
+                        .map(|off| off / 4096)
+                        .filter(|c| (1..pages).contains(c));
+                    match child {
+                        Some(c) if d & !OA == TABLE && !reached[c as usize] => {
+                            reached[c as usize] = true;
+                            tables.push((c, level - 1));
+                            None
+                        }
+                        Some(_) if d & !OA == TABLE => Some("a table reached twice"),
+                        _ => Some("not a table descriptor of the pool"),
+                    }
+                };
+                if let Some(why) = bad {
+                    panic!(
+                        "traces.txt:{line}: trace {} op {}: pool page {page} level {level} entry {i}: {d:#018x} is {why}",
+                        self.id, self.op
+                    );
+                }
+            }
+        }
+        self.states += 1;
+        self.with_leaf += usize::from(leaf);
+    }
+
     /// FNV-1a 64 over every word of the pool, page 0 first.
     fn pool_hash(&self) -> u64 {
         let words = self.pool.len / 8;
@@ -552,8 +640,10 @@ impl Run {
         fnv1a64((0..words as usize).map(|k| unsafe { base.add(k).read() }))
     }
 
-    /// Checks the pool's hash after an operation: `-` means unchanged since the last check.
+    /// Checks the pool's reachable words, then its hash, after an operation: `-` means
+    /// unchanged since the last check.
     fn check(&mut self, field: &str, line: usize) {
+        self.check_reachable(line);
         let want = if field == "-" { self.hash } else { hex(field) };
         let got = self.pool_hash();
         assert_eq!(
@@ -614,8 +704,8 @@ const TRACE_PATHS: [&str; 6] = [
     "clear-empty",
 ];
 
-/// Replays `traces.txt` against a real `Shadow`: after each operation, what it returns and the
-/// hash of every pool word.
+/// Replays `traces.txt` against a real `Shadow`: after each operation, what it returns, the pool
+/// invariant on the words reachable from the root, and the hash of every pool word.
 #[test]
 fn wall_trace_vectors() {
     assert!(
@@ -627,6 +717,7 @@ fn wall_trace_vectors() {
     let mut tags: BTreeMap<String, usize> = BTreeMap::new();
     let (mut traces, mut writes, mut outside, mut in_pool) = (0, 0, 0, 0);
     let (mut pending_asid, mut pending_vm) = (0, 0);
+    let (mut states, mut with_leaf) = (0, 0);
     for (line, fields) in vector_lines(TRACES) {
         if let [
             "trace",
@@ -681,9 +772,14 @@ fn wall_trace_vectors() {
                 pool,
                 pool_ipa,
                 mem,
+                states: 0,
+                with_leaf: 0,
             };
             r.check(hash, line);
-            run = Some(r);
+            if let Some(done) = run.replace(r) {
+                states += done.states;
+                with_leaf += done.with_leaf;
+            }
             names.insert(name.to_string());
             traces += 1;
             continue;
@@ -750,8 +846,12 @@ fn wall_trace_vectors() {
             _ => panic!("{at}: not a trace operation: {fields:?}"),
         }
     }
+    if let Some(done) = &run {
+        states += done.states;
+        with_leaf += done.with_leaf;
+    }
     println!(
-        "traces.txt: {traces} traces, {writes} writes, {outside} fills with a table outside the memory, {in_pool} with a table in the pool's IPA range, pending asid {pending_asid}, vm {pending_vm}; tags {tags:?}"
+        "traces.txt: {traces} traces, {states} pool states checked ({with_leaf} with a leaf), {writes} writes, {outside} fills with a table outside the memory, {in_pool} with a table in the pool's IPA range, pending asid {pending_asid}, vm {pending_vm}; tags {tags:?}"
     );
     for name in TRACE_PATHS {
         assert!(names.contains(name), "traces.txt: no {name} trace");
@@ -780,5 +880,12 @@ fn wall_trace_vectors() {
     assert!(
         in_pool >= 50,
         "traces.txt: {in_pool} fills whose walk met a table in the pool's IPA range"
+    );
+    // The pool invariant was checked at each trace's start and after each operation but a write,
+    // many of those states with leaves and tables below the root.
+    assert!(states >= 30_000, "traces.txt: {states} pool states checked");
+    assert!(
+        with_leaf >= 15_000,
+        "traces.txt: {with_leaf} pool states checked with a leaf"
     );
 }
