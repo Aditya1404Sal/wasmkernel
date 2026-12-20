@@ -610,7 +610,11 @@ replay them need no Lean.
   and run on every host. Those in `src/vm.rs` (`wall_fence_vectors`,
   `wall_register_vectors`, `wall_ttbr_vectors`) replay the stage-2 map
   list, the TTBR1 words and the vCPU register list, and run on arm64 macOS
-  only, like the rest of that module.
+  only, like the rest of that module. The one in `src/vcpu.rs`
+  (`wall_remap_needs_every_cpu_gone`, arm64 macOS) reads no file: it checks
+  that a remap breaks the lane while a CPU of it exists and that a CPU made
+  after a remap enters owing a flush of the VM, which the layer-3 proof
+  starts from.
   `cargo +stable test -p wasmkernel-lane wall_` runs them alone.
 - The `wall_` tests run in the default `cargo test`: never mark one
   `#[ignore]` or gate it behind an environment variable or a feature. A red

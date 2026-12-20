@@ -1109,7 +1109,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::stub::EL0_SYNC_VECTOR;
+    use crate::stub::{EL0_SYNC_VECTOR, entry_offset};
     use crate::{LaneCpu, LaneOptions, RUN_FATAL, VM_LOCK};
 
     const MEM: usize = 1 << 20;
@@ -1197,6 +1197,68 @@ mod tests {
         );
         drop(cpu);
         drop(lane);
+        drop(m);
+    }
+
+    /// The owed TLB words in CPU 0's data page: vm_flush, asid_flush, tlbi_count.
+    fn owed_words(lane: &crate::Lane) -> (u64, u64, u64) {
+        let d = lane.vm.data_page(0).expect("CPU 0's data page");
+        // SAFETY: CPU 0's data page, read while no vCPU of the lane runs.
+        unsafe { ((*d).vm_flush, (*d).asid_flush, (*d).tlbi_count) }
+    }
+
+    /// A remap while a CPU of the lane exists ends the machine, and so does every later run; a
+    /// CPU made after a remap owes a VM flush at its first entry.
+    #[test]
+    fn wall_remap_needs_every_cpu_gone() {
+        let _g = VM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let (m, m2) = (Memory::new(), Memory::new());
+        spinning_guest(&m);
+        spinning_guest(&m2);
+
+        // SAFETY: `m` and `m2` outlive the Lane, dropped first below.
+        let lane = unsafe { crate::Lane::open(m.0, MEM, 1, LaneOptions::default()) }
+            .expect("a VM (signed test binary)");
+        let mut cpu = LaneCpu::new(lane.clone(), 0);
+        // SAFETY: as `open`; the CPU exists, which `remap` refuses without touching the memory.
+        unsafe { lane.remap(m2.0, MEM) };
+        // SAFETY: the Lane maps `m`, which holds kw_cpu and kw_regs.
+        assert_eq!(unsafe { cpu.run(CPU, REGS) }, RUN_FATAL);
+        let why = cpu.fatal().unwrap_or_default().to_string();
+        assert!(
+            why.contains("remap while a CPU of the lane exists"),
+            "{why}"
+        );
+        drop(cpu);
+        let mut cpu = LaneCpu::new(lane.clone(), 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { cpu.run(CPU, REGS) }, RUN_FATAL);
+        drop(cpu);
+        drop(lane);
+
+        // SAFETY: as above.
+        let lane = unsafe { crate::Lane::open(m.0, MEM, 1, LaneOptions::default()) }
+            .expect("a VM (signed test binary)");
+        let mut cpu = LaneCpu::new(lane.clone(), 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { cpu.run(CPU, REGS) }, Event::Budget as u32);
+        // The stub ran the owed flush and cleared the words.
+        assert_eq!(owed_words(&lane), (0, 0, 0));
+        drop(cpu);
+        // SAFETY: as `open`; no CPU of the lane exists now.
+        unsafe { lane.remap(m2.0, MEM) };
+        // The stub's entry exits at once, before it runs or clears the owed words.
+        lane.vm
+            .patch_stub(entry_offset(), 0xD400_0002 | u32::from(FATAL_HVC) << 5);
+        let mut cpu = LaneCpu::new(lane.clone(), 0);
+        // SAFETY: the Lane maps `m2`, which holds kw_cpu and kw_regs.
+        assert_eq!(unsafe { cpu.run(CPU, REGS) }, RUN_FATAL);
+        let why = cpu.fatal().unwrap_or_default().to_string();
+        assert!(why.contains("exception in the EL1 stub"), "{why}");
+        assert_eq!(owed_words(&lane), (1, 0, 0));
+        drop(cpu);
+        drop(lane);
+        drop(m2);
         drop(m);
     }
 }
