@@ -10,3 +10,5 @@ import Wall.Fence
 import Wall.Layer2
 import Wall.Tlb
 import Wall.Shadow
+import Wall.Hw
+import Wall.Stub

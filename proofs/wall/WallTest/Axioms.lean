@@ -148,3 +148,27 @@ info: 'Wall.l2_ttbr0_inside' depends on axioms: [propext,
 /-- info: 'Wall.l2_asids' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Wall.l2_asids
+
+/-- info: 'Wall.hw_vmall_empties' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Wall.hw_vmall_empties
+
+/-- info: 'Wall.hw_asid_removes' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Wall.hw_asid_removes
+
+/-- info: 'Wall.hw_va_removes' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Wall.hw_va_removes
+
+/-- info: 'Wall.hw_va_fresh' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Wall.hw_va_fresh
+
+/-- info: 'Wall.stub_entry_covers' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Wall.stub_entry_covers
+
+/-- info: 'Wall.stub_entry_covers_op' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Wall.stub_entry_covers_op
