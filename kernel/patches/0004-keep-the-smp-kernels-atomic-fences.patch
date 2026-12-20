@@ -1,0 +1,67 @@
+From 35a03f6249e900b65f0e4861d471a213d8915625 Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Sun, 20 Dec 2026 14:06:36 +0530
+Subject: [PATCH] kernel: keep the smp kernel's atomic fences when lowering it
+ to 32-bit memory
+
+Binaryen's precompute and precompute-propagate passes, part of -O2, delete every atomic.fence: the SMP vmlinux holds 7012 of them and the lowered vmlinux32.wasm held 0. Clang emits atomic.fence for smp_mb(), smp_rmb() and smp_wmb(), and wasmtime turns it into DMB ISH on arm64, so without it a weakly ordered host shows another CPU a writer's stores out of order. The vDSO's reader, native code with its own barriers, read update_vsyscall's data page torn: REALTIME one tick ahead on 2 CPUs. lower_kernel now skips those two passes for a kernel that has fences, prints the fence count before and after, and fails when an SMP kernel comes out with none. A kernel without fences (UP) is lowered as before.
+---
+ kernel/build.sh | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/build.sh b/kernel/build.sh
+index 14f10dc..34109cd 100755
+--- a/kernel/build.sh
++++ b/kernel/build.sh
+@@ -404,6 +404,17 @@ fetch_binaryen() {
+ 	"$vendor/toolchain/binaryen/bin/wasm-opt" --version
+ }
+ 
++# The atomic.fence instructions in the module $2 ($1: wasm-opt).
++fence_count() {
++	local m
++	m="$("$1" "$2" --all-features --metrics 2>/dev/null)" || {
++		echo "lower: wasm-opt --metrics failed on $2" >&2
++		return 1
++	}
++	m="$(sed -n 's/^ *AtomicFence *: *\([0-9][0-9]*\).*/\1/p' <<<"$m")"
++	echo "${m:-0}"
++}
++
+ find_wasm_opt() {
+ 	local w
+ 	for w in "${WASM_OPT:-}" "$vendor/toolchain/binaryen/bin/wasm-opt" "$(command -v wasm-opt || true)"; do
+@@ -425,6 +436,13 @@ find_wasm_opt() {
+ # exact because guest RAM is < 4 GiB. The import/export signatures (and with
+ # them JSPI) are unchanged. Fetches the pinned Binaryen if there is no wasm-opt.
+ # $1: the kernel build output (default KOUT).
++#
++# Binaryen's precompute passes delete every atomic.fence, and with them every
++# smp_mb(), smp_rmb() and smp_wmb() of an SMP kernel: on a weakly ordered host
++# (arm64) another CPU then sees a writer's stores out of order (the vDSO's
++# data page tore by one tick). A kernel with fences is lowered without those
++# two passes, and an SMP kernel that comes out with no fence fails the build.
++# A kernel with none (UP) is lowered as before.
+ lower_kernel() {
+ 	local k="${1:-$kout}" wasm_opt
+ 	wasm_opt="$(find_wasm_opt)"
+@@ -444,7 +462,18 @@ lower_kernel() {
+ 	# covers releases where they were separate passes. -O2 then optimizes
+ 	# the lowered module (about 4% smaller and as much faster on shell
+ 	# commands; -O3 was no faster).
+-	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering -O2 -o "$k/vmlinux32.wasm.tmp"
++	local before after keep=()
++	before="$(fence_count "$wasm_opt" "$k/vmlinux")" || return 1
++	[ "$before" -eq 0 ] || keep=(--skip-pass=precompute --skip-pass=precompute-propagate)
++	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering -O2 ${keep[@]+"${keep[@]}"} \
++		-o "$k/vmlinux32.wasm.tmp"
++	after="$(fence_count "$wasm_opt" "$k/vmlinux32.wasm.tmp")" || return 1
++	echo "lower: atomic.fence in $k: $before in vmlinux, $after in vmlinux32.wasm"
++	if [ "$after" -eq 0 ] && { [ "$before" -gt 0 ] || [ "$k" = "$kout_smp" ]; }; then
++		echo "lower: $k/vmlinux32.wasm has no atomic.fence: an SMP kernel needs its barriers" >&2
++		rm -f "$k/vmlinux32.wasm.tmp"
++		return 1
++	fi
+ 	mv "$k/vmlinux32.wasm.tmp" "$k/vmlinux32.wasm"
+ 	echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
+ }

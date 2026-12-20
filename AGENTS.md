@@ -38,7 +38,7 @@ from the GitHub release (Distro images and the default kernel, below).
 ```text
 Cargo.toml            virtual workspace: members, [workspace.package], [workspace.dependencies], profiles
 Cargo.lock  README.md  AGENTS.md  LICENSE  .gitignore
-kernel/               patches/ (GPL-2.0-only): set Q is 0001, set R adds 0002 (wkcpu) and 0003 (vDSO); build.sh (SET=Q|R), SHA256SUMS (Q), SHA256SUMS.R, README
+kernel/               patches/ (GPL-2.0-only): set Q is 0001, set R adds 0002 (wkcpu), 0003 (vDSO) and 0004 (fences kept); build.sh (SET=Q|R), SHA256SUMS (Q), SHA256SUMS.R, README
 assets/               the logo: SVG for each GitHub theme, the mark alone, make-logo.py (the pixel grids)
 crates/
   wasmkernel/         the machine and the `wasmkernel` command

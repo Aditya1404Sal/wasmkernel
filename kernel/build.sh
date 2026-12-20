@@ -2,8 +2,9 @@
 # Build a kernel set that a sums file beside this file describes: unkernel at d972500 plus patches.
 #   SET=Q (default; wasmkernel's tests use it): 0001-stop-secondary-cpus-on-their-own-word.patch,
 #         checked against SHA256SUMS.
-#   SET=R: 0001, then 0002-wasm-run-user-code-on-a-host-cpu-engine.patch and
-#         0003-wasm-add-a-vdso.patch, checked against SHA256SUMS.R. Each set needs its own WORKDIR.
+#   SET=R: 0001, then 0002-wasm-run-user-code-on-a-host-cpu-engine.patch,
+#         0003-wasm-add-a-vdso.patch and 0004-keep-the-smp-kernels-atomic-fences.patch, checked
+#         against SHA256SUMS.R. Each set needs its own WORKDIR.
 #
 # It fails unless the kernels and initramfs files match the set's sums; alpine.erofs needs Alpine's
 # package index from the network and is not compared: it is not reproducible from run to run (its
@@ -21,7 +22,8 @@ case ${SET:=Q} in
   R)
     patches=(0001-stop-secondary-cpus-on-their-own-word.patch
       0002-wasm-run-user-code-on-a-host-cpu-engine.patch
-      0003-wasm-add-a-vdso.patch)
+      0003-wasm-add-a-vdso.patch
+      0004-keep-the-smp-kernels-atomic-fences.patch)
     sums=SHA256SUMS.R
     ;;
   *) echo "unknown SET '$SET': Q or R" >&2; exit 2 ;;
