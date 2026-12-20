@@ -9,8 +9,10 @@ import Std.Tactic.BVDecide
 /-!
 Layer 2, the outer fence: stage 2 maps only the wasm memory and the host-only slots, with the
 rights the design gives them; TTBR1 gives EL0 nothing; every descriptor TTBR0 can reach maps below
-the host-only region or links a page of the CPU's own read-only pool; the register values give the
-behaviour the claims assume; each CPU has its own ASID.
+the host-only region or links a page of the CPU's own read-only pool; the TCR_EL1 and SCTLR_EL1
+values the lane writes give the behaviour the claims assume; each CPU has its own ASID. The
+registers the lane cannot write (TCR2_EL1, PIR_EL1, PIRE0_EL1, POR_EL1, POR_EL0, SCTLR2_EL1) are
+assumed without effect, with effective TCR2_EL1 = 0 (see `tcrOk`).
 
 What must hold for each of the 64 CPU counts is checked by evaluation (`native_decide`), the rest
 by `omega` and `bv_decide`.
@@ -31,7 +33,7 @@ instance : DecidableRel Fence.Slot.apart := fun a b =>
 
 /-- Every slot of every layout of 1 to 64 CPUs: 16 KiB aligned, not empty, inside
 `[HOST_IPA, IPA_LIMIT)`, and apart from every other slot. -/
-private theorem slots_checked : ∀ n, n < MAX_VCPUS →
+theorem slots_checked : ∀ n, n < MAX_VCPUS →
     (∀ s ∈ slots (n + 1), s.ipa % UNIT = 0 ∧ s.len % UNIT = 0 ∧ 0 < s.len ∧
       HOST_IPA ≤ s.ipa ∧ s.ipa + s.len ≤ IPA_LIMIT) ∧
     (slots (n + 1)).Pairwise Slot.apart := by
@@ -83,6 +85,12 @@ theorem l2_stage2_disjoint (len cpus : Nat) (hcpus : 1 ≤ cpus ∧ cpus ≤ MAX
     simp only [Nat.zero_add]
     omega
 
+/-! The hypotheses of the layer-2 theorems hold for 4 CPUs and a memory of 512 MiB (the
+sandbox's default). -/
+
+example : (stage2 0x2000_0000 4).Pairwise Slot.apart :=
+  (l2_stage2_disjoint 0x2000_0000 4 (by decide) (by decide)).2.2
+
 /-- L2.a Stage 2, the rights. Stage 2 maps exactly the wasm memory, readable, writable and
 executable, and the host-only slots; each slot is the stub (read and execute), the EL1 tables
 (read only), a CPU's data page (read and write) or a CPU's shadow pool (read only). So nothing in
@@ -96,6 +104,9 @@ theorem l2_stage2_rights (len cpus : Nat) :
       (∃ c < cpus, s = dataSlot c ∧ s.flags = .rw) ∨
       (∃ c < cpus, s = poolSlot cpus c ∧ s.flags = .ro) :=
   ⟨rfl, slot_kinds cpus⟩
+
+example : stage2 0x2000_0000 4 = ⟨0, 0x2000_0000, .rwx⟩ :: slots 4 :=
+  (l2_stage2_rights 0x2000_0000 4).1
 
 /-! L2.b TTBR1. -/
 
@@ -113,7 +124,7 @@ private def el1WordOk (p : Nat × Word) : Prop :=
 private instance : DecidablePred el1WordOk := fun p => by unfold el1WordOk; infer_instance
 
 /-- The TTBR1 words for every layout of 1 to 64 CPUs and every stub of up to four pages. -/
-private theorem el1_checked : ∀ n, n < MAX_VCPUS → ∀ k, k < 5 →
+theorem el1_checked : ∀ n, n < MAX_VCPUS → ∀ k, k < 5 →
     ∀ p ∈ el1TableWords (n + 1) k, el1WordOk p := by
   native_decide
 
@@ -142,6 +153,11 @@ theorem l2_ttbr1_no_el0 (cpus stubPages : Nat) (hcpus : 1 ≤ cpus ∧ cpus ≤ 
   obtain ⟨n, rfl⟩ : ∃ n, cpus = n + 1 := ⟨cpus - 1, by omega⟩
   exact el1_checked n (by omega) stubPages (by omega)
 
+/-- With a one-page stub, the fourth stored word is the stub page's leaf, in the level-3 table. -/
+example : Arm.el0Page ((el1TableWords 4 1)[3]'(by decide)).2 = ⟨false, false, false⟩ :=
+  ((l2_ttbr1_no_el0 4 1 (by decide) (by decide) _ (List.getElem_mem (by decide))).2.2.2.2
+    (by decide)).2.2
+
 /-! L2.c TTBR0. -/
 
 /-- Page `k` below 2^36 as a 64-bit address: `K * 4096` for a word `K` that is `k`. -/
@@ -160,7 +176,7 @@ private theorem page_word (k : Nat) (hk : k < 2 ^ 36) :
 
 /-- A 4 KiB-aligned IPA below 2^48 with the type bits: a table descriptor whose output address is
 that IPA. -/
-private theorem table_desc_oa (k : Nat) (hk : k < 2 ^ 36) :
+theorem table_desc_oa (k : Nat) (hk : k < 2 ^ 36) :
     (BitVec.ofNat 64 (k * 4096) ||| Lane.TYPE) &&& DESC = DESC ∧
     ((BitVec.ofNat 64 (k * 4096) ||| Lane.TYPE) &&& Lane.OA).toNat = k * 4096 := by
   obtain ⟨K, hK, -, hlt, hmul⟩ := page_word k hk
@@ -205,6 +221,9 @@ theorem l2_ttbr_roots (cpus c : Nat) (hcpus : cpus ≤ MAX_VCPUS) (hc : c < cpus
     bv_decide
   obtain ⟨h1, h2, h3⟩ := hbits
   refine ⟨by rw [h1, hmul], h2, by rw [h3, hA], by decide, by decide, by decide⟩
+
+example : (ttbr0 4 2 >>> 48).toNat = asid 2 :=
+  (l2_ttbr_roots 4 2 (by decide) (by decide)).2.2.1
 
 /-- L2.c TTBR0. TTBR0 is the CPU's shadow root, the first page of its own pool
 (`l2_ttbr_roots`), and every descriptor the shadow holds is a leaf `leaf_attr` built or a table
@@ -253,6 +272,13 @@ theorem l2_ttbr0_inside :
     rw [hdesc, hoa]
     refine ⟨hty, ?_, ?_⟩ <;> simp only [poolSlot, HOST_IPA, UNIT, POOL_LEN, PAGE] <;> omega
 
+/-- The leaf of layer 1's examples (PTE `0x4d7` in 64 KiB), and page 5 of CPU 2's pool. -/
+example : ((0x0060_0000_0000_1f43 : Word) &&& Lane.OA).toNat + PAGE ≤ HOST_IPA ∧
+    (poolTableDesc (BitVec.ofNat 64 (poolSlot 4 2).ipa) 5 &&& Lane.OA).toNat + PAGE ≤
+      (poolSlot 4 2).ipa + (poolSlot 4 2).len :=
+  ⟨(l2_ttbr0_inside.1 0x10000 0x4d7 0x0060_0000_0000_1f43 4 (by decide) (by decide)).1,
+    (l2_ttbr0_inside.2 4 2 5 (by decide) (by decide) (by decide)).2.2⟩
+
 /-! L2.d Registers. -/
 
 /-- L2.d Registers. For every combination of the host features the probe reads, the TCR_EL1 and
@@ -261,6 +287,10 @@ comments give each bit and why). -/
 theorem l2_registers : ∀ f, tcrOk f (tcr f) = true ∧ sctlrOk (sctlr f) = true := by
   intro ⟨a, b, c, d⟩
   cases a <;> cases b <;> cases c <;> cases d <;> decide
+
+/-- A host with every feature the probe reads. -/
+example : tcrOk ⟨true, true, true, true⟩ (tcr ⟨true, true, true, true⟩) = true :=
+  (l2_registers ⟨true, true, true, true⟩).1
 
 /-! L2.e ASIDs. -/
 
@@ -272,5 +302,8 @@ theorem l2_asids (cpus : Nat) (hcpus : cpus ≤ MAX_VCPUS) :
   intro i hi j hj
   simp only [asid, MAX_VCPUS] at *
   omega
+
+example : asid 63 ≠ asid 0 := fun h =>
+  absurd ((l2_asids 64 (by decide) 63 (by decide) 0 (by decide)).2.2 h) (by decide)
 
 end Wall

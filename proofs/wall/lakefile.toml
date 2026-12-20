@@ -3,11 +3,16 @@
 
 name = "wall"
 version = "0.1.0"
-defaultTargets = ["Wall", "wall-vectors"]
+defaultTargets = ["Wall", "WallTest", "wall-vectors"]
 
 # The model and its proofs.
 [[lean_lib]]
 name = "Wall"
+
+# Pins on the model: the axioms of each main theorem and the constants the proofs read.
+[[lean_lib]]
+name = "WallTest"
+globs = ["WallTest.+"]
 
 # The vector writer: one module per file in vectors/.
 [[lean_lib]]

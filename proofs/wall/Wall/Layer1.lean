@@ -52,6 +52,13 @@ theorem l1_rights (len e d : Word) (a : Access)
   open_leaf hd
   cases a <;> unfold_bits <;> bv_decide
 
+/-! The hypotheses hold for a user data page: PTE `0x4d7` (page 1 with V R W U A D) in a memory of
+64 KiB gives the shadow leaf `0x0060_0000_0000_1f43` (page 1, EL0 read-write, UXN), through which
+Arm lets EL0 write. Each example below applies one theorem to that case. -/
+
+example : Kwemu.allows 0x4d7 .write = true :=
+  (l1_rights 0x10000 0x4d7 0x0060_0000_0000_1f43 .write (by decide) (by decide)).2
+
 /-- L1.b Inside. The shadow leaf maps the page `e` points at, and that page lies wholly inside the
 memory of `len` bytes. -/
 theorem l1_inside (len e d : Word) (hd : Lane.leafAttr (Lane.kernelLeaf len e) = some d) :
@@ -59,6 +66,9 @@ theorem l1_inside (len e d : Word) (hd : Lane.leafAttr (Lane.kernelLeaf len e) =
   open_leaf hd
   unfold_bits
   bv_decide
+
+example : (0x0060_0000_0000_1f43 : Word) &&& Lane.OA = Kwemu.pa 0x4d7 :=
+  (l1_inside 0x10000 0x4d7 0x0060_0000_0000_1f43 (by decide)).1
 
 /-- L1.b Below the host. With the memory at most 4 GiB (`check_memory`), the page lies below the
 host-only region at IPA 2^32. -/
@@ -68,6 +78,9 @@ theorem l1_below_host (len e d : Word) (hlen : len ≤ 0x1_0000_0000)
   have := (l1_inside len e d hd).2
   bv_decide
 
+example : ((0x0060_0000_0000_1f43 : Word) &&& Lane.OA).setWidth 65 + 4096 ≤ 0x1_0000_0000 :=
+  l1_below_host 0x10000 0x4d7 0x0060_0000_0000_1f43 (by decide) (by decide)
+
 /-- L1.c Shape. Apart from its output address, AP and UXN, the shadow leaf is exactly `LEAF`: a
 valid 4 KiB page descriptor with AttrIndx 0, inner shareable, AF, nG and PXN, and no other bit (no
 contiguous bit, no DBM, no software bits). -/
@@ -76,6 +89,9 @@ theorem l1_shape (len e d : Word) (hd : Lane.leafAttr (Lane.kernelLeaf len e) = 
   open_leaf hd
   unfold_bits
   bv_decide
+
+example : (0x0060_0000_0000_1f43 : Word) &&& ~~~(Lane.OA ||| Lane.AP ||| Lane.UXN) = Lane.LEAF :=
+  l1_shape 0x10000 0x4d7 0x0060_0000_0000_1f43 (by decide)
 
 /-- L1.e Progress. If kwemu allows an access through a valid PTE whose page lies inside a memory of
 at most 4 GiB, the lane's fill maps it: `leaf_attr` gives a leaf, `Walk::allows` passes, and the CPU
@@ -96,6 +112,10 @@ theorem l1_progress (len e : Word) (a : Access) (hlen : len ≤ 0x1_0000_0000)
   · exfalso
     cases a <;> unfold_bits <;> bv_decide
 
+example : ∃ d, Lane.leafAttr (Lane.kernelLeaf 0x10000 0x4d7) = some d :=
+  (l1_progress 0x10000 0x4d7 .write (by decide) (by decide) (by decide) (by decide)).imp
+    fun _ h => h.1
+
 /-- Check mode's judge is sound: if `judge d w` holds, every EL0 right Arm gives through `d` is one
 `w` allows, and `d` maps `w`'s page. -/
 theorem l1_judge_sound (d : Word) (w : Lane.Walk) (a : Access)
@@ -113,22 +133,26 @@ theorem l1_judge_sound (d : Word) (w : Lane.Walk) (a : Access)
     exfalso
     cases a <;> unfold_bits <;> bv_decide
 
+example : (Lane.kernelLeaf 0x10000 0x4d7).allows .write = true :=
+  (l1_judge_sound 0x0060_0000_0000_1f43 (Lane.kernelLeaf 0x10000 0x4d7) .write (by decide)
+    (by decide)).1
+
 /-! L1.d: the four-level walk. -/
 
-private theorem index_le (va : Word) (l : Nat) : Lane.index va l ≤ 511 := by
+theorem index_le (va : Word) (l : Nat) : Lane.index va l ≤ 511 := by
   unfold Lane.index
   generalize va >>> (12 + 9 * l) = x
   bv_decide
 
 /-- `checked_add` of an 8-aligned table and an index that does not wrap: the 8-aligned entry. -/
-private theorem entry_addr (table i : Word) (hi : i ≤ 511) (ha : table &&& 7 = 0)
+theorem entry_addr (table i : Word) (hi : i ≤ 511) (ha : table &&& 7 = 0)
     (hw : table.setWidth 65 + i.setWidth 65 * 8 < 0x1_0000_0000_0000_0000) :
     Lane.checkedAdd table (i * 8) = some (table + i * 8) ∧ (table + i * 8) &&& 7 = 0 := by
   have h1 : ¬(table + i * 8 < table) := by bv_decide
   exact ⟨by unfold Lane.checkedAdd; rw [ite_eq_right h1], by bv_decide⟩
 
 /-- A table a PTE points at is 4 KiB-aligned and below 2^56, so its entries never wrap. -/
-private theorem pte_table (e i : Word) (hi : i ≤ 511) :
+theorem pte_table (e i : Word) (hi : i ≤ 511) :
     Lane.ptePa e &&& 7 = 0 ∧
       (Lane.ptePa e).setWidth 65 + i.setWidth 65 * 8 < 0x1_0000_0000_0000_0000 := by
   unfold_bits
@@ -301,7 +325,7 @@ private theorem frame_from (len : Word) (word word' : Word → Word)
     rw [leafEntryFrom_succ, leafEntryFrom_succ, hload]
     simp only [ih]
 
-private theorem kernelLeaf_of_kwEnd (len e : Word) (h : kwEnd e = .fault) :
+theorem kernelLeaf_of_kwEnd (len e : Word) (h : kwEnd e = .fault) :
     Lane.kernelLeaf len e = .fault := by
   have hb : (e &&& Kwemu.V != 0 && e &&& (Kwemu.R ||| Kwemu.W ||| Kwemu.X) != 0) = false := by
     unfold kwEnd at h
@@ -383,5 +407,36 @@ theorem l1_walk_agrees (len : Word) (word : Word → Word) (pgd va : Word) :
         have := safe t e h
         rw [hk] at this
         exact kernelLeaf_of_kwEnd len e this.symm
+
+/-- The memory of `walk.txt`'s `found` case, 16 KiB: the root table in page 0 and one table in
+each of pages 1 to 3 on the way to the leaf entry `0xd7` (page 0 with V R W U A D) for the address
+`0x80_8060_4000`. -/
+private def foundWord (a : Word) : Word :=
+  if a = 0x8 then 0x401 else if a = 0x1010 then 0x801 else if a = 0x2018 then 0xc01
+  else if a = 0x3020 then 0xd7 else 0
+
+/-- Part 1: the lane finds the entry, and kwemu's walk ends on it. -/
+example : Kwemu.walk (memOf 0x4000 foundWord) 0 0x80_8060_4000 = .leaf 0xd7 := by
+  rw [(l1_walk_agrees 0x4000 foundWord 0 0x80_8060_4000).1 0x3000 0xd7 (by decide)]
+  decide
+
+/-- Part 2: any word unaligned or outside the memory may change. -/
+example : Lane.leafEntry (memOf 0x4000 fun a =>
+      if a &&& 7 = 0 ∧ a.toNat + 8 ≤ (0x4000 : Word).toNat then foundWord a else 0x53)
+      0 0x80_8060_4000 =
+    Lane.leafEntry (memOf 0x4000 foundWord) 0 0x80_8060_4000 :=
+  (l1_walk_agrees 0x4000 foundWord 0 0x80_8060_4000).2.1 _ fun _ ha hin => ite_eq_left ⟨ha, hin⟩
+
+/-- Part 3: the address 2^48. -/
+example : Lane.leafEntry (memOf 0x4000 foundWord) 0 0x1_0000_0000_0000 = none :=
+  (l1_walk_agrees 0x4000 foundWord 0 0x1_0000_0000_0000).2.2.1 (by decide)
+
+/-- Part 4: a page-aligned root. -/
+example : Kwemu.walk (memOf 0x4000 foundWord) 0 0x80_8060_4000 = .trap ∨
+    (∃ t e, Lane.leafEntry (memOf 0x4000 foundWord) 0 0x80_8060_4000 = some (t, e) ∧
+      Kwemu.walk (memOf 0x4000 foundWord) 0 0x80_8060_4000 = .leaf e) ∨
+    (Kwemu.walk (memOf 0x4000 foundWord) 0 0x80_8060_4000 = .fault ∧
+      Lane.walk (memOf 0x4000 foundWord) 0x4000 0 0x80_8060_4000 = .fault) :=
+  (l1_walk_agrees 0x4000 foundWord 0 0x80_8060_4000).2.2.2 (by decide) (by decide)
 
 end Wall

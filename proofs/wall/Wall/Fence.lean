@@ -187,7 +187,12 @@ translation tables", "Address tagging"):
 - HPD0 = HPD1 = 0 (bits 41, 42): APTable and UXNTable count, so the TTBR1 table descriptors take
   every EL0 right away below them.
 - DS = 0 (bit 59): descriptor bits 9:8 are shareability and output addresses end at bit 47, the
-  formats the model decodes. -/
+  formats the model decodes.
+
+These are conditions on TCR_EL1 alone, not the whole condition. TCR2_EL1, PIR_EL1, PIRE0_EL1,
+POR_EL1, POR_EL0 and SCTLR2_EL1 also bear on what AP and UXN mean, and Hypervisor.framework gives
+the lane no access to them; they are assumed without effect: effective TCR2_EL1 = 0, so no
+permission indirection and no permission overlays. -/
 def tcrOk (f : Features) (v : Word) : Bool :=
   field v 0 6 == 16 && field v 7 1 == 0 &&
     field v 8 2 == 0b01 && field v 10 2 == 0b01 && field v 12 2 == 0b11 &&
