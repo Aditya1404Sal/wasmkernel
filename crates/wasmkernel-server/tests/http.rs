@@ -9,6 +9,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -19,7 +20,9 @@ use tower::ServiceExt;
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::ServerConfig;
 use wasmkernel_server::http;
+use wasmkernel_server::idempotency::{self, Begin, Store};
 use wasmkernel_server::service::Service;
+use wasmkernel_server::settings::Requested;
 
 struct TempDir(PathBuf);
 
@@ -574,4 +577,68 @@ async fn a_dropped_request_is_not_run_twice() {
     let out = unb64(r.json()["stdout_b64"].as_str().unwrap());
     assert_eq!(String::from_utf8_lossy(&out).trim(), "1");
     send(&t.app, call("DELETE", "/v1/sandboxes/drop")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyed_request_in_flight_at_shutdown_keeps_its_answer() {
+    if std::env::var_os("WASMKERNEL_TEST_SET").is_none() {
+        eprintln!("skipped: set WASMKERNEL_TEST_SET");
+        return;
+    }
+    let dir = TempDir::new();
+    let cfg = config(&dir.0);
+    let svc = Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock)));
+    let (s, a) = (svc.clone(), cfg.accounts[0].clone());
+    let made = tokio::task::spawn_blocking(move || {
+        s.create(
+            &a,
+            Requested {
+                name: Some("s".into()),
+                ..Default::default()
+            },
+        )
+    });
+    made.await.unwrap().unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(http::serve(listener, svc.clone(), async move {
+        let _ = stopped.await;
+    }));
+    let body = br#"{"script":"echo x >> /root/n; sleep 2"}"#;
+    let head = format!(
+        "POST /v1/sandboxes/s/run HTTP/1.1\r\nhost: localhost\r\n\
+         authorization: Bearer {KEY_A}\r\nidempotency-key: slow\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    let conn = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut conn = std::net::TcpStream::connect(addr).unwrap();
+        conn.write_all(head.as_bytes()).unwrap();
+        conn.write_all(body).unwrap();
+        conn
+    });
+    let conn = conn.await.unwrap();
+    // The command runs; the client goes away, then the shutdown starts.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(conn);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    // As the binary does: the sandboxes go once the server has drained.
+    let s = svc.clone();
+    tokio::task::spawn_blocking(move || s.shutdown())
+        .await
+        .unwrap();
+
+    let store = Store::new(&cfg.state_dir);
+    let hash = idempotency::request_hash("POST", "/v1/sandboxes/s/run", body);
+    let Begin::Replay(answer) = store.begin("test-a", "slow", &hash).await else {
+        panic!("no answer was stored");
+    };
+    let text = String::from_utf8_lossy(&answer.body).to_string();
+    assert_eq!(answer.status, 200, "{text}");
+    let v: Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(v["exit"], json!({"kind": "status", "code": 0}), "{text}");
 }

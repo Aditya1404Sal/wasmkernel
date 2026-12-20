@@ -6,7 +6,7 @@
 //! restarts; every change to it is written through a temporary file, a sync and a rename.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -52,6 +52,8 @@ struct Item {
     entry: Option<Entry>,
     /// A delete runs: lookups answer none, and the file still has it.
     deleting: bool,
+    /// Calls on the sandbox now (`acquire`): an expiry leaves it.
+    in_use: u32,
 }
 
 struct State {
@@ -79,7 +81,8 @@ pub struct Registry {
     /// The `changes` the file holds. Taken before `state`, and held while the file is written, so
     /// writes are in order and a lookup never waits for the disk.
     written: Mutex<u64>,
-    /// False when an unreadable file could not be set aside: it is never written over.
+    /// False when the file was there but unusable: it is never written over, and no name is
+    /// reserved.
     writable: bool,
     /// Told when a delete ends (its entry goes, or the delete is cancelled).
     deleted: Condvar,
@@ -91,6 +94,24 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn key(account: &str, name: &str) -> Key {
     (account.to_string(), name.to_string())
+}
+
+/// A call's hold on an entry; while one is held, `begin_expire` leaves the entry.
+pub struct InUse<'a> {
+    registry: &'a Registry,
+    key: Key,
+    id: u64,
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.registry.state);
+        if let Some(item) = state.items.get_mut(&self.key)
+            && item.id == self.id
+        {
+            item.in_use = item.in_use.saturating_sub(1);
+        }
+    }
 }
 
 /// A name held for a create or fork until `commit`; its drop frees an uncommitted name.
@@ -152,7 +173,8 @@ impl Drop for Reservation<'_> {
 
 impl Registry {
     /// The registry in `path`; none there is an empty one. A file that cannot be read or parsed
-    /// is renamed to `<path>.bad-<unix seconds>` and the registry starts empty.
+    /// fails closed: it stays as it is, a copy goes to `<path>.bad-<unix seconds>`, no sandbox is
+    /// found and none can be made until an operator fixes it.
     pub fn load(path: impl Into<PathBuf>) -> Registry {
         let path = path.into();
         let (entries, writable) = match read(&path) {
@@ -161,17 +183,16 @@ impl Registry {
                 let stamp = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
-                let aside = PathBuf::from(format!("{}.bad-{stamp}", path.display()));
-                let moved = fs::rename(&path, &aside);
                 eprintln!(
-                    "wasmkernel-server: the registry {} is unusable ({why}); {}",
+                    "wasmkernel-server: the registry {} is unusable ({why}); {}; no sandbox is \
+                     served or made until it is fixed",
                     path.display(),
-                    match &moved {
-                        Ok(()) => format!("kept as {}, starting empty", aside.display()),
-                        Err(e) => format!("it could not be set aside ({e}): no change is written"),
+                    match set_aside(&path, stamp) {
+                        Ok(copy) => format!("a copy is in {}", copy.display()),
+                        Err(e) => format!("no copy was made ({e})"),
                     }
                 );
-                (Vec::new(), moved.is_ok())
+                (Vec::new(), false)
             }
         };
         let mut items = BTreeMap::new();
@@ -182,6 +203,7 @@ impl Registry {
                 id: next_id,
                 entry: Some(entry.clone()),
                 deleting: false,
+                in_use: 0,
             };
             items.insert((entry.account, entry.name), item);
         }
@@ -199,7 +221,11 @@ impl Registry {
     }
 
     /// Holds `name` for the account, or `NameTaken` when any entry, reservation or delete has it.
+    /// An unusable file refuses at once, before anything starts.
     pub fn reserve(&self, account: &str, name: &str) -> Result<Reservation<'_>, ServiceError> {
+        if !self.writable {
+            return Err(self.unusable());
+        }
         let mut state = lock(&self.state);
         if state.items.contains_key(&key(account, name)) {
             return Err(ServiceError::NameTaken(format!("the name {name} is taken")));
@@ -245,6 +271,7 @@ impl Registry {
                 id,
                 entry: None,
                 deleting: false,
+                in_use: 0,
             },
         );
         Reservation {
@@ -261,6 +288,24 @@ impl Registry {
         let state = lock(&self.state);
         let item = state.ready(account, name)?;
         Some((item.id, item.entry.clone()?))
+    }
+
+    /// The entry, its id and a hold on it for a call; none while it is reserved or being deleted.
+    pub fn acquire(&self, account: &str, name: &str) -> Option<(u64, Entry, InUse<'_>)> {
+        let mut state = lock(&self.state);
+        let k = key(account, name);
+        let item = state
+            .items
+            .get_mut(&k)
+            .filter(|i| i.entry.is_some() && !i.deleting)?;
+        let (id, entry) = (item.id, item.entry.clone()?);
+        item.in_use += 1;
+        let hold = InUse {
+            registry: self,
+            key: k,
+            id,
+        };
+        Some((id, entry, hold))
     }
 
     /// Whether the entry `id` is still there and not being deleted.
@@ -280,6 +325,16 @@ impl Registry {
             .take_while(|((a, _), _)| a == account)
             .filter(|(_, i)| !i.deleting)
             .filter_map(|(_, i)| i.entry.clone())
+            .collect()
+    }
+
+    /// Every entry with its id, but those reserved or being deleted.
+    pub fn ready(&self) -> Vec<(u64, Entry)> {
+        lock(&self.state)
+            .items
+            .values()
+            .filter(|i| !i.deleting)
+            .filter_map(|i| Some((i.id, i.entry.clone()?)))
             .collect()
     }
 
@@ -352,6 +407,25 @@ impl Registry {
         Some((item.id, entry))
     }
 
+    /// Marks the entry `id` as being deleted when no call holds it and `expired` says so of it as
+    /// it is now.
+    pub fn begin_expire(
+        &self,
+        account: &str,
+        name: &str,
+        id: u64,
+        expired: impl FnOnce(&Entry) -> bool,
+    ) -> Option<Entry> {
+        let mut state = lock(&self.state);
+        let item = state.items.get_mut(&key(account, name))?;
+        if item.id != id || item.deleting || item.in_use > 0 {
+            return None;
+        }
+        let entry = item.entry.clone().filter(|e| expired(e))?;
+        item.deleting = true;
+        Some(entry)
+    }
+
     /// Ends a delete that failed: the entry is found again.
     pub fn cancel_delete(&self, account: &str, name: &str, id: u64) {
         let mut state = lock(&self.state);
@@ -379,13 +453,17 @@ impl Registry {
         self.persist()
     }
 
+    fn unusable(&self) -> ServiceError {
+        ServiceError::Internal(format!(
+            "the registry {} was unusable at start and is not written",
+            self.path.display()
+        ))
+    }
+
     /// Writes the entries, unless a later write has them already.
     fn persist(&self) -> Result<(), ServiceError> {
         if !self.writable {
-            return Err(ServiceError::Internal(format!(
-                "the registry {} was unusable and is not written",
-                self.path.display()
-            )));
+            return Err(self.unusable());
         }
         let mut written = lock(&self.written);
         let (changes, bytes) = {
@@ -410,6 +488,28 @@ impl Registry {
         })?;
         *written = changes;
         Ok(())
+    }
+}
+
+/// Copies the file to `<path>.bad-<stamp>`, or to `<path>.bad-<stamp>-<n>` when an earlier copy
+/// has that name: none is written over.
+fn set_aside(path: &Path, stamp: u64) -> io::Result<PathBuf> {
+    let bytes = fs::read(path)?;
+    let mut n = 0u32;
+    loop {
+        let aside = match n {
+            0 => format!("{}.bad-{stamp}", path.display()),
+            n => format!("{}.bad-{stamp}-{n}", path.display()),
+        };
+        match OpenOptions::new().write(true).create_new(true).open(&aside) {
+            Ok(mut file) => {
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                return Ok(PathBuf::from(aside));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -651,22 +751,63 @@ mod tests {
     }
 
     #[test]
-    fn an_unusable_file_is_set_aside_and_the_registry_starts_empty() {
+    fn an_entry_in_use_is_not_expired() {
+        let t = Tmp::new("expire");
+        let reg = Registry::load(t.0.join("registry.json"));
+        let mut r = reg.reserve("a", "x").unwrap();
+        let id = r.commit(entry("a", "x")).unwrap();
+        drop(r);
+        let (got, _, hold) = reg.acquire("a", "x").unwrap();
+        assert_eq!(got, id);
+        assert!(reg.begin_expire("a", "x", id, |_| true).is_none());
+        drop(hold);
+        assert!(reg.begin_expire("a", "x", id, |_| false).is_none());
+        assert!(reg.begin_expire("a", "x", id + 1, |_| true).is_none());
+        let gone = reg.begin_expire("a", "x", id, |_| true);
+        assert_eq!(gone, Some(entry("a", "x")));
+        assert!(reg.acquire("a", "x").is_none() && reg.ready().is_empty());
+        // Still in the file until its removal.
+        assert_eq!(reg.entries().len(), 1);
+    }
+
+    #[test]
+    fn an_unusable_file_fails_closed_and_is_copied_aside() {
         let t = Tmp::new("bad");
         let path = t.0.join("registry.json");
         fs::write(&path, b"{ not json").unwrap();
         let reg = Registry::load(&path);
         assert!(reg.entries().is_empty());
+        // Nothing is made, and the file stays as it is for the operator.
+        assert!(matches!(
+            reg.reserve("a", "x"),
+            Err(ServiceError::Internal(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"{ not json");
+        let again = Registry::load(&path);
+        assert!(again.reserve("a", "x").is_err());
         let aside: Vec<_> = fs::read_dir(&t.0)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| n.starts_with("registry.json.bad-"))
             .collect();
-        assert_eq!(aside.len(), 1);
-        assert_eq!(fs::read(t.0.join(&aside[0])).unwrap(), b"{ not json");
-        let mut r = reg.reserve("a", "x").unwrap();
-        r.commit(entry("a", "x")).unwrap();
-        assert_eq!(Registry::load(&path).entries().len(), 1);
+        assert_eq!(aside.len(), 2, "{aside:?}");
+        for a in &aside {
+            assert_eq!(fs::read(t.0.join(a)).unwrap(), b"{ not json");
+        }
+    }
+
+    #[test]
+    fn a_copy_aside_in_the_same_second_takes_a_new_name() {
+        let t = Tmp::new("aside");
+        let path = t.0.join("registry.json");
+        fs::write(&path, b"one").unwrap();
+        let first = set_aside(&path, 42).unwrap();
+        fs::write(&path, b"two").unwrap();
+        let second = set_aside(&path, 42).unwrap();
+        assert_eq!(first, t.0.join("registry.json.bad-42"));
+        assert_eq!(second, t.0.join("registry.json.bad-42-1"));
+        assert_eq!(fs::read(&first).unwrap(), b"one");
+        assert_eq!(fs::read(&second).unwrap(), b"two");
     }
 
     #[test]

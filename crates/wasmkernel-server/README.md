@@ -70,3 +70,25 @@ Errors are `{"error": {"kind", "message"}}`:
 
 Request bodies may be up to about 22 MiB: a file or stdin of the library's 16 MiB cap, as base64
 for stdin.
+
+## Lifetimes, caps and usage
+
+A temporary sandbox is deleted once it has been idle for its `idle_minutes`, or at its plan's
+`max_age_secs`; a kept one stays until `DELETE`. A restart drops every temporary sandbox and
+keeps the kept ones, each on the kernel set it was made with, so keep that set in `[kernel_sets]`
+while a kept sandbox uses it. SIGINT or SIGTERM stops the server cleanly: no new request, the open
+ones end and their keyed answers are stored, then every running kept sandbox is saved.
+
+A live sandbox is a temporary one, or a kept one whose machine runs. A create or fork that would
+take the live sandboxes over the server's `max_cpus`, `max_memory_mib` or `max_disk_mib` is
+`503 server-full`; over the plan's `max_live`, or a keep over `max_kept` or `max_kept_bytes`
+(bytes on disk), is `429 quota`, with the numbers in the message.
+
+Usage goes to `<state_dir>/usage/YYYY-MM-DD.jsonl` (the UTC day), one JSON line per event:
+`{"at", "event", "account", "name", "cpus", "memory_mib", "disk_mib", "duration_ms"?,
+"kept_bytes"?}`, `at` in Unix seconds. The events are `create`, `delete`, `keep`, `run` (with its
+duration) and a `sample` of each live sandbox every minute (with a kept one's bytes).
+
+A `registry.json` that does not parse is left as it is, with a copy beside it
+(`registry.json.bad-<unix seconds>`): until it is fixed, the service finds no sandbox and makes
+none.

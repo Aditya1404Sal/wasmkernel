@@ -6,7 +6,8 @@
 //! `spawn_blocking`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes, to_bytes};
@@ -20,6 +21,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use wasmkernel_sandbox::{Exit, StateView};
 
 use crate::auth;
@@ -39,12 +42,82 @@ const BODY_LIMIT: usize = MAX_FILE_BYTES / 3 * 4 + (1 << 20);
 struct App {
     service: Arc<Service>,
     store: Arc<Store>,
+    detached: Arc<Detached>,
+}
+
+/// The keyed calls running in tasks of their own, which outlive a client that went away.
+#[derive(Default)]
+struct Detached {
+    running: Mutex<usize>,
+    ended: Notify,
+}
+
+/// One running keyed call; its drop counts it out.
+struct Running(Arc<Detached>);
+
+impl Detached {
+    fn begin(self: &Arc<Self>) -> Running {
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Running(self.clone())
+    }
+
+    fn count(&self) -> usize {
+        *self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns once none runs.
+    async fn none(&self) {
+        loop {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            ended.await;
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = self.0.running.lock().unwrap_or_else(|e| e.into_inner());
+        *running -= 1;
+        if *running == 0 {
+            self.0.ended.notify_waiters();
+        }
+    }
 }
 
 pub fn router(service: Arc<Service>) -> Router {
+    app(service).0
+}
+
+/// Serves the API on `listener` until `stop` completes. Then it takes no new request, lets the
+/// open ones end, and returns once every keyed call has stored its answer, also one whose
+/// client went away: only then may the service shut down.
+pub async fn serve(
+    listener: TcpListener,
+    service: Arc<Service>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let (router, detached) = app(service);
+    let served = axum::serve(listener, router)
+        .with_graceful_shutdown(stop)
+        .await;
+    detached.none().await;
+    served
+}
+
+fn app(service: Arc<Service>) -> (Router, Arc<Detached>) {
     let store = Store::new(&service.config().state_dir);
-    let app = App { service, store };
-    Router::new()
+    let detached = Arc::new(Detached::default());
+    let app = App {
+        service,
+        store,
+        detached: detached.clone(),
+    };
+    let router = Router::new()
         .route("/v1/sandboxes", post(create).get(list))
         .route("/v1/sandboxes/{name}", get(show).delete(delete))
         .route("/v1/sandboxes/{name}/run", post(run))
@@ -55,7 +128,8 @@ pub fn router(service: Arc<Service>) -> Router {
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not-found", "no such route") })
         .layer(middleware::from_fn_with_state(app.clone(), gate))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(app)
+        .with_state(app);
+    (router, detached)
 }
 
 struct ApiError {
@@ -179,7 +253,9 @@ async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
     };
     // The service call cannot be cancelled, so its answer must be stored even when the client
     // goes away: the work runs in its own task, and dropping this future only detaches it.
+    let running = app.detached.begin();
     let task = tokio::spawn(async move {
+        let _running = running;
         let (head, body) = next.run(req).await.into_parts();
         let body = to_bytes(body, usize::MAX).await.ok()?;
         let answer = Answer {
@@ -457,6 +533,23 @@ async fn account(State(app): State<App>, Extension(account): Extension<Account>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn none_waits_for_every_running_call() {
+        let d = Arc::new(Detached::default());
+        d.none().await;
+        let (a, b) = (d.begin(), d.begin());
+        let waiter = {
+            let d = d.clone();
+            tokio::spawn(async move { d.none().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(a);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        drop(b);
+        waiter.await.unwrap();
+    }
 
     #[test]
     fn an_internal_error_shows_no_detail() {

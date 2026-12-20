@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -81,6 +82,8 @@ impl ProfileKey {
 struct Profile {
     sandboxes: Sandboxes,
     owners: Mutex<HashMap<String, Owner>>,
+    /// Calls in the profile now (`Profiles::using`); `close_idle` leaves it open meanwhile.
+    in_use: AtomicUsize,
 }
 
 impl Profile {
@@ -96,6 +99,27 @@ impl Profile {
         // closes it (it holds no sandbox).
         let mut owners = lock(&self.owners);
         Ok(owners.entry(account.to_string()).or_insert(made).clone())
+    }
+}
+
+/// A call's hold on its profile; taken under the places' lock, so `close_idle` sees it.
+struct Held(Arc<Profile>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.in_use.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// An account's owner in a profile, held open for one call.
+pub struct Using {
+    owner: Owner,
+    _held: Held,
+}
+
+impl Using {
+    pub fn owner(&self) -> &Owner {
+        &self.owner
     }
 }
 
@@ -118,6 +142,8 @@ pub struct Profiles {
     clock: Arc<dyn Clock>,
     places: Mutex<HashMap<ProfileKey, Place>>,
     changed: Condvar,
+    /// Set by `shutdown`, under the places' lock: no profile opens after it.
+    shut: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -152,6 +178,7 @@ impl Profiles {
             clock,
             places: Mutex::new(HashMap::new()),
             changed: Condvar::new(),
+            shut: AtomicBool::new(false),
         }
     }
 
@@ -169,12 +196,19 @@ impl Profiles {
             .join("saves")
     }
 
-    /// The account's owner in the profile `key`, the profile made on first use.
+    /// The account's owner in the profile `key`, the profile made on first use. After
+    /// `shutdown`, `ServerFull`.
     pub fn owner(&self, key: &ProfileKey, account: &str) -> Result<Owner, ServiceError> {
+        self.using(key, account).map(|using| using.owner)
+    }
+
+    /// `owner`, with the profile held open until the returned value drops.
+    pub fn using(&self, key: &ProfileKey, account: &str) -> Result<Using, ServiceError> {
         // A profile closed between its lookup and the owner's making is made again.
         for _ in 0..3 {
-            match self.open(key)?.owner(account) {
-                Ok(owner) => return Ok(owner),
+            let held = self.open(key)?;
+            match held.0.owner(account) {
+                Ok(owner) => return Ok(Using { owner, _held: held }),
                 Err(LibError::OwnerClosed) => continue,
                 Err(e) => return Err(ServiceError::Internal(format!("owner {account}: {e}"))),
             }
@@ -194,13 +228,19 @@ impl Profiles {
         lock(&profile.owners).get(account).cloned()
     }
 
-    fn open(&self, key: &ProfileKey) -> Result<Arc<Profile>, ServiceError> {
+    /// The profile `key`, made on first use, held for the caller.
+    fn open(&self, key: &ProfileKey) -> Result<Held, ServiceError> {
         let mut places = self.lock();
         loop {
+            if self.shut.load(Ordering::SeqCst) {
+                return Err(ServiceError::ServerFull(
+                    "the server is shutting down".into(),
+                ));
+            }
             match places.get_mut(key) {
                 Some(Place::Open { profile, busy_at }) => {
                     *busy_at = self.clock.now();
-                    return Ok(profile.clone());
+                    return Ok(hold(profile));
                 }
                 Some(Place::Opening | Place::Closing) => {
                     places = self.changed.wait(places).unwrap_or_else(|e| e.into_inner());
@@ -221,18 +261,16 @@ impl Profiles {
         let profile = Arc::new(Profile {
             sandboxes,
             owners: Mutex::new(HashMap::new()),
+            in_use: AtomicUsize::new(0),
         });
         let busy_at = self.clock.now();
-        self.lock().insert(
-            key.clone(),
-            Place::Open {
-                profile: profile.clone(),
-                busy_at,
-            },
-        );
+        let mut places = self.lock();
+        let held = hold(&profile);
+        places.insert(key.clone(), Place::Open { profile, busy_at });
+        drop(places);
         guard.armed = false;
         self.changed.notify_all();
-        Ok(profile)
+        Ok(held)
     }
 
     /// The library config of the profile `key`.
@@ -267,8 +305,8 @@ impl Profiles {
         })
     }
 
-    /// Shuts down each profile that has had no live sandbox and no `owner` call for
-    /// `older_than`. Its saved states stay; the next `owner` call makes it again.
+    /// Shuts down each profile that has had no live sandbox, no call in it and no `owner` call
+    /// for `older_than`. Its saved states stay; the next `owner` call makes it again.
     pub fn close_idle(&self, older_than: Duration) {
         let now = self.clock.now();
         let closing: Vec<(ProfileKey, Arc<Profile>)> = {
@@ -278,8 +316,9 @@ impl Profiles {
                 let Place::Open { profile, busy_at } = place else {
                     continue;
                 };
-                // A count the library keeps in an atomic: no lock, no machine call.
-                if profile.sandboxes.stats().live > 0 {
+                // Counts kept in atomics: no lock, no machine call. A call in the profile (a base
+                // build, a restore) has no live sandbox yet.
+                if profile.in_use.load(Ordering::SeqCst) > 0 || profile.sandboxes.stats().live > 0 {
                     *busy_at = now;
                 } else if now.duration_since(*busy_at).unwrap_or_default() >= older_than {
                     idle.push((key.clone(), profile.clone()));
@@ -293,10 +332,18 @@ impl Profiles {
         self.close(closing);
     }
 
-    /// Shuts down every profile.
+    /// Shuts down every profile, also one being made or closed meanwhile; later calls answer
+    /// `ServerFull`.
     pub fn shutdown(&self) {
         let closing: Vec<(ProfileKey, Arc<Profile>)> = {
             let mut places = self.lock();
+            self.shut.store(true, Ordering::SeqCst);
+            while places
+                .values()
+                .any(|p| matches!(p, Place::Opening | Place::Closing))
+            {
+                places = self.changed.wait(places).unwrap_or_else(|e| e.into_inner());
+            }
             let open: Vec<(ProfileKey, Arc<Profile>)> = places
                 .iter()
                 .filter_map(|(key, place)| match place {
@@ -320,6 +367,12 @@ impl Profiles {
             self.changed.notify_all();
         }
     }
+}
+
+/// Holds `profile` for a call; under the places' lock.
+fn hold(profile: &Arc<Profile>) -> Held {
+    profile.in_use.fetch_add(1, Ordering::SeqCst);
+    Held(profile.clone())
 }
 
 /// The library's caps in one profile, set so that the plans' and the server's caps bind first.
