@@ -565,7 +565,9 @@ smp.wasm`.
   thread parks. `auto` switches a CPU on at 64 events in 1 ms of guest
   time and off after a slice with fewer than 4 events or 200 µs between an
   event and the next `run`, for at most max(1, host CPUs / 2 - 1) CPUs of
-  the machine at once; `off` keeps exits; `on` keeps every CPU on rings.
+  the machine at once; `off` keeps exits; `on` keeps every CPU on rings,
+  its ring thread polling between hands instead of parking (a host core
+  per CPU, for tests and measurements).
   `--stats` adds `ring on N, ring off N, ring events N, exit events N,
   withdrawn N, ring thread T s` to the lane line.
 - Signing: Hypervisor.framework needs the `com.apple.security.hypervisor`

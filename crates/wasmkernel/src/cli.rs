@@ -143,7 +143,8 @@ with the kernel's page tables at every entry (slow; for tests). --lane-rings
 picks how the lane's CPUs reach the kernel: auto (the default) moves a CPU
 with many events to a polled ring, which takes a second host core, and back
 when it computes or waits; off keeps every CPU on exits; on keeps every CPU
-on rings (tests, measurements). --stats adds a "[host] lane:" line.
+on rings, each holding its second core even while idle (tests,
+measurements). --stats adds a "[host] lane:" line.
 
 Interactive when stdin is a terminal (raw mode; Ctrl-] quits). With --input,
 the text is typed into the console (\n = Enter, ^C = Ctrl-C, {N} = pause N

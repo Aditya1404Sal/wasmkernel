@@ -149,7 +149,7 @@ mod thread {
 
     use super::{ANSWERED, Actor, IDLE, Move, POSTED, WITHDRAWN, contended, step};
     use crate::backend::{Backend, RawExit};
-    use crate::engine::Lane;
+    use crate::engine::{Lane, RingMode};
     use crate::hvf::HvfExit;
     use crate::layout::DataPage;
     use crate::stub::{EXIT_HVC, REASON_RING_FATAL};
@@ -178,6 +178,9 @@ mod thread {
         unsafe { AtomicU64::from_ptr(&raw mut (*data).ring_state) }
     }
 
+    /// `Shared::next` after a Quit.
+    const QUIT: u64 = u64::MAX;
+
     /// The kernel thread's orders to the ring thread.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Order {
@@ -193,6 +196,8 @@ mod thread {
         wake: Condvar,
         /// The ring vCPU is stopped and will not run before the next `Run`.
         parked: AtomicBool,
+        /// The last order's generation (`QUIT` for Quit), which a ring thread under `on` polls.
+        next: AtomicU64,
         /// The ring vCPU's kick handle, once made; Err: why it could not be made.
         made: Mutex<Option<Result<HvfExit, String>>>,
         made_cv: Condvar,
@@ -232,6 +237,7 @@ mod thread {
                 order: Mutex::new(Order::Park),
                 wake: Condvar::new(),
                 parked: AtomicBool::new(true),
+                next: AtomicU64::new(0),
                 made: Mutex::new(None),
                 made_cv: Condvar::new(),
                 fatal: Mutex::new(None),
@@ -279,6 +285,7 @@ mod thread {
             self.shared.parked.store(false, Ordering::Release);
             self.generation += 1;
             *lock(&self.shared.order) = Order::Run(self.generation);
+            self.shared.next.store(self.generation, Ordering::Release);
             self.shared.wake.notify_one();
         }
 
@@ -336,6 +343,7 @@ mod thread {
                 }
             }
             *lock(&self.shared.order) = Order::Quit;
+            self.shared.next.store(QUIT, Ordering::Release);
             self.shared.wake.notify_one();
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
@@ -377,8 +385,14 @@ mod thread {
                 return;
             }
         };
+        // Under `on` the thread stays awake between hands, so a resume never waits for a wake.
+        let awake = lane.rings_mode == RingMode::On;
         let mut seen = 0;
         loop {
+            let polled = awake.then(Instant::now);
+            while awake && s.next.load(Ordering::Acquire) == seen {
+                std::hint::spin_loop();
+            }
             {
                 let mut o = lock(&s.order);
                 loop {
@@ -395,7 +409,8 @@ mod thread {
                     break;
                 }
             }
-            let t = Instant::now();
+            // Under `on` the poll counts too: the thread held its core.
+            let t = polled.unwrap_or_else(Instant::now);
             // The kernel thread made the Hand: take it and run.
             let fatal = match advance(state, ANSWERED, Actor::Vcpu, Move::Take) {
                 Ok(_) => serve(s, lane, &mut v, index, offset, state),

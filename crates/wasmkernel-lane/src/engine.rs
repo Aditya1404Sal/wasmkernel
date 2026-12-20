@@ -35,7 +35,8 @@ pub enum RingMode {
     Auto,
     /// Exits only.
     Off,
-    /// Every CPU, whatever the rule and the cap (tests, measurements).
+    /// Every CPU, whatever the rule and the cap, each ring thread polling between hands instead
+    /// of parking: a host core per CPU (tests, measurements).
     On,
 }
 
