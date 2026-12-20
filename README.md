@@ -155,6 +155,8 @@ The tests and the CLI need the full set: a bundle, an SMP kernel, initramfs file
 
 See [AGENTS.md](AGENTS.md) for the layout, the rules, the checks and the environment of the real-kernel tests.
 
+On arm64 macOS the native lane runs guest user code on the real CPU; what its memory wall guarantees, and which parts are proven, tested or assumed, is in [docs/wall.md](docs/wall.md).
+
 ## Credit
 
 Based on [unkernel](https://github.com/pithings/unkernel). Its Node host was ported to Rust. The kernel and the emulator are unkernel's, under GPL-2.0, and the kernel set is a file the embedder supplies.

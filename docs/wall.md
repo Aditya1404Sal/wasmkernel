@@ -1,0 +1,302 @@
+# The native lane's wall
+
+On arm64 macOS a sandbox can run its programs on the native lane (`Config::cpu_engine`, or
+`--cpu-engine auto` or `native` on the command line): the guest's user code runs at EL0 on the real
+CPU, in a Hypervisor.framework VM, while the guest's Linux kernel stays in wasm and keeps all
+authority. Without the lane, kwemu, the arm64 emulator in the wasm kernel, runs that code. This
+page says what the lane guarantees about memory, what of that is proven, what is only tested, and
+what is assumed, so you can decide whether to trust it with code you did not write.
+
+"Proven" on this page means a theorem about a Lean 4 model of the lane's code, checked by Lean.
+The model is written from the Rust code in `crates/wasmkernel-lane` and from kwemu's page-table
+walk; the Rust code is tied to the model by test vectors that `cargo test` replays, not by a proof
+of the Rust source.
+
+## The claim
+
+Two walls:
+
+- **Outer wall.** A program on the native lane can only reach the memory of its own sandbox. It can
+  never reach the host, the lane's own code and data, or another sandbox. This holds whatever the
+  guest kernel writes into its page tables, so it holds also if an attacker controls the whole guest
+  kernel.
+- **Inner wall.** Inside the sandbox, a program gets exactly the access the sandbox kernel's page
+  tables give it, with the same rules as kwemu. When the kernel takes a page away and flushes, the
+  program loses the page before it runs again.
+
+The precise form of the inner wall is the "legal TLB" statement: every access that a program makes
+at a virtual address succeeds only if, at some earlier time, kwemu's walk of the kernel's tables
+allowed that access to that same page, and the kernel did not flush that address (or switch address
+space) on that CPU since then. kwemu's own software TLB gives the same guarantee, so the lane is
+never weaker than kwemu.
+
+The lane runs with top-byte-ignore for user addresses, so the CPU translates a tagged address as its
+untagged address, where kwemu refuses it. The inner wall is therefore stated on the untagged address
+(bits 55 to 0). A tagged address gets the same page with the same rights as its untagged address,
+never more.
+
+How far this is proven today: one translation (layer 1) and the fixed fence around the sandbox
+(layer 2) are proven. Taking access away (layer 3: the shadow pool over time, its flushes, and the
+legal TLB statement) is tested by replayed traces, proof to come. The outer wall's half about the
+lane's own code and data rests on layer 3 too; the next section says which part rests on what.
+
+### Known differences from kwemu
+
+- Tagged addresses, as above: the lane translates them as their untagged address; kwemu refuses
+  them.
+- A root table address that is not 8-aligned: the lane refuses every address, where kwemu reads
+  the root entry with an unaligned load. A root entry whose address (root plus 8 times the index)
+  wraps past 2^64: the lane refuses that address, where kwemu reads the wrapped address. Linux
+  always uses a page-aligned root, where neither can happen.
+- A walk that would read outside the memory: kwemu's wasm load traps there, the lane refuses the
+  fill. A leaf whose page does not lie wholly inside the memory: the lane refuses it.
+- kwemu adds its `phys_base` to every table and page address. The lane maps physical address `pa`
+  at the VM's address `pa` and never reads `phys_base`: it assumes 0, which the kernel sets. Nothing
+  checks this while a machine runs.
+
+## What is proven
+
+The model and the proofs are in `proofs/wall/` (Lean 4 v4.37.1 with its own library only, no
+Mathlib). Every theorem below is in the namespace `Wall`. Each has, next to it, an `example` that
+applies it to a concrete case where its hypotheses hold (a real PTE, memory length and CPU count),
+so none is true only because its hypotheses can never hold. The descriptor constants the layer-1
+theorems are stated with are pinned as literal words in `WallTest/Constants.lean`.
+
+Layer 1, one translation (`shadow.rs`: `leaf_entry`, `kernel_leaf`, `leaf_attr`, `walk`, `judge`):
+
+| Claim | Theorem | File |
+|---|---|---|
+| Rights. For every 64-bit kernel PTE `e` and memory length: if Arm's EL0 rules let the shadow leaf the lane builds from `e` (`leaf_attr(kernel_leaf(len, e))`) make an access, then `e` is valid and kwemu's rules let `e` make it: a read needs R, U and A; a write needs W, U, A and D; an instruction fetch needs X, U and A; W without R is refused. | `l1_rights` | `Wall/Layer1.lean` |
+| Inside. Such a leaf maps the page `e` points at, and that page lies wholly inside the memory. | `l1_inside` | `Wall/Layer1.lean` |
+| Below the host. With a memory of at most 4 GiB, that page ends at or below address 2^32, where the host-only region starts. | `l1_below_host` | `Wall/Layer1.lean` |
+| Shape. Apart from its output address, AP and UXN, such a leaf is exactly `0x0020_0000_0000_0f03`: a 4 KiB page descriptor with AttrIndx 0, inner shareable, AF, nG and PXN, and no other bit (no contiguous bit, no DBM, no software bit). | `l1_shape` | `Wall/Layer1.lean` |
+| Progress. If kwemu allows an access through a valid PTE whose page lies inside a memory of at most 4 GiB, `leaf_attr` gives a leaf, the lane's own test (`Walk::allows`) passes, and Arm's rules allow the access through that leaf. | `l1_progress` | `Wall/Layer1.lean` |
+| Walk. For every memory content, root table address and virtual address: an entry the lane's walk finds is the entry kwemu's walk ends on, and kwemu does not trap there; the lane's answer depends only on 8-aligned words inside the memory; the lane refuses every address at or above 2^48; and when the root entry's address is 8-aligned and does not wrap, kwemu traps, or both find the same entry, or both refuse. | `l1_walk_agrees` | `Wall/Layer1.lean` |
+| Check mode. For each access Arm lets EL0 make through a descriptor that check mode's `judge` accepted, the kernel's leaf allows that access, and the descriptor maps the leaf's page. | `l1_judge_sound` | `Wall/Layer1.lean` |
+
+Layer 2, the outer fence (`layout.rs`: `HostLayout`; `vm.rs`: `check_memory`, `stage2_maps`,
+`el1_table_words`, `fixed_registers`, `tcr`, `sctlr`; `vcpu.rs`: `ttbr0`; `shadow.rs`:
+`table_desc`):
+
+| Claim | Theorem | File |
+|---|---|---|
+| The stage-2 map. For 1 to 64 CPUs and every memory the lane accepts (a whole number of 16 KiB units, at most 4 GiB): every mapping is 16 KiB aligned and not empty, the host-only slots start at or above 2^32 and end at or below 2^36, and no two mappings share a byte. | `l2_stage2_disjoint` | `Wall/Layer2.lean` |
+| The stage-2 rights. Stage 2 maps exactly the memory at address 0 (read, write, execute) and the host-only slots, and each slot is the stub (read, execute), the EL1 tables (read), a CPU's data page (read, write) or a CPU's shadow pool (read). So no slot is both writable and executable, and the pages that hold the CPU's translation tables (the EL1 tables and the pools) are read-only. | `l2_stage2_rights` | `Wall/Layer2.lean` |
+| TTBR1. For 1 to 64 CPUs and a stub of up to four pages, every word the lane stores for TTBR1 lies, 8-aligned, in the four table pages of the tables slot. Each word of the three upper levels is a table descriptor with APTable = 01, UXNTable = 1 and nothing else in bits 59 to 63, and links a page of the same slot; each word of the last level has AP[1] = 0 and UXN = 1, so Arm's rules give EL0 no right through it. | `l2_ttbr1_no_el0` | `Wall/Layer2.lean` |
+| The roots. CPU `c`'s TTBR0 has the first page of its own pool as its base address and ASID `c + 1`; TTBR1 has the first page of the tables slot as its base address. | `l2_ttbr_roots` | `Wall/Layer2.lean` |
+| TTBR0's descriptors. Every leaf `leaf_attr` builds for a memory of at most 4 GiB ends at or below the start of every host-only slot, whatever the CPU count. For 1 to 64 CPUs, the table descriptor `table_desc` builds for any page of a CPU's pool (up to 32 MiB) links a page wholly inside that CPU's own pool slot, which stage 2 maps read-only. | `l2_ttbr0_inside` | `Wall/Layer2.lean` |
+| Registers. For each of the 16 combinations of the host features the probe reads, the TCR_EL1 and SCTLR_EL1 values the lane writes have every bit the claims depend on (listed below). | `l2_registers` | `Wall/Layer2.lean` |
+| ASIDs. For up to 64 CPUs, CPU `i`'s ASID `i + 1` is never 0, is below 256 (it fits an 8-bit ASID) and is no other CPU's. | `l2_asids` | `Wall/Layer2.lean` |
+
+The register bits `l2_registers` checks, each with its reason in `Wall/Fence.lean`: in TCR_EL1,
+T0SZ = T1SZ = 16, EPD0 = EPD1 = 0, inner shareable write-back walks for both halves, 4 KiB granules
+for both, A1 = 0, IPS from 36 to 48 bits, AS set exactly when the CPU has 16-bit ASIDs, TBI0 = 1,
+HA = HD = 0, HPD0 = HPD1 = 0 and DS = 0; in SCTLR_EL1, M = 1, C = 1, WXN = 0 and EE = 0. These are
+the registers the lane writes. Others it cannot write also bear on AP and UXN; they are assumed
+(item 3a below).
+
+Layer 3, taking access away (`shadow.rs`: `Shadow` with its fills, clears, drop for room and
+re-level; `merge` and `tlb_words`):
+
+| Claim | Status | File |
+|---|---|---|
+| The pool invariant: every word of the shadow pool is zero, a leaf `leaf_attr` built, or a table descriptor `table_desc` built that links a table of the next level down; every change that removes or changes a valid entry queues a TLB operation that covers it; and the legal TLB statement. | tested by replayed traces, proof to come | `Wall/Shadow.lean`, `Wall/Tlb.lean` (the exact model, no theorem yet) |
+
+Tested here means: on every replayed trace, a real `Shadow` makes the same choices as the model and
+leaves the same words in its pool, and `merge` and `tlb_words` give what the model gives (next
+section). The layer-3 claims are to be stated and proven on that model; none is proven yet.
+
+The stub flushes at most 32 pages one by one (`tlb_words` keeps the first 32 of a page list). Every
+page list the lane queues today has at most 32 pages: `clear_range` gives at most 32 pages or a
+flush by ASID, an upgrade gives one page, `clear_all` gives nothing or a flush by ASID, and `merge`
+turns two lists longer than 32 pages together into a flush by ASID. This holds by inspection of
+those producers; it is to be proven with layer 3.
+
+How the walls rest on these:
+
+- The outer wall, against the host and other sandboxes. Stage 2 is the only path from the VM to the
+  host's memory, and it maps the sandbox's own memory and the host-only slots, nothing else
+  (`l2_stage2_rights`, `l2_stage2_disjoint`). So no code in the VM, at EL0 or EL1, reaches any other
+  host memory, another sandbox's included. This rests on the CPU and Hypervisor.framework (items 1
+  and 2 below), and on `Vm::open` mapping exactly the list `stage2_maps` gives and `Vm::remap` its
+  first entry (read from the code; the list itself is tested).
+- The outer wall, against the lane's own slots. EL0 reaches a slot only through stage 1. TTBR1 gives
+  EL0 nothing (`l2_ttbr1_no_el0`, `l2_ttbr_roots`; the last step, from those words to "no EL0 access
+  to any TTBR1 address", is Arm's hierarchical permissions with HPD1 = 0, an argument in the
+  theorem's comment, not a Lean proof; with FEAT_E0PD the lane also sets E0PD1, so the CPU refuses
+  EL0's TTBR1 accesses before any walk). TTBR0 is the CPU's shadow root in its own read-only pool
+  (`l2_ttbr_roots`, `l2_stage2_rights`); every leaf the lane builds ends at or below 2^32, since
+  `check_memory` refuses a memory over 4 GiB (`l1_below_host`, `l2_ttbr0_inside`), and every table
+  descriptor it builds links its own pool (`l2_ttbr0_inside`). That the pool holds only these
+  words, each table descriptor at the right level, over every sequence of fills, clears, drops and
+  re-levels, is layer 3: tested by replayed traces, proof to come.
+- The inner wall, for one translation: the lane never grants more than kwemu (the first part of
+  `l1_walk_agrees`, `l1_rights`, `l1_inside`), and grants what kwemu grants up to the known
+  differences (`l1_progress`, the last part of `l1_walk_agrees`). Taking a page away, and the legal
+  TLB statement, are layer 3; they also assume the stub runs the queued flush (item 3 below) and the
+  kernel flushes (item 7 below).
+
+Choices in the model:
+
+- `Arm.el0Page` gives a descriptor the most rights any setting of TCR_EL1.HA and HD allows (it
+  ignores AF, and DBM makes a readable page writable), so every theorem that bounds what the CPU
+  grants holds also for the lane's real settings (HA = HD = 0).
+- The test knob `widen_next`, which exists only in test builds (`cfg(test)` or the `test-hooks`
+  feature) and widens one fill on purpose, is not in the model of `fill`: the proofs cover builds
+  without it.
+- `outside_memory`, with which the lane counts and logs a refused walk that met a table or a page
+  outside the memory, is a diagnostic. It is outside the model and outside the claim.
+- `judge` serves check mode (`--lane-check`), a diagnostic; `l1_judge_sound` says what an accepted
+  descriptor gives.
+
+## What is tested
+
+The model writes case files into `proofs/wall/vectors/` (`lake exe wall-vectors`); they are
+committed, and Rust tests named `wall_` read them with `include_str!` and replay each case against
+the real functions, so `cargo test` needs no Lean. `lake exe wall-vectors --check` regenerates the
+files in memory and fails if they differ from the committed ones. The `wall_` tests run in the
+default `cargo test`; none is ignored or gated by an environment variable or a feature. The tests in
+`src/wall.rs` have no platform gate: they run wherever the crate's tests run. The tests in
+`src/vm.rs` run on arm64 macOS only, like the rest of that module, through the cargo runner
+`scripts/macos-sign-run.sh`. File formats and case ids are in `proofs/wall/vectors/README.md`.
+
+| Vector file | Rust test | What it checks against the code | Hosts |
+|---|---|---|---|
+| `selftest.txt` | `wall_selftest_fnv` (`src/wall.rs`) | The reader and the FNV-1a 64 hash the other files use, against the model's: 19 cases. | every host |
+| `leaf.txt` | `wall_leaf_vectors` (`src/wall.rs`) | `kernel_leaf`, `leaf_attr`, `Walk::allows` and `judge` on 29,040 cases: every value of the PTE's eight low bits for each of six address classes (the memory's first page, its last page, the page past its end, the last page below 2^32, the page at 2^48, every PPN bit set) and five high-bit classes, with each access; and 2,000 random PTE and length pairs with each access. Also that Arm's right for the access is there exactly when `fill` would map the page. | every host |
+| `walk.txt` | `wall_walk_vectors` (`src/wall.rs`) | `leaf_entry` and `walk` on 11 named cases (each way the walk refuses, a leaf found, the boundaries at 2^47 and 2^48, the wrapping and the unaligned root) and 2,000 random memories; and that an entry the lane finds is where kwemu's walk ends. | every host |
+| `fence.txt` | `wall_slot_vectors` (`src/wall.rs`) | `HostLayout`'s slots and their rights, for every CPU count from 1 to 64. | every host |
+| `fence.txt` | `wall_fence_vectors` (`src/vm.rs`) | `stage2_maps` for every CPU count from 1 to 64 and three memory lengths, and `el1_table_words` for every CPU count and stubs of 1 to 4 pages (the real stub's size among them). | arm64 macOS |
+| `fence.txt` | `wall_register_vectors` (`src/vm.rs`) | The TCR_EL1 and SCTLR_EL1 values in the register list a vCPU gets (`fixed_registers`) for all 16 feature combinations, each register set once. | arm64 macOS |
+| `fence.txt` | `wall_ttbr_vectors` (`src/vm.rs`) | `ttbr0` for every CPU of every layout, and the TTBR0_EL1 and TTBR1_EL1 entries of the register list. | arm64 macOS |
+| `tlbops.txt` | `wall_tlbop_vectors` (`src/wall.rs`) | `merge` for every pair of 44 small operations (none, a flush by ASID, a flush of the VM, page lists of 0 to 40 pages) and the data-page words `tlb_words` gives the stub for each. | every host |
+| `traces.txt` | `wall_trace_vectors` (`src/wall.rs`) | A real `Shadow` against the exact model: 326 traces (6 made by hand, one per path of the pool, and 320 random) of 34,766 operations (`fill`, writes to the kernel's tables, `clear_range`, `clear_all`, `take_pending`, `take_batched`), comparing what each call returns and, after it, a hash of every word of the pool. | every host |
+
+The trace test also asserts that the traces reach the paths that matter, counting from what the
+code returns and from the memory each fill reads: at least 50 `take_pending` results of each of a
+flush by ASID (which only a drop for room leaves) and a flush of the VM (which only a re-level
+leaves), and 50 fills the model marks as each; at least 500 writes to the kernel's tables between
+operations; at least 100 fills whose walk loads its root entry and then meets a table outside the
+memory; and at least 50 fills whose walk meets a table at an address in the pool's range of VM
+addresses. In this tree: 489 and 120 `take_pending` results, 793 and 125 marked fills, 4,954
+writes, 4,240 fills meeting a table outside the memory, and 2,981 meeting a table in the pool's
+range.
+
+## What is assumed
+
+The proofs and the tests rest on these:
+
+1. The CPU follows the Arm Architecture Reference Manual for EL0 permissions, table walks, the TLB
+   and walk caches, and TLBI (including: an invalid entry is never cached; TLBI by ASID and TLBI by
+   VA without "last level" also remove walk-cache entries for that ASID or address; IS variants
+   reach every core of the inner shareable domain that Hypervisor.framework runs vCPUs on).
+2. Hypervisor.framework applies stage 2 as mapped and keeps the VM's TLB state correct when it moves
+   a vCPU between cores.
+3. The EL1 stub does what its specification in the model says: it runs the queued TLB operation,
+   then `dsb ish`, before it returns to EL0; it only ever returns to EL0t (never to EL1 with a
+   guest-chosen state); it never writes EL0 addresses; it is the only EL1 code.
+
+   3a. System registers the lane does not write keep values that leave AP and UXN with the meaning
+   the model gives them (no permission indirection, no permission overlays). The lane writes
+   TCR_EL1 and SCTLR_EL1 itself (layer 2). The registers left are the ones Hypervisor.framework
+   gives it no access to, named here: TCR2_EL1, PIR_EL1, PIRE0_EL1, POR_EL1, POR_EL0 and
+   SCTLR2_EL1. A probe on one Mac (macOS 26.6.2) found: `hv_vcpu_get_sys_reg` and
+   `hv_vcpu_set_sys_reg` return `HV_BAD_ARGUMENT` for each; the VM reads ID_AA64MMFR3_EL1 as 0; and
+   an MRS or MSR of any of them at EL1 takes an exception with EC 0x0 (unknown reason). So nothing
+   in the VM can set them. The assumption is that they have no effect on the VM's EL1&0 regime:
+   effective TCR2_EL1 = 0, so neither permission indirection (PIR_EL1, PIRE0_EL1) nor permission
+   overlays (POR_EL1, POR_EL0) apply. One argument would narrow this: with HCRX_EL2.TCR2En = 0, EL1
+   accesses to TCR2_EL1 trap to EL2 and the effective value of its fields is 0, which the exceptions
+   and ID_AA64MMFR3_EL1 = 0 fit. It is not confirmed against the manual, so the plain assumption
+   stands.
+
+   3b. Only the host writes a CPU's shadow pool, and only while that CPU's vCPU is stopped.
+
+   3c. The Lean text of Arm's rules (EL0 permissions, walks, TLB, walk caches, TLBI) is a faithful
+   reading of the Arm Architecture Reference Manual. Nothing tests it; it rests on review against
+   the manual's sections, which the Lean files cite by title.
+
+   3d. The Lean text of kwemu's `translate` (unkernel commit d972500, `src/emu/kwemu.zig`) is a
+   faithful reading of it. kwemu is not in this repository, so no test checks this; it rests on
+   review against that source. A functional cross-check: the lane's machine tests run kwtest, the
+   guest test program that passes on kwemu, on the lane.
+4. The host Rust code outside the modelled functions is memory-safe and checks every guest address
+   through `GuestView` (tested by the existing suites, not proven).
+5. wasmtime isolates the guest kernel's wasm, as it does without the lane.
+6. Lean's kernel is sound. Proofs by `bv_decide` and `native_decide` also trust Lean's compiler
+   (see the axioms below).
+7. For the inner wall only: the guest kernel flushes after it removes or narrows a mapping, as Linux
+   does on real hardware.
+
+Also read from the code, and neither proven nor tested:
+
+- `Vm::open` maps exactly the list `stage2_maps` gives, and `Vm::remap` maps its first entry, the
+  memory, in place of the old one (the list itself is tested).
+- Each CPU's shadow is made over that CPU's own pool slot (`Runner::new`), and the vCPU's TTBR0 is
+  built from that shadow's root. (That a new `Shadow`'s root is its pool's first page is asserted
+  for every trace.)
+- The host-only region starts as zeroed memory (one anonymous mapping), so every table entry the
+  lane has not written is zero.
+- kwemu's `phys_base` is 0 (see the known differences).
+
+## What is not claimed
+
+- No proof of the Rust source itself. The proofs are about the Lean model; the Rust code is tied to
+  the model by the replayed vectors.
+- No proof of the EL1 stub's assembly, of Hypervisor.framework, of the CPU, or of wasmtime. They are
+  in the trusted base above.
+- No side channels (caches, timing, speculation). The claim is about architectural access only.
+- No availability claim: a program can use all of its CPU time; time slices and the watchdog
+  handle that.
+- No instruction-cache coherence. It is correctness inside one sandbox, tested by the lane's suites,
+  not proven here.
+- No proof that the guest kernel itself is correct. The outer wall does not need it; the inner wall
+  is stated relative to the kernel's tables and flushes, as on real hardware.
+- No layer 3 proof yet (above), and nothing about the polled-ring mode, which is not built in this
+  tree: everything here is for the mode in which the host writes a CPU's pool only while its vCPU is
+  stopped.
+
+## The axioms
+
+Lean's `#print axioms` lists every axiom a theorem rests on. For the theorems above it lists only:
+
+- `propext`, `Classical.choice` and `Quot.sound`, Lean's standard axioms;
+- axioms named `<declaration>._native.bv_decide.ax_<n>` or
+  `<declaration>._native.native_decide.ax_<n>`. Lean v4.37.1 adds one for each check that
+  `bv_decide` or `native_decide` runs as compiled code; each says that the compiled check returned
+  true. Trusting them means trusting Lean's compiler and runtime, the trust that
+  `Lean.ofReduceBool` stands for (item 6 above).
+
+No theorem depends on `sorryAx`, and the Lean files declare no axiom. `WallTest/Axioms.lean` pins
+each theorem's list with `#guard_msgs`, so `lake build` fails if one changes. The lists, each name
+starting with `Wall.`:
+
+| Theorem | Axioms besides `propext`, `Classical.choice` and `Quot.sound` |
+|---|---|
+| `l1_rights` | `l1_rights._native.bv_decide.ax_1_42`, `ax_1_47` and `ax_1_52` of the same |
+| `l1_inside` | `l1_inside._native.bv_decide.ax_1_42` |
+| `l1_below_host` | `l1_below_host._native.bv_decide.ax_1_5`, `l1_inside._native.bv_decide.ax_1_42` |
+| `l1_shape` | `l1_shape._native.bv_decide.ax_1_42` |
+| `l1_progress` | `l1_progress._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52, 58, 63, 68, 73, 78, 83, 88, 93, 98 |
+| `l1_judge_sound` | `l1_judge_sound._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52, 57, 62, 67, 72, 77, 82 |
+| `l1_walk_agrees` | `entry_addr._native.bv_decide.ax_1_10` and `ax_1_5`, `index_le._native.bv_decide.ax_1_5`, `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`, `pte_table._native.bv_decide.ax_1_40` and `ax_1_45` (helpers in `Wall/Layer1.lean`) |
+| `l2_stage2_disjoint` | `slots_checked._native.native_decide.ax_1_1` (a helper in `Wall/Layer2.lean`) |
+| `l2_stage2_rights` | none, and not `Classical.choice` either |
+| `l2_ttbr1_no_el0` | `el1_checked._native.native_decide.ax_1_1` (a helper in `Wall/Layer2.lean`) |
+| `l2_ttbr_roots` | `l2_ttbr_roots._native.bv_decide.ax_1_16` |
+| `l2_ttbr0_inside` | `l1_below_host._native.bv_decide.ax_1_5`, `l1_inside._native.bv_decide.ax_1_42`, `table_desc_oa._native.bv_decide.ax_1_11` and `ax_1_5` (a helper in `Wall/Layer2.lean`) |
+| `l2_registers` | none |
+| `l2_asids` | none |
+
+## How to re-run
+
+1. Install Lean's toolchain manager: `brew install elan-init`. The first `lake` command in
+   `proofs/wall/` downloads the toolchain pinned in `proofs/wall/lean-toolchain`
+   (`leanprover/lean4:v4.37.1`); the project has no other dependency.
+2. In `proofs/wall/`: `lake build` checks the model, every proof and `example`, the axiom pins and
+   the constant pins, and builds the vector writer. It prints no warning.
+3. In `proofs/wall/`: `lake exe wall-vectors --check` regenerates every vector file in memory and
+   exits 0 if each matches the committed one (1, naming the first file and line that differ,
+   otherwise). `lake exe wall-vectors --dump <file> <case-id>` prints one case in full.
+4. From the repository root: `cargo test -p wasmkernel-lane wall_` replays every vector file against
+   the Rust code (no Lean needed). On arm64 macOS it includes the `src/vm.rs` tests.

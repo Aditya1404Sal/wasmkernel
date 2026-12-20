@@ -587,10 +587,22 @@ replay them need no Lean.
   `lake exe wall-vectors --dump <file> <case-id>` prints the full state of
   one case. The file formats and case ids are in `vectors/README.md`.
 - A change to the model regenerates the vectors and commits them with it.
-- The Rust side is `crates/wasmkernel-lane/src/wall.rs` (`#[cfg(test)]`):
-  its `wall_` tests read the files with `include_str!` and run on every
-  host in the default `cargo test`;
+- `lake build` also builds `WallTest`: it pins each main theorem's
+  `#print axioms` output and the descriptor constants the proofs are
+  stated with, so a new axiom (a `sorry` among them) fails the build.
+- The Rust side is the tests named `wall_`, which read the files with
+  `include_str!`. Those in `crates/wasmkernel-lane/src/wall.rs` (selftest,
+  leaf, walk, slot, TLB-operation and trace vectors) have no platform gate
+  and run on every host. Those in `src/vm.rs` (`wall_fence_vectors`,
+  `wall_register_vectors`, `wall_ttbr_vectors`) replay the stage-2 map
+  list, the TTBR1 words and the vCPU register list, and run on arm64 macOS
+  only, like the rest of that module.
   `cargo +stable test -p wasmkernel-lane wall_` runs them alone.
+- The `wall_` tests run in the default `cargo test`: never mark one
+  `#[ignore]` or gate it behind an environment variable or a feature. A red
+  one means the model or the code changed the wall: find which, then change
+  the code, the model, its proofs and the vectors together, and
+  `docs/wall.md` if what it says changed.
 
 ## JIT
 
@@ -2815,6 +2827,11 @@ cargo +stable build -p wasmkernel-guest --target wasm32-wasip2 --features wasmcl
 cargo +stable test --release -p wasmkernel-sandbox -p wasmkernel-wit --all-features -- --show-output --test-threads=2
 cargo +stable test --workspace --exclude wasmkernel-guest --all-features -- --show-output --test-threads=4
 ```
+
+The last test line runs the `wall_` vector tests of `wasmkernel-lane`
+(see "Wall proof"). For a change to `proofs/wall/`, or to code its vectors
+cover, also run from `proofs/wall/`: `lake build`, which must print no
+warning, and `lake exe wall-vectors --check`, which must exit 0.
 
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
 
