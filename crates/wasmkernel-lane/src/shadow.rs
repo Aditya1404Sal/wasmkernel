@@ -270,9 +270,10 @@ pub(crate) struct TlbWords {
     pub pages: Vec<u64>,
 }
 
-/// The data-page words for `op`. Queued page lists hold at most MAX_TLBI_PAGES pages:
-/// `clear_range` gives at most TLBI_PAGES or Asid, an upgrade one page, `clear_all` None or
-/// Asid, and `merge` turns appended lists longer than MAX_TLBI_PAGES into Asid.
+/// The data-page words for `op`. A page list longer than MAX_TLBI_PAGES becomes a flush by
+/// ASID, as in `merge`, so the words never flush less than `op` asks. No producer queues one
+/// today: `clear_range` gives at most TLBI_PAGES or Asid, an upgrade one page, `clear_all` None
+/// or Asid, and `merge` turns appended lists longer than MAX_TLBI_PAGES into Asid.
 pub(crate) fn tlb_words(op: TlbOp) -> TlbWords {
     let mut w = TlbWords {
         vm_flush: 0,
@@ -284,9 +285,8 @@ pub(crate) fn tlb_words(op: TlbOp) -> TlbWords {
         TlbOp::None => {}
         TlbOp::Vm => w.vm_flush = 1,
         TlbOp::Asid => w.asid_flush = 1,
-        TlbOp::Pages(mut p) => {
-            // Drops no page while queued lists hold at most MAX_TLBI_PAGES (above).
-            p.truncate(MAX_TLBI_PAGES);
+        TlbOp::Pages(p) if p.len() > MAX_TLBI_PAGES => w.asid_flush = 1,
+        TlbOp::Pages(p) => {
             w.tlbi_count = p.len() as u64;
             w.pages = p;
         }
@@ -1529,6 +1529,19 @@ mod tests {
             TlbOp::Pages(vec![GROUP + 7 * P])
         );
         assert_eq!(s.clear_range(5, 5), TlbOp::None);
+    }
+
+    #[test]
+    fn a_page_list_past_the_stub_limit_becomes_an_asid_flush() {
+        let words = |n: u64| tlb_words(TlbOp::Pages((0..n).map(|k| GROUP + k * P).collect()));
+        let at_limit = words(MAX_TLBI_PAGES as u64);
+        assert_eq!(
+            (at_limit.asid_flush, at_limit.tlbi_count),
+            (0, MAX_TLBI_PAGES as u64)
+        );
+        let past = words(MAX_TLBI_PAGES as u64 + 1);
+        assert_eq!((past.vm_flush, past.asid_flush, past.tlbi_count), (0, 1, 0));
+        assert!(past.pages.is_empty());
     }
 
     #[test]

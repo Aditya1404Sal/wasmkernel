@@ -87,47 +87,30 @@ example : Stub.entry ⟨false, false, (List.range 33).map (BitVec.ofNat 64 <| ·
     [.aside1is 1] := by
   decide
 
-/-- The stub's flush for an operation of at most `MAX_PAGES` pages removes everything the operation
-asks to remove. -/
-theorem stub_entry_covers_op (op : TlbOp) (asid : Word) (c : Hw.Cache)
-    (hfit : ∀ p, op = .pages p → p.length ≤ Tlb.MAX_PAGES) :
+/-- The stub's flush for an operation removes everything the operation asks to remove, whatever
+its page count: `Tlb.words` turns a page list longer than `MAX_PAGES` into a flush by ASID. -/
+theorem stub_entry_covers_op (op : TlbOp) (asid : Word) (c : Hw.Cache) :
     op.Removed asid (Hw.run (Stub.entry (Tlb.words op) asid) c) := by
   have h := stub_entry_covers (Tlb.words op) asid c
   cases op with
   | none => trivial
   | pages p =>
-    have hp : (Tlb.words (.pages p)).pages = p := List.take_of_length_le (hfit p rfl)
-    have h3 := h.2.2
-    rw [hp] at h3
-    exact h3
+    by_cases hp : p.length > Tlb.MAX_PAGES
+    · have hw : Tlb.words (.pages p) = ⟨false, true, []⟩ := ite_eq_left hp
+      rw [hw] at h ⊢
+      exact fun v _ => (h.2.1 rfl).noPage v
+    · have hw : Tlb.words (.pages p) = ⟨false, false, p⟩ := ite_eq_right hp
+      rw [hw] at h ⊢
+      exact h.2.2
   | asid => exact h.2.1 rfl
   | vm => exact h.1 rfl
 
-/-- The bound is needed: `Tlb.words` keeps the first `MAX_PAGES` pages of a list. For 33 pages,
-32 times page 0 and then page 1, the stub flushes page 0 only, and a leaf entry the CPU holds for
-page 1 stays. -/
+/-- 33 pages, 32 times page 0 and then page 1: the stub flushes by ASID, so a leaf entry the CPU
+held for page 1 is gone too. -/
 example :
-    ¬ (TlbOp.pages (List.replicate 32 0 ++ [0x1000])).Removed 1
-        (Hw.run (Stub.entry (Tlb.words (.pages (List.replicate 32 0 ++ [0x1000]))) 1)
-          ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩) := by
-  have hops : Stub.entry (Tlb.words (.pages (List.replicate 32 0 ++ [0x1000]))) 1 =
-      List.replicate 32 (.vae1is 1 0) := by
-    decide +kernel
-  have hkeep : ∀ n,
-      Hw.run (List.replicate n (.vae1is 1 0)) ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩ =
-        ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩ := by
-    intro n
-    induction n with
-    | zero => rfl
-    | succ n ih =>
-      have h1 : Hw.apply (.vae1is 1 0) ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩ =
-          ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩ := by
-        decide
-      rw [List.replicate_succ, Hw.run_cons, h1, ih]
-  rw [hops, hkeep]
-  intro h
-  have hg := (h 0x1000 (List.mem_append.2 (Or.inr (List.mem_singleton_self _)))).1 _
-    (List.mem_singleton_self _) (by decide) rfl
-  exact absurd hg (by decide)
+    Stub.entry (Tlb.words (.pages (List.replicate 32 0 ++ [0x1000]))) 1 = [.aside1is 1] ∧
+      Hw.run (Stub.entry (Tlb.words (.pages (List.replicate 32 0 ++ [0x1000]))) 1)
+          ⟨[⟨1, 1, 3, 0x0060_0000_0000_2f43⟩], []⟩ = ⟨[], []⟩ := by
+  decide
 
 end Wall

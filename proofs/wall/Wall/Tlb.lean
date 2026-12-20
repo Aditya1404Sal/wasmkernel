@@ -46,13 +46,13 @@ structure Words where
   pages : List Word
   deriving DecidableEq, Repr
 
-/-- `tlb_words`: the words `prepare_entry` writes for an operation; a page list keeps its first
-`MAX_PAGES` pages. -/
+/-- `tlb_words`: the words `prepare_entry` writes for an operation; a page list longer than
+`MAX_PAGES` becomes a flush by ASID, as in `merge`. -/
 def words : TlbOp → Words
   | .none => ⟨false, false, []⟩
   | .vm => ⟨true, false, []⟩
   | .asid => ⟨false, true, []⟩
-  | .pages p => ⟨false, false, p.take MAX_PAGES⟩
+  | .pages p => if p.length > MAX_PAGES then ⟨false, true, []⟩ else ⟨false, false, p⟩
 
 end Tlb
 
