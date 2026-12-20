@@ -86,7 +86,7 @@ Layer 2, the outer fence (`layout.rs`: `HostLayout`, `memory_len`; `vm.rs`: `che
 
 | Claim | Theorem | File |
 |---|---|---|
-| The stage-2 map. For 1 to 64 CPUs and every memory the lane accepts (`memoryOk`: a whole number of 16 KiB units, at most 4 GiB): every mapping is 16 KiB aligned and not empty, the host-only slots start at or above 2^32 and end at or below 2^36, and no two mappings share a byte. | `l2_stage2_disjoint` | `Wall/Layer2.lean` |
+| The stage-2 map. For 1 to 64 CPUs and every memory length the lane accepts (`memoryOk`: a whole number of 16 KiB units, at most 4 GiB; the lane also refuses a base that is not 16 KiB aligned): every mapping is 16 KiB aligned and not empty, the host-only slots start at or above 2^32 and end at or below 2^36, and no two mappings share a byte. | `l2_stage2_disjoint` | `Wall/Layer2.lean` |
 | The stage-2 rights. Stage 2 maps exactly the memory at address 0 (read, write, execute) and the host-only slots, and each slot is the stub (read, execute), the EL1 tables (read), a CPU's data page (read, write) or a CPU's shadow pool (read). So no slot is both writable and executable, and the pages that hold the CPU's translation tables (the EL1 tables and the pools) are read-only. | `l2_stage2_rights` | `Wall/Layer2.lean` |
 | TTBR1. For 1 to 64 CPUs and a stub of up to four pages, every word the lane stores for TTBR1 lies, 8-aligned, in the four table pages of the tables slot. Each word of the three upper levels is a table descriptor with APTable = 01, UXNTable = 1 and nothing else in bits 59 to 63, and links a page of the same slot; each word of the last level has AP[1] = 0 and UXN = 1, so Arm's rules give EL0 no right through it. | `l2_ttbr1_no_el0` | `Wall/Layer2.lean` |
 | The roots. CPU `c`'s TTBR0 has the first page of its own pool as its base address and ASID `c + 1`; TTBR1 has the first page of the tables slot as its base address. | `l2_ttbr_roots` | `Wall/Layer2.lean` |
@@ -115,8 +115,9 @@ re-level; `merge` and `tlb_words`):
 Tested against the model means: on every replayed trace, a real `Shadow` makes the same choices as
 the model and leaves the same words in its pool, and `merge` and `tlb_words` give what the model
 gives (next section). The pool invariant is checked on the real pool's words at the start of every
-trace and after every operation that can change them, so it holds on the model's states too. The
-layer-3 claims are to be stated and proven on that model; none is proven yet.
+trace and after every operation that can change them, so it also holds on the model's states along
+those traces; no theorem covers other states yet. The layer-3 claims are to be stated and proven on
+that model; none is proven yet.
 
 The stub flushes at most 32 pages one by one (`tlb_words` keeps the first 32 of a page list). Every
 page list the lane queues today has at most 32 pages: `clear_range` gives at most 32 pages or a
