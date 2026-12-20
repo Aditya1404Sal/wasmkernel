@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+# The service config for the end-to-end acceptance run. `run.sh config` prints it with
+# ${ACC_STATE} (the state folder) and ${ACC_KERNEL_SET} (the kernel set's folder) filled in, for
+# the service's --config. The keys of the two accounts ("test-a-key" and "test-b-key") are for
+# local tests only; the file stores their SHA-256. Neither account lists a host of its own, so
+# the plan's mirrors are all a sandbox can reach.
+
+listen = "127.0.0.1:7878"
+state_dir = "${ACC_STATE}"
+kernel_set = "d972500+d7.1"
+
+[kernel_sets]
+"d972500+d7.1" = "${ACC_KERNEL_SET}"
+
+[server]
+max_cpus = 32
+max_memory_mib = 32768
+max_disk_mib = 262144
+
+[templates]
+minimal = ""
+python = "/etc/kw-apk-enable && apk add python3 py3-pip"
+
+[plans.dev]
+max_cpus = 4
+max_memory_mib = 2048
+max_disk_mib = 8192
+max_time_limit_secs = 1800
+max_idle_secs = 86400
+max_age_secs = 86400
+max_live = 6
+max_kept = 5
+max_kept_bytes = 10737418240
+network = "mirrors"
+templates = ["minimal", "python"]
+
+[[accounts]]
+id = "test-a"
+key_sha256 = "eb400d2e8b477a0bd03cdfdf5d89b3a7f56dabd09b4b98cf721525574bc35733"
+plan = "dev"
+hosts = []
+
+[[accounts]]
+id = "test-b"
+key_sha256 = "e5d8fae85accded8f57f25063551f7543128d2131b04c4ad55444e624a0167f6"
+plan = "dev"
+hosts = []

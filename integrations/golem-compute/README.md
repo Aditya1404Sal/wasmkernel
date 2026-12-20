@@ -29,7 +29,37 @@ Every command takes the account's key as the secret `--api-key` and an optional 
 | `list` | | the account's sandboxes with their settings and state |
 
 Each command records its result with Golem's durability, so a replay returns it without calling
-the server again; the key is revealed only when the call runs. Golem adds an `idempotency-key`
-header to every outgoing request, so a retry of a call gets the server's first answer. The
+the server again; the key is revealed only when the call runs. At the Golem version the acceptance
+ran on (b1031f68), the agent's oplog records the request with its `authorization` header, so
+anyone who can read the oplog can read the key. Golem adds an `idempotency-key` header to every
+outgoing request, but that key comes from the call's place in the oplog: when Golem dies while a
+call is in flight, the call runs again after the restart under a new key. The acceptance saw a
+`run` run twice and a `create` make two sandboxes, and the agent got the second answer. The
 server's error kinds become `ComputeError` cases: setting and name errors are usage errors
 (exit 2), the rest runtime errors (exit 1).
+
+## Acceptance
+
+`acceptance/` runs the spec's eight scenarios on a local Golem: `config.toml` is the
+`wasmkernel-server` config (accounts `test-a` and `test-b`, plan `dev`), `agent/` is the test
+agent `ComputeTester`, and `run.sh` calls it and prints PASS or FAIL per scenario. `run.sh`
+starts nothing; its header lists what must run first and the hooks it calls to restart the
+service and Golem. `run.sh config` prints the service config with the state folder and the
+kernel set's folder filled in.
+
+- The agent's `golem-rust` is the one of the Golem checkout whose `golem-cli` builds it, because
+  that CLI generates the tool client against it. Cargo takes no variables in a path, so
+  `agent/Cargo.toml` names a checkout `golem-wt-compute` beside this repository; change the path
+  for another checkout.
+- `golem-cli` takes the topmost `golem.yaml` above its folder, so build and deploy the agent with
+  `-A acceptance/agent/golem.yaml`.
+- An agent that calls the tool with its key in the secret `compute_key` needs these five card
+  lines (`127.0.0.1:7878` is the server):
+
+  ```
+  tool(?component/compute) @ ?agent : invoke : *
+  network() @ ?agent : connect : 127.0.0.1:7878
+  config(?agent) @ ?agent : read : compute_key
+  secret(?env) @ ?agent : hold : compute_key
+  secret(?env) @ ?agent : reveal : compute_key
+  ```

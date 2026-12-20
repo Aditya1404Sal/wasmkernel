@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+[package]
+name = "acceptance_compute_tester"
+description = "The test agent of the compute tool's end-to-end acceptance run"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+
+[dependencies]
+compute-tool-guest-client = { path = "golem-temp/bridge-sdk/rust/internal/compute-tool-guest-client" }
+# The golem-cli of a Golem checkout generates the client against that checkout's golem-rust, so
+# the agent uses the same: a checkout at b1031f68 named golem-wt-compute beside this repository.
+golem-rust = { path = "../../../../../golem-wt-compute/sdks/rust/golem-rust", features = ["export_golem_agentic"] }
+serde_json = "1"
+

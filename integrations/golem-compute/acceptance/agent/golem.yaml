@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+# $schema: https://schema.golem.cloud/app/golem/2.0.0-dev.1/golem.schema.json
+manifestVersion: 2.0.0
+app: compute-acceptance
+
+components:
+  acceptance:compute-tester:
+    dir: "."
+    templates: rust
+    dependencies:
+      tools: [compute]
+
+# The release that `golem deploy` of integrations/golem-compute publishes as the local account.
+tools:
+  compute:
+    release: { account: initial@user, name: compute, version: "0.1.0" }
+
+agents:
+  ComputeTester:
+    tools:
+      compute:
+        secretKeysReadable: [compute_key, compute_key_b]
+        secretKeysRevealable: [compute_key, compute_key_b]
+    initialCard:
+      lowerBound:
+        positive:
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
+          - "tool(?component/compute) @ ?agent : invoke : *"
+          - "network() @ ?agent : connect : 127.0.0.1:7878"
+          - "config(?agent) @ ?agent : read : compute_key"
+          - "config(?agent) @ ?agent : read : compute_key_b"
+          - "secret(?env) @ ?agent : hold : compute_key"
+          - "secret(?env) @ ?agent : hold : compute_key_b"
+          - "secret(?env) @ ?agent : reveal : compute_key"
+          - "secret(?env) @ ?agent : reveal : compute_key_b"
+
+# The service's local test keys (see config.toml), not secrets.
+secretDefaults:
+  local:
+    compute_key: test-a-key
+    compute_key_b: test-b-key
+
+environments:
+  local:
+    server: local
+    componentPresets: release
+    tools:
+      defaults: []
