@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+#
+# The checks of AGENTS.md that run on Linux. The native lane's machine tests and the timing tests need a
+# real arm64 Mac, so they are not here.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push to a pull request stops the older run; every push to main is checked.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.98.0"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # The check's release tests build without the shipping profile's slow link.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c clippy,rustfmt -t wasm32-wasip2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --exclude wasmkernel-guest --all-targets -- -D warnings
+      - run: cargo clippy --workspace --exclude wasmkernel-guest --all-targets --all-features -- -D warnings
+      - run: cargo build -p wasmkernel-guest --target wasm32-wasip2
+      - run: cargo build -p wasmkernel-guest --target wasm32-wasip2 --features wasmcloud-names
+      - name: no async runtime in the core crates
+        run: |
+          for c in wasmkernel wasmkernel-sandbox; do
+            cargo tree -p $c -e normal,build --prefix none --format '{p}' > tree.txt
+            if grep -E '^(tokio|async-std|smol|futures-executor|wash|wasmcloud)' tree.txt; then exit 1; fi
+          done
+          if grep -rn 'async fn' crates/wasmkernel-sandbox/src; then exit 1; fi
+
+  golem-compute:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: integrations/golem-compute
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c clippy,rustfmt -t wasm32-wasip2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: integrations/golem-compute
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --target wasm32-wasip2 --release -- -D warnings
+      - run: cargo test --lib
+      - run: cargo build --target wasm32-wasip2 --release
+
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [release, core, crates]
+    env:
+      # One of the test files records its images' paths, so the folder has a fixed place.
+      F: /opt/wk-test
+      TEST_FILES: wasmkernel-test-files-1.tar.zst
+      TEST_FILES_SHA256: f674cf142623c3631c84429fe469625584b923b527508dbf420a17c9dfeaa9d4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -t wasm32-wasip2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.part }}
+      - name: kernel set and test files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download test-files-1 -R "$GITHUB_REPOSITORY" -p "$TEST_FILES" -D "$RUNNER_TEMP"
+          echo "$TEST_FILES_SHA256  $RUNNER_TEMP/$TEST_FILES" | sha256sum -c
+          sudo install -d -o "$USER" "$F" "$F/cache"
+          tar --zstd -xf "$RUNNER_TEMP/$TEST_FILES" -C "$F" --no-same-owner
+          K=$F/kernel
+          {
+            echo "UNKERNEL_TEST_KERNEL=$K/bundle/unkernel.wasm"
+            echo "UNKERNEL_TEST_SMP_KERNEL=$K/smp.wasm"
+            echo "UNKERNEL_TEST_SMP_BUNDLE=$K/bundle/unkernel.wasm"
+            echo "UNKERNEL_TEST_NODE_SNAPSHOTS=$F/snapshots"
+            echo "UNKERNEL_TEST_NODE_PROFILE=$F/snapshots"
+            echo "UNKERNEL_TEST_IMAGES=$F/images"
+            echo "UNKERNEL_TEST_GUEST_BIN=$F/guest-bin"
+            echo "UNKERNEL_DIR=$F/unkernel"
+            echo "UNKERNEL_CACHE_DIR=$F/cache/cli"
+            echo "WASMKERNEL_TEST_SET=$K"
+            echo "WASMKERNEL_TEST_SET_Q=$K"
+            echo "WASMKERNEL_TEST_CACHE=$F/cache/sandbox"
+          } >> "$GITHUB_ENV"
+          nproc; free -h; df -h .
+      - name: guest component for the wit tests
+        if: matrix.part != 'core'
+        run: |
+          P=crates/wasmkernel-wit/fixtures/agent-p3
+          cargo build --manifest-path $P/Cargo.toml --target wasm32-wasip2 --release
+          cargo build --manifest-path $P/Cargo.toml --target wasm32-wasip2 --release \
+            --features wasmcloud-names --target-dir $P/target/wasmcloud
+      - name: sandbox and wit tests, release
+        if: matrix.part == 'release'
+        run: scripts/check-tests.sh release 2 --release -p wasmkernel-sandbox -p wasmkernel-wit --all-features
+      - name: kwtest across JIT resets, release
+        if: matrix.part == 'release' && !cancelled()
+        run: |
+          for t in kwtest_passes_across_resets with_jit_reset_off_the_budget_behaves_as_before; do
+            scripts/check-tests.sh "$t" 1 --release -p wasmkernel --lib --all-features "resettest::$t"
+          done
+      - name: core tests
+        if: matrix.part == 'core'
+        run: scripts/check-tests.sh core 4 -p wasmkernel --all-features
+      - name: every other crate's tests
+        if: matrix.part == 'crates'
+        run: >-
+          scripts/check-tests.sh crates 4 --workspace --exclude wasmkernel-guest --exclude wasmkernel
+          --all-features
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-${{ matrix.part }}
+          path: target/check-logs
+          retention-days: 7
