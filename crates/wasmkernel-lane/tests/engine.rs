@@ -207,6 +207,7 @@ fn delta(after: &Stats, before: &Stats) -> Stats {
         exits_other: after.exits_other - before.exits_other,
         fills: after.fills - before.fills,
         batch_filled: after.batch_filled - before.batch_filled,
+        relevels: after.relevels - before.relevels,
         flushes: after.flushes - before.flushes,
         tlbi: after.tlbi - before.tlbi,
         icache_pages: after.icache_pages - before.icache_pages,
@@ -2381,8 +2382,13 @@ fn an_entry_owing_a_vm_flush_starts_with_ttbr0_walks_off() {
         r.syscall();
         let p = r.cpu.test_vm_flush_probe();
         assert_eq!(
-            (p.exit_entries, p.walks_off, p.ring_entries),
-            (1, 1, 0),
+            (
+                p.exit_entries,
+                p.walks_off,
+                p.ring_entries,
+                p.fills_owing_vm
+            ),
+            (1, 1, 0, 0),
             "{mode:?}: {p:?}"
         );
         let tcr = r.cpu.test_tcr().expect("the exit vCPU");
@@ -2430,6 +2436,7 @@ fn a_re_level_under_rings_waits_for_the_ring_vcpu_to_stop() {
     let (q, d) = (r.cpu.test_vm_flush_probe(), delta(&r.lane.stats(), &before));
     println!("re-level under rings: {q:?}, {d:?}");
     assert_eq!((q.relevels, q.relevels_ring_live), (1, 0), "{q:?}");
+    assert_eq!((q.fills_owing_vm, d.relevels), (0, 1), "{q:?}, {d:?}");
     assert_eq!(
         (q.exit_entries - p.exit_entries, q.walks_off - p.walks_off),
         (1, 1),
@@ -2444,4 +2451,39 @@ fn a_re_level_under_rings_waits_for_the_ring_vcpu_to_stop() {
     let d = delta(&r.lane.stats(), &before);
     assert_eq!(r.cpu.test_vm_flush_probe(), q, "{d:?}");
     assert!(r.cpu.test_in_ring_mode(), "{d:?}");
+}
+
+/// The same loads with rings off: the fill that re-levels maps nothing, the entry after it runs
+/// the VM flush, and EL0's second fault maps the page. No fill maps while the flush is owed.
+#[test]
+fn an_exit_mode_re_level_maps_only_after_the_vm_flush() {
+    let o = LaneOptions {
+        pool_bytes: 6 * PAGE as usize,
+        ..rings(RingMode::Off)
+    };
+    let Some(mut r) = rig_with(o) else { return };
+    r.start(CODE, &[a64::ldr_x(0, 1, 0), a64::svc(0), a64::b(-8)]);
+    let pages = [CODE + (2 << 20), CODE + (4 << 20), 1 << 30];
+    for (i, &va) in pages.iter().enumerate() {
+        r.k.map(va, pte::USER_R);
+        r.k.write_user(va, &(100 + i as u64).to_le_bytes());
+    }
+    let load = |r: &mut Rig, i: usize| {
+        r.k.regs_mut().x[1] = pages[i];
+        r.syscall();
+        assert_eq!(r.k.regs_mut().x[0], 100 + i as u64, "page {i}");
+        r.k.serve(SYSCALL);
+    };
+    load(&mut r, 0);
+    load(&mut r, 1);
+    let (p, before) = (r.cpu.test_vm_flush_probe(), r.lane.stats());
+    load(&mut r, 2);
+    let (q, d) = (r.cpu.test_vm_flush_probe(), delta(&r.lane.stats(), &before));
+    assert_eq!((q.relevels, q.fills_owing_vm), (1, 0), "{q:?}");
+    assert_eq!(d.relevels, 1, "{d:?}");
+    assert_eq!(
+        (q.exit_entries - p.exit_entries, q.walks_off - p.walks_off),
+        (1, 1),
+        "{q:?}"
+    );
 }

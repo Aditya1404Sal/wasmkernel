@@ -627,6 +627,7 @@ fn fill_text(f: Fill) -> String {
         Fill::Mapped { exec: false } => "mapped/-".into(),
         Fill::Upgraded { va } => format!("upgraded/0x{va:016x}"),
         Fill::Fault(a) => format!("fault/{}", access_text(a)),
+        Fill::Relevelled => "relevelled".into(),
     }
 }
 

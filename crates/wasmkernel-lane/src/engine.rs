@@ -91,6 +91,8 @@ pub struct VmFlushProbe {
     /// Fills that re-levelled the pool, and those of them made while the ring vCPU could run.
     pub relevels: u32,
     pub relevels_ring_live: u32,
+    /// Fills that mapped while a flush of the VM was owed.
+    pub fills_owing_vm: u32,
 }
 
 /// Declares `Stats` and the per-CPU atomic `Counters` with the same fields.
@@ -135,6 +137,8 @@ counters! {
     fills,
     /// Neighbours mapped by batch fills.
     batch_filled,
+    /// Fills that re-levelled the pool and mapped nothing.
+    relevels,
     /// `flush` and `set_pgd` calls.
     flushes,
     /// TLB invalidations the stub ran: one per page, or one by ASID or for the VM.

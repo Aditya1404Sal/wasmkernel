@@ -559,7 +559,7 @@ smp.wasm`.
 - `--lane-check` (needs `auto` or `native`) compares the shadow tables
   with the kernel's page tables at every entry and checks each new leaf a
   fill writes against its PTE; `--stats` adds `[host] lane: exits N
-  (...), fills N, ...`, with the check's counts when on.
+  (...), fills N, batch-filled N, re-levels N, ...`, with the check's counts when on.
 - Polled rings (`--lane-rings auto|off|on`, needs `auto` or `native`;
   `Options::lane_rings`). A CPU in ring mode has a second vCPU on its own
   ring thread (L1), made at its first switch and kept; the stub posts each

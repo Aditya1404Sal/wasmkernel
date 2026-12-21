@@ -268,6 +268,7 @@ fn the_stats_line_has_lane_counters() {
         exits_other: 1,
         fills: 40,
         batch_filled: 500,
+        relevels: 5,
         flushes: 6,
         tlbi: 7,
         icache_pages: 8,
@@ -284,7 +285,7 @@ fn the_stats_line_has_lane_counters() {
         ring_thread_ns: 1_200_000,
     };
     let want = "[host] lane: exits 30 (syscall 10, fault 2, fill 9, emulate 3, preempt 4, kick 1, \
-                other 1), fills 40, batch-filled 500, flushes 6, TLBI 7, icache pages 8, guest \
+                other 1), fills 40, batch-filled 500, re-levels 5, flushes 6, TLBI 7, icache pages 8, guest \
                 time 1.234 s, exit time 0.002 s, ring on 3, ring off 2, ring events 900, exit \
                 events 11, withdrawn 1, ring thread 0.001 s";
     assert_eq!(machine::lane_line(&s, false), want);

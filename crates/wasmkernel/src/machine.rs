@@ -709,7 +709,7 @@ pub(crate) fn lane_line(s: &Stats, check: bool) -> String {
     let secs = |ns: u64| to_fixed(ns, 1_000_000_000, 3);
     let mut line = format!(
         "[host] lane: exits {} (syscall {}, fault {}, fill {}, emulate {}, preempt {}, kick {}, \
-         other {}), fills {}, batch-filled {}, flushes {}, TLBI {}, icache pages {}, guest time \
+         other {}), fills {}, batch-filled {}, re-levels {}, flushes {}, TLBI {}, icache pages {}, guest time \
          {} s, exit time {} s, ring on {}, ring off {}, ring events {}, exit events {}, \
          withdrawn {}, ring thread {} s",
         s.exits,
@@ -722,6 +722,7 @@ pub(crate) fn lane_line(s: &Stats, check: bool) -> String {
         s.exits_other,
         s.fills,
         s.batch_filled,
+        s.relevels,
         s.flushes,
         s.tlbi,
         s.icache_pages,

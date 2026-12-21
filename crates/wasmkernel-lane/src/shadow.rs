@@ -229,6 +229,17 @@ pub(crate) enum Fill {
     Upgraded { va: u64 },
     /// The kernel's tables refuse the access: a FAULT event for the kernel.
     Fault(AccessKind),
+    /// The pool was re-levelled and nothing else was written: the VM flush runs before any fill.
+    Relevelled,
+}
+
+/// What `leaf_table` found for a fill.
+enum Leaf {
+    Table(usize),
+    /// It re-levelled the pool and stopped.
+    Relevelled,
+    /// No page for a table.
+    Full,
 }
 
 /// The TLB operation a change of the shadow needs before the next ERET.
@@ -429,8 +440,10 @@ impl Shadow {
         } else {
             want
         };
-        let Some(page) = self.leaf_table(va) else {
-            return Fill::Fault(a);
+        let page = match self.leaf_table(va) {
+            Leaf::Table(page) => page,
+            Leaf::Relevelled => return Fill::Relevelled,
+            Leaf::Full => return Fill::Fault(a),
         };
         let i = index(va, 0);
         let old = self.load(page, i);
@@ -684,8 +697,9 @@ impl Shadow {
     }
 
     /// The leaf table for `va`, made as needed. Short of tables, a fill drops the tree if no
-    /// level has a free page, and re-levels the pool (the pool invariant) if another level has.
-    fn leaf_table(&mut self, va: u64) -> Option<usize> {
+    /// level has a free page, and re-levels the pool (the pool invariant) if another level has;
+    /// a re-level writes nothing else, so no word changes level before the VM flush.
+    fn leaf_table(&mut self, va: u64) -> Leaf {
         if !self.fits(self.missing(va)) {
             if self.free.iter().all(Vec::is_empty) {
                 self.clear_all();
@@ -693,6 +707,7 @@ impl Shadow {
             }
             if !self.fits(self.missing(va)) {
                 self.relevel();
+                return Leaf::Relevelled;
             }
         }
         let mut page = 0;
@@ -701,13 +716,20 @@ impl Shadow {
             page = match self.child(self.load(page, i)) {
                 Some(child) => child,
                 None => {
-                    let child = self.alloc(level - 1)?;
+                    let Some(child) = self.alloc(level - 1) else {
+                        return Leaf::Full;
+                    };
                     self.store(page, i, self.table_desc(child));
                     child
                 }
             };
         }
-        Some(page)
+        Leaf::Table(page)
+    }
+
+    /// Whether a re-level left the pool waiting for the VM flush (`take_pending` clears it).
+    pub(crate) fn relevel_owed(&self) -> bool {
+        self.relevelled
     }
 
     /// Whether a fill of `va` that reaches `leaf_table` re-levels the pool (its choice, unmade).
@@ -991,6 +1013,16 @@ mod tests {
             }
             // SAFETY: inside the pool (checked above); the Shadow is idle meanwhile.
             Some(unsafe { self.base.add((off + i * 8) as usize).cast::<u64>().read() })
+        }
+
+        /// Every word of the pool.
+        fn words(&self) -> Vec<u64> {
+            (0..self.len as u64 / 8)
+                .map(|k| {
+                    let (ipa, i) = (POOL_IPA + k / 512 * P, k % 512);
+                    self.entry(ipa, i).expect("inside the pool")
+                })
+                .collect()
         }
 
         fn set_entry(&self, ipa: u64, i: u64, v: u64) {
@@ -1660,8 +1692,21 @@ mod tests {
         assert_eq!(s.fill(&m, pgd, far(0), Read), Fill::Mapped { exec: false });
         assert_eq!(s.take_pending(), TlbOp::None);
         assert!(s.would_relevel(far(1)));
-        assert_eq!(s.fill(&m, pgd, far(1), Read), Fill::Mapped { exec: false });
+        // The re-level writes only zeros: every word is what it was, or 0, until the VM flush.
+        let before = pool.words();
+        assert_eq!(s.fill(&m, pgd, far(1), Read), Fill::Relevelled);
+        for (k, (was, now)) in before.iter().zip(pool.words()).enumerate() {
+            assert!(
+                now == *was || now == 0,
+                "word {k}: 0x{was:x} became 0x{now:x}"
+            );
+        }
+        assert_eq!(pool.tables(s.root_ipa()), vec![(s.root_ipa(), 3)]);
+        assert_eq!(s.leaf(far(1)), None);
         assert_eq!(s.take_pending(), TlbOp::Vm);
+        assert_eq!(s.take_pending(), TlbOp::None);
+        // After the flush the same fill maps.
+        assert_eq!(s.fill(&m, pgd, far(1), Read), Fill::Mapped { exec: false });
         assert_eq!(s.take_pending(), TlbOp::None);
         assert_eq!(
             pool.leaves(s.root_ipa()),
@@ -2200,12 +2245,23 @@ mod tests {
                 let m = mem.view(t.len);
                 let (va, a) = (pick_va(&mut rng, &t), pick_access(&mut rng));
                 let told = s.would_relevel(va);
+                let words = pool.words();
                 let f = s.fill(&m, t.pgd, va, a);
                 let theirs = reference(&mem, t.len, t.pgd, va, a);
                 fills += 1;
                 let op = s.take_pending();
                 // Told exactly, but for a fill the kernel's tables refuse before any table is made.
                 let relevelled = op == TlbOp::Vm;
+                // A re-level writes only zeros, and maps nothing.
+                if relevelled {
+                    assert_eq!(f, Fill::Relevelled, "va 0x{va:x}");
+                    for (k, (was, now)) in words.iter().zip(pool.words()).enumerate() {
+                        assert!(
+                            now == *was || now == 0,
+                            "word {k}: 0x{was:x} became 0x{now:x}"
+                        );
+                    }
+                }
                 assert!(
                     told == relevelled || told && matches!(f, Fill::Fault(_)),
                     "va 0x{va:x}: told {told}, {op:?} after {f:?}"
@@ -2235,6 +2291,7 @@ mod tests {
                         assert_eq!(k, a);
                         assert_eq!(theirs, None, "va 0x{va:x} {a:?} faulted, kernel allows it");
                     }
+                    Fill::Relevelled => assert_eq!(s.leaf(va), None),
                 }
                 let bad = s.compare(&m, t.pgd);
                 assert!(bad.is_empty(), "compare: {bad:x?}");

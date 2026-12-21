@@ -512,7 +512,16 @@ impl Runner {
         Ok(())
     }
 
-    /// Maps `va` for `a` if the kernel's tables allow it; false for a refusal.
+    /// Whether the CPU owes a flush of the whole VM: queued, written for the next entry, or
+    /// not yet run by the stub.
+    fn owes_vm(&self) -> bool {
+        // SAFETY: this CPU's data page, read while no vCPU of the CPU runs past a stub exit.
+        let unrun = unsafe { (*self.data).vm_flush != 0 };
+        self.pending == TlbOp::Vm || self.shadow.relevel_owed() || unrun
+    }
+
+    /// Maps `va` for `a` if the kernel's tables allow it. While a flush of the VM is owed it
+    /// writes nothing, and the entry that runs the flush brings the fault again.
     fn fill(
         &mut self,
         lane: &Lane,
@@ -521,18 +530,28 @@ impl Runner {
         pgd: u64,
         va: u64,
         a: AccessKind,
-    ) -> Result<bool, String> {
+    ) -> Result<Filled, String> {
+        if self.owes_vm() {
+            return Ok(Filled::Retry);
+        }
         let relevel = self.shadow.would_relevel(va);
         // A re-level gives pages a new level under the ring vCPU's walks: it stops first.
         if relevel && self.mode == Mode::Ring {
             self.leave_ring(lane, slot)?;
         }
         let got = self.shadow.fill(m, pgd, va, a);
+        if got == Fill::Relevelled {
+            slot.c.relevels.fetch_add(1, Ordering::Relaxed);
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                self.probe.relevels += 1;
+                let live = matches!(&self.ring, Some(Ok(r)) if !r.is_parked());
+                self.probe.relevels_ring_live += u32::from(live);
+            }
+        }
         #[cfg(any(test, feature = "test-hooks"))]
-        if relevel && !matches!(got, Fill::Fault(_)) {
-            self.probe.relevels += 1;
-            let live = matches!(&self.ring, Some(Ok(r)) if !r.is_parked());
-            self.probe.relevels_ring_live += u32::from(live);
+        if matches!(got, Fill::Mapped { .. } | Fill::Upgraded { .. }) && self.owes_vm() {
+            self.probe.fills_owing_vm += 1;
         }
         slot.c
             .batch_filled
@@ -555,10 +574,11 @@ impl Runner {
                     self.code.push(va);
                 }
             }
-            Fill::Fault(_) => return Ok(false),
+            Fill::Relevelled => return Ok(Filled::Retry),
+            Fill::Fault(_) => return Ok(Filled::Refused),
         }
         slot.c.fills.fetch_add(1, Ordering::Relaxed);
-        Ok(true)
+        Ok(Filled::Mapped)
     }
 
     /// Makes the vCPU on this thread at the first run (L1), on the machine's vtimer offset,
@@ -915,9 +935,14 @@ impl Runner {
                 kind: AbortKind::Translation | AbortKind::Permission,
             } => {
                 let a = access(a);
-                if self.fill(lane, m, slot, pgd, far, a)? {
-                    count(&c.exits_fill);
-                    return Ok(Next::Again);
+                match self.fill(lane, m, slot, pgd, far, a)? {
+                    Filled::Mapped => {
+                        count(&c.exits_fill);
+                        return Ok(Next::Again);
+                    }
+                    // The entry runs the owed VM flush, then EL0 faults again.
+                    Filled::Retry => return Ok(Next::Again),
+                    Filled::Refused => {}
                 }
                 count(&c.exits_fault);
                 if shadow::outside_memory(m, pgd, far) {
@@ -964,6 +989,16 @@ impl Drop for Runner {
         }
         self.ring = None;
     }
+}
+
+/// What `Runner::fill` did.
+#[derive(Debug, PartialEq, Eq)]
+enum Filled {
+    Mapped,
+    /// The kernel's tables refuse the access.
+    Refused,
+    /// Nothing written: a flush of the VM is owed.
+    Retry,
 }
 
 /// Runs `v` (CPU `slot`'s exit or ring vCPU, made with vtimer `offset`) until it leaves through
@@ -1261,6 +1296,46 @@ mod tests {
         drop(cpu);
         drop(lane);
         drop(m2);
+        drop(m);
+    }
+
+    /// While a flush of the VM is owed (queued, or written and not yet run by the stub), a fill
+    /// writes nothing and asks for a retry; with none owed it maps.
+    #[test]
+    fn a_fill_while_a_vm_flush_is_owed_writes_nothing() {
+        let _g = VM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let m = Memory::new();
+        spinning_guest(&m);
+        // SAFETY: `m` outlives the Lane, dropped last below.
+        let lane = unsafe { crate::Lane::open(m.0, MEM, 1, LaneOptions::default()) }
+            .expect("a VM (signed test binary)");
+        let mut r = Runner::new(&lane, 0).expect("CPU 0");
+        let view = lane.vm.view();
+        let slot = &lane.cpus[0];
+        let fill = |r: &mut Runner| r.fill(&lane, &view, slot, ROOT, CODE_VA, AccessKind::Exec);
+        let (pool, _) = lane.vm.pool(0).expect("CPU 0's pool");
+        let words = |n: usize| -> Vec<u64> {
+            // SAFETY: the pool of CPU 0, read while no vCPU runs.
+            (0..n)
+                .map(|k| unsafe { pool.cast::<u64>().add(k).read() })
+                .collect()
+        };
+        let before = words(4 * 512);
+        // A new Runner owes the flush in `pending`.
+        assert_eq!(r.pending, TlbOp::Vm);
+        assert_eq!(fill(&mut r), Ok(Filled::Retry));
+        // The stub has not run a flush the data page still asks for.
+        r.pending = TlbOp::None;
+        // SAFETY: CPU 0's data page, while no vCPU of the lane runs.
+        unsafe { (*r.data).vm_flush = 1 };
+        assert_eq!(fill(&mut r), Ok(Filled::Retry));
+        assert_eq!((words(4 * 512), r.shadow.leaf(CODE_VA)), (before, None));
+        // SAFETY: as above.
+        unsafe { (*r.data).vm_flush = 0 };
+        assert_eq!(fill(&mut r), Ok(Filled::Mapped));
+        assert!(r.shadow.leaf(CODE_VA).is_some());
+        drop(r);
+        drop(lane);
         drop(m);
     }
 }
