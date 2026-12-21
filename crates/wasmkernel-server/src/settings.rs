@@ -81,8 +81,24 @@ impl fmt::Display for SettingsError {
 
 impl std::error::Error for SettingsError {}
 
-/// Checks the range, rounds up to the next step, then checks the plan's cap.
-fn pick(setting: &'static str, asked: u64, steps: &[u64], cap: u64) -> Result<u64, SettingsError> {
+/// Checks the range, rounds up to the next step, then checks the plan's cap. A value not asked
+/// for is `default`, lowered to the largest step at or below the cap.
+fn pick(
+    setting: &'static str,
+    asked: Option<u64>,
+    default: u64,
+    steps: &[u64],
+    cap: u64,
+) -> Result<u64, SettingsError> {
+    let asked = asked.unwrap_or_else(|| {
+        let most = default.min(cap);
+        steps
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s <= most)
+            .unwrap_or(steps[0])
+    });
     let (min, max) = (steps[0], steps[steps.len() - 1]);
     if asked < min || asked > max {
         return Err(SettingsError::OutOfRange {
@@ -117,24 +133,32 @@ pub fn grant(
     }
     let cpus = pick(
         "cpus",
-        req.cpus.unwrap_or(2).into(),
+        req.cpus.map(u64::from),
+        2,
         CPU_STEPS,
         plan.max_cpus.into(),
     )?;
     let memory_mib = pick(
         "memory_mib",
-        req.memory_mib.unwrap_or(512),
+        req.memory_mib,
+        512,
         MEMORY_STEPS,
         plan.max_memory_mib,
     )?;
     let disk_mib = pick(
         "disk_mib",
-        req.disk_mib.unwrap_or(1024).into(),
+        req.disk_mib.map(u64::from),
+        1024,
         DISK_STEPS,
         plan.max_disk_mib.into(),
     )?;
-    let minutes = u64::from(req.idle_minutes.unwrap_or(DEFAULT_IDLE_MINUTES));
     let (min, max) = IDLE_MINUTES;
+    let cap = plan.max_idle_secs / 60;
+    // A default over the plan's cap is lowered to the cap.
+    let minutes = req.idle_minutes.map_or_else(
+        || u64::from(DEFAULT_IDLE_MINUTES).min(cap).max(min),
+        u64::from,
+    );
     if minutes < min || minutes > max {
         return Err(SettingsError::OutOfRange {
             setting: "idle_minutes",
@@ -143,7 +167,6 @@ pub fn grant(
             max,
         });
     }
-    let cap = plan.max_idle_secs / 60;
     if minutes > cap {
         return Err(SettingsError::OverCap {
             setting: "idle_minutes",
@@ -294,6 +317,47 @@ mod tests {
                 cap: 10
             }
         );
+    }
+
+    #[test]
+    fn a_default_over_the_cap_is_lowered_to_the_largest_step_at_or_below_it() {
+        let mut p = plan();
+        p.max_cpus = 1;
+        p.max_memory_mib = 300;
+        p.max_idle_secs = 600;
+        let g = grant(&Requested::default(), &p, &templates()).unwrap();
+        assert_eq!((g.cpus, g.memory_mib, g.disk_mib), (1, 256, 1024));
+        assert_eq!(g.idle, Duration::from_secs(10 * 60));
+        // An asked value over the cap is still refused.
+        let r = Requested {
+            cpus: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            grant(&r, &p, &templates()).unwrap_err(),
+            SettingsError::OverCap {
+                setting: "cpus",
+                asked: 2,
+                cap: 1
+            }
+        );
+        let r = Requested {
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+        let e = grant(&r, &p, &templates()).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "memory_mib 512 is over the plan's cap of 300"
+        );
+        // A cap below every step leaves nothing to lower to.
+        p.max_disk_mib = 512;
+        let e = grant(&Requested::default(), &p, &templates()).unwrap_err();
+        assert_eq!(e.to_string(), "disk_mib 1024 is over the plan's cap of 512");
+        p.max_disk_mib = 8192;
+        p.max_idle_secs = 30;
+        let e = grant(&Requested::default(), &p, &templates()).unwrap_err();
+        assert_eq!(e.to_string(), "idle_minutes 1 is over the plan's cap of 0");
     }
 
     #[test]

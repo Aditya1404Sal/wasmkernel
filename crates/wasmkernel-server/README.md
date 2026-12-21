@@ -5,8 +5,11 @@ loopback address of its config and is meant to be called by a tool (for AI agent
 
 ## Run it
 
+Copy `config.example.toml` and set its two placeholder paths, `state_dir` and the kernel set's
+folder under `[kernel_sets]`, then:
+
 ```sh
-cargo run --release -p wasmkernel-server -- --config crates/wasmkernel-server/config.example.toml
+cargo run --release -p wasmkernel-server -- --config my-config.toml
 ```
 
 The config (see `config.example.toml`) names the `listen` address, the `state_dir`, the kernel

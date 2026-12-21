@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -17,8 +18,10 @@ pub type Templates = BTreeMap<String, String>;
 pub enum ConfigError {
     Read(PathBuf, std::io::Error),
     Parse(String),
+    ListenNotLoopback(String),
     EmptyAccountId,
     DuplicateAccountId(String),
+    DuplicateKeyHash { first: String, second: String },
     UnknownPlan { account: String, plan: String },
     BadKeyHash { account: String },
     UnknownKernelSet(String),
@@ -30,8 +33,16 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Read(p, e) => write!(f, "cannot read {}: {e}", p.display()),
             Self::Parse(e) => write!(f, "cannot parse the config: {e}"),
+            Self::ListenNotLoopback(listen) => write!(
+                f,
+                "listen {listen} is not a loopback ip:port (127.0.0.0/8 or [::1]): the API is \
+                 plain HTTP with bearer keys"
+            ),
             Self::EmptyAccountId => write!(f, "account id \"\" is empty"),
             Self::DuplicateAccountId(id) => write!(f, "account id \"{id}\" appears twice"),
+            Self::DuplicateKeyHash { first, second } => {
+                write!(f, "accounts {first} and {second} have the same key_sha256")
+            }
             Self::UnknownPlan { account, plan } => {
                 write!(f, "account {account} names the unknown plan {plan}")
             }
@@ -151,6 +162,14 @@ impl ServerConfig {
 
     pub fn parse(text: &str) -> Result<ServerConfig, ConfigError> {
         let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        // v1 serves plain HTTP with bearer keys: on loopback only.
+        if !raw
+            .listen
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback())
+        {
+            return Err(ConfigError::ListenNotLoopback(raw.listen));
+        }
         if !raw.kernel_sets.contains_key(&raw.kernel_set) {
             return Err(ConfigError::UnknownKernelSet(raw.kernel_set));
         }
@@ -183,6 +202,13 @@ impl ServerConfig {
             let Some(key_sha256) = decode_hex32(&a.key_sha256) else {
                 return Err(ConfigError::BadKeyHash { account: a.id });
             };
+            // The same hash would let only one of the two accounts authenticate.
+            if let Some(b) = accounts.iter().find(|b| b.key_sha256 == key_sha256) {
+                return Err(ConfigError::DuplicateKeyHash {
+                    first: b.id.clone(),
+                    second: a.id,
+                });
+            }
             accounts.push(Account {
                 id: a.id,
                 key_sha256,
@@ -271,5 +297,58 @@ mod tests {
         let err = ServerConfig::parse(&text).unwrap_err();
         assert!(matches!(&err, ConfigError::DuplicateAccountId(id) if id == "test-a"));
         assert_eq!(err.to_string(), "account id \"test-a\" appears twice");
+    }
+
+    #[test]
+    fn a_repeated_key_hash_is_refused_naming_both_accounts() {
+        let example = include_str!("../config.example.toml");
+        let b = "e5d8fae85accded8f57f25063551f7543128d2131b04c4ad55444e624a0167f6";
+        let a = "eb400d2e8b477a0bd03cdfdf5d89b3a7f56dabd09b4b98cf721525574bc35733";
+        let err = ServerConfig::parse(&example.replace(b, a)).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::DuplicateKeyHash { first, second }
+                if first == "test-a" && second == "test-b"),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "accounts test-a and test-b have the same key_sha256"
+        );
+        // Hex case does not make another key.
+        let err = ServerConfig::parse(&example.replace(b, &a.to_uppercase())).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::DuplicateKeyHash { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn listen_must_be_a_loopback_address() {
+        let example = include_str!("../config.example.toml");
+        let with = |listen: &str| {
+            let text = example.replace("\"127.0.0.1:7878\"", &format!("\"{listen}\""));
+            ServerConfig::parse(&text)
+        };
+        for ok in ["127.0.0.1:7878", "127.0.0.2:0", "[::1]:7878"] {
+            assert_eq!(with(ok).unwrap().listen, ok);
+        }
+        for bad in [
+            "0.0.0.0:7878",
+            "192.168.1.5:7878",
+            "[::]:7878",
+            "localhost:7878",
+            "7878",
+        ] {
+            let err = with(bad).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::ListenNotLoopback(l) if l == bad),
+                "{err:?}"
+            );
+        }
+        assert_eq!(
+            with("0.0.0.0:7878").unwrap_err().to_string(),
+            "listen 0.0.0.0:7878 is not a loopback ip:port (127.0.0.0/8 or [::1]): the API is \
+             plain HTTP with bearer keys"
+        );
     }
 }

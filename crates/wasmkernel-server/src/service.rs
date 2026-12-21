@@ -331,7 +331,7 @@ impl Service {
         let name = reservation.name().to_string();
         let _admission = self.admit(account, plan, Some(&key), granted.keep)?;
         let others = match granted.keep {
-            true => self.kept_bytes_of(&account.id, None),
+            true => self.kept_bytes_of(&account.id, None)?,
             false => 0,
         };
         if others > plan.max_kept_bytes {
@@ -371,7 +371,13 @@ impl Service {
                 self.discard(&key, &account.id, &name);
                 return Err(from_library(e, &name));
             }
-            let bytes = self.kept_bytes(&entry);
+            let bytes = match self.kept_bytes(&entry) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.discard(&key, &account.id, &name);
+                    return Err(e);
+                }
+            };
             if others + bytes > plan.max_kept_bytes {
                 self.discard(&key, &account.id, &name);
                 return Err(keeping_over(&name, others + bytes, plan));
@@ -517,7 +523,7 @@ impl Service {
     /// Saves the sandbox and marks it kept; the bytes its saved state takes on the host. Over
     /// the plan's count or bytes of kept sandboxes, `Quota` with the numbers: a temporary one
     /// stays temporary. Keeping a kept sandbox again is a checkpoint, refused only while the
-    /// account is over its bytes.
+    /// account is over its bytes. A kept size that cannot be measured is an error, never 0.
     pub fn keep(&self, account: &Account, name: &str) -> Result<u64, ServiceError> {
         let plan = self.plan(account)?;
         let (_, entry) = self
@@ -528,9 +534,9 @@ impl Service {
             true => None,
             false => Some(self.admit(account, plan, None, true)?),
         };
-        let others = self.kept_bytes_of(&account.id, Some(name));
+        let others = self.kept_bytes_of(&account.id, Some(name))?;
         let own = if entry.kept {
-            self.kept_bytes(&entry)
+            self.kept_bytes(&entry)?
         } else {
             0
         };
@@ -540,7 +546,7 @@ impl Service {
         let (found, saved) = self.on_sandbox(account, name, |sb| sb.save())?;
         saved.map_err(|e| self.failed(account, &found, e))?;
         self.used(account, &found);
-        let bytes = self.kept_bytes(&found.entry);
+        let bytes = self.kept_bytes(&found.entry)?;
         if !found.entry.kept && others + bytes > plan.max_kept_bytes {
             // Its save goes with it when it ends.
             return Err(keeping_over(name, others + bytes, plan));
@@ -580,14 +586,14 @@ impl Service {
     }
 
     /// The account's plan and what its sandboxes take, from the registry and the saved files:
-    /// it opens no profile.
+    /// it opens no profile. A kept size that cannot be measured is an error.
     pub fn account_view(&self, account: &Account) -> Result<AccountView, ServiceError> {
         let plan = self.plan(account)?.clone();
         let entries = self.registry.of(&account.id);
         let mut usage = Usage::default();
         for entry in entries.iter().filter(|e| e.kept) {
             usage.kept += 1;
-            usage.kept_bytes += self.kept_bytes(entry);
+            usage.kept_bytes += self.kept_bytes(entry)?;
         }
         for entry in self.live(entries) {
             usage.live += 1;
@@ -625,10 +631,17 @@ impl Service {
         }
     }
 
-    /// A `sample` usage line for each live sandbox, with the kept bytes of a kept one.
+    /// A `sample` usage line for each live sandbox, with the kept bytes of a kept one. A size
+    /// that cannot be measured is logged and left out; it is not stored, so a keep measures again.
     pub(crate) fn sample_usage(&self) {
         for entry in self.live(self.entries()) {
-            let kept_bytes = entry.kept.then(|| self.kept_bytes(&entry));
+            let mut kept_bytes = None;
+            if entry.kept {
+                match self.kept_bytes(&entry) {
+                    Ok(bytes) => kept_bytes = Some(bytes),
+                    Err(e) => eprintln!("wasmkernel-server: warning: {e:?}; the sample has none"),
+                }
+            }
             self.record(Event::Sample, &entry, None, kept_bytes);
         }
     }
@@ -764,7 +777,8 @@ impl Service {
     }
 
     /// The kept ones of `entries` whose machine runs, by index, each with its owner: one `list`
-    /// per owner in an open profile; no profile is opened. An owner whose list fails has none.
+    /// per owner in an open profile; no profile is opened. An owner whose list fails has none
+    /// (logged).
     fn running_kept(&self, entries: &[Entry]) -> Vec<(usize, Owner)> {
         let mut lists: HashMap<(&ProfileKey, &str), Listed> = HashMap::new();
         let mut running = Vec::new();
@@ -773,8 +787,18 @@ impl Service {
                 .entry((&entry.profile, entry.account.as_str()))
                 .or_insert_with(|| {
                     let owner = self.profiles.peek(&entry.profile, &entry.account)?;
-                    let infos = owner.list().ok()?;
-                    Some((owner, infos))
+                    match owner.list() {
+                        Ok(infos) => Some((owner, infos)),
+                        Err(e) => {
+                            eprintln!(
+                                "wasmkernel-server: warning: the sandboxes of account {} in \
+                                 profile {} were not listed: {e}",
+                                entry.account,
+                                entry.profile.id()
+                            );
+                            None
+                        }
+                    }
                 });
             if let Some((owner, infos)) = listed
                 && infos
@@ -1017,25 +1041,34 @@ impl Service {
         }
     }
 
-    /// The kept bytes of the account's kept sandboxes but `except`.
-    fn kept_bytes_of(&self, account: &str, except: Option<&str>) -> u64 {
-        self.registry
-            .of(account)
-            .iter()
-            .filter(|e| e.kept && Some(e.name.as_str()) != except)
-            .map(|e| self.kept_bytes(e))
-            .sum()
+    /// The kept bytes of the account's kept sandboxes but `except`; an error when one that is
+    /// still there cannot be measured.
+    fn kept_bytes_of(&self, account: &str, except: Option<&str>) -> Result<u64, ServiceError> {
+        let mut total = 0;
+        for e in self.registry.of(account) {
+            if !e.kept || Some(e.name.as_str()) == except {
+                continue;
+            }
+            match self.kept_bytes(&e) {
+                Ok(bytes) => total += bytes,
+                // Deleted since `of`: its bytes are no longer the account's.
+                Err(_) if self.registry.get(account, &e.name).is_none() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(total)
     }
 
     /// What the saved state of `entry` takes on the host: its snapshot file's length and its
-    /// data disk's allocated bytes; 0 without one. It opens no profile. Finding the disk reads
-    /// the whole snapshot, so a size is measured again only when the snapshot file changes.
-    fn kept_bytes(&self, entry: &Entry) -> u64 {
+    /// data disk's allocated bytes. It opens no profile. A kept sandbox always has a saved state,
+    /// so a failed measurement is an error, never 0. Finding the disk reads the whole snapshot,
+    /// so a size is measured again only when the snapshot file changes; a failure is not kept.
+    fn kept_bytes(&self, entry: &Entry) -> Result<u64, ServiceError> {
         let key = (entry.account.clone(), entry.name.clone());
         if let Some(size) = lock(&self.sizes).get(&key)
             && stamp(&size.snapshot) == Some(size.stamp)
         {
-            return size.bytes;
+            return Ok(size.bytes);
         }
         // No public call gives them; the library's file hooks find the disk as a restore does.
         let save_dir = self.profiles.save_dir(&entry.profile);
@@ -1056,11 +1089,16 @@ impl Service {
             Some(size) => {
                 let bytes = size.bytes;
                 sizes.insert(key, size);
-                bytes
+                Ok(bytes)
             }
             None => {
                 sizes.remove(&key);
-                0
+                Err(ServiceError::Internal(format!(
+                    "the kept bytes of sandbox {} of account {} were not measured in {}",
+                    entry.name,
+                    entry.account,
+                    save_dir.display()
+                )))
             }
         }
     }
@@ -1251,6 +1289,51 @@ mod tests {
         Service::start(cfg.clone(), Arc::new(ManualClock::default()));
         assert!(!saves.join("live").exists());
         assert!(saves.join("w/o/x.kwsnap.zst").exists());
+        let _ = std::fs::remove_dir_all(&cfg.state_dir);
+    }
+
+    #[test]
+    fn a_kept_size_that_cannot_be_measured_fails_the_request_and_never_counts_as_0() {
+        let (_, mut cfg) = service("unmeasured");
+        cfg.kernel_sets
+            .insert(cfg.kernel_set.clone(), cfg.state_dir.join("no-set"));
+        let svc = Service::new(cfg.clone(), Arc::new(ManualClock::default()));
+        let a = &cfg.accounts[0];
+        let plan = &cfg.plans[&a.plan];
+        let granted = settings::grant(&Requested::default(), plan, &cfg.templates).unwrap();
+        // The kept entry k has no saved state, so its size cannot be measured.
+        for (name, kept) in [("k", true), ("t", false)] {
+            let entry = Entry {
+                account: a.id.clone(),
+                name: name.into(),
+                profile: ProfileKey::new(&granted, &cfg.kernel_set),
+                kept,
+                created_at: SystemTime::UNIX_EPOCH,
+                last_used: SystemTime::UNIX_EPOCH,
+                idle: granted.idle,
+            };
+            svc.registry
+                .reserve(&a.id, name)
+                .unwrap()
+                .commit(entry)
+                .unwrap();
+        }
+        let unmeasured = |e: ServiceError| {
+            matches!(&e, ServiceError::Internal(t) if t.contains("kept bytes of sandbox k"))
+                .then_some(())
+                .ok_or(e)
+        };
+        let keep = Requested {
+            keep: true,
+            ..Default::default()
+        };
+        unmeasured(svc.create(a, keep).unwrap_err()).unwrap();
+        unmeasured(svc.keep(a, "t").unwrap_err()).unwrap();
+        unmeasured(svc.keep(a, "k").unwrap_err()).unwrap();
+        unmeasured(svc.account_view(a).unwrap_err()).unwrap();
+        // Each failed before any start.
+        assert!(!cfg.state_dir.join("profiles").exists());
+        assert!(!svc.show(a, "t").unwrap().keep);
         let _ = std::fs::remove_dir_all(&cfg.state_dir);
     }
 

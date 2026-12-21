@@ -100,8 +100,9 @@ fn is_mirror(host: &str) -> bool {
 }
 
 /// The whole rule. A connection needs port 80 or 443. A DNS lookup (scheme "dns", port 0) is
-/// decided by the host alone, and is never open to every name: a lookup reaches the host's
-/// resolver, so that would carry data out in the names. The owner is the account id; the empty
+/// decided by the host alone, by the same rule as a connection: on a `mirrors` plan it reaches
+/// the host's resolver only for the mirrors and the account's hosts, so no other name carries
+/// data out; on an `open` plan every name is looked up. The owner is the account id; the empty
 /// owner (`prepare`) and an owner that matches no account get the mirrors only.
 pub fn allows(cfg: &ServerConfig, scheme: &str, host: &str, port: u16, owner: &str) -> bool {
     if scheme != "dns" && port != 80 && port != 443 {
