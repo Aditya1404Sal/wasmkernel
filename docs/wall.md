@@ -54,12 +54,13 @@ that CPU's part of the wasm kernel, and a vCPU, the exit vCPU, which runs the us
 the stub, the lane's small EL1 code. In exit mode each event of the user code (a system call, a
 fault, an interrupt, the end of a time slice) stops the vCPU; the kernel thread handles it and
 enters the vCPU again. In ring mode a second vCPU, the ring vCPU, runs the user code on a host
-thread of its own, and the two sides pass the CPU to and fro through the ring word, in a page they
-share (the data page). The kernel thread gives the stopped ring vCPU the CPU (a hand). At an event
-the ring vCPU's side sets the word (a post) and waits, mostly in the stub at EL1; the kernel thread
-handles the event and sets the word (an answer); the ring vCPU's side sees the answer (a take) and
-goes on to EL0, mostly with no exit. When the answer takes too long, or when the kernel thread wants
-the CPU back, a post not yet answered is taken back (a withdraw), and the ring vCPU stops.
+thread of its own, the ring thread, and the two sides pass the CPU to and fro through the ring word,
+in a page they share (the data page). The kernel thread gives the stopped ring vCPU the CPU (a
+hand). At an event the ring vCPU's side sets the word (a post) and waits, mostly in the stub at EL1;
+the kernel thread handles the event and sets the word (an answer); the ring vCPU's side sees the
+answer (a take) and goes on to EL0, mostly with no exit. When the answer takes too long, or when the
+kernel thread wants the CPU back, a post not yet answered is taken back (a withdraw), and the ring
+vCPU stops (it is parked).
 
 ### Known differences from kwemu
 
@@ -246,9 +247,10 @@ How the walls rest on these:
   the layer-3 theorems rest on what layers 1 and 2 rest on (items 1, 3a, 3c, 3d, 4, 5 and 6 below),
   on items 2, 3, 3b, 3e, 3f and 3i and, on a lane of two or more CPUs, on 3h. They also rest on the
   code being as the lists after the items say, in ring mode with the ring word carrying the orders
-  between two cores. Items 2, 3e, 3h and 3i and what the ring word carries are not tested; 3b and 3f
-  are read from the code; item 3, the stub, is tested only in part. The inner wall also needs the
-  kernel's flushes (item 7).
+  between two cores. Items 2, 3e, 3h and 3i and what the ring word carries are not tested; 3c and
+  3d, the Lean readings of Arm's manual and of kwemu, rest on review; 3b and 3f are read from the
+  code; item 3, the stub, is tested only in part. The inner wall also needs the kernel's flushes
+  (item 7).
 
 Choices in the model:
 
