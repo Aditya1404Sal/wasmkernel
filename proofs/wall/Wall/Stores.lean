@@ -1067,13 +1067,14 @@ theorem fillStores_apply {len : Word} {s : State} (hinv : Inv len s) (mem : Word
         (t.store page (Lane.index va 0).toNat want)).1]
       exact ⟨rfl, rfl, fun _ _ => rfl⟩
 
-/-- A fill that re-levels the pool writes only zeros and maps nothing: every pool word after it,
-and after each of its stores, is the word before it or 0, and no address has a leaf. It is a fill
-`would_relevel` is true for. -/
+/-- A fill that re-levels the pool stores only zeros and maps nothing: every pool word after it is
+the word before it or 0, and no address has a leaf. It is a fill `would_relevel` is true for. -/
 theorem fill_relevels {len : Word} {s : State} (hinv : Inv len s) (mem : Word → Option Word)
     (pgd va : Word) (a : Access) (h : (fill mem len pgd va a s).2 = .relevelled) :
     s.wouldRelevel va = true ∧ (fill mem len pgd va a s).1 = s.dropForRoom.relevel ∧
-      fillStores mem len pgd va a s = preStores s va ∧ Zeroed (fill mem len pgd va a s).1 s ∧
+      fillStores mem len pgd va a s = preStores s va ∧
+      (∀ st ∈ fillStores mem len pgd va a s, st.value = 0) ∧
+      Zeroed (fill mem len pgd va a s).1 s ∧
       ∀ va', (fill mem len pgd va a s).1.leafOf va' = none := by
   have hsh := hinv.1.shape
   have hcase : s.relevels va = true ∧
@@ -1124,7 +1125,8 @@ theorem fill_relevels {len : Word} {s : State} (hinv : Inv len s) (mem : Word �
   rw [hst] at hz
   have hzd := (SamePool.zeroed (SamePool.symm hz)).trans
     (zeroed_of_zeros hsh (preStores_zero s va))
-  refine ⟨by rw [would_relevel_eq hsh]; exact hrel, by rw [e], hst, hzd, fun va' => ?_⟩
+  refine ⟨by rw [would_relevel_eq hsh]; exact hrel, by rw [e], hst,
+    by rw [hst]; exact preStores_zero s va, hzd, fun va' => ?_⟩
   rw [e]
   refine noLeaf_of_root (fun j => ?_) va'
   show (s.dropForRoom.zero 0).load 0 j = 0
@@ -1666,11 +1668,13 @@ example : leafTable before 0x4000_0000 = (before.dropForRoom.relevel, .relevelle
   rw [(would_relevel_exact invBefore.1.shape 0x4000_0000).2, hw]
   rfl
 
-/-- `fill_relevels` on it: after its 512 stores every pool word is what it was or 0. -/
-example : fillStores mem 0x10000 0 0x4000_0000 .read before = preStores before 0x4000_0000 ∧
+/-- `fill_relevels` on it: it makes 512 stores, all of zeros, and after them every pool word is what
+it was or 0. -/
+example : (fillStores mem 0x10000 0 0x4000_0000 .read before).length = 512 ∧
+    (∀ st ∈ fillStores mem 0x10000 0 0x4000_0000 .read before, st.value = 0) ∧
     Zeroed (fill' before 0x4000_0000) before :=
   have h := fill_relevels invBefore mem 0 0x4000_0000 .read (by native_decide)
-  ⟨h.2.2.1, h.2.2.2.1⟩
+  ⟨by native_decide, h.2.2.2.1, h.2.2.2.2.1⟩
 
 /-- `fill_keeps_levels` on the fill before it, which takes three pages back from their free lists
 without a re-level. -/

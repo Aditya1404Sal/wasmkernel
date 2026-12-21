@@ -2020,7 +2020,7 @@ theorem base_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Own k st st
       · show Shadow.Zeroed s' st.shadow
         rw [hs']
         exact (Shadow.fill_relevels hg.good.inv (memOf st.len rd) pgd va a
-          (by rw [e1])).2.2.2.1
+          (by rw [e1])).2.2.2.2.1
       · show images st.shadow (Shadow.fillActs (memOf st.len rd) st.len pgd va a st.shadow) ++
           st.seen = _
         rw [e2]

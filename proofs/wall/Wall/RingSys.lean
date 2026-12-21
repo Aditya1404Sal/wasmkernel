@@ -25,10 +25,10 @@ A fill reads one image of `seen`, each entry single-copy atomically (B2.2.1); a 
 come from different images is several fills, joined by the walk entries they cache. The host's
 barriers keep walks from going back past them (`SeenFill`). `seen` becomes the current image alone
 at a DSB after which no walk reads an older one: the kernel thread's `dsb ishst` before it answers
-or hands over (`Runner::answer`, `vcpu.rs:712-717`, after the last pool and data-page store of the
+or hands over (`Runner::answer`, `vcpu.rs:713-718`, after the last pool and data-page store of the
 event and before the answer's compare-and-swap or the hand's store), and at an exit entry the stub's
 `dsb ishst` (`stub.rs:209`), on the PE of the host thread that made the stores. The `dsb ishst`
-before `hv_vcpu_run` (`vcpu.rs:1023-1028`) covers only a move of that thread after it; a move
+before `hv_vcpu_run` (`vcpu.rs:1024-1029`) covers only a move of that thread after it; a move
 between the stores and a DSB rests on assumption 2 in docs/wall.md.
 
 Steps: the host operations (only with the exit vCPU stopped, and the ring vCPU parked or spinning on
