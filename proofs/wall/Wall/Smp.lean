@@ -1,24 +1,26 @@
 -- SPDX-License-Identifier: MIT
 -- Copyright (C) 2026 unkernel contributors
 
-import Wall.System
+import Wall.RingGood
 
 /-!
-The lane's CPUs together, in exit mode: they share the kernel's memory and one cache of TLB and
-walk-cache entries (`Wall/Hw.lean` takes one cache for every PE and vCPU of the VM), and each has
-its own shadow, pending operation, vCPU and history.
+The lane's CPUs together, in exit mode and in ring mode: they share the kernel's memory and one
+cache of TLB and walk-cache entries (`Wall/Hw.lean` takes one cache for every PE and vCPU of the
+VM), and each has its own shadow, pending operation, two vCPUs, ring word, published orders, the
+pool images its walks may read, and history.
 
-A step is one CPU's own step (`Sys.Own`) on its view of the lane, or the EL1 half's walks through
+A step is one CPU's own step (`RSys.Own`) on its view of the lane, or the EL1 half's walks through
 TTBR1, which add only entries no user address matches, and the leaving of any entry. Each CPU's
-view of every reachable lane state is a state the one-CPU model reaches (`reach_view`): the other
-CPUs' steps are, for it, writes to the memory and the `others` step of `Sys.Step`, since a CPU adds
-only entries of its own ASID and no global leaf (`Sys.own_new`), and no two CPUs share an ASID
-(`l2_asids`). So every layer-3 theorem about one CPU holds for each CPU of the lane.
+view of every reachable lane state is a state the two-vCPU model reaches (`reach_view`): the other
+CPUs' steps are, for it, writes to the memory and the `others` step of `RSys.Step`, since a CPU adds
+only entries of its own ASID and no global leaf, on either vCPU (`RSys.own_new`), and no two CPUs
+share an ASID (`l2_asids`; a CPU's two vCPUs share its ASID). So every layer-3 theorem about one CPU
+holds for each CPU of the lane.
 -/
 
 namespace Wall.Smp
 
-open Sys
+open Sys (Cpu Event)
 
 /-- The lane's CPUs: CPU `i` of `n`, each with its own pool. -/
 structure Cpus where
@@ -27,15 +29,23 @@ structure Cpus where
   cpus_eq : ∀ i, (k i).cpus = n
   cpu_eq : ∀ i, (k i).cpu = i.val
 
-/-- One CPU's part of the lane: all of `Sys.State` but the memory and the cache. -/
+/-- One CPU's part of the lane: all of `RSys.State` but the memory's length and contents and the
+cache. -/
 structure Local where
   pgd : Option Word
   shadow : Shadow.State
   pending : TlbOp
-  running : Bool
   hist : List Event
+  mode : RSys.Mode
+  word : Word
+  exitRun : Bool
+  ring : RSys.RingAt
+  orders : TlbOp
+  seen : List (Option Shadow.State)
 
-def Local.of (st : Sys.State) : Local := ⟨st.pgd, st.shadow, st.pending, st.running, st.hist⟩
+def Local.of (st : RSys.State) : Local :=
+  ⟨st.pgd, st.shadow, st.pending, st.hist, st.mode, st.word, st.exitRun, st.ring, st.orders,
+    st.seen⟩
 
 /-- The lane: the memory's length and contents, the cache, and each CPU's part. -/
 structure State (n : Nat) where
@@ -44,22 +54,24 @@ structure State (n : Nat) where
   cache : Hw.Cache
   cpu : Fin n → Local
 
-/-- CPU `i`'s view: the one-CPU model's state. -/
-def State.view {n : Nat} (L : State n) (i : Fin n) : Sys.State :=
+/-- CPU `i`'s view: the two-vCPU model's state. -/
+def State.view {n : Nat} (L : State n) (i : Fin n) : RSys.State :=
   { len := L.len, mem := L.mem, pgd := (L.cpu i).pgd, shadow := (L.cpu i).shadow,
-    pending := (L.cpu i).pending, cache := L.cache, running := (L.cpu i).running,
-    hist := (L.cpu i).hist }
+    pending := (L.cpu i).pending, cache := L.cache, hist := (L.cpu i).hist, mode := (L.cpu i).mode,
+    word := (L.cpu i).word, exitRun := (L.cpu i).exitRun, ring := (L.cpu i).ring,
+    orders := (L.cpu i).orders, seen := (L.cpu i).seen }
 
 /-- The lane after CPU `i`'s step to `st`: its memory and cache, and `st`'s part for CPU `i`. -/
-def State.set {n : Nat} (L : State n) (i : Fin n) (st : Sys.State) : State n :=
+def State.set {n : Nat} (L : State n) (i : Fin n) (st : RSys.State) : State n :=
   { len := L.len, mem := st.mem, cache := st.cache,
     cpu := fun j => if j = i then Local.of st else L.cpu j }
 
 /-- The lane made anew (`Lane::open`, and `Lane::remap`, which needs every CPU gone): every CPU
-just made over its pool's old words, the cache as it was. -/
+just made over its pool's old words, in exit mode with its ring vCPU parked, the cache as it was. -/
 def fresh (K : Cpus) (len : Word) (mem : Word → Word) (c : Hw.Cache)
     (old : Fin K.n → Array (Array Word)) : State K.n :=
-  { len, mem, cache := c, cpu := fun i => Local.of (Sys.State.fresh (K.k i) len mem (old i) c []) }
+  { len, mem, cache := c,
+    cpu := fun i => Local.of (RSys.State.fresh (K.k i) len mem (old i) c []) }
 
 /-- Leaf entry `e` serves no user address, under any ASID: an entry of the upper half. -/
 def NoUserLeaf (e : Hw.LeafEntry) : Prop :=
@@ -71,9 +83,9 @@ def NoUserWalk (w : Hw.WalkEntry) : Prop :=
 
 /-- What can happen to the lane. -/
 inductive Step (K : Cpus) : State K.n → State K.n → Prop
-  /-- A step of CPU `i`'s own, which keeps the memory's length. -/
-  | cpu (i : Fin K.n) {L : State K.n} {st : Sys.State} :
-      Own (K.k i) (L.view i) st → st.len = L.len → Step K L (L.set i st)
+  /-- A step of CPU `i`'s own, in either mode, which keeps the memory's length. -/
+  | cpu (i : Fin K.n) {L : State K.n} {st : RSys.State} :
+      RSys.Own (K.k i) (L.view i) st → st.len = L.len → Step K L (L.set i st)
   /-- Walks through TTBR1, at EL1, add entries no user address matches, and any entry may leave. -/
   | others {L : State K.n} {c : Hw.Cache} :
       (∀ e ∈ c.leaves, e ∈ L.cache.leaves ∨ NoUserLeaf e) →
@@ -87,15 +99,15 @@ inductive Reach (K : Cpus) : State K.n → Prop
       Reach K (fresh K len mem c old)
   | step {L L' : State K.n} : Reach K L → Step K L L' → Reach K L'
 
-theorem set_cpu_self {n : Nat} (L : State n) (i : Fin n) (st : Sys.State) :
+theorem set_cpu_self {n : Nat} (L : State n) (i : Fin n) (st : RSys.State) :
     (L.set i st).cpu i = Local.of st := by
   simp [State.set]
 
-theorem set_cpu_other {n : Nat} (L : State n) {i j : Fin n} (hj : j ≠ i) (st : Sys.State) :
+theorem set_cpu_other {n : Nat} (L : State n) {i j : Fin n} (hj : j ≠ i) (st : RSys.State) :
     (L.set i st).cpu j = L.cpu j := by
   simp [State.set, hj]
 
-theorem view_set_self {n : Nat} (L : State n) (i : Fin n) {st : Sys.State} (h : st.len = L.len) :
+theorem view_set_self {n : Nat} (L : State n) (i : Fin n) {st : RSys.State} (h : st.len = L.len) :
     (L.set i st).view i = st := by
   unfold State.view
   rw [set_cpu_self]
@@ -103,7 +115,7 @@ theorem view_set_self {n : Nat} (L : State n) (i : Fin n) {st : Sys.State} (h : 
   subst h
   rfl
 
-theorem view_set_other {n : Nat} (L : State n) {i j : Fin n} (hj : j ≠ i) (st : Sys.State) :
+theorem view_set_other {n : Nat} (L : State n) {i j : Fin n} (hj : j ≠ i) (st : RSys.State) :
     (L.set i st).view j = { L.view j with mem := st.mem, cache := st.cache } := by
   unfold State.view
   rw [set_cpu_other L hj]
@@ -131,15 +143,15 @@ theorem asid_ne (K : Cpus) {i j : Fin K.n} (hj : j ≠ i) : (K.k j).asid ≠ (K.
   simp only [Fence.asid]
   omega
 
-/-- Each CPU's view of a reachable lane state is a state the one-CPU model reaches: another CPU's
-step writes the memory and adds only entries of that CPU's ASID and no global leaf, which this CPU
-can never use. -/
+/-- Each CPU's view of a reachable lane state is a state the two-vCPU model reaches: another CPU's
+step, in either mode, writes the memory and adds only entries of that CPU's ASID and no global
+leaf, which this CPU can never use. -/
 theorem reach_view {K : Cpus} {L : State K.n} (h : Reach K L) :
-    ∀ j, Sys.Reach (K.k j) (L.view j) := by
+    ∀ j, RSys.Reach (K.k j) (L.view j) := by
   induction h with
   | init len mem c old hsize hrows =>
     intro j
-    exact Sys.Reach.init len mem (old j) c (hsize j) (hrows j)
+    exact RSys.Reach.init len mem (old j) c (hsize j) (hrows j)
   | @step L L' _ hs ih =>
     intro j
     cases hs with
@@ -149,7 +161,7 @@ theorem reach_view {K : Cpus} {L : State K.n} (h : Reach K L) :
       · rw [hj, view_set_self L i hlen]
         exact .step (ih i) (.own hown)
       · rw [view_set_other L hj st]
-        obtain ⟨hl, hw⟩ := own_new (reach_good (ih i)) hown
+        obtain ⟨hl, hw⟩ := RSys.own_new (RSys.reach_rgood (ih i)) hown
         have hne := asid_ne K hj
         refine .step (.step (ih j) (.own (.kernelWrite st.mem))) (.others ?_ ?_)
         · intro e he

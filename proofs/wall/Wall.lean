@@ -19,6 +19,7 @@ import Wall.PoolWalk
 import Wall.ShadowFacts
 import Wall.Stores
 import Wall.System
+import Wall.RingSys
+import Wall.RingGood
 import Wall.Smp
 import Wall.Layer3
-import Wall.RingSys

@@ -6,23 +6,17 @@ import Wall.Layer2
 import Std.Tactic.BVDecide
 
 /-!
-One CPU of the lane in exit mode, as a system: the kernel's memory, the CPU's shadow and the TLB
-operation it owes, what the CPU's TLBs and walk caches hold, whether its vCPU runs, and a history
-of what happened on this CPU.
+One CPU of the lane, and what its TLBs and walk caches hold against its shadow: the parts the
+two-vCPU model (`Wall/RingSys.lean`) and its invariant (`Wall/RingGood.lean`) are made of.
 
-The host changes the shadow only while the vCPU is stopped (`fill`, `flush`, `setPgd`, the code-page
-range clears of `prepare_entry`, a CPU reset). The kernel writes its memory at any time. `enter` is
-the stub at a resume: the hardware may fill between any two of its TLB orders, then EL0 runs. While
-EL0 runs the hardware may fill at any time and EL0 accesses memory. Other CPUs, and the EL1 half
-TTBR1 maps, only add entries EL0 of this CPU can never use, and any entry may leave the cache at any
-time (`others`).
+`Cpu` gives the CPU's ASID, TTBR0 and pool. `Event` is one thing that happened on the CPU; `Prov`
+and `Legal` say what a history of events makes of a leaf and of an access. `owedOf` is the TLB
+operation an entry finds pending. `StubRun` is the stub at a resume: the hardware may fill between
+any two of its TLB orders. `LeafOk`, `Placed` and `WalkOk` say that a cached entry agrees with the
+shadow. The theorems say what the hardware's fills, the stub's orders and the host's clears keep of
+that agreement, and that a CPU's fills add only entries of its own ASID and no global leaf.
 
-`Good` is what every reachable state keeps: the shadow invariant, and for every entry EL0 could use,
-either it agrees with the shadow or the owed operation removes it; every leaf of the shadow was
-filled from the kernel's tables with no flush or switch since; every access was legal.
-
-What fills and clears do to the shadow's leaves is proven in `Wall/ShadowFacts.lean`; this file
-defines the system and proves `Good` of every reachable state.
+What fills and clears do to the shadow's leaves is proven in `Wall/ShadowFacts.lean`.
 -/
 
 namespace Wall
@@ -181,26 +175,8 @@ def Legal (older : List Event) (va : Word) (a : Access) (pa : Word) : Prop :=
     ReadDuring ms rd ∧ Kwemu.walk (memOf len rd) pgd va = .leaf e ∧
     Kwemu.allows e a = true ∧ Kwemu.pa e = pa ∧ ∀ ev ∈ mid, ¬ ev.Takes va
 
-/-- The CPU and what surrounds it. -/
-structure State where
-  /-- The memory's length and the kernel's memory. -/
-  len : Word
-  mem : Word → Word
-  /-- The address space `set_pgd` last gave the CPU. -/
-  pgd : Option Word
-  shadow : Shadow.State
-  /-- `Runner::pending`: the TLB operation owed besides the shadow's flags. -/
-  pending : TlbOp
-  /-- What the TLBs and walk caches hold. -/
-  cache : Hw.Cache
-  /-- The vCPU runs (EL0 or the stub), or is stopped at an exit. -/
-  running : Bool
-  hist : List Event
-
 /-- The operation the next entry runs: `prepare_entry`'s `merge(pending, take_pending())`. -/
 def owedOf (P : TlbOp) (s : Shadow.State) : TlbOp := Tlb.merge P (Shadow.takePending s).2
-
-def State.owed (st : State) : TlbOp := owedOf st.pending st.shadow
 
 /-- What a fill adds to the pending operation (`fill` in vcpu.rs). -/
 def upgradeOp : Shadow.Fill → TlbOp
@@ -217,7 +193,7 @@ def SeenWalk (k : Cpu) (w : Hw.WalkEntry) : Prop :=
 
 /-- Whether TTBR0 walks are on after TLB order `op`, `on` before it: the stub turns them on after a
 flush of the VM (TLBI VMALLE1IS, DSB ISH, then TCR_EL1.EPD0 = 0 and ISB) and leaves them as they
-were after any other order. -/
+were after any other order. What walks off stops is assumption 3h in docs/wall.md. -/
 def walksAfter (on : Bool) : Tlbi → Bool
   | .vmalle1is => true
   | _ => on
@@ -236,95 +212,7 @@ inductive StubRun (k : Cpu) (s : Shadow.State) : Bool → List Tlbi → Hw.Cache
       PoolView s pool → Hw.FillIf on c pool k.root k.asid c₁ →
       StubRun k s (walksAfter on op) ops (Hw.apply op c₁) c' → StubRun k s on (op :: ops) c c'
 
-/-- A CPU just made (`Runner::new`), over memory `mem` of `len` bytes: a new shadow over the pool's
-old words (`Shadow::new` zeroes the root only), a pending flush of the VM, the cache as it was. -/
-def State.fresh (k : Cpu) (len : Word) (mem : Word → Word) (old : Array (Array Word))
-    (c : Hw.Cache) (hist : List Event) : State :=
-  { len, mem, pgd := none,
-    shadow := ({ Shadow.new k.pages k.poolIpa with pool := old } : Shadow.State).zero 0,
-    pending := .vm, cache := c, running := false, hist := .reset :: hist }
-
-/-- What the CPU itself, its host thread and the kernel do. -/
-inductive Own (k : Cpu) : State → State → Prop
-  /-- A fill (`Runner::fill`), with the vCPU stopped, reading the memory at moments during it. -/
-  | fill {st : State} {pgd va : Word} {a : Access} {ms : List (Word → Word)} {rd : Word → Word}
-      {s' : Shadow.State} {r : Shadow.Fill} :
-      st.running = false → st.pgd = some pgd → ReadDuring (st.mem :: ms) rd →
-      Shadow.fill (memOf st.len rd) st.len pgd va a st.shadow = (s', r) →
-      Own k st { st with
-        mem := (st.mem :: ms).getLast (by simp)
-        shadow := s'
-        pending := Tlb.merge st.pending (upgradeOp r)
-        hist := .fill st.len (st.mem :: ms) rd pgd :: st.hist }
-  /-- `kw_flush_tlb_range` (`Runner::flush`). -/
-  | flush {st : State} {b e : Word} {s' : Shadow.State} {op : TlbOp} :
-      st.running = false →
-      (if e = 0 then Shadow.clearAll st.shadow else Shadow.clearRange b e st.shadow) = (s', op) →
-      Own k st { st with
-        shadow := s'
-        pending := Tlb.merge st.pending op
-        hist := .flush b e :: st.hist }
-  /-- `kw_set_pgd` (`Runner::switch`). -/
-  | setPgd {st : State} {pgd : Word} {s' : Shadow.State} {op : TlbOp} :
-      st.running = false → Shadow.clearAll st.shadow = (s', op) →
-      Own k st { st with
-        shadow := s'
-        pending := Tlb.merge st.pending op
-        pgd := some pgd
-        hist := .switch pgd :: st.hist }
-  /-- `prepare_entry`'s range clear of a code page past what the stub cleans per entry. -/
-  | trimCode {st : State} {b e : Word} {s' : Shadow.State} {op : TlbOp} :
-      st.running = false → Shadow.clearRange b e st.shadow = (s', op) →
-      Own k st { st with shadow := s', pending := Tlb.merge st.pending op }
-  /-- A CPU reset: the CPU is made again (after a remap too, which needs every CPU gone). -/
-  | reset {st : State} (len : Word) (mem : Word → Word) :
-      st.running = false → Own k st (State.fresh k len mem st.shadow.pool st.cache st.hist)
-  /-- The kernel, on any CPU, or EL0 writes the memory. -/
-  | kernelWrite {st : State} (mem : Word → Word) : Own k st { st with mem }
-  /-- `prepare_entry` and the stub: the data page gets `tlb_words` of the owed operation, the
-  stub runs it, and EL0 runs. An entry that owes a flush of the VM starts with TTBR0 walks off
-  (`Runner::enter` sets TCR_EL1.EPD0), and the stub turns them on after that flush. That the CPU
-  then continues no walk from a walk entry it cached before is assumption 3h in docs/wall.md. -/
-  | enter {st : State} {c : Hw.Cache} :
-      st.running = false →
-      StubRun k st.shadow (!(Tlb.words st.owed).vmFlush) (Stub.entry (Tlb.words st.owed) k.asid)
-        st.cache c →
-      Own k st { st with
-        shadow := (Shadow.takePending st.shadow).1
-        pending := .none
-        cache := c
-        running := true }
-  /-- The CPU fills its TLBs and walk caches while the vCPU runs. -/
-  | hwFill {st : State} (pool : Word → Option Word) {c : Hw.Cache} :
-      st.running = true → PoolView st.shadow pool → Hw.Fill st.cache pool k.root k.asid c →
-      Own k st { st with cache := c }
-  /-- An exit: the vCPU stops. -/
-  | exit {st : State} : st.running = true → Own k st { st with running := false }
-  /-- EL0 accesses `va` for `a` through what `Hw.Fetch` gives it. -/
-  | access {st : State} (pool : Word → Option Word) {va d : Word} {a : Access} :
-      st.running = true → PoolView st.shadow pool → Hw.Fetch st.cache pool k.root k.asid va d →
-      (Arm.el0Page d).allows a = true →
-      Own k st { st with hist := .access (untag va) a (d &&& Hw.ADDR) :: st.hist }
-
-/-- What can happen to the CPU: its own steps, and the rest of the lane's. Other CPUs, and walks
-through TTBR1, add only entries this CPU's EL0 can never use, and any entry may leave. In this
-one-CPU model that is a premise; `Wall/Smp.lean` proves it of the lane's other CPUs, which fill
-only entries of their own ASID and no global leaf (`own_new`). -/
-inductive Step (k : Cpu) : State → State → Prop
-  | own {st st' : State} : Own k st st' → Step k st st'
-  | others {st : State} {c : Hw.Cache} :
-      (∀ e ∈ c.leaves, e ∈ st.cache.leaves ∨ ¬ SeenLeaf k e) →
-      (∀ w ∈ c.walks, w ∈ st.cache.walks ∨ ¬ SeenWalk k w) →
-      Step k st { st with cache := c }
-
-/-- The states a CPU reaches from being made. -/
-inductive Reach (k : Cpu) : State → Prop
-  | init (len : Word) (mem : Word → Word) (old : Array (Array Word)) (c : Hw.Cache) :
-      old.size = k.pages → (∀ q ∈ old, q.size = ENTRIES) →
-      Reach k (State.fresh k len mem old c [])
-  | step {st st' : State} : Reach k st → Step k st st' → Reach k st'
-
-/-! What every reachable state keeps. -/
+/-! A cached entry agrees with the shadow. -/
 
 /-- Leaf entry `e` gives every user address of its page the shadow's leaf. -/
 def LeafOk (s : Shadow.State) (e : Hw.LeafEntry) : Prop :=
@@ -342,24 +230,6 @@ def WalkOk (s : Shadow.State) (w : Hw.WalkEntry) : Prop :=
     ∃ p, s.tableAt (untag va) (w.level + 1) = some p ∧
       w.table.toNat = s.poolIpa.toNat + p * 4096
 
-structure Good (k : Cpu) (st : State) : Prop where
-  inv : Shadow.Inv st.len st.shadow
-  ipa : st.shadow.poolIpa = k.poolIpa
-  pages : st.shadow.pages = k.pages
-  /-- EL0 runs with nothing owed. -/
-  idle : st.running = true → st.owed = .none
-  /-- Each leaf entry EL0 could use agrees with the shadow or the owed operation removes it, and
-  is not global unless a flush of the VM is owed. -/
-  leaves : ∀ e ∈ st.cache.leaves, SeenLeaf k e →
-    (LeafOk st.shadow e ∨ st.owed.Hits e) ∧ (Hw.global e.desc = false ∨ st.owed = .vm)
-  /-- Each walk entry a walk could start below agrees with the shadow or the owed operation
-  removes it, and links a page with its level unless a flush of the VM is owed. -/
-  walks : ∀ w ∈ st.cache.walks, SeenWalk k w →
-    (WalkOk st.shadow w ∨ st.owed.Wide) ∧ (Placed st.shadow w ∨ st.owed = .vm)
-  prov : ∀ va d, st.shadow.leafOf va = some d → Prov st.hist va d
-  legal : ∀ newer va a pa older, st.hist = newer ++ Event.access va a pa :: older →
-    Legal older va a pa
-
 /-! The owed operation. -/
 
 theorem owed_vm {P : TlbOp} {s : Shadow.State} (h : P = .vm ∨ s.relevelled = true) :
@@ -375,138 +245,6 @@ theorem vm_owed {P : TlbOp} {s : Shadow.State} (h : owedOf P s = .vm) :
   cases hr : s.relevelled
   · cases hd : s.dropped <;> cases P <;> simp_all [Shadow.takePending, Tlb.merge]
   · exact Or.inr rfl
-
-theorem hits_owed {P : TlbOp} {s : Shadow.State} {e : Hw.LeafEntry} (h : (owedOf P s).Hits e) :
-    P.Hits e ∨ s.dropped = true ∨ s.relevelled = true := by
-  cases hr : s.relevelled
-  · cases hd : s.dropped
-    · left
-      have he : owedOf P s = P := by
-        unfold owedOf
-        simp [Shadow.takePending, hr, hd, merge_none_right]
-      rwa [he] at h
-    · exact Or.inr (Or.inl rfl)
-  · exact Or.inr (Or.inr rfl)
-
-theorem owed_hits {P : TlbOp} {s : Shadow.State} {e : Hw.LeafEntry}
-    (h : P.Hits e ∨ s.dropped = true ∨ s.relevelled = true) : (owedOf P s).Hits e := by
-  unfold owedOf
-  apply hits_merge
-  rcases h with h | h | h
-  · exact Or.inl h
-  · right
-    cases hr : s.relevelled <;> simp [Shadow.takePending, hr, h, TlbOp.Hits]
-  · right
-    simp [Shadow.takePending, h, TlbOp.Hits]
-
-theorem wide_owed {P : TlbOp} {s : Shadow.State} (h : (owedOf P s).Wide) :
-    P.Wide ∨ s.dropped = true ∨ s.relevelled = true := by
-  cases hr : s.relevelled
-  · cases hd : s.dropped
-    · left
-      have he : owedOf P s = P := by
-        unfold owedOf
-        simp [Shadow.takePending, hr, hd, merge_none_right]
-      rwa [he] at h
-    · exact Or.inr (Or.inl rfl)
-  · exact Or.inr (Or.inr rfl)
-
-theorem owed_wide {P : TlbOp} {s : Shadow.State}
-    (h : P.Wide ∨ s.dropped = true ∨ s.relevelled = true) : (owedOf P s).Wide := by
-  unfold owedOf
-  apply wide_merge
-  rcases h with h | h | h
-  · exact Or.inl h
-  · right
-    cases hr : s.relevelled <;> simp [Shadow.takePending, hr, h, TlbOp.Wide]
-  · right
-    simp [Shadow.takePending, h, TlbOp.Wide]
-
-/-! A host step: what it does to the cache's agreement. -/
-
-/-- A change of the shadow that removes or changes leaves only where its operation covers them or
-the flags owe a flush, and keeps tables and levels likewise, keeps every entry agreeing with the
-shadow or removed by the operation owed after it. -/
-theorem host_cache (k : Cpu) {s s' : Shadow.State} {P op : TlbOp} {c : Hw.Cache}
-    (hipa : s'.poolIpa = s.poolIpa)
-    (hleaf : ∀ va d, s.leafOf va = some d →
-      s'.leafOf va = some d ∨ op.Covers va ∨ s'.dropped = true ∨ s'.relevelled = true)
-    (htab : ∀ va n p, n ≤ ROOT → s.tableAt va n = some p →
-      s'.tableAt va n = some p ∨ op.Wide ∨ s'.dropped = true ∨ s'.relevelled = true)
-    (hlev : ∀ p l, s.HasLevel p l → s'.HasLevel p l ∨ s'.relevelled = true)
-    (hdr : s.dropped = true → s'.dropped = true) (hrl : s.relevelled = true → s'.relevelled = true)
-    (hl : ∀ e ∈ c.leaves, SeenLeaf k e →
-      (LeafOk s e ∨ (owedOf P s).Hits e) ∧ (Hw.global e.desc = false ∨ owedOf P s = .vm))
-    (hw : ∀ w ∈ c.walks, SeenWalk k w →
-      (WalkOk s w ∨ (owedOf P s).Wide) ∧ (Placed s w ∨ owedOf P s = .vm)) :
-    (∀ e ∈ c.leaves, SeenLeaf k e →
-      (LeafOk s' e ∨ (owedOf (Tlb.merge P op) s').Hits e) ∧
-        (Hw.global e.desc = false ∨ owedOf (Tlb.merge P op) s' = .vm)) ∧
-    (∀ w ∈ c.walks, SeenWalk k w →
-      (WalkOk s' w ∨ (owedOf (Tlb.merge P op) s').Wide) ∧
-        (Placed s' w ∨ owedOf (Tlb.merge P op) s' = .vm)) := by
-  have hvm : owedOf P s = .vm → owedOf (Tlb.merge P op) s' = .vm := fun h => by
-    rcases vm_owed h with h | h
-    · exact owed_vm (Or.inl (vm_merge (Or.inl h)))
-    · exact owed_vm (Or.inr (hrl h))
-  have hhits : ∀ e, (owedOf P s).Hits e → (owedOf (Tlb.merge P op) s').Hits e := fun e h => by
-    rcases hits_owed h with h | h | h
-    · exact owed_hits (Or.inl (hits_merge (Or.inl h)))
-    · exact owed_hits (Or.inr (Or.inl (hdr h)))
-    · exact owed_hits (Or.inr (Or.inr (hrl h)))
-  have hwide : (owedOf P s).Wide → (owedOf (Tlb.merge P op) s').Wide := fun h => by
-    rcases wide_owed h with h | h | h
-    · exact owed_wide (Or.inl (wide_merge (Or.inl h)))
-    · exact owed_wide (Or.inr (Or.inl (hdr h)))
-    · exact owed_wide (Or.inr (Or.inr (hrl h)))
-  refine ⟨fun e he hs => ⟨?_, ?_⟩, fun w hw' hs => ⟨?_, ?_⟩⟩
-  · rcases (hl e he hs).1 with hok | hh
-    · by_cases hok' : LeafOk s' e
-      · exact Or.inl hok'
-      · right
-        have hex : ∃ va, Hw.inRange va = true ∧ Hw.page va = e.vpn ∧
-            s'.leafOf (untag va) ≠ some (Hw.asPage e.level e.desc e.vpn) := by
-          refine Classical.byContradiction fun hne => hok' fun va hr hp => ?_
-          exact Classical.byContradiction fun h => hne ⟨va, hr, hp, h⟩
-        obtain ⟨va, hr, hp, hne⟩ := hex
-        rcases hleaf _ _ (hok va hr hp) with h | h | h | h
-        · exact absurd h hne
-        · exact owed_hits (Or.inl (hits_merge (Or.inr (covers_hits h hp))))
-        · exact owed_hits (Or.inr (Or.inl h))
-        · exact owed_hits (Or.inr (Or.inr h))
-    · exact Or.inr (hhits e hh)
-  · rcases (hl e he hs).2 with h | h
-    · exact Or.inl h
-    · exact Or.inr (hvm h)
-  · rcases (hw w hw' hs).1 with hok | hh
-    · by_cases hx : op.Wide ∨ s'.dropped = true ∨ s'.relevelled = true
-      · right
-        rcases hx with h | h | h
-        · exact owed_wide (Or.inl (wide_merge (Or.inr h)))
-        · exact owed_wide (Or.inr (Or.inl h))
-        · exact owed_wide (Or.inr (Or.inr h))
-      · left
-        obtain ⟨⟨hl1, p, hp, ht⟩, hall⟩ := hok
-        have hkeep : ∀ va n q, n ≤ ROOT → s.tableAt va n = some q → s'.tableAt va n = some q :=
-          fun va n q hn h => by
-            rcases htab va n q hn h with h' | h' | h' | h'
-            · exact h'
-            · exact absurd (Or.inl h') hx
-            · exact absurd (Or.inr (Or.inl h')) hx
-            · exact absurd (Or.inr (Or.inr h')) hx
-        have hp' : s'.HasLevel p (ROOT - (w.level + 1)) := by
-          rcases hlev p _ hp with h | h
-          · exact h
-          · exact absurd (Or.inr (Or.inr h)) hx
-        refine ⟨⟨hl1, p, hp', by rw [hipa]; exact ht⟩, fun va hr hpre => ?_⟩
-        obtain ⟨q, hq, hqt⟩ := hall va hr hpre
-        exact ⟨q, hkeep _ _ q hl1 hq, by rw [hipa]; exact hqt⟩
-    · exact Or.inr (hwide hh)
-  · rcases (hw w hw' hs).2 with ⟨hl1, p, hp, ht⟩ | h
-    · rcases hlev p _ hp with h | h
-      · exact Or.inl ⟨hl1, p, h, by rw [hipa]; exact ht⟩
-      · exact Or.inr (owed_vm (Or.inr h))
-    · exact Or.inr (hvm h)
 
 /-! The hardware's fills. -/
 
@@ -684,7 +422,8 @@ theorem fill_allOk (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv 
   · exact h1
 
 /-- A flush of the VM, entered with TTBR0 walks off: the CPU fills nothing before it, and what it
-fills after agrees with the shadow. -/
+fills after agrees with the shadow. That walks off also stops walks from walk entries cached before
+is assumption 3h in docs/wall.md. -/
 theorem stub_vm (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv len s)
     (hroot : k.root &&& Hw.ADDR = s.poolIpa) {c c' : Hw.Cache}
     (hrun : StubRun k s false [.vmalle1is] c c') : AllOk k s c' := by
@@ -861,7 +600,7 @@ theorem stub_own (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv le
       · exact hw₁ w ((Hw.apply_sub op c₁).2 w h)
       · exact Or.inr h
 
-/-! `Good` holds from the start and every step keeps it. -/
+/-! Histories, and what a clear by the host does to the shadow. -/
 
 theorem cons_split {α : Type} {ev x : α} {hist newer older : List α}
     (h : ev :: hist = newer ++ x :: older) :
@@ -892,92 +631,6 @@ theorem legal_cons {hist : List Event} {ev : Event} (hev : ∀ va a pa, ev ≠ .
   rcases cons_split hh with ⟨-, he, -⟩ | ⟨n', -, hh'⟩
   · exact absurd he (hev va a pa)
   · exact h n' va a pa older hh'
-
-theorem Good.allOk {k : Cpu} {st : State} (hg : Good k st) (hrun : st.running = true) :
-    AllOk k st.shadow st.cache := by
-  have hnone := hg.idle hrun
-  refine ⟨fun e he hs => ?_, fun w hw' hs => ?_⟩
-  · have h := hg.leaves e he hs
-    rw [hnone] at h
-    exact ⟨h.1.resolve_right id, h.2.resolve_right (by intro h; cases h)⟩
-  · have h := (hg.walks w hw' hs).1
-    rw [hnone] at h
-    exact h.resolve_right id
-
-theorem Good.root {k : Cpu} {st : State} (hg : Good k st) :
-    k.root &&& Hw.ADDR = st.shadow.poolIpa := by
-  rw [hg.ipa]
-  exact k.root_addr
-
-/-- While EL0 runs, what the CPU translates a user address with is the shadow's leaf for it. -/
-theorem Good.fetch {k : Cpu} {st : State} (hg : Good k st) (hrun : st.running = true)
-    {pool : Word → Option Word} (hv : PoolView st.shadow pool) {va d : Word}
-    (hf : Hw.Fetch st.cache pool k.root k.asid va d) : st.shadow.leafOf (untag va) = some d := by
-  have hall := hg.allOk hrun
-  cases hf with
-  | hit e hr he hu =>
-    have hpg : Hw.page va = e.vpn := by
-      simp only [Hw.LeafEntry.usable, Bool.and_eq_true, beq_iff_eq] at hu
-      exact hu.1.symm
-    exact (hall.1 e he ⟨va, hr, hu⟩).1 va hr hpg
-  | walk n t n' t' l hr hs hws hrd hlf =>
-    obtain ⟨hn', p', hp', ht', hri, -⟩ := walk_read k hg.inv hg.root hv hall.2 hr hs hws hrd
-    obtain ⟨rfl, h3, hct, -, hleaf⟩ := Shadow.walk_leaf hg.inv.core hr hn' hp' ht' hri hlf
-    rw [Hw.asPage_page l _ h3 hct]
-    exact hleaf
-
-theorem good_fresh (k : Cpu) (len : Word) (mem : Word → Word) (old : Array (Array Word))
-    (c : Hw.Cache) (hist : List Event) (hsize : old.size = k.pages)
-    (hrows : ∀ q ∈ old, q.size = ENTRIES)
-    (hlegal : ∀ newer va a pa older, hist = newer ++ Event.access va a pa :: older →
-      Legal older va a pa) :
-    Good k (State.fresh k len mem old c hist) := by
-  have hnew := (inv_new len k.poolIpa k.pages old k.pages_gt hsize hrows k.ipa_aligned
-    k.ipa_end).1
-  have hvm : (State.fresh k len mem old c hist).owed = .vm := owed_vm (Or.inl rfl)
-  refine ⟨hnew, rfl, rfl, (fun h => by cases h), fun e _ _ => ?_, fun w _ _ => ?_,
-    fun va d h => ?_, legal_cons (fun _ _ _ h => by cases h) hlegal⟩
-  · rw [hvm]
-    exact ⟨Or.inr trivial, Or.inr rfl⟩
-  · rw [hvm]
-    exact ⟨Or.inr trivial, Or.inr rfl⟩
-  · exfalso
-    have hz : ∀ j, (State.fresh k len mem old c hist).shadow.load 0 j = 0 := fun j => by
-      show (({ Shadow.new k.pages k.poolIpa with pool := old } : Shadow.State).zero 0).load 0 j = 0
-      rw [Shadow.State.load_zero, ite_eq_left rfl]
-    have h' : (State.fresh k len mem old c hist).shadow.leafOf va = some d := h
-    rw [Shadow.noLeaf_of_root hz va] at h'
-    cases h'
-
-/-- A host step keeps `Good` when it changes the shadow as a fill or a clear does. -/
-theorem good_host {k : Cpu} {st st' : State} (hg : Good k st)
-    (hrun' : st'.running = false) (hcache : st'.cache = st.cache) (hlen : st'.len = st.len)
-    {op : TlbOp} (hpend : st'.pending = Tlb.merge st.pending op)
-    (hinv' : Shadow.Inv st.len st'.shadow)
-    (hipa : st'.shadow.poolIpa = st.shadow.poolIpa) (hpages : st'.shadow.pages = st.shadow.pages)
-    (hleaf : ∀ va d, st.shadow.leafOf va = some d → st'.shadow.leafOf va = some d ∨
-      op.Covers va ∨ st'.shadow.dropped = true ∨ st'.shadow.relevelled = true)
-    (htab : ∀ va n p, n ≤ ROOT → st.shadow.tableAt va n = some p →
-      st'.shadow.tableAt va n = some p ∨ op.Wide ∨ st'.shadow.dropped = true ∨
-        st'.shadow.relevelled = true)
-    (hlev : ∀ p l, st.shadow.HasLevel p l → st'.shadow.HasLevel p l ∨
-      st'.shadow.relevelled = true)
-    (hdr : st.shadow.dropped = true → st'.shadow.dropped = true)
-    (hrl : st.shadow.relevelled = true → st'.shadow.relevelled = true)
-    (hprov : ∀ va d, st'.shadow.leafOf va = some d → Prov st'.hist va d)
-    (hlegal : ∀ newer va a pa older, st'.hist = newer ++ Event.access va a pa :: older →
-      Legal older va a pa) : Good k st' := by
-  obtain ⟨hl', hw'⟩ := host_cache k hipa hleaf htab hlev hdr hrl hg.leaves hg.walks
-  refine ⟨by rw [hlen]; exact hinv', by rw [hipa]; exact hg.ipa, by rw [hpages]; exact hg.pages,
-    (fun h => by rw [hrun'] at h; cases h), ?_, ?_, hprov, hlegal⟩
-  · rw [hcache]
-    unfold State.owed
-    rw [hpend]
-    exact hl'
-  · rw [hcache]
-    unfold State.owed
-    rw [hpend]
-    exact hw'
 
 /-- The leaves, tables and levels of the shadow after a clear of the whole tree. -/
 theorem clearAll_host {len : Word} {s s' : Shadow.State} {op : TlbOp} (hinv : Shadow.Inv len s)
@@ -1029,164 +682,6 @@ theorem clearRange_host {len : Word} {s s' : Shadow.State} {op : TlbOp} (b e : W
   · exact Or.inl (by rw [htb va n hn]; exact h)
   · rw [hs'] at h
     exact Shadow.clearRange_back hinv b e h
-
-/-- Every step of the CPU's own keeps `Good`. -/
-theorem good_own {k : Cpu} {st st' : State} (hg : Good k st) (hs : Own k st st') :
-    Good k st' := by
-  cases hs with
-  | @fill pgd va a ms rd s' r hrun _ hrd hf =>
-    obtain ⟨hinv', hkept⟩ := inv_fill (memOf st.len rd) pgd va a hg.inv hf
-    obtain ⟨hipa', hpages', -⟩ := fill_frame (memOf st.len rd) pgd va a hg.inv hf
-    obtain ⟨hcl, hct, hdr, hrl, -, -⟩ := coverage_fill (memOf st.len rd) pgd va a hg.inv hf
-    refine good_host hg hrun rfl rfl (op := upgradeOp r) rfl hinv' hipa' hpages' ?_ ?_ ?_ hdr hrl
-      ?_ (legal_cons (fun _ _ _ h => by cases h) hg.legal)
-    · intro va' d h
-      rcases hcl va' d h with h | h | h | h
-      · exact Or.inl h
-      · right
-        left
-        rw [h]
-        exact List.mem_singleton_self _
-      · exact Or.inr (Or.inr (Or.inl h))
-      · exact Or.inr (Or.inr (Or.inr h))
-    · intro va' n p hn h
-      rcases hct va' n p hn h with h | h | h
-      · exact Or.inl h
-      · exact Or.inr (Or.inr (Or.inl h))
-      · exact Or.inr (Or.inr (Or.inr h))
-    · intro p l h
-      rcases hkept p l h with h | ⟨h, -⟩
-      · exact Or.inl h
-      · exact Or.inr h
-    · intro va' d hd
-      rcases Shadow.fill_prov rd pgd va a hg.inv hf va' d hd with h | ⟨e, hwk, hat⟩
-      · exact (hg.prov va' d h).cons id
-      · exact ⟨[], st.len, st.mem :: ms, rd, pgd, st.hist, e, rfl, hrd, hwk, hat,
-          fun _ h => by cases h⟩
-  | @flush b e s' op hrun hc =>
-    by_cases he0 : e = 0
-    · rw [ite_eq_left he0] at hc
-      obtain ⟨hinv', hipa', hpages', hcl, hct, hlev, hdr, hrl, hnone⟩ := clearAll_host hg.inv hc
-      refine good_host hg hrun rfl rfl rfl hinv' hipa' hpages' hcl hct hlev hdr hrl ?_
-        (legal_cons (fun _ _ _ h => by cases h) hg.legal)
-      intro va d h
-      have h' : s'.leafOf va = some d := h
-      rw [hnone] at h'
-      cases h'
-    · rw [ite_eq_right he0] at hc
-      obtain ⟨hinv', hipa', hpages', hcl, hct, hlev, hdr, hrl, hback⟩ :=
-        clearRange_host b e hg.inv hc
-      refine good_host hg hrun rfl rfl rfl hinv' hipa' hpages' hcl hct hlev hdr hrl ?_
-        (legal_cons (fun _ _ _ h => by cases h) hg.legal)
-      intro va d h
-      have h' : s'.leafOf va = some d := h
-      refine (hg.prov va d (hback va d h')).cons ?_
-      rintro (h0 | ⟨hbe, hlo, hhi⟩)
-      · exact he0 h0
-      · obtain ⟨hva, -⟩ := Shadow.State.leafOf_eq_some h'
-        have hs' : s' = (Shadow.clearRange b e st.shadow).1 := by rw [hc]
-        rw [hs', Shadow.clearRange_clears hg.inv hva hbe hlo hhi] at h'
-        cases h'
-  | @setPgd pgd s' op hrun hc =>
-    obtain ⟨hinv', hipa', hpages', hcl, hct, hlev, hdr, hrl, hnone⟩ := clearAll_host hg.inv hc
-    refine good_host hg hrun rfl rfl rfl hinv' hipa' hpages' hcl hct hlev hdr hrl ?_
-      (legal_cons (fun _ _ _ h => by cases h) hg.legal)
-    intro va d h
-    have h' : s'.leafOf va = some d := h
-    rw [hnone] at h'
-    cases h'
-  | @trimCode b e s' op hrun hc =>
-    obtain ⟨hinv', hipa', hpages', hcl, hct, hlev, hdr, hrl, hback⟩ :=
-      clearRange_host b e hg.inv hc
-    exact good_host hg hrun rfl rfl rfl hinv' hipa' hpages' hcl hct hlev hdr hrl
-      (fun va d h => hg.prov va d (hback va d h)) hg.legal
-  | @reset len mem _ =>
-    have hsh := hg.inv.1.shape
-    exact good_fresh k len mem st.shadow.pool st.cache st.hist
-      (by rw [hsh.poolSize, hg.pages])
-      (fun q hq => by
-        obtain ⟨i, hi, rfl⟩ := Array.getElem_of_mem hq
-        exact hsh.pageSize i hi)
-      hg.legal
-  | @kernelWrite mem =>
-    exact ⟨hg.inv, hg.ipa, hg.pages, hg.idle, hg.leaves, hg.walks, hg.prov, hg.legal⟩
-  | @enter c _ hstub =>
-    have hall := stub_ok k hg.inv hg.root hg.leaves hg.walks hstub
-    refine ⟨(inv_takePending hg.inv).1, hg.ipa, hg.pages, fun _ => rfl, fun e he hs => ?_,
-      fun w hw' hs => ?_, hg.prov, hg.legal⟩
-    · obtain ⟨hok, hng⟩ := hall.1 e he hs
-      exact ⟨Or.inl hok, Or.inl hng⟩
-    · obtain ⟨hpl, hwk⟩ := hall.2 w hw' hs
-      refine ⟨Or.inl ⟨hpl, fun va hva hpre => ?_⟩, Or.inl hpl⟩
-      obtain ⟨p, hp, ht⟩ := hwk va hva hpre
-      exact ⟨p, (Shadow.tableAt_takePending _ _ _).trans hp, ht⟩
-  | @hwFill pool c hrun hv hf =>
-    have hall := fill_allOk k hg.inv hg.root hv hf (hg.allOk hrun)
-    refine ⟨hg.inv, hg.ipa, hg.pages, hg.idle, fun e he hs => ?_, fun w hw' hs => ?_, hg.prov,
-      hg.legal⟩
-    · obtain ⟨hok, hng⟩ := hall.1 e he hs
-      exact ⟨Or.inl hok, Or.inl hng⟩
-    · exact ⟨Or.inl (hall.2 w hw' hs), Or.inl (hall.2 w hw' hs).1⟩
-  | @exit _ =>
-    exact ⟨hg.inv, hg.ipa, hg.pages, (fun h => by cases h), hg.leaves, hg.walks, hg.prov, hg.legal⟩
-  | @access pool va d a hrun hv hf hal =>
-    refine ⟨hg.inv, hg.ipa, hg.pages, hg.idle, hg.leaves, hg.walks,
-      fun va' d' h => (hg.prov va' d' h).cons id, ?_⟩
-    intro newer va' a' pa older hh
-    rcases cons_split hh with ⟨-, he, hold⟩ | ⟨n', -, hh'⟩
-    · injection he with h1 h2 h3
-      subst h1 h2 h3 hold
-      obtain ⟨mid, len, ms, rd, pgd, oldest, e, hh2, hrd, hwk, hat, hnt⟩ :=
-        hg.prov _ _ (hg.fetch hrun hv hf)
-      exact ⟨mid, len, ms, rd, pgd, oldest, e, hh2, hrd, hwk, (l1_rights len e d a hat hal).2,
-        (l1_inside len e d hat).1.symm, hnt⟩
-    · exact hg.legal n' va' a' pa older hh'
-
-/-- Every step keeps `Good`. -/
-theorem good_step {k : Cpu} {st st' : State} (hg : Good k st) (hs : Step k st st') :
-    Good k st' := by
-  cases hs with
-  | own h => exact good_own hg h
-  | @others c hleav hwalk =>
-    refine ⟨hg.inv, hg.ipa, hg.pages, hg.idle, fun e he hs => ?_, fun w hw' hs => ?_, hg.prov,
-      hg.legal⟩
-    · rcases hleav e he with h | h
-      · exact hg.leaves e h hs
-      · exact absurd hs h
-    · rcases hwalk w hw' with h | h
-      · exact hg.walks w h hs
-      · exact absurd hs h
-
-/-- Every reachable state is `Good`. -/
-theorem reach_good {k : Cpu} {st : State} (h : Reach k st) : Good k st := by
-  induction h with
-  | init len mem old c hsize hrows =>
-    exact good_fresh k len mem old c [] hsize hrows (fun newer _ _ _ _ hh => by simp at hh)
-  | step _ hs ih => exact good_step ih hs
-
-theorem words_vm {O : TlbOp} (h : (Tlb.words O).vmFlush = false) : O ≠ .vm := by
-  rintro rfl
-  cases h
-
-/-- What a CPU's own step adds to the cache the lane's CPUs share: entries of its own ASID and no
-global leaf entry. While its TTBR0 walks are on, every walk entry it could start from links a pool
-page with its level: it runs with nothing owed, and it enters with walks on only when no flush of
-the VM is owed; one that owes it enters with walks off and turns them on after that flush. That
-walks off also stops walks from walk entries cached before is assumption 3h in docs/wall.md. -/
-theorem own_new {k : Cpu} {st st' : State} (hg : Good k st) (hs : Own k st st') :
-    (∀ e ∈ st'.cache.leaves, e ∈ st.cache.leaves ∨ (e.asid = k.asid ∧ Hw.global e.desc = false)) ∧
-    (∀ w ∈ st'.cache.walks, w ∈ st.cache.walks ∨ w.asid = k.asid) := by
-  cases hs with
-  | enter _ hstub =>
-    refine stub_own k hg.inv hg.root hstub
-      (fun hon w hw hsw => ((hg.walks w hw hsw).2).resolve_right (words_vm ?_))
-    simpa using hon
-  | hwFill pool hrun hv hf =>
-    have hidle := hg.idle hrun
-    obtain ⟨-, hl⟩ := fill_placed k hg.inv hg.root hv hf
-      (fun w hw hsw => ((hg.walks w hw hsw).2).resolve_right (by rw [hidle]; intro h; cases h))
-    exact ⟨hl, fill_walks_own hf⟩
-  | _ => exact ⟨fun e he => Or.inl he, fun w hw => Or.inl hw⟩
 
 end Sys
 

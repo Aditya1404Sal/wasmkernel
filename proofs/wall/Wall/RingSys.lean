@@ -11,22 +11,25 @@ Ring mode: one CPU of the lane with its two vCPUs, the exit vCPU and the ring vC
 TTBR0 (`Fence.vcpuTtbr0`) and share its data page; the ring state word and the TLB orders
 published for the next resume live there.
 
-The model keeps everything `Sys.State` has and adds the mode, the ring word, whether the exit vCPU
-runs, where the ring vCPU is (parked, in the stub, at EL0), the TLB operation published in the data
-page, and `seen`: the pool images a walk may read, newest first. A store to the tables is
-observable to walks only after a DSB run by the PE that made it (Arm ARM (DDI 0487), D8.2.6,
-R_SPVBD). The host changes the pool by 64-bit stores (`Wall/Stores.lean`): each host operation
-adds the image after each of its stores to `seen`, and `none` for each `dsb ishst` it runs among
-them (`Op.acts`: `Shadow::alloc`'s, shadow.rs:752-757 in lane commit 993e807, between a new table
-page's zeros and the store that links it).
+The state holds the kernel's memory, the CPU's shadow and the TLB operation it owes, what the CPU's
+TLBs and walk caches hold, a history of what happened on the CPU, the mode, the ring word, whether
+the exit vCPU runs, where the ring vCPU is (parked, in the stub, at EL0), the TLB operation
+published in the data page, and `seen`: the pool images a walk may read, newest first. Exit mode
+alone is the case in which no step starts ring mode. A store to the tables is observable to walks
+only after a DSB run by the PE that made it (Arm ARM (DDI 0487), D8.2.6, R_SPVBD). The host changes
+the pool by 64-bit stores (`Wall/Stores.lean`): each host operation adds the image after each of its
+stores to `seen`, and `none` for each `dsb ishst` it runs among them (`Op.acts`: `Shadow::alloc`'s,
+shadow.rs:752-757 in lane commit 6fe1b27, between a new table page's zeros and the store that links
+it).
 A fill reads one image of `seen`, each entry single-copy atomically (B2.2.1); a walk whose entries
 come from different images is several fills, joined by the walk entries they cache. The host's
 barriers keep walks from going back past them (`SeenFill`). `seen` becomes the current image alone
 at a DSB after which no walk reads an older one: the kernel thread's `dsb ishst` before it answers
-or hands over (`Runner::answer`, vcpu.rs:692-697 in 993e807, after the last pool and data-page
-store of the event and before the answer's compare-and-swap or the hand's store), and at an exit
-entry the stub's `dsb ishst` (`stub.rs:209`), on the PE of the host thread that made the stores (if
-the thread moved, the `dsb ishst` before `hv_vcpu_run`, vcpu.rs:989-994 in 993e807).
+or hands over (`Runner::answer`, vcpu.rs:692-697 in 6fe1b27, after the last pool and data-page store
+of the event and before the answer's compare-and-swap or the hand's store), and at an exit entry the
+stub's `dsb ishst` (`stub.rs:209`), on the PE of the host thread that made the stores. The
+`dsb ishst` before `hv_vcpu_run` (vcpu.rs:989-994 in 6fe1b27) covers only a move of that thread
+after it; a move between the stores and a DSB rests on assumption 2 in docs/wall.md.
 
 Steps: the host operations (only with the exit vCPU stopped, and the ring vCPU parked or spinning on
 a posted or withdrawn event; while it may walk, only fills that do not re-level); the exit vCPU's
@@ -66,12 +69,17 @@ inductive RingAt
 
 /-- The CPU, its two vCPUs and what surrounds them. -/
 structure State where
+  /-- The memory's length and the kernel's memory. -/
   len : Word
   mem : Word → Word
+  /-- The address space `set_pgd` last gave the CPU. -/
   pgd : Option Word
   shadow : Shadow.State
+  /-- `Runner::pending`: the TLB operation owed besides the shadow's flags. -/
   pending : TlbOp
+  /-- What the TLBs and walk caches hold. -/
   cache : Hw.Cache
+  /-- What happened on the CPU, newest first. -/
   hist : List Event
   mode : Mode
   /-- The ring state word (`DataPage::ring_state`). -/
@@ -112,8 +120,9 @@ published orders ask for one. -/
 def OwesVm (st : State) : Prop :=
   st.pending = .vm ∨ st.shadow.relevelled = true ∨ (Tlb.words st.orders).vmFlush = true
 
-/-- A CPU just made, as `Sys.State.fresh`: exit mode, the ring word idle and the ring vCPU parked,
-no published orders, a pending flush of the VM. -/
+/-- A CPU just made (`Runner::new`), over memory `mem` of `len` bytes: a new shadow over the pool's
+old words (`Shadow::new` zeroes the root only), a pending flush of the VM, the cache as it was, exit
+mode, the ring word idle, the ring vCPU parked and no published orders. -/
 def State.fresh (k : Cpu) (len : Word) (mem : Word → Word) (old : Array (Array Word))
     (c : Hw.Cache) (hist : List Event) : State :=
   { len, mem, pgd := none,
@@ -122,15 +131,16 @@ def State.fresh (k : Cpu) (len : Word) (mem : Word → Word) (old : Array (Array
     exitRun := false, ring := .parked, orders := .none,
     seen := [some (({ Shadow.new k.pages k.poolIpa with pool := old } : Shadow.State).zero 0)] }
 
-/-- One fill (`Hw.Fill`) from an image in `seen`, and the floor it sets. The images newer than
-the one read stay, and so do the older ones back to the first host barrier; those before that
-barrier leave `seen`. The image read holds a store made after the barrier, so the walk ran after
-the barrier, and from then on every walk sees the stores made before it (R_SPVBD). Without the
-floor, a walk continued below a link stored after a barrier, from a walk entry cached from it,
-could read the linked page's words from before its zeros: a reused table page holds old words (a
-free-list page its own level's, a page at or past `next` any level's after a re-level or a reset),
-not zeros. Between two barriers a fill may read any image, in any order: the model needs no order
-in which the walker sees the host's stores beyond what the barriers give. -/
+/-- One fill (`Hw.Fill`) from an image in `seen`, and the floor it sets. The images newer than the
+one read stay, and so do the older ones back to the first host barrier; those before that barrier
+leave `seen`. The image read holds a store made after the barrier, so the walk ran after the
+barrier, and from then on every walk sees the stores made before it: that order is assumption 3i in
+docs/wall.md, not given by the manual (B2.3 leaves the order of a walk's reads open). Without the
+floor, a walk continued below a link stored after a barrier, from a walk entry cached from it, could
+read the linked page's words from before its zeros: a reused table page holds old words (a free-list
+page its own level's, a page at or past `next` any level's after a re-level or a reset), not zeros.
+Between two barriers a fill may read any image, in any order: the model needs no order in which the
+walker sees the host's stores beyond what the barriers give. -/
 inductive SeenFill (k : Cpu) :
     List (Option Shadow.State) → Hw.Cache → List (Option Shadow.State) → Hw.Cache → Prop
   | mk {newer older : List (Option Shadow.State)} {img : Shadow.State}
@@ -193,7 +203,8 @@ inductive Own (k : Cpu) : State → State → Prop
         shadow := s'
         pending := Tlb.merge st.pending op
         seen := images st.shadow ((Shadow.Op.clearRange b e).acts st.len st.shadow) ++ st.seen }
-  /-- A CPU reset, with both vCPUs stopped. No walk reads the pool before the flush of the VM the
+  /-- A CPU reset, with both vCPUs stopped: the CPU is made again (after a remap too, which needs
+  every CPU gone). No walk reads the pool before the flush of the VM the
   new CPU owes, so `seen` starts at the new image. -/
   | reset {st : State} (len : Word) (mem : Word → Word) :
       st.exitRun = false → st.ring = .parked →
@@ -203,8 +214,8 @@ inductive Own (k : Cpu) : State → State → Prop
   /-- The exit vCPU's entry (`Runner::enter`): `prepare_entry` publishes the merged orders, and the
   exit vCPU runs from `Lwk_resume`. Before the stub's `dsb ishst` the CPU may make any number of
   fills from `seen`, each as `hwFill` makes one (walks on unless the orders flush the VM: then
-  `enter` sets TCR_EL1.EPD0); after it, the stub runs the orders from the current image as
-  `Own.enter` of `Sys` does. -/
+  `enter` sets TCR_EL1.EPD0, walks off, assumption 3h in docs/wall.md); after it, the stub runs the
+  orders from the current image (`StubRun`), and EL0 runs. -/
   | enter {st : State} {c₁ c : Hw.Cache} :
       st.mode = .exit → st.ring = .parked → st.exitRun = false →
       FillsIf k (!(Tlb.words st.toPublish).vmFlush) st.seen st.cache c₁ →
@@ -271,8 +282,10 @@ inductive Own (k : Cpu) : State → State → Prop
       (st.word = Ring.WITHDRAWN ∨ st.word = Ring.IDLE) →
       Own k st { st with mode := .exit, word := Ring.IDLE }
 
-/-- What can happen to the CPU: its own steps, and the rest of the lane's, which add only entries
-this CPU's EL0 can never use, as in `Sys.Step`. -/
+/-- What can happen to the CPU: its own steps, and the rest of the lane's. Other CPUs, and walks
+through TTBR1, add only entries this CPU's EL0 can never use, and any entry may leave. In this
+one-CPU model that is a premise; `Wall/Smp.lean` proves it of the lane's other CPUs, which add only
+entries of their own ASID and no global leaf (`own_new`). -/
 inductive Step (k : Cpu) : State → State → Prop
   | own {st st' : State} : Own k st st' → Step k st st'
   | others {st : State} {c : Hw.Cache} :
@@ -609,13 +622,14 @@ theorem ring_handover {k : Sys.Cpu} {st : RSys.State} (h : RSys.Reach k st) :
         fun h1 h2 => by rw [h1] at h2; cases h2⟩
 
 open RSys in
-/-- No walk with TTBR0 walks on, by either vCPU, while a flush of the VM is owed. In every state
-the model reaches, if the CPU owes a flush of the VM (its pending operation, its shadow's re-level
-flag, or the published orders ask for one), the ring vCPU is parked and the exit vCPU stopped; and
-the only step out of such a state that lets a vCPU run is the exit vCPU's entry, which publishes a
-flush of the VM, starts with TTBR0 walks off (no fill before the stub's `dsb ishst` either), and
-runs TLBI VMALLE1IS before its first walk. So between a re-level, or the CPU's making, and the
-flush of the VM it queues, no vCPU of the CPU walks through TTBR0. -/
+/-- No walk with TTBR0 walks on, by either vCPU, while a flush of the VM is owed. In every state the
+model reaches, if the CPU owes a flush of the VM (its pending operation, its shadow's re-level flag,
+or the published orders ask for one), the ring vCPU is parked and the exit vCPU stopped; and the
+only step out of such a state that lets a vCPU run is the exit vCPU's entry, which publishes a flush
+of the VM, starts with TTBR0 walks off (no fill before the stub's `dsb ishst` either; what walks off
+stops is assumption 3h in docs/wall.md), and runs TLBI VMALLE1IS before its first walk. So between a
+re-level, or the CPU's making, and the flush of the VM it queues, no vCPU of the CPU walks through
+TTBR0. -/
 theorem ring_quiet_owing_vm {k : Sys.Cpu} {st : RSys.State} (h : RSys.Reach k st)
     (hv : RSys.OwesVm st) :
     st.ring = .parked ∧ st.exitRun = false ∧

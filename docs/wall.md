@@ -38,13 +38,15 @@ never more.
 
 How far this is proven today: one translation (layer 1), the fixed fence around the sandbox (layer
 2) and taking access away (layer 3: the shadow pool over time, its flushes, what the CPU may cache,
-and the legal TLB statement) are proven, for exit mode, on a lane of any number of CPUs that share
-the TLBs. In exit mode the host changes a CPU's shadow only while that CPU's vCPU is stopped. Ring
-mode, the polled rings, is tested, proof to come. Exit mode is `--lane-rings off` (the `lane_rings`
-option set to `RingMode::Off`). The default, `auto`, moves busy CPUs to ring mode. Since a lane's
-CPUs share the TLBs, a lane with any CPU in ring mode is tested, not proven, for all its CPUs. The
-proofs are about a Lean model of the code; the next sections say which part of the walls rests on
-what, which parts of the code are tied to the model by tests, and which are read from the code.
+and the legal TLB statement) are proven on a lane of any number of CPUs that share the TLBs, each
+CPU in exit mode or in ring mode (the polled rings) and switching between them where the code does.
+That covers every setting of `--lane-rings` (the `lane_rings` option): `off` (`RingMode::Off`, exit
+mode only), `auto`, the default, which moves busy CPUs to ring mode, and `on`. In exit mode the host
+changes a CPU's shadow only while that CPU's vCPU is stopped; in ring mode also while the CPU's ring
+vCPU waits at EL1 in the stub after a post or a withdraw, and the CPU may then walk the pool between
+any two of the host's stores. The proofs are about a Lean model of the code; the next sections say
+which part of the walls rests on what, which parts of the code are tied to the model by tests, and
+which are read from the code.
 
 ### Known differences from kwemu
 
@@ -66,9 +68,9 @@ what, which parts of the code are tied to the model by tests, and which are read
 ## What is proven
 
 The model and the proofs are in `proofs/wall/` (Lean 4 v4.37.1 with its own library only, no
-Mathlib). Every theorem below is in the namespace `Wall`. Each has, next to it, an `example` that
-applies it to a concrete case where its hypotheses hold (a real PTE, memory length and CPU count),
-so none is true only because its hypotheses can never hold. The descriptor constants the layer-1
+Mathlib). Every theorem below is in the namespace `Wall`. Each theorem with hypotheses has an
+example that applies it to a concrete case where they hold (a real PTE, memory length and CPU
+count, or a state a lane reaches), so none is true only because its hypotheses can never hold. The descriptor constants the layer-1
 theorems are stated with are pinned as literal words in `WallTest/Constants.lean`.
 
 Layer 1, one translation (`shadow.rs`: `leaf_entry`, `kernel_leaf`, `leaf_attr`, `walk`, `judge`):
@@ -95,7 +97,7 @@ Layer 2, the outer fence (`layout.rs`: `HostLayout`, `memory_len`; `vm.rs`: `che
 | The roots. CPU `c`'s TTBR0 has the first page of its own pool as its base address and ASID `c + 1`; TTBR1 has the first page of the tables slot as its base address. | `l2_ttbr_roots` | `Wall/Layer2.lean` |
 | TTBR0's descriptors. Every leaf `leaf_attr` builds for a memory of at most 4 GiB ends at or below the start of every host-only slot, whatever the CPU count. For 1 to 64 CPUs, the table descriptor `table_desc` builds for any page of a CPU's pool (up to 32 MiB) links a page wholly inside that CPU's own pool slot, which stage 2 maps read-only. | `l2_ttbr0_inside` | `Wall/Layer2.lean` |
 | Registers. For each of the 16 combinations of the four host features TCR_EL1 and SCTLR_EL1 depend on (`asid16`, `e0pd`, `pan` and `dze` of `HostCpu`; the probe reads more, such as `lse`, `lse2`, `gran4` and `ctr`, which these two registers do not depend on), the values the lane writes have every bit the claims depend on (listed below). | `l2_registers` | `Wall/Layer2.lean` |
-| ASIDs. For up to 64 CPUs, CPU `i`'s ASID `i + 1` is never 0, is below 256 (it fits an 8-bit ASID) and is no other CPU's. | `l2_asids` | `Wall/Layer2.lean` |
+| ASIDs. For up to 64 CPUs, CPU `i`'s ASID `i + 1`, which both its vCPUs (the exit vCPU and the ring vCPU) use, is never 0, is below 256 (it fits an 8-bit ASID) and is no other CPU's. | `l2_asids` | `Wall/Layer2.lean` |
 
 The register bits `l2_registers` checks, each with its reason in `Wall/Fence.lean`: in TCR_EL1,
 T0SZ = T1SZ = 16, EPD0 = EPD1 = 0, inner shareable write-back walks for both halves, 4 KiB granules
@@ -108,59 +110,87 @@ TTBR0 walk runs on stale walk caches before the flush (items 1 and 3h below); th
 back to 0 after it.
 
 Layer 3, taking access away (`shadow.rs`: `Shadow` with its fills, clears, drop for room and
-re-level, `merge` and `tlb_words`; `vcpu.rs`: `Runner`'s flushes, `set_pgd`, the flush of the VM a
-new CPU starts with, `prepare_entry` and the TTBR0 walks an entry owing that flush starts without;
-the EL1 stub's TLB orders, as the specification `Stub.entry`; what Arm lets the CPU cache, as
-`Wall/Hw.lean` models it):
+re-level, `would_relevel`, `merge`, `tlb_words` and `left_op`; `vcpu.rs`: `Runner`'s flushes,
+`set_pgd`, the flush of the VM a new CPU starts with, `prepare_entry` and the TTBR0 walks an entry
+owing that flush starts without, the orders an answer leaves unrun (`orders_left`), and ring mode's
+hand, answer, leave and the fills during a spin; `ring.rs`: the ring word's `step`; the EL1 stub's
+TLB orders, as the specification `Stub.entry`, and its post, withdraw and take; what Arm lets the
+CPU cache, as `Wall/Hw.lean` models it):
 
 | Claim | Theorem | File |
 |---|---|---|
 | The pool invariant. Every word of a table in the shadow is zero, or above the last level a table descriptor `table_desc` builds that links a used pool page of the next level, or at the last level a leaf `leaf_attr` builds whose page lies wholly inside the memory; each page past the root has at most one level and keeps it until a re-level, and no page is linked twice. A new shadow has it over any old words in its pool (`Shadow::new` zeroes only the root), and every fill, range clear, clear of everything and taking of the pending operation keeps it. | `inv_new`, `inv_fill`, `inv_clearRange`, `inv_clearAll`, `inv_takePending` | `Wall/PoolInv.lean` |
 | What the CPU reads in the pool. Read with Arm's rules at its level, every word of a page with a level is a table descriptor of a pool page with the next level, a page descriptor at the last level that is not global, has no Contiguous bit and lies inside the memory, or invalid: no block and no global leaf. Every index the model reads or writes the pool at lies inside it. | `inv_hw_words`, `pool_access_inside` | `Wall/PoolInv.lean` |
-| Walks stay in the pool. A walk of the pool from TTBR0's base, or from any page with a level, reaches only pool pages with the level it expects and ends in no block, no Contiguous and no global leaf. Walks cached before a fill, a re-levelling one too, still read such pages across that fill and any range clears and clears of the whole tree after it: a fill writes no page at or past its new `next`, and both clears keep every level and `next` and write no page at or past it. That a re-level's window, up to the flush of the VM it queues, holds no second fill is assumption 3g, not proven. | `walks_in_pool`, `walks_from_root`, `fill_old_walks`, `clears_old_walks`, `fill_old_levels`, `fill_frame`, `inv_clearRange`, `inv_clearAll` | `Wall/PoolWalk.lean`, `Wall/PoolInv.lean` |
+| Walks stay in the pool. A walk of the pool from TTBR0's base, or from any page with a level, reaches only pool pages with the level it expects and ends in no block, no Contiguous and no global leaf. Walks cached before a fill, a re-levelling one too, still read such pages across that fill and any range clears and clears of the whole tree after it: a fill writes no page at or past its new `next`, and both clears keep every level and `next` and write no page at or past it. From a re-level to the flush of the VM it queues, neither vCPU of the CPU walks with TTBR0 walks on, in either mode (`ring_quiet_owing_vm`), so no walk reads the pool in that window, whatever fills come in it. | `walks_in_pool`, `walks_from_root`, `fill_old_walks`, `clears_old_walks`, `fill_old_levels`, `fill_frame`, `inv_clearRange`, `inv_clearAll` | `Wall/PoolWalk.lean`, `Wall/PoolInv.lean` |
 | The TLB orders. TLBI VMALLE1IS empties the TLBs; TLBI ASIDE1IS leaves no entry of the ASID but global leaves; TLBI VAE1IS leaves nothing the ASID could use for the address, walk-cache entries included, so EL0 then translates it only by a new walk from the root. | `hw_vmall_empties`, `hw_asid_removes`, `hw_va_removes`, `hw_va_fresh` | `Wall/Hw.lean` |
 | The stub. Its TLB orders for the data-page words remove everything the words ask, and for the words `tlb_words` gives an operation, everything the operation asks, whatever its page count. | `stub_entry_covers`, `stub_entry_covers_op` | `Wall/Stub.lean` |
 | Flush coverage. Every fill, range clear and clear of everything that removes or changes a leaf, or a table of a walk, returns or leaves pending an operation that covers it: the page, a flush by ASID, or a flush of the VM after a re-level. `merge` and `tlb_words` only widen an operation, and `tlb_words` turns a page list longer than 32 pages into a flush by ASID. | `coverage_fill`, `coverage_clearRange`, `coverage_clearAll`, `merge_widens`, `words_widens` | `Wall/Coverage.lean` |
-| Other CPUs. A CPU adds to the TLBs only entries of its own ASID and no global leaf: while its TTBR0 walks are on, every walk entry it could start from links a page of its own pool with the level the walk expects there, and an entry that owes a flush of the VM, when such entries may link pages of another level, starts with TTBR0 walks off and turns them on only after that flush. So each CPU's view of the lane is a run of the one-CPU model, in which other CPUs only add entries it can never use and remove entries. That the real CPU keeps to the model's walks off rests on items 1, 2 and 3h below. | `Sys.own_new`, `Smp.reach_view` | `Wall/System.lean`, `Wall/Smp.lean` |
-| No stale access. On a lane of any number of CPUs sharing the TLBs, while a CPU's vCPU runs, every page descriptor the CPU may translate a user address with, from a TLB entry or by a walk from TTBR0's base or from a cached walk entry, is its shadow's current leaf for the address's untagged form; where the shadow has none, the access faults. | `l3_no_stale` | `Wall/Layer3.lean` |
-| Remap and reset. A CPU made anew (at a reset, and after a remap, which needs every CPU of the lane gone) has no leaf and owes a flush of the VM, over any old pool words and whatever the TLBs still hold. While it is stopped every step keeps that flush owed; the next entry starts with TTBR0 walks off and the stub runs the flush, so when EL0 runs the CPU holds only entries filled after the flush. | `l3_remap_reset` | `Wall/Layer3.lean` |
-| The legal TLB statement. On every CPU of the lane, every access EL0 makes, at its untagged address, was allowed to the same page by kwemu's walk of the kernel's tables as some earlier fill read them, and since that fill this CPU had no flush of that page, no flush of everything, no switch of address space and no reset. | `l3_legal_tlb` | `Wall/Layer3.lean` |
-| Ring mode, the polled rings (`--lane-rings auto`, the default, and `on`): the CPU may walk the pool between any two of the host's stores, and a CPU's two vCPUs share one ASID. Since the lane's CPUs share the TLBs, a lane with any CPU in ring mode is tested only, for every one of its CPUs. | tested, proof to come | none |
+| Other CPUs. A CPU, on either of its vCPUs, adds to the TLBs, through TTBR0, only entries of its own ASID and no global leaf: while its TTBR0 walks are on, every walk entry it could start from links a page of its own pool with the level the walk expects there, also in every pool image its walks may still read, and an entry that owes a flush of the VM, when such entries may link pages of another level, starts with TTBR0 walks off and turns them on only after that flush. So each CPU's view of the lane is a run of the two-vCPU model, in which other CPUs only add entries it can never use and remove entries. That the real CPU keeps to the model's walks off and to its reads of the pool rests on items 1, 2, 3h and 3i below. | `RSys.own_new`, `Smp.reach_view` | `Wall/RingGood.lean`, `Wall/Smp.lean` |
+| No stale access. On a lane of any number of CPUs sharing the TLBs, in either mode, with switches, while EL0 runs on either vCPU of a CPU, every page descriptor the CPU may translate a user address with, from a TLB entry or by a walk from TTBR0's base or from a cached walk entry, is its shadow's current leaf for the address's untagged form; where the shadow has none, the access faults. | `l3_no_stale` | `Wall/Layer3.lean` |
+| Remap and reset. A CPU made anew (at a reset, and after a remap, which needs every CPU of the lane gone) has no leaf and owes a flush of the VM, over any old pool words and whatever the TLBs still hold. In either mode, with switches: while a CPU owes a flush of the VM its ring vCPU is parked and its exit vCPU stopped, and every step of the lane keeps the flush owed and both stopped but the CPU's exit entry, which starts with TTBR0 walks off and whose stub runs the flush, so when EL0 runs the CPU holds only entries filled after the flush. | `l3_remap_reset` | `Wall/Layer3.lean` |
+| The legal TLB statement. On every CPU of the lane, in either mode, with switches, every access EL0 makes, on either vCPU, at its untagged address, was allowed to the same page by kwemu's walk of the kernel's tables as some earlier fill read them, and since that fill this CPU had no flush of that page, no flush of everything, no switch of address space and no reset. | `l3_legal_tlb` | `Wall/Layer3.lean` |
+| The ring word. For every 64-bit word, actor and move, `ring::step` gives a word exactly for the seven moves of `ring.rs`: the vCPU side posts from IDLE, the kernel thread hands a stopped ring vCPU the CPU from IDLE or answers a post, either side withdraws a post, the vCPU side takes an answer, the kernel thread reclaims a withdrawn event. Every other word, the unknown ones included, moves nowhere, and only POSTED is contended. After an answer no withdraw moves the word, and after a withdraw neither an answer nor a take does. | `ring_protocol` | `Wall/Ring.lean` |
+| Re-levels wait for the ring vCPU. `would_relevel`, on which `Runner::fill` leaves the ring before a fill, is exactly the fill's choice to re-level; a fill it says does not re-level keeps every page with a level at that level, keeps the re-level flag and does not lower `next`. | `would_relevel_exact`, `fill_keeps_levels` | `Wall/Stores.lean` |
+| Orders left unrun. The words `prepare_entry` writes for an operation, read back as `orders_left` reads them (`left_op`), cover every page the operation covers, remove everything it removes and give the same words again; and the stub, for any data-page words, runs the TLB orders `Stub.entry` gives for what they read back as. So orders an answer leaves unrun and the exit entry merges back are never narrowed. | `words_round_trip` | `Wall/Stores.lean` |
+| Walks during a host operation. The host changes the pool by 64-bit stores, and the ring vCPU's walks may read the pool between any two of them; the stores of a fill, a range clear or a clear of everything give its pool. For a fill that would not re-level, a range clear or a clear of everything, at the pool after every prefix of its stores: every walk from the root or from a page that had a level before the operation reads only pool pages with the level it expects and ends in no block, no Contiguous and no global leaf; and, unless a fill drops the tree for room, a walk for an address from the table of the shadow's walk for it ends, if in a leaf, in the shadow's leaf from before or after the operation. | `ring_fill_walks`, `Shadow.stores_apply` | `Wall/Stores.lean` |
+| The two vCPUs. In every state the model reaches: the exit vCPU runs only in exit mode with the ring vCPU parked, the ring vCPU is live only in ring mode with the exit vCPU stopped, and the mode changes only with both stopped; both translate with the CPU's one TTBR0; and EL0 starts on either only through a resume that runs the orders published for it (the ring vCPU's take, or the exit vCPU's entry). | `ring_handover` | `Wall/RingSys.lean` |
+| Quiet while a flush of the VM is owed. In every state the model reaches, while a CPU owes a flush of the VM (its pending operation, its shadow's re-level flag or the published orders ask for one), its ring vCPU is parked and its exit vCPU stopped, and the only step that lets a vCPU run is the exit entry, which starts with TTBR0 walks off and runs TLBI VMALLE1IS before its first walk. | `ring_quiet_owing_vm` | `Wall/RingSys.lean` |
+| What every state keeps, in either mode. Every state the two-vCPU model reaches keeps one invariant: EL0 runs, on either vCPU, only with nothing owed (no pending operation, no shadow flag, no orders unrun, and the current pool the only image its walks may read); every leaf entry EL0 could use agrees with the shadow or the operation now owed removes it, and is not global unless a flush of the VM is owed; and, unless a flush of the VM is owed, the pool images its walks may read form runs between the host's barriers: every level a run has, the shadow has, and, unless a flush of the ASID is owed, every table of a run's walks is the same table in the shadow's walks; and every walk entry EL0 could use links a page of each run with its level. | `RSys.reach_rgood` | `Wall/RingGood.lean` |
 
 `l3_no_stale`, `l3_remap_reset` and `l3_legal_tlb` are proven on a model of the lane's CPUs over
-time. Each CPU (`Wall/System.lean`) has the kernel's memory, its shadow, the operation it owes
-(`Runner`'s pending operation merged with what the shadow leaves pending), the TLBs and walk caches,
-whether its vCPU runs, and a history of its fills, flushes, switches, resets and EL0's accesses.
-While the vCPU is stopped the host fills, reading each table word of the kernel's at some moment
-during the fill; flushes a range or everything; switches address space; clears code pages before an
-entry; or makes the CPU anew. The kernel may write its memory at any time. An entry runs the stub's
-TLB orders for the owed operation while the CPU may fill before each of them and after the last,
-then EL0 runs; an entry that owes a flush of the VM starts with TTBR0 walks off, and the CPU fills
-nothing until the stub has run that flush and turned them on. While EL0 runs, the CPU may fill at
-any time from the pool as it is, and EL0 accesses memory through anything the CPU may translate
-with; an exit stops the vCPU. The lane (`Wall/Smp.lean`) is all its CPUs over one shared cache, one
-step at a time: a CPU's own step, or walks through TTBR1, which add entries no user address matches,
-and any entry may leave at any time. A lane made anew (at a remap, with every CPU gone) has every
-CPU just made, over its pool's old words, and whatever the TLBs still hold.
+time. Each CPU (`Wall/RingSys.lean`) has the kernel's memory, its shadow, the operation it owes
+(`Runner`'s pending operation merged with what the shadow leaves pending and with the orders its
+data page holds unrun), the TLBs and walk caches, its mode, its two vCPUs (the exit vCPU running or
+stopped; the ring vCPU parked, in the stub at EL1, or at EL0), the ring word, the pool images its
+walks may still read, and a history of its fills, flushes, switches, resets and EL0's accesses.
+While both vCPUs are stopped, or while the ring vCPU waits in the stub after a post or a withdraw,
+the host fills, reading each table word of the kernel's at some moment during the fill; flushes a
+range or everything; switches address space; or clears code pages before an entry; while the ring
+vCPU may walk, only fills that do not re-level. Each of the host's 64-bit stores leaves a new pool
+image, and each of its `dsb ishst` a barrier among them. With both vCPUs stopped the host may also
+make the CPU anew. The kernel may write its memory at any time.
+
+An exit entry publishes the owed operation; before the stub's `dsb ishst` the CPU may fill from
+any pool image since the last barrier, and then the stub runs its TLB orders while the CPU may fill
+before each of them and after the last, and EL0 runs. An entry that owes a flush of the VM starts
+with TTBR0 walks off, and the CPU fills nothing until the stub has run that flush and turned them
+on. Ring mode starts with both vCPUs stopped. The kernel thread hands the parked ring vCPU the CPU,
+or answers a post, after it published the owed operation and ran its own `dsb ishst`; the ring
+vCPU takes the answer and runs the published orders, with fills between them, before EL0 runs; EL0
+stops with a post; either side withdraws a post; the ring vCPU then parks, and the kernel thread
+reclaims the word and goes back to exit mode. While a vCPU may walk, the CPU may fill at any time
+from any pool image its walks may still read; EL0 accesses memory through anything the CPU may
+translate with; an exit stops the exit vCPU. The lane (`Wall/Smp.lean`) is all its CPUs over one
+shared cache, one step at a time: a CPU's own step, or walks through TTBR1, which add entries no
+user address matches, and any entry may leave at any time. A lane made anew (at a remap, with every
+CPU gone) has every CPU just made, in exit mode with its ring vCPU parked, over its pool's old
+words, and whatever the TLBs still hold.
 
 No stray entry is cached before a flush. After a re-level, and in a CPU made anew, walk entries the
 CPU cached earlier may link pool pages that now have another level, or old words. A walk below one
 could read a leaf table as the table above it and take its words, which the guest controls, as
 table descriptors into the memory, and could then cache a global leaf, which every ASID matches, for
 any page stage 2 maps. Only a TTBR0 walk made before the stub's TLBI VMALLE1IS could do that. While
-the vCPU is stopped the CPU makes no walk of its regime at all (item 2 below; the model has no fill
-then, `Own.hwFill` needs the vCPU running). An entry that owes that flush starts with
-TCR_EL1.EPD0 = 1, so the CPU makes no TTBR0 walk from the root (item 1) and continues none below a
-cached walk entry (item 3h, which the manual does not settle) until the stub has run TLBI
-VMALLE1IS and DSB ISH and cleared EPD0. With walks on, every walk entry a CPU starts from links a
-page of its own pool with its level, so it adds only entries of its own ASID and no global leaf
-(`Sys.own_new`); no two CPUs share an ASID (`l2_asids`), so no CPU's entries serve another, and
-each CPU's view of the lane is a run of the one-CPU model (`Smp.reach_view`). Every such run keeps
-one invariant (`Sys.Good`), and the three theorems follow from it.
+a CPU owes that flush, neither of its vCPUs runs (`ring_quiet_owing_vm`): a fill that would
+re-level stops the ring vCPU first, and an entry that owes the flush leaves ring mode and runs by
+exit. While both vCPUs are stopped the CPU makes no walk of its regime at all (item 2 below; the
+model has no fill then, `Own.hwFill` needs a vCPU that may walk). The exit entry that owes the flush
+starts with TCR_EL1.EPD0 = 1, so the CPU makes no TTBR0 walk from the root (item 1) and continues
+none below a cached walk entry (item 3h, which the manual does not settle) until the stub has run
+TLBI VMALLE1IS and DSB ISH and cleared EPD0. With walks on, every walk entry a CPU starts from
+links a page of its own pool with its level, also when a walk reads the pool in the middle of a
+host operation: the images between two of the host's barriers look to a walk like one state with
+the levels and upper tables of the pool before them (`ring_fill_walks`), and after a walk read an
+image made after a barrier, no walk reads one from before it (item 3i). So a CPU adds only entries
+of its own ASID and no global leaf (`RSys.own_new`); no two CPUs share an ASID (`l2_asids`), so no
+CPU's entries serve another, and each CPU's view of the lane is a run of the two-vCPU model
+(`Smp.reach_view`). Every such run keeps one invariant (`RSys.reach_rgood`), and the three
+theorems follow from it.
 
-The layer-3 model of `Shadow`, `merge` and `tlb_words` is tested against the code: on every
-replayed trace a real `Shadow` makes the same choices as the model and leaves the same words in its
-pool, and `merge` and `tlb_words` give what the model gives (next section). The pool invariant is
+The layer-3 model of `Shadow`, `merge`, `tlb_words`, `left_op` and the ring word is tested against
+the code: on every replayed trace a real `Shadow` makes the same choices as the model, `would_relevel`
+included, and leaves the same words in its pool, and `merge`, `tlb_words`, `left_op` and
+`ring::step` give what the model gives (next section). The pool invariant is
 also checked on the real pool's words at the start of every trace and after every operation that
 can change them. `Runner`'s bookkeeping and the stub are modelled as read from the code (below).
 
@@ -189,7 +219,7 @@ How the walls rest on these:
   makes, from the root or from a cached walk entry, reads only such words is `walks_in_pool` with
   the invariant behind `l3_no_stale`: a cached walk entry links a pool page with the level the
   walk expects there, or a flush of the VM is owed, and then the CPU makes no TTBR0 walk until the
-  stub has run it (`Sys.own_new`; items 2 and 3h below).
+  stub has run it (`RSys.own_new`; items 2, 3h and 3i below).
 - The inner wall, for one translation: the lane never grants more than kwemu (the first part of
   `l1_walk_agrees`, `l1_rights`, `l1_inside`), and grants what kwemu grants up to the known
   differences (`l1_progress`, the last part of `l1_walk_agrees`). Over time: `l3_no_stale` and
@@ -206,17 +236,26 @@ Choices in the model:
   round, a lower bound on what the CPU grants; it holds for the real settings because every leaf
   the lane builds has AF = 1 and no DBM (`l1_shape`).
 - The replayed traces start from an all-zero pool. The proofs start a CPU from any old words in
-  its pool (`inv_new`, `Sys.State.fresh`): `Shadow::new` zeroes only the root, and after a CPU reset
+  its pool (`inv_new`, `RSys.State.fresh`): `Shadow::new` zeroes only the root, and after a CPU reset
   the old pages keep their words.
-- The lane's CPUs take steps one at a time, and a CPU's entry, with its stub's TLB orders and the
-  fills between them, is one step. Steps of other CPUs that a real run makes during it only add
-  entries of their own ASIDs, which this CPU cannot use, or remove entries, so they could come
-  before or after it. This is an argument, not proven: the model has no finer interleaving. Each
-  CPU has one vCPU, as in exit mode; ring mode's second vCPU is not modelled.
+- The lane's CPUs take steps one at a time. A CPU's entry, with its stub's TLB orders and the fills
+  between them, is one step, and so is each of the host's operations, in either mode, with every
+  pool image it leaves kept for this CPU's later walks. Steps of other CPUs that a real run makes
+  during one only add entries of their own ASIDs, which this CPU cannot use, or remove entries, so
+  they could come before or after it. This is an argument, not proven: the model has no finer
+  interleaving.
+- A CPU's walks may read any pool image since its stub's last `dsb ishst` (in ring mode, since the
+  kernel thread's `dsb ishst` before its last answer or hand), back to the last of the host's
+  barriers a walk has read past, each word as one of the host's stores left it. The model needs no
+  order in which the walker sees the host's stores beyond what the barriers give.
+- The stub's local `tlbi aside1` after a hand-over between a CPU's two vCPUs (`stub.rs:239-247`) is
+  left out. It removes only entries of the CPU's own ASID; correctness rests on the inner
+  shareable orders, and leaving it out only lets the cache hold more.
 - The EL1 half's entries come from TTBR1, which gives EL0 nothing; the model lets them appear at any
-  time as entries no user address matches. An address whose bits 55 to 48 are not zero is
-  translated through TTBR1 when bit 55 is set, and takes a Translation fault otherwise (T0SZ =
-  T1SZ = 16, TBI0 = 1, `l2_registers`); through TTBR1 EL0 has no right (`l2_ttbr1_no_el0`).
+  time as entries no user address matches. With T0SZ = T1SZ = 16 and TBI0 = 1 (`l2_registers`) and
+  TBI1 = 0 (the value `tcr` writes), the CPU translates through TTBR1 only an address whose bits 63
+  to 48 are all ones, and gives a Translation fault for any other address whose bits 55 to 48 are
+  not zero; through TTBR1 EL0 has no right (`l2_ttbr1_no_el0`).
 - A fill reads each table word of the kernel's at some moment during the fill, maybe a different
   moment for each word; the kernel may write its memory between them.
 - The test knob `widen_next`, which exists only in test builds (`cfg(test)` or the `test-hooks`
@@ -249,14 +288,25 @@ cargo runner `scripts/macos-sign-run.sh`. File formats and case ids are in
 | `fence.txt` | `wall_fence_vectors` (`src/vm.rs`) | `stage2_maps` for every CPU count from 1 to 64 and three memory lengths, and `el1_table_words` for every CPU count and stubs of 1 to 4 pages (the real stub's size among them). | arm64 macOS |
 | `fence.txt` | `wall_register_vectors` (`src/vm.rs`) | The TCR_EL1 and SCTLR_EL1 values in the register list a vCPU gets (`fixed_registers`) for all 16 feature combinations, each register set once. | arm64 macOS |
 | `fence.txt` | `wall_ttbr_vectors` (`src/vm.rs`) | `ttbr0` for every CPU of every layout, and the TTBR0_EL1 and TTBR1_EL1 entries of the register list. | arm64 macOS |
-| `tlbops.txt` | `wall_tlbop_vectors` (`src/wall.rs`) | `merge` for every pair of 44 small operations (none, a flush by ASID, a flush of the VM, page lists of 0 to 40 pages) and the data-page words `tlb_words` gives the stub for each. | every host |
-| `traces.txt` | `wall_trace_vectors` (`src/wall.rs`) | A real `Shadow` against the exact model: 326 traces (6 made by hand, one per path of the pool, and 320 random) of operations (`fill`, writes to the kernel's tables, `clear_range`, `clear_all`, `take_pending`, `take_batched`; 34,766 at the time of writing), comparing what each call returns and, after it, a hash of every word of the pool; and the pool invariant on the words reachable from the root, at the start of each trace and after each operation but a write to the kernel's tables. | every host |
+| `tlbops.txt` | `wall_tlbop_vectors` (`src/wall.rs`) | `merge` for every pair of 44 small operations (none, a flush by ASID, a flush of the VM, page lists of 0 to 40 pages) and the data-page words `tlb_words` gives the stub for each, with the operation `left_op` reads back from them; and `left_op` on 656 raw data-page words (each flag word 0, 1, 2 or all ones, counts from 0 to 40), as `orders_left` reads the orders an answer left unrun. | every host |
+| `ring.txt` | `wall_ring_vectors` (`src/wall.rs`) | `ring::step` for every actor and move from each of the four states and two unknown words (72 cases), and `ring::contended` for each word (6). | every host |
+| `traces.txt` | `wall_trace_vectors` (`src/wall.rs`) | A real `Shadow` against the exact model: 326 traces (6 made by hand, one per path of the pool, and 320 random) of operations (`fill`, writes to the kernel's tables, `clear_range`, `clear_all`, `take_pending`, `take_batched`; 34,766 at the time of writing), comparing what each call returns, for each fill also `would_relevel` before it, and, after each call, a hash of every word of the pool; and the pool invariant on the words reachable from the root, at the start of each trace and after each operation but a write to the kernel's tables. | every host |
 
 One more `wall_` test checks, with no vector file, what layer 3 assumes of a remap:
 `wall_remap_needs_every_cpu_gone` (`src/vcpu.rs`, arm64 macOS). It remaps the lane
 while a CPU of it exists and checks that the lane breaks, for that CPU and for a CPU made after;
 and on a new lane, that a CPU made after a remap, with no CPU left, enters with `vm_flush` = 1 in
 its data page, the flush of the VM that `l3_remap_reset` starts from.
+
+Three of the lane's machine tests (`tests/engine.rs`, arm64 macOS) check gates the ring-mode model
+takes from the code as conditions of its steps:
+`an_entry_owing_a_vm_flush_starts_with_ttbr0_walks_off` (`tests/engine.rs:2368`), that a new
+CPU's first entry, which owes the VM's flush, goes by exit with TTBR0 walks off under rings `off`
+and `on`, and that later entries owe none; `a_re_level_under_rings_waits_for_the_ring_vcpu_to_stop`
+(`tests/engine.rs:2400`), that under rings `on` the ring vCPU stops before a re-level and the entry
+after it goes by exit with TTBR0 walks off; and `the_two_vcpus_flush_their_asid_on_switch`
+(`tests/engine.rs:2292`), that with the mode flipping every slice the guest never reads through a
+mapping removed while the other vCPU was active.
 
 The trace test also asserts that the traces reach the paths that matter, counting from what the
 code returns and from the memory each fill reads: at least 50 `take_pending` results of each of a
@@ -287,15 +337,24 @@ The proofs and the tests rest on these:
    addresses would be VM addresses and reach every slot stage 2 maps), HCR_EL2.TGE = 0 (with
    TGE = 1, EL0's accesses would no longer go through the stage 1 the lane sets), and no EL2
    control changes what AP and UXN mean. The lane neither writes nor checks HCR_EL2. While a vCPU
-   is stopped, the CPU makes no walk of its EL1&0 translation regime and caches nothing from it:
-   not while the host runs at EL2, which Arm's out-of-context rules forbid (D8.1.5, R_NRJPP,
-   R_FKCKH), and not while the vCPU's thread or other host code runs at host EL0 (HCR_EL2.E2H =
-   TGE = 1), which those rules do not cover, since they speak of EL2 and EL3 only; so this part is
-   an assumption about macOS and Hypervisor.framework. The model has no fill while a vCPU is
-   stopped (`Own.hwFill` needs `running`). The exit-mode model (a host operation is one step) leans
-   on it, and so all three layer-3 theorems do; so does the paragraph on stray entries above: the
-   window a re-level opens starts while the vCPU is stopped, with its last TCR_EL1 (EPD0 = 0). Not
-   tested.
+   is stopped (the exit vCPU between its runs; the ring vCPU while parked, and while its thread
+   handles an exit), the CPU makes no walk of its EL1&0 translation regime for it and caches
+   nothing from it: not while the host runs at EL2, which Arm's out-of-context rules forbid (D8.1.5,
+   R_NRJPP, R_FKCKH), and not while the vCPU's thread or other host code runs at host EL0
+   (HCR_EL2.E2H = TGE = 1), which those rules do not cover, since they speak of EL2 and EL3 only;
+   so this part is an assumption about macOS and Hypervisor.framework. The model has no fill while
+   both vCPUs are stopped (`Own.hwFill` needs one that may walk). The model of a host operation as
+   one step leans on it, and so all three layer-3 theorems do; so does the paragraph on stray
+   entries above: the window a re-level opens starts with both vCPUs stopped, with their last
+   TCR_EL1 (EPD0 = 0). Not tested.
+
+   The host makes its table and pool stores visible to the CPU's walks with three `dsb ishst`: in
+   `Runner::answer` before an answer or a hand (`vcpu.rs:692-697`), before `hv_vcpu_run`
+   (`vcpu.rs:988-993`), and in `Shadow::alloc` between a new table page's zeros and the store that
+   links it (`shadow.rs:767-772`). Each makes the stores before it visible to walks on other cores
+   only if it runs on the core that made them. If macOS moves the thread between its stores and
+   its DSB, this rests on XNU's context switch running a DSB on the old core (read from XNU's
+   source, not documented). The DSB before `hv_vcpu_run` covers only a move after it. Not tested.
 3. The EL1 stub does what its specification in the model says: before EL0 runs after every exit,
    it runs the queued TLB operation, then `dsb ish` (its WFI and WFE path returns to EL0 without an
    exit, and the host has queued nothing since); after a flush of the whole VM it clears EPD0 only
@@ -316,8 +375,10 @@ The proofs and the tests rest on these:
    and ID_AA64MMFR3_EL1 = 0 fit. It is not confirmed against the manual, so the plain assumption
    stands.
 
-   3b. In exit mode, only the host writes a CPU's shadow pool, and only while that CPU's vCPU is
-   stopped.
+   3b. Only the host, on the CPU's own thread (its `Runner`), writes a CPU's shadow pool: in exit
+   mode only while that CPU's vCPU is stopped; in ring mode also while the ring vCPU waits at EL1
+   in the stub after a post or a withdraw, never while EL0 runs on either vCPU (read from the code:
+   `answer()` returns only on a post or a withdraw, `vcpu.rs:718-731`).
 
    3c. The Lean text of Arm's rules (EL0 permissions, walks, TLB, walk caches, TLBI) is a faithful
    reading of the Arm Architecture Reference Manual. Nothing tests it; it rests on review against
@@ -335,15 +396,10 @@ The proofs and the tests rest on these:
    can use gives the shadow's current leaf, so such entries agree.
 
    3f. Hypervisor.framework's own returns to EL0 without the stub (after a kick, a cancelled run or
-   a virtual timer) change nothing EL0 can use: the host changes no shadow word and no data-page
-   word on them, so nothing is queued that the stub has not run.
-
-   3g. At most one fill that changes the shadow between a re-level and the next entry, whose stub
-   runs the flush of the VM the re-level queues. Exit mode keeps this (read from `vcpu.rs`, not
-   proven). Walks cached before a re-level stay in the pool across the re-levelling fill and the
-   clears after it (`clears_old_walks`); for the whole window up to that flush they rest on this
-   rule, since a second fill can write the pages that lost their level. The three layer-3 theorems
-   do not need it. Ring mode needs it until its proof.
+   a virtual timer), and the ring thread's re-runs of the ring vCPU (`ring.rs:442`,
+   `vcpu.rs:972-1037`), change nothing EL0 can use: the host changes no shadow word and no
+   data-page word on them, so nothing is queued that the stub has not run. A re-run returns to
+   where the vCPU was, to EL0 only if it was at EL0, and nothing changes while EL0 runs.
 
    3h. With TCR_EL1.EPD0 = 1 the CPU continues no TTBR0 walk from a walk-cache entry it cached
    while EPD0 was 0, so it caches nothing for an address TTBR0 translates until the stub clears
@@ -358,9 +414,21 @@ The proofs and the tests rest on these:
    the CPU caches. A lane of one CPU does not need it (an argument, not a Lean proof): whatever
    that CPU caches before the stub's TLBI VMALLE1IS, that TLBI removes before EL0 runs, and the
    stub touches no TTBR0 address. With two or more CPUs, the reading for the real CPU of
-   `Sys.own_new` and `Smp.reach_view` rests on it, and through them that of the three layer-3
+   `RSys.own_new` and `Smp.reach_view` rests on it, and through them that of the three layer-3
    theorems on such a lane and of the outer wall against the lane's own slots. The outer wall
    against the host and other sandboxes does not: stage 2 bounds every walk.
+
+   3i. How the host's stores reach the CPU's walks. A walk reads each pool word with one
+   single-copy atomic 64-bit read, and the host's stores are aligned 64-bit stores, so a walk sees
+   each word whole, old or new: that is Arm's (B2.2.1). A store to the tables is visible to walks
+   after a DSB on the core that made it (D8.2.6, R_SPVBD; assumption 2 for the core). The one
+   premise left: a walk reads the linked table only after reading the descriptor that links it,
+   and reads it from memory, not from a copy kept by physical address (Arm allows such copies when
+   ID_AA64MMFR1_EL1.nTLBPA = 0). With it, a walk that read a word the host stored after one of its
+   `dsb ishst` sees every store the host made before that DSB (the model's floor, `SeenFill`); the
+   manual leaves the order of a walk's reads at different levels open (B2.3). Not tested. All
+   three layer-3 theorems rest on it, in both modes, and through `RSys.own_new` so does the outer
+   wall against the lane's own slots.
 4. The host Rust code outside the modelled functions is memory-safe and checks every guest address
    through `GuestView` (tested by the existing suites, not proven).
 5. wasmtime isolates the guest kernel's wasm, as it does without the lane.
@@ -387,17 +455,39 @@ Also read from the code, and not proven; tested only where an item says so:
   (`src/stub.rs`) reads the stub's code; `an_entry_owing_a_vm_flush_starts_with_ttbr0_walks_off`
   (`tests/engine.rs`) reads TCR_EL1 through `test_tcr` and counts entries through
   `test_vm_flush_probe`.
-- `Runner`'s TLB bookkeeping, as the system model (`Sys.Own`) has it: `Runner::new` starts with a
+- `Runner`'s TLB bookkeeping, as the system model (`RSys.Own`) has it: `Runner::new` starts with a
   pending flush of the VM; `flush` and `set_pgd` merge what `clear_range` and `clear_all` return
   into the pending operation; `fill` merges an upgrade's page; `prepare_entry` runs its code-page
-  range clears, then gives the stub the pending operation merged with what `take_pending` returns.
-  Only the first, for a CPU made after a remap, is checked, by the remap test above.
+  range clears, then gives the stub the pending operation merged with what `take_pending` returns
+  and with the orders an answer left unrun (`orders_left`; its decision, `left_op`, is tied by the
+  vectors). Only the first, for a CPU made after a remap, is checked, by the remap test above.
 - Each CPU's shadow is made over that CPU's own pool slot (`Runner::new`), and the vCPU's TTBR0 is
   built from that shadow's root. (That a new `Shadow`'s root is its pool's first page is asserted
   for every trace.)
 - The host-only region starts as zeroed memory (one anonymous mapping), so every table entry the
   lane has not written is zero.
 - kwemu's `phys_base` is 0 (see the known differences).
+
+In ring mode, also read from the code, each with its test or none:
+
+- An entry that owes the flush of the VM leaves ring mode and runs by exit (`vcpu.rs:362-370`),
+  with TTBR0 walks off (`vcpu.rs:671-677`). Tested:
+  `an_entry_owing_a_vm_flush_starts_with_ttbr0_walks_off`.
+- A fill that would re-level stops the ring vCPU first (`vcpu.rs:525-529`). Tested:
+  `a_re_level_under_rings_waits_for_the_ring_vcpu_to_stop`; `would_relevel` itself is tied to the
+  model by the trace vectors.
+- The kernel thread changes the pool and the data page only after a post or a withdraw, or with
+  the ring vCPU parked (`Runner::answer`, `vcpu.rs:691-732`). Not checked at run time.
+- A hand goes only to a parked ring vCPU, from the word IDLE (`vcpu.rs:703-707`). Not checked at run
+  time.
+- At most one of a CPU's two vCPUs runs: `start_ring` starts from a stopped exit vCPU and the word
+  IDLE, `stop_ring` waits for the ring vCPU to park (`vcpu.rs:797-863`). Not checked at run time.
+- Both vCPUs come from `make_vcpu` (`vcpu.rs:584`, `ring.rs:374`) with the register list
+  `fixed_registers`, which is tested, on the CPU's one data page. Both get their TTBR0 from `ttbr0`,
+  which is tested, with the CPU's one pool and index (`vcpu.rs:576`, and `vcpu.rs:806` in
+  `start_ring`). That each call passes these is not checked at run time.
+- The stub's post, spin, withdraw and take (`stub.rs:164-202`) move the word only as `ring::step`
+  says. The word's rule is tested (`ring.txt`); the assembly is in the trusted base (item 3).
 
 ## What is not claimed
 
@@ -412,14 +502,6 @@ Also read from the code, and not proven; tested only where an item says so:
   not proven here.
 - No proof that the guest kernel itself is correct. The outer wall does not need it; the inner wall
   is stated relative to the kernel's tables and flushes, as on real hardware.
-- No proof for ring mode, the polled rings: layer 3 is proven for exit mode, in which the host
-  writes a CPU's pool only while its vCPU is stopped. Ring mode lets the CPU walk the pool between
-  any two of the host's stores and has a CPU's two vCPUs share one ASID; it is tested, proof to
-  come. Exit mode is `--lane-rings off`; the default, `auto`, moves busy CPUs to ring mode, and a
-  lane with any CPU in ring mode is tested only, for every one of its CPUs, since they share the
-  TLBs. An entry that owes a flush of the VM leaves ring mode and runs by exit, with TTBR0 walks
-  off, and a fill that would re-level the pool stops the ring vCPU first
-  (`a_re_level_under_rings_waits_for_the_ring_vcpu_to_stop` in `tests/engine.rs`).
 
 ## The axioms
 
@@ -451,7 +533,7 @@ starting with `Wall.`:
 | `l2_ttbr_roots` | `l2_ttbr_roots._native.bv_decide.ax_1_16` |
 | `l2_ttbr0_inside` | `l1_below_host._native.bv_decide.ax_1_5`, `l1_inside._native.bv_decide.ax_1_42`, `table_desc_oa._native.bv_decide.ax_1_11` and `ax_1_5` (a helper in `Wall/Layer2.lean`) |
 | `l2_registers` | none |
-| `l2_asids` | none |
+| `l2_asids` | `l2_ttbr_roots._native.bv_decide.ax_1_16` |
 | `hw_vmall_empties` | none |
 | `hw_asid_removes` | none |
 | `hw_va_removes` | none |
@@ -476,11 +558,20 @@ starting with `Wall.`:
 | `walks_from_root` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7` |
 | `fill_old_walks` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7` |
 | `clears_old_walks` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7` |
-| `Sys.own_new` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7` |
-| `Smp.reach_view` | `covers_hits._native.bv_decide.ax_1_7`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
-| `l3_no_stale` | `covers_hits._native.bv_decide.ax_1_7`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
-| `l3_remap_reset` | none |
-| `l3_legal_tlb` | `covers_hits._native.bv_decide.ax_1_7`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
+| `RSys.reach_rgood` | `covers_hits._native.bv_decide.ax_1_5`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.bit0_of_isLeaf._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `Shadow.bit0_of_isTable._native.bv_decide.ax_1_5`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
+| `RSys.own_new` | `covers_hits._native.bv_decide.ax_1_5`; `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.bit0_of_isLeaf._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `Shadow.bit0_of_isTable._native.bv_decide.ax_1_5`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
+| `Smp.reach_view` | `covers_hits._native.bv_decide.ax_1_5`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.bit0_of_isLeaf._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `Shadow.bit0_of_isTable._native.bv_decide.ax_1_5`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
+| `l3_no_stale` | `covers_hits._native.bv_decide.ax_1_5`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.bit0_of_isLeaf._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `Shadow.bit0_of_isTable._native.bv_decide.ax_1_5`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
+| `l3_remap_reset` | `covers_hits._native.bv_decide.ax_1_5`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.bit0_of_isLeaf._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `Shadow.bit0_of_isTable._native.bv_decide.ax_1_5`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
+| `l3_legal_tlb` | `covers_hits._native.bv_decide.ax_1_5`; `entry_addr._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `index_le._native.bv_decide.ax_1_5`; `kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41`; `l1_inside._native.bv_decide.ax_1_42`; `l1_rights._native.bv_decide.ax_1_<n>` for `n` = 42, 47, 52; `l1_shape._native.bv_decide.ax_1_42`; `l2_ttbr_roots._native.bv_decide.ax_1_16`; `pte_table._native.bv_decide.ax_1_<n>` for `n` = 40, 45; `Hw.asPage_page._native.bv_decide.ax_1_10`; `Shadow.bit0_of_isLeaf._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `Shadow.bit0_of_isTable._native.bv_decide.ax_1_5`; `Shadow.clearIn_gone._native.bv_decide.ax_1_11`; `Shadow.clearRange_clears._native.bv_decide.ax_1_<n>` for `n` = 5, 11; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leafOf_page._native.bv_decide.ax_1_<n>` for `n` = 8, 13, 18, 23; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
+| `ring_protocol` | none |
+| `would_relevel_exact` | none |
+| `fill_keeps_levels` | `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22 |
+| `words_round_trip` | none |
+| `ring_fill_walks` | `l1_inside._native.bv_decide.ax_1_42`; `l1_shape._native.bv_decide.ax_1_42`; `Shadow.bit0_of_isLeaf._native.bv_decide.ax_1_<n>` for `n` = 5, 10; `Shadow.bit0_of_isTable._native.bv_decide.ax_1_5`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.index_untag._native.bv_decide.ax_1_<n>` for `n` = 10, 15, 20, 25; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7`; `Shadow.untag_va._native.bv_decide.ax_1_8`; `Shadow.walk_leaf._native.bv_decide.ax_1_7` |
+| `ring_handover` | `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7` |
+| `ring_quiet_owing_vm` | `l1_shape._native.bv_decide.ax_1_42`; `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22; `Shadow.desc_low._native.bv_decide.ax_1_6`; `Shadow.leaf_shape._native.bv_decide.ax_1_7`; `Shadow.page_base._native.bv_decide.ax_1_5`; `Shadow.page_eq_of_index._native.bv_decide.ax_1_7` |
+| `Shadow.stores_apply` | `Shadow.desc_bits._native.bv_decide.ax_1_<n>` for `n` = 12, 17, 22 |
 
 ## How to re-run
 

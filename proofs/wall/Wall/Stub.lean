@@ -46,10 +46,12 @@ the stub clears the three words and issues `dsb ish` (label 3) before it goes on
 
 The only return to EL0 that skips `Lwk_resume` is the WFI and WFE path of `Lwk_el0_sync`, which
 takes no exit, so the host has queued nothing since the last pass. Two steps of `Lwk_resume` are not
-in the list: the `dsb ishst` it starts with (`stub.rs:209`), which makes the host's pool stores
-reach the walker (the ring-mode model, `Wall/RingSys.lean`, has it), and the local `tlbi aside1`
-after label 3 (`stub.rs:239-247`), run once after a hand-over between the CPU's two vCPUs. That one
-removes only entries of the CPU's own ASID; leaving it out only lets the cache hold more. -/
+in the list: the `dsb ishst` it starts with (`stub.rs:209`), which in exit mode makes the host's
+pool stores reach the walker, the vCPU's thread having made them (the ring-mode model,
+`Wall/RingSys.lean`, has it; in ring mode the kernel thread's own `dsb ishst` does that), and the
+local `tlbi aside1` after label 3 (`stub.rs:239-247`), run once after a hand-over between the CPU's
+two vCPUs. That one removes only entries of the CPU's own ASID; leaving it out only lets the cache
+hold more. -/
 def entry (w : Tlb.Words) (asid : Word) : List Tlbi :=
   if w.vmFlush then [.vmalle1is]
   else if w.asidFlush || decide (Tlb.MAX_PAGES < w.pages.length) then [.aside1is asid]

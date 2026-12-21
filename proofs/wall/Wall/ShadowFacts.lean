@@ -7,8 +7,8 @@ import Std.Tactic.BVDecide
 
 /-!
 What fills and clears do to the shadow's leaves and tables, and how the CPU's walks of the pool
-image follow the shadow's walks: the shadow lemmas the one-CPU system (`Wall/System.lean`) and the
-ring-mode model build on.
+image follow the shadow's walks: the shadow lemmas that what a CPU caches (`Wall/System.lean`) and
+the two-vCPU model build on.
 -/
 
 namespace Wall

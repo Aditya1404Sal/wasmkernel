@@ -1170,7 +1170,7 @@ theorem Act.stores_map (l : List Store) : Act.stores (l.map .store) = l := by
   | cons a l ih => simp [Act.stores, ih]
 
 /-- `descendStores` with the `dsb ishst` `Shadow::alloc` runs after it zeroes a new table page
-(shadow.rs:752-757 in lane commit 993e807): the zeros reach every walker before the store that
+(shadow.rs:752-757 in lane commit 6fe1b27): the zeros reach every walker before the store that
 links the page. -/
 def descendActs (va : Word) : State → Nat → Nat → List Act
   | _, 0, _ => []
@@ -1465,6 +1465,10 @@ theorem inv_fill' {s : State} (h : Inv 0x10000 s) (v : Word) : Inv 0x10000 (fill
 def op : Op := .fill mem 0 0x40_0000 .read
 
 def s0 : State := Shadow.new 4 0x4000_0000
+
+/-- `stores_apply` on that fill: its stores give its pool. -/
+example : (s0.apply (op.stores 0x10000 s0)).SamePool (op.run 0x10000 s0) :=
+  stores_apply inv_new_four op
 
 /-- After 513 stores the fill has zeroed page 1 and linked it from the root; pages 2 and 3 are
 not linked yet. -/

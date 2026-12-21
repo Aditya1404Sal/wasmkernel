@@ -170,6 +170,15 @@ theorem walks_in_pool {len : Word} {s : State} (hinv : Shadow.Inv len s) {va : W
   obtain ⟨p', hp', hpp', hkk, hk', ht'⟩ := walks_safe hsh hinv.walkSafe hw p hp hk ht
   exact ⟨p', hp', hpp', hkk, hk', ht', walk_end_safe hsh hinv.walkSafe hp' hk' ht'⟩
 
+/-- The new four-page shadow: a walk that starts at page 0, which has level `ROOT`, reads for `va`
+the word the shadow holds in a page with that level. -/
+example : ∃ p', (Shadow.new 4 0x4000_0000).HasLevel p' (ROOT - 0) ∧ p' < 4 ∧
+    Hw.read (Shadow.new 4 0x4000_0000).image 0x1000 0 0x4000_0000 =
+      some ((Shadow.new 4 0x4000_0000).load p' (Hw.index 0x1000 0).toNat) := by
+  obtain ⟨p', hp', hpp', -, -, -, hr, -⟩ := walks_in_pool inv_new_four (va := 0x1000) (k := 0)
+    (p := 0) (t := 0x4000_0000) (Or.inl ⟨rfl, rfl⟩) (Nat.zero_le _) (by decide) (.here 0 _)
+  exact ⟨p', hp', hpp', hr⟩
+
 /-- A walk that starts at the root, the table at TTBR0's BADDR, which the lane sets to the pool's
 page 0 (`Hw.Start.root`), stays in the pool as `walks_in_pool` says. -/
 theorem walks_from_root {len : Word} {s : State} (hinv : Shadow.Inv len s) {root va : Word}

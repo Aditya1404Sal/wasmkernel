@@ -195,8 +195,8 @@ contended <word> <flag>
 - `step`: `ring::step(word, actor, move)`; `actor` is `vcpu` or `kernel`, `move` one of `post`,
   `answer`, `withdraw`, `take`, `reclaim`, `hand`; `result` is the new word or `none`.
 - `contended`: `ring::contended(word)`, `1` or `0`.
-- For each word in that order: its 12 `step` lines (`actor` the outer loop), then its `contended`
-  line. There are no random cases; the seed is 0.
+- For each word in that order its 12 `step` lines (`actor` the outer loop), all 72 first; then a
+  `contended` line for each word, in the same order. There are no random cases; the seed is 0.
 - Case id: the line number. `--dump` prints the case.
 
 ## `traces.txt`
