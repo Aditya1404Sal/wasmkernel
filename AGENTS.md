@@ -46,7 +46,7 @@ crates/
   wasmkernel-wit/     wit/sandbox.wit, the host binding, fixtures/agent-p3 (a guest component for tests)
   wasmkernel-guest/   the guest API for wasm agents; wit-wasmcloud/sandbox.wit (the same WIT under the wasmcloud name)
   wasmkernel-lane/    the native lane: the guest's user code on the real CPU (Hypervisor.framework)
-  wasmkernel-server/  the local HTTP service: config, plans and settings, then egress, registry, HTTP
+  wasmkernel-server/  the local HTTP service that runs sandboxes for several accounts, with plans, caps and usage records
 examples/
   native-agent/       its own [workspace], path dependencies
   wasm-agent/         a guest component, its own [workspace]
@@ -2872,6 +2872,16 @@ The lane's suites alone, under the CPU lock (the first needs the variables above
 ```
 WASMKERNEL_TEST_STRESS_SECS=30 cargo +stable test -p wasmkernel --lib lanetest:: -- --show-output --test-threads=1
 cargo +stable test -p wasmkernel-lane
+```
+
+The Golem tool `integrations/golem-compute` is its own workspace. From its folder:
+
+```sh
+cargo +stable fmt --check
+cargo +stable clippy --all-targets -- -D warnings
+cargo +stable clippy --target wasm32-wasip2 --release -- -D warnings
+cargo +stable test --lib
+cargo +stable build --target wasm32-wasip2 --release
 ```
 
 `--all-features` turns on `zstd` and `wash-runtime-features`, so the tests
