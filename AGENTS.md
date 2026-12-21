@@ -610,8 +610,8 @@ replay them need no Lean.
   stated with, so a new axiom (a `sorry` among them) fails the build.
 - The Rust side is the tests named `wall_`, which read the files with
   `include_str!`. Those in `crates/wasmkernel-lane/src/wall.rs` (selftest,
-  leaf, walk, slot, TLB-operation and trace vectors) have no platform gate
-  and run on every host. Those in `src/vm.rs` (`wall_fence_vectors`,
+  leaf, walk, slot, TLB-operation, ring-word and trace vectors) have no
+  platform gate and run on every host. Those in `src/vm.rs` (`wall_fence_vectors`,
   `wall_register_vectors`, `wall_ttbr_vectors`) replay the stage-2 map
   list, the TTBR1 words and the vCPU register list, and run on arm64 macOS
   only, like the rest of that module. The one in `src/vcpu.rs`

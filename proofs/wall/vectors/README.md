@@ -155,11 +155,13 @@ memory <len> <ok>
 ## `tlbops.txt`
 
 The TLB operations of the shadow (`Wall/Tlb.lean`): `merge` for every pair of small operations,
-and the data-page words `tlb_words` gives for each. Test: `wall_tlbop_vectors`.
+the data-page words `tlb_words` gives for each, and the operation `left_op` reads back from
+data-page words (`Tlb.ofWords`). Test: `wall_tlbop_vectors`.
 
 ```text
 merge <a> <b> <result>
-words <op> <vm_flush> <asid_flush> <tlbi_count> <pages-hash>
+words <op> <vm_flush> <asid_flush> <tlbi_count> <pages-hash> <left>
+left <vm_flush> <asid_flush> <tlbi_count> <result>
 ```
 
 - The small operations are `none`, `asid`, `vm` and `pages/<n>` for `n` from 0 to 40. Page `i` of
@@ -168,11 +170,34 @@ words <op> <vm_flush> <asid_flush> <tlbi_count> <pages-hash>
   result.
 - `result` is `none`, `asid`, `vm`, or `pages/<n>/<hash>`: a page list of `n` pages, `hash` being
   FNV-1a 64 (as in `selftest.txt`) over its pages in order.
-- `words`: the `vm_flush` and `asid_flush` flags (`0` or `1`), `tlbi_count`, and FNV-1a 64 over the
-  pages written for the stub.
-- The merges come first, `a` the outer loop (44 x 44 lines), then the 44 `words` lines. There are no
+- `words`: the `vm_flush` and `asid_flush` flags (`0` or `1`), `tlbi_count`, FNV-1a 64 over the
+  pages written for the stub, and `left`, the operation `left_op` reads back from those words (a
+  `result`).
+- `left`: `left_op` over raw words, as `orders_left` reads them from the data page: the two flags as
+  words (`0`, `1`, `2`, all ones; a flag is set when it is not zero), `tlbi_count` from 0 to 40, and
+  as page slots the 32 pages of a left operand. `result` as above: a count above 32 asks for `asid`.
+- The merges come first, `a` the outer loop (44 x 44 lines), then the 44 `words` lines, then the
+  656 `left` lines (`vm_flush` the outer loop, then `asid_flush`, then the count). There are no
   random cases; the seed is 0.
 - Case id: the line number. `--dump` prints the operands' and the result's pages in full.
+
+## `ring.txt`
+
+The ring's state word (`Wall/Ring.lean`): `ring::step` and `ring::contended` (`ring.rs`) for words
+that are states and words that are not. Test: `wall_ring_vectors`.
+
+```text
+step <word> <actor> <move> <result>
+contended <word> <flag>
+```
+
+- The words: IDLE (0), POSTED (1), ANSWERED (2), WITHDRAWN (3), 4 and all ones.
+- `step`: `ring::step(word, actor, move)`; `actor` is `vcpu` or `kernel`, `move` one of `post`,
+  `answer`, `withdraw`, `take`, `reclaim`, `hand`; `result` is the new word or `none`.
+- `contended`: `ring::contended(word)`, `1` or `0`.
+- For each word in that order: its 12 `step` lines (`actor` the outer loop), then its `contended`
+  line. There are no random cases; the seed is 0.
+- Case id: the line number. `--dump` prints the case.
 
 ## `traces.txt`
 
@@ -184,7 +209,7 @@ the trace, and a `GuestView` over the trace's memory).
 
 ```text
 trace <id> <name> <pages> <pool_ipa> <len> <pgd> <groups> <memseed> <memhash> <hash>
-fill <tag> <va> <access> <result> <hash>
+fill <tag> <va> <access> <relevel> <result> <hash>
 write <tag> <pa> <word>
 clear <tag> <start> <end> <op> <hash>
 clearall - <op> <hash>
@@ -207,8 +232,9 @@ batched - <n> <hash>
 - `hash` is FNV-1a 64 over every word of the pool, page 0 first, or `-` when it is the same as after
   the previous operation (or the `trace` line). The test computes it after every operation but a
   `write`, which does not touch the shadow.
-- `fill`: `Shadow::fill(memory, pgd, va, access)`; `result` is `mapped/x` or `mapped/-` (the
-  `exec` flag), `upgraded/<va>`, or `fault/<access>`.
+- `fill`: `Shadow::fill(memory, pgd, va, access)`; `relevel` is `would_relevel(va)` before the
+  fill (`1` or `0`, `State.wouldRelevel`); `result` is `mapped/x` or `mapped/-` (the `exec` flag),
+  `upgraded/<va>`, or `fault/<access>`.
 - `write`: the kernel changes word `pa` of its memory to `word` (8-aligned, inside the memory).
 - `clear`: `clear_range(start, end)`. `clearall`: `clear_all()`. `pending`: `take_pending()`.
   `batched`: `take_batched()`, a count. `op` is `none`, `asid`, `vm`, or `pages/` with the pages
@@ -231,7 +257,7 @@ batched - <n> <hash>
   end. The draws are in `WallVectors/Traces.lean`; the seed is `0x74726163` ("trac").
 - Besides each value, the test asserts that the traces drop the tree and re-level the pool (at
   least 50 `pending` results `asid` and 50 `vm`, which `take_pending` gives only after a drop or a
-  re-level, and 50 fills tagged each), change the kernel's tables (at least 500 writes), and meet
+  re-level, 50 fills tagged each, and 50 fills with `relevel` 1), change the kernel's tables (at least 500 writes), and meet
   tables outside the memory and in the pool's IPA range, counted from the memory each fill reads:
   at least 100 fills whose walk loads its root entry and that `leaf_entry` then refuses because a
   table lies outside the memory (found with `outside_memory`; a root past the memory's end does

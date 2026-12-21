@@ -12,17 +12,15 @@ namespace Wall.Vectors
 
 open Wall
 
-/-- The format version in every header; bump it when a line format changes. -/
-def formatVersion : Nat := 1
-
 /-- A word as `0x` and 16 lowercase hex digits. -/
 def hex64 (w : Word) : String :=
   let digits := Nat.toDigits 16 w.toNat
   "0x" ++ String.ofList (List.replicate (16 - digits.length) '0' ++ digits)
 
-/-- The first line of a vector file: format version, kind and seed. -/
-def header (kind : String) (seed : Word) : String :=
-  s!"# format {formatVersion} kind {kind} seed {hex64 seed}"
+/-- The first line of a vector file: format version, kind and seed. A file's format version
+starts at 1 and goes up when one of its line formats changes. -/
+def header (kind : String) (seed : Word) (format : Nat := 1) : String :=
+  s!"# format {format} kind {kind} seed {hex64 seed}"
 
 /-- The next SplitMix64 output, threading the generator's state. -/
 def rand : StateM Word Word :=

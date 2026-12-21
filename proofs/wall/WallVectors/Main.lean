@@ -7,6 +7,7 @@ import WallVectors.Walk
 import WallVectors.Fence
 import WallVectors.TlbOps
 import WallVectors.Traces
+import WallVectors.Ring
 
 /-!
 `wall-vectors`: writes the vector files the Rust tests replay. Run it from `proofs/wall/`.
@@ -20,7 +21,7 @@ import WallVectors.Traces
 open Wall.Vectors
 
 /-- Every vector file, in the order they are written and checked. -/
-def files : List VectorFile := [selftest, leaf, walk, fence, tlbops, traces]
+def files : List VectorFile := [selftest, leaf, walk, fence, tlbops, traces, ring]
 
 def dir : System.FilePath := "vectors"
 

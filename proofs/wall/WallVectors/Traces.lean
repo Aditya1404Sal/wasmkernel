@@ -7,8 +7,9 @@ import Wall.Shadow
 /-!
 `traces.txt`: sequences of shadow operations (fill, a write of the kernel's tables, clear range,
 clear all, take pending, take batched) run on the exact model of the shadow pool, with what each
-operation returns and a hash of every pool word after it. Seeded random traces over small pools
-and changing kernel tables, and one trace made by hand for each path of the pool.
+operation returns and a hash of every pool word after it, and before each fill whether it would
+re-level the pool (`would_relevel`). Seeded random traces over small pools and changing kernel
+tables, and one trace made by hand for each path of the pool.
 -/
 
 namespace Wall.Vectors.Traces
@@ -200,12 +201,13 @@ def Run.exec (r : Run) (op : Op) : Run :=
   match op with
   | .fill tag va a =>
     let tag := (poolPath r va a).getD tag
+    let relevel := if r.st.wouldRelevel va then "1" else "0"
     let (st, f) := Shadow.fill r.mem.read r.p.len r.p.pgd va a r.st
     let (r, h) := { r with st }.hashField
     let hot := match f with
       | .fault _ => r.hot
       | _ => r.hot.push va
-    let line := " ".intercalate ["fill", tag, hex64 va, Leaf.accessText a, fillText f, h]
+    let line := " ".intercalate ["fill", tag, hex64 va, Leaf.accessText a, relevel, fillText f, h]
     { r with hot := hot, lines := r.lines.push line }
   | .write tag pa w =>
     { r with mem := r.mem.write pa w,
@@ -578,7 +580,7 @@ def runs : Array Run := Id.run do
   return (hand ++ Id.run random).toArray
 
 def lines (_ : Unit) : Array String :=
-  #[header "traces" seed] ++ runs.flatMap (·.lines)
+  #[header "traces" seed (format := 2)] ++ runs.flatMap (·.lines)
 
 /-! `--dump`: a trace's operations, or the model's state after one. -/
 

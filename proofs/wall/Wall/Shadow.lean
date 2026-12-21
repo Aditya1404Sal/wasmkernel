@@ -7,11 +7,12 @@ import Wall.Tlb
 
 /-!
 The shadow pool, exactly: `Shadow` in `crates/wasmkernel-lane/src/shadow.rs` (`new`, `fill`,
-`fill_group`, `clear_range`, `clear_all`, `take_pending`, `take_batched`, and the pool's
-`leaf_table`, `missing`, `fits`, `relevel`, `alloc`, `child`, `table_desc`). Each function makes the
-Rust code's choices in the same order: the free and used lists are `Vec`s (push and pop at the end,
-`append` keeps the order), a page is taken from its level's free list before a page with no level
-yet, and a fill short of tables drops the tree or re-levels the pool under the same conditions.
+`fill_group`, `clear_range`, `clear_all`, `take_pending`, `take_batched`, `would_relevel`, and the
+pool's `leaf_table`, `missing`, `fits`, `relevel`, `alloc`, `child`, `table_desc`). Each function
+makes the Rust code's choices in the same order: the free and used lists are `Vec`s (push and pop
+at the end, `append` keeps the order), a page is taken from its level's free list before a page
+with no level yet, and a fill short of tables drops the tree or re-levels the pool under the same
+conditions.
 `traces.txt` replays traces of these functions against the Rust code.
 
 Not modelled: check mode's bookkeeping (`record_fills`, `note_fill`, `check_fills`, `compare`), which
@@ -140,6 +141,25 @@ def clearAll (s : State) : State × TlbOp :=
     let s := s.zero 0
     ({ s with free := (s.free.zip s.used).map (fun (f, u) => f ++ u),
               used := s.used.map fun _ => #[] }, .asid)
+
+/-- The state `leaf_table` goes on from when `va`'s path does not fit: the tree dropped for room
+(a flush by ASID owed) if no level has a free page, else the state as it was. -/
+def State.dropForRoom (s : State) : State :=
+  if s.free.all (·.isEmpty) then { (clearAll s).1 with dropped := true } else s
+
+/-- Whether `leaf_table` re-levels the pool for `va`: the path does not fit, and still does not
+after a drop for room. -/
+def State.relevels (s : State) (va : Word) : Bool :=
+  !s.fits (s.missing va) && !s.dropForRoom.fits (s.dropForRoom.missing va)
+
+/-- `would_relevel`: `leaf_table`'s choice to re-level for `va`, made without changing anything.
+A drop for room leaves the root empty, so the walk then lacks a table at each of the `LEVELS`
+levels (`LEVELS = ROOT`), and each free list holds what its level's used list held: the levels
+with no page to take are those whose used list is empty. -/
+def State.wouldRelevel (s : State) (va : Word) : Bool :=
+  if s.fits (s.missing va) then false
+  else if !s.free.all (·.isEmpty) then true
+  else decide (s.pages - s.next < (s.used.filter (·.isEmpty)).size)
 
 /-- `leaf_table`: the leaf table for `va`, made as needed. Short of tables, a fill drops the tree
 if no level has a free page, and re-levels the pool if it still does not fit. -/

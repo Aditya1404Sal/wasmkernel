@@ -1,0 +1,79 @@
+# format 1 kind ring seed 0x0000000000000000
+step 0x0000000000000000 vcpu post 0x0000000000000001
+step 0x0000000000000000 vcpu answer none
+step 0x0000000000000000 vcpu withdraw none
+step 0x0000000000000000 vcpu take none
+step 0x0000000000000000 vcpu reclaim none
+step 0x0000000000000000 vcpu hand none
+step 0x0000000000000000 kernel post none
+step 0x0000000000000000 kernel answer none
+step 0x0000000000000000 kernel withdraw none
+step 0x0000000000000000 kernel take none
+step 0x0000000000000000 kernel reclaim none
+step 0x0000000000000000 kernel hand 0x0000000000000002
+step 0x0000000000000001 vcpu post none
+step 0x0000000000000001 vcpu answer none
+step 0x0000000000000001 vcpu withdraw 0x0000000000000003
+step 0x0000000000000001 vcpu take none
+step 0x0000000000000001 vcpu reclaim none
+step 0x0000000000000001 vcpu hand none
+step 0x0000000000000001 kernel post none
+step 0x0000000000000001 kernel answer 0x0000000000000002
+step 0x0000000000000001 kernel withdraw 0x0000000000000003
+step 0x0000000000000001 kernel take none
+step 0x0000000000000001 kernel reclaim none
+step 0x0000000000000001 kernel hand none
+step 0x0000000000000002 vcpu post none
+step 0x0000000000000002 vcpu answer none
+step 0x0000000000000002 vcpu withdraw none
+step 0x0000000000000002 vcpu take 0x0000000000000000
+step 0x0000000000000002 vcpu reclaim none
+step 0x0000000000000002 vcpu hand none
+step 0x0000000000000002 kernel post none
+step 0x0000000000000002 kernel answer none
+step 0x0000000000000002 kernel withdraw none
+step 0x0000000000000002 kernel take none
+step 0x0000000000000002 kernel reclaim none
+step 0x0000000000000002 kernel hand none
+step 0x0000000000000003 vcpu post none
+step 0x0000000000000003 vcpu answer none
+step 0x0000000000000003 vcpu withdraw none
+step 0x0000000000000003 vcpu take none
+step 0x0000000000000003 vcpu reclaim none
+step 0x0000000000000003 vcpu hand none
+step 0x0000000000000003 kernel post none
+step 0x0000000000000003 kernel answer none
+step 0x0000000000000003 kernel withdraw none
+step 0x0000000000000003 kernel take none
+step 0x0000000000000003 kernel reclaim 0x0000000000000000
+step 0x0000000000000003 kernel hand none
+step 0x0000000000000004 vcpu post none
+step 0x0000000000000004 vcpu answer none
+step 0x0000000000000004 vcpu withdraw none
+step 0x0000000000000004 vcpu take none
+step 0x0000000000000004 vcpu reclaim none
+step 0x0000000000000004 vcpu hand none
+step 0x0000000000000004 kernel post none
+step 0x0000000000000004 kernel answer none
+step 0x0000000000000004 kernel withdraw none
+step 0x0000000000000004 kernel take none
+step 0x0000000000000004 kernel reclaim none
+step 0x0000000000000004 kernel hand none
+step 0xffffffffffffffff vcpu post none
+step 0xffffffffffffffff vcpu answer none
+step 0xffffffffffffffff vcpu withdraw none
+step 0xffffffffffffffff vcpu take none
+step 0xffffffffffffffff vcpu reclaim none
+step 0xffffffffffffffff vcpu hand none
+step 0xffffffffffffffff kernel post none
+step 0xffffffffffffffff kernel answer none
+step 0xffffffffffffffff kernel withdraw none
+step 0xffffffffffffffff kernel take none
+step 0xffffffffffffffff kernel reclaim none
+step 0xffffffffffffffff kernel hand none
+contended 0x0000000000000000 0
+contended 0x0000000000000001 1
+contended 0x0000000000000002 0
+contended 0x0000000000000003 0
+contended 0x0000000000000004 0
+contended 0xffffffffffffffff 0

@@ -7,10 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract::AccessKind;
 use crate::guestmem::GuestView;
-use crate::layout::{HostLayout, MAX_VCPUS, Rights, memory_len};
+use crate::layout::{HostLayout, MAX_TLBI_PAGES, MAX_VCPUS, Rights, memory_len};
+use crate::ring::{self, ANSWERED, Actor, IDLE, Move, POSTED, WITHDRAWN};
 use crate::shadow::{
-    Fill, Shadow, TlbOp, Walk, judge, kernel_leaf, leaf_attr, leaf_entry, merge, outside_memory,
-    tlb_words, walk,
+    Fill, Shadow, TlbOp, Walk, judge, kernel_leaf, leaf_attr, leaf_entry, left_op, merge,
+    outside_memory, tlb_words, walk,
 };
 
 const SELFTEST: &str = include_str!("../../../proofs/wall/vectors/selftest.txt");
@@ -19,6 +20,7 @@ const WALK: &str = include_str!("../../../proofs/wall/vectors/walk.txt");
 pub(crate) const FENCE: &str = include_str!("../../../proofs/wall/vectors/fence.txt");
 const TLBOPS: &str = include_str!("../../../proofs/wall/vectors/tlbops.txt");
 const TRACES: &str = include_str!("../../../proofs/wall/vectors/traces.txt");
+const RING: &str = include_str!("../../../proofs/wall/vectors/ring.txt");
 
 /// The case lines of a vector file, split on spaces, with their 1-based line numbers; `#` lines are skipped.
 pub(crate) fn vector_lines(text: &'static str) -> impl Iterator<Item = (usize, Vec<&'static str>)> {
@@ -408,14 +410,18 @@ fn tlb_result(op: &TlbOp) -> String {
     }
 }
 
-/// `merge` for every pair of small operations, and the words `tlb_words` gives the stub for each.
+/// `merge` for every pair of small operations, the words `tlb_words` gives the stub for each and
+/// what `left_op` reads back from them, and `left_op` for raw data-page words.
 #[test]
 fn wall_tlbop_vectors() {
     assert!(
-        TLBOPS.starts_with("# format 1 kind tlbops "),
+        TLBOPS.starts_with("# format 2 kind tlbops "),
         "tlbops.txt: unknown header"
     );
-    let (mut merges, mut words) = (0, 0);
+    let slots: Vec<u64> = (0..MAX_TLBI_PAGES as u64)
+        .map(|i| TLB_LEFT + i * 4096)
+        .collect();
+    let (mut merges, mut words, mut lefts) = (0, 0, 0);
     for (line, fields) in vector_lines(TLBOPS) {
         match fields.as_slice() {
             ["merge", a, b, want] => {
@@ -426,7 +432,7 @@ fn wall_tlbop_vectors() {
                 assert_eq!(tlb_result(&got), *want, "tlbops.txt:{line}: merge");
                 merges += 1;
             }
-            ["words", op, vm, asid, count, pages] => {
+            ["words", op, vm, asid, count, pages, left] => {
                 let w = tlb_words(tlb_operand(op, TLB_LEFT, line));
                 assert_eq!(w.pages.len() as u64, w.tlbi_count, "tlbops.txt:{line}");
                 let parse = |s: &str| -> u64 {
@@ -443,7 +449,21 @@ fn wall_tlbop_vectors() {
                     (parse(vm), parse(asid), parse(count), hex(pages)),
                     "tlbops.txt:{line}: tlb_words"
                 );
+                let back = left_op(w.vm_flush, w.asid_flush, w.tlbi_count, &w.pages);
+                assert_eq!(
+                    tlb_result(&back),
+                    *left,
+                    "tlbops.txt:{line}: left_op of the words"
+                );
                 words += 1;
+            }
+            ["left", vm, asid, count, want] => {
+                let count: u64 = count
+                    .parse()
+                    .unwrap_or_else(|e| panic!("tlbops.txt:{line}: {count:?}: {e}"));
+                let got = left_op(hex(vm), hex(asid), count, &slots);
+                assert_eq!(tlb_result(&got), *want, "tlbops.txt:{line}: left_op");
+                lefts += 1;
             }
             _ => panic!("tlbops.txt:{line}: not a tlbops case: {fields:?}"),
         }
@@ -451,6 +471,78 @@ fn wall_tlbop_vectors() {
     // None, Asid, Vm and page lists of 0 to 40 pages: every pair, and each alone.
     assert_eq!(merges, 44 * 44, "tlbops.txt: merge cases");
     assert_eq!(words, 44, "tlbops.txt: words cases");
+    // Flag words 0, 1, 2 and 2^64 - 1 for each flag, counts 0 to 40.
+    assert_eq!(lefts, 4 * 4 * 41, "tlbops.txt: left cases");
+}
+
+fn ring_actor(s: &str) -> Actor {
+    match s {
+        "vcpu" => Actor::Vcpu,
+        "kernel" => Actor::Kernel,
+        _ => panic!("{s:?} is not an actor"),
+    }
+}
+
+fn ring_move(s: &str) -> Move {
+    match s {
+        "post" => Move::Post,
+        "answer" => Move::Answer,
+        "withdraw" => Move::Withdraw,
+        "take" => Move::Take,
+        "reclaim" => Move::Reclaim,
+        "hand" => Move::Hand,
+        _ => panic!("{s:?} is not a move"),
+    }
+}
+
+/// `ring::step` and `ring::contended` against the model, for every move of each actor from the
+/// four states and two unknown words.
+#[test]
+fn wall_ring_vectors() {
+    assert!(
+        RING.starts_with("# format 1 kind ring "),
+        "ring.txt: unknown header"
+    );
+    let mut steps = Vec::new();
+    let mut contended = Vec::new();
+    for (line, fields) in vector_lines(RING) {
+        match fields.as_slice() {
+            ["step", w, a, m, want] => {
+                let (w, a, m) = (hex(w), ring_actor(a), ring_move(m));
+                let want = (*want != "none").then(|| hex(want));
+                assert_eq!(ring::step(w, a, m), want, "ring.txt:{line}: step");
+                steps.push((w, a, m));
+            }
+            ["contended", w, c] => {
+                let w = hex(w);
+                assert_eq!(ring::contended(w), flag(c), "ring.txt:{line}: contended");
+                contended.push(w);
+            }
+            _ => panic!("ring.txt:{line}: not a ring case: {fields:?}"),
+        }
+    }
+    let words = [IDLE, POSTED, ANSWERED, WITHDRAWN, 4, u64::MAX];
+    let moves = [
+        Move::Post,
+        Move::Answer,
+        Move::Withdraw,
+        Move::Take,
+        Move::Reclaim,
+        Move::Hand,
+    ];
+    for w in words {
+        for a in [Actor::Vcpu, Actor::Kernel] {
+            for m in moves {
+                assert!(
+                    steps.contains(&(w, a, m)),
+                    "ring.txt: no step {w} {a:?} {m:?}"
+                );
+            }
+        }
+        assert!(contended.contains(&w), "ring.txt: no contended {w}");
+    }
+    assert_eq!(steps.len(), 6 * 2 * 6, "ring.txt: step cases");
+    assert_eq!(contended.len(), 6, "ring.txt: contended cases");
 }
 
 /// `Wall.SplitMix64.next`: the next state and the output.
@@ -709,7 +801,7 @@ const TRACE_PATHS: [&str; 6] = [
 #[test]
 fn wall_trace_vectors() {
     assert!(
-        TRACES.starts_with("# format 1 kind traces "),
+        TRACES.starts_with("# format 2 kind traces "),
         "traces.txt: unknown header"
     );
     let mut run: Option<Run> = None;
@@ -717,7 +809,7 @@ fn wall_trace_vectors() {
     let mut tags: BTreeMap<String, usize> = BTreeMap::new();
     let (mut traces, mut writes, mut outside, mut in_pool) = (0, 0, 0, 0);
     let (mut pending_asid, mut pending_vm) = (0, 0);
-    let (mut states, mut with_leaf) = (0, 0);
+    let (mut states, mut with_leaf, mut would) = (0, 0, 0);
     for (line, fields) in vector_lines(TRACES) {
         if let [
             "trace",
@@ -792,8 +884,11 @@ fn wall_trace_vectors() {
         let at = format!("traces.txt:{line}: trace {id} op {op}");
         let m = r.mem.view();
         match fields.as_slice() {
-            ["fill", tag, va, a, want, hash] => {
+            ["fill", tag, va, a, relevel, want, hash] => {
                 let va = hex(va);
+                let relevel = flag(relevel);
+                assert_eq!(r.shadow.would_relevel(va), relevel, "{at}: would_relevel");
+                would += usize::from(relevel);
                 // Only fills whose root entry loads: a root past the memory's end would count
                 // every fill of its trace.
                 if root_loads(&m, r.pgd, va)
@@ -873,6 +968,7 @@ fn wall_trace_vectors() {
         assert!(n >= 50, "traces.txt: {n} fills tagged {tag}");
     }
     assert!(writes >= 500, "traces.txt: {writes} write operations");
+    assert!(would >= 50, "traces.txt: {would} fills that would re-level");
     assert!(
         outside >= 100,
         "traces.txt: {outside} fills whose walk met a table outside the memory"
