@@ -689,6 +689,12 @@ impl Runner {
     /// Ring mode's (5): answers the posted event (or hands the parked ring vCPU the CPU), then
     /// spins until the next post. None: the vCPU side withdrew the event before this answer.
     fn answer(&mut self) -> Result<Option<RawExit>, String> {
+        // The ring vCPU's core walks the shadow tables stored on this core only after a DSB here.
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: a barrier only; no `nomem`, so the compiler keeps earlier stores before it.
+        unsafe {
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+        }
         let Some(Ok(ring)) = &mut self.ring else {
             return Err("ring mode without a ring thread".into());
         };
@@ -979,6 +985,12 @@ pub(crate) fn run_to_stub_exit(
             // The IRQ lasts one run (hv_vcpu_set_pending_interrupt's header says so): assert
             // it before each until PREEMPT.
             hv("hv_vcpu_set_pending_interrupt", v.set_pending_irq(true))?;
+        }
+        // Completes this thread's table and pool stores before the entry, wherever the vCPU then runs.
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: a barrier only; no `nomem`, so the compiler keeps earlier stores before it.
+        unsafe {
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
         }
         let exit = hvf.run(v);
         slot.c.exits.fetch_add(1, Ordering::Relaxed);

@@ -749,6 +749,12 @@ impl Shadow {
         };
         self.used.get_mut(l)?.push(page);
         self.zero(page);
+        // The zeros must be visible to every walk before a store links the page.
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: a barrier only; no `nomem`, so the compiler keeps earlier stores before it.
+        unsafe {
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+        }
         Some(page)
     }
 
@@ -785,7 +791,7 @@ impl Shadow {
         self.slot(page, i).load(Ordering::Relaxed)
     }
 
-    /// One 64-bit store; release keeps a new table's zeroes before the descriptor that links it.
+    /// One 64-bit store; walks see it only after a DSB on this core (see `alloc`).
     fn store(&self, page: usize, i: usize, v: u64) {
         self.slot(page, i).store(v, Ordering::Release);
     }
