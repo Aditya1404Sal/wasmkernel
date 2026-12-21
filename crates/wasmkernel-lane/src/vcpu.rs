@@ -535,7 +535,7 @@ impl Runner {
             return Ok(Filled::Retry);
         }
         let relevel = self.shadow.would_relevel(va);
-        // A re-level gives pages a new level under the ring vCPU's walks: it stops first.
+        // The flush of a re-level runs by exit, so the ring vCPU stops first.
         if relevel && self.mode == Mode::Ring {
             self.leave_ring(lane, slot)?;
         }
@@ -690,7 +690,8 @@ impl Runner {
         // SAFETY: this CPU's data page, while no vCPU of the CPU runs (the ring vCPU parked).
         let owes_vm = unsafe { (*self.data).vm_flush != 0 };
         let v = self.vcpu(lane)?;
-        // Stale walks may read a leaf table as a table above it: no TTBR0 walk until the flush ran.
+        // A second layer: until the flush ran, the pool holds only old words and zeros, and no
+        // TTBR0 walk starts.
         if owes_vm {
             v.set(SysReg::TcrEl1, lane.vm.tcr_walks_off())
                 .map_err(|e| format!("set TCR_EL1: {e}"))?;
