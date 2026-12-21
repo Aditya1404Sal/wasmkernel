@@ -294,6 +294,21 @@ pub(crate) fn tlb_words(op: TlbOp) -> TlbWords {
     w
 }
 
+/// The TLB operation data-page words ask for, as the stub reads them: `vm_flush`, else
+/// `asid_flush` or a count above MAX_TLBI_PAGES, else the first `tlbi_count` of `pages`.
+pub(crate) fn left_op(vm_flush: u64, asid_flush: u64, tlbi_count: u64, pages: &[u64]) -> TlbOp {
+    let n = tlbi_count as usize;
+    if vm_flush != 0 {
+        TlbOp::Vm
+    } else if asid_flush != 0 || n > MAX_TLBI_PAGES {
+        TlbOp::Asid
+    } else if n == 0 {
+        TlbOp::None
+    } else {
+        TlbOp::Pages(pages[..n].to_vec())
+    }
+}
+
 /// A shadow leaf that grants more than the kernel's leaf allows now, or maps another page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mismatch {

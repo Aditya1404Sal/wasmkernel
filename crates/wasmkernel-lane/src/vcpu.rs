@@ -19,7 +19,7 @@ use crate::exits::{self, AbortKind, Decoded};
 use crate::features;
 use crate::guestmem::GuestView;
 use crate::hvf::{HvfExit, Vcpu};
-use crate::layout::{DataPage, MAX_ICACHE_RANGES, MAX_TLBI_PAGES, OFF_SP_EL0, OFF_V, OFF_X};
+use crate::layout::{DataPage, MAX_ICACHE_RANGES, OFF_SP_EL0, OFF_V, OFF_X};
 use crate::ring::{self, Actor, Busy, IDLE, Move, POSTED, RingThread, Seat, WITHDRAWN};
 use crate::shadow::{self, Fill, Shadow, TlbOp, merge};
 use crate::stub::{EXIT_HVC, FATAL_HVC, REASON_PREEMPT, REASON_RING_FATAL, REASON_SYNC};
@@ -803,8 +803,7 @@ impl Runner {
             false => None,
         };
         if self.ring.is_none() {
-            let asid = u64::from(self.index) + 1;
-            let ttbr0 = self.shadow.root_ipa() | asid << 48;
+            let ttbr0 = ttbr0(self.shadow.root_ipa(), self.index);
             let spin = Duration::from_nanos(lane.ring_spin_ns);
             // Both spinning threads run at the highest QoS (the ring thread sets its own).
             ring::interactive();
@@ -1069,17 +1068,8 @@ fn aim_kicks(slot: &CpuSlot, to: Option<HvfExit>) {
 unsafe fn orders_left(d: *mut DataPage) -> TlbOp {
     // SAFETY: the caller's.
     unsafe {
-        let n = (*d).tlbi_count as usize;
-        if (*d).vm_flush != 0 {
-            TlbOp::Vm
-        } else if (*d).asid_flush != 0 || n > MAX_TLBI_PAGES {
-            TlbOp::Asid
-        } else if n == 0 {
-            TlbOp::None
-        } else {
-            let pages = (*d).tlbi_pages;
-            TlbOp::Pages(pages[..n].to_vec())
-        }
+        let pages = (*d).tlbi_pages;
+        shadow::left_op((*d).vm_flush, (*d).asid_flush, (*d).tlbi_count, &pages)
     }
 }
 
