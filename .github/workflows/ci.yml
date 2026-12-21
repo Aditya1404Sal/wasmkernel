@@ -7,11 +7,12 @@ name: ci
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  # Main is checked once a night, not at each push: a run takes about 50 of the account's minutes.
+  schedule:
+    - cron: "47 21 * * *"
   workflow_dispatch:
 
-# A newer push to a pull request stops the older run; every push to main is checked.
+# A newer push to a pull request stops the older run.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
@@ -32,7 +33,27 @@ env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
 
 jobs:
+  # At night only: a commit that a run has already finished on, green or red, is not checked again.
+  new-commit:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      wanted: ${{ steps.runs.outputs.wanted }}
+    steps:
+      - id: runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=completed" -q .total_count)
+          echo "$n finished runs on $GITHUB_SHA"
+          if [ "$n" -eq 0 ]; then echo wanted=true; else echo wanted=false; fi >> "$GITHUB_OUTPUT"
+
   lint:
+    needs: new-commit
+    if: ${{ !failure() && !cancelled() && needs.new-commit.outputs.wanted != 'false' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -53,6 +74,8 @@ jobs:
           if grep -rn 'async fn' crates/wasmkernel-sandbox/src; then exit 1; fi
 
   golem-compute:
+    needs: new-commit
+    if: ${{ !failure() && !cancelled() && needs.new-commit.outputs.wanted != 'false' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     defaults:
@@ -71,6 +94,8 @@ jobs:
       - run: cargo build --target wasm32-wasip2 --release
 
   test:
+    needs: new-commit
+    if: ${{ !failure() && !cancelled() && needs.new-commit.outputs.wanted != 'false' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 75
     strategy:

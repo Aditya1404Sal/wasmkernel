@@ -2857,9 +2857,10 @@ The second-to-last test line runs the `wall_` vector tests of `wasmkernel-lane`
 cover, also run from `proofs/wall/`: `lake build`, which must print no
 warning, and `lake exe wall-vectors --check`, which must exit 0.
 
-GitHub runs the lines above on Linux arm64 for each pull request and each push to
-main (`.github/workflows/ci.yml`), without the ring latency test, and the Golem
-tool's checks. `scripts/check-tests.sh NAME THREADS CARGO_TEST_ARGS...` runs one
+GitHub runs the lines above on Linux arm64 (`.github/workflows/ci.yml`), without the
+ring latency test, and the Golem tool's checks: for each pull request, and each night
+on main if main has a new commit. A push straight to main is therefore checked the next
+night; to check it at once, run `gh workflow run ci --ref main`. `scripts/check-tests.sh NAME THREADS CARGO_TEST_ARGS...` runs one
 test line with the full check's rules for skips and for failed tests; use it on a Mac
 too. The lane's machine tests need an arm64 Mac, so CI does not run them. The kernel
 set and the test files come from the release `test-files-1`.
