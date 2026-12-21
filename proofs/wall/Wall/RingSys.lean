@@ -19,25 +19,27 @@ alone is the case in which no step starts ring mode. A store to the tables is ob
 only after a DSB run by the PE that made it (Arm ARM (DDI 0487), D8.2.6, R_SPVBD). The host changes
 the pool by 64-bit stores (`Wall/Stores.lean`): each host operation adds the image after each of its
 stores to `seen`, and `none` for each `dsb ishst` it runs among them (`Op.acts`: `Shadow::alloc`'s,
-`shadow.rs:767-772`, added in commit 6fe1b27, between a new table page's zeros and the store that
+`shadow.rs:789-794`, added in commit 6fe1b27, between a new table page's zeros and the store that
 links it).
 A fill reads one image of `seen`, each entry single-copy atomically (B2.2.1); a walk whose entries
 come from different images is several fills, joined by the walk entries they cache. The host's
 barriers keep walks from going back past them (`SeenFill`). `seen` becomes the current image alone
 at a DSB after which no walk reads an older one: the kernel thread's `dsb ishst` before it answers
-or hands over (`Runner::answer`, `vcpu.rs:692-697`, after the last pool and data-page store of the
+or hands over (`Runner::answer`, `vcpu.rs:712-717`, after the last pool and data-page store of the
 event and before the answer's compare-and-swap or the hand's store), and at an exit entry the stub's
 `dsb ishst` (`stub.rs:209`), on the PE of the host thread that made the stores. The `dsb ishst`
-before `hv_vcpu_run` (`vcpu.rs:988-993`) covers only a move of that thread after it; a move between
-the stores and a DSB rests on assumption 2 in docs/wall.md.
+before `hv_vcpu_run` (`vcpu.rs:1023-1028`) covers only a move of that thread after it; a move
+between the stores and a DSB rests on assumption 2 in docs/wall.md.
 
 Steps: the host operations (only with the exit vCPU stopped, and the ring vCPU parked or spinning on
-a posted or withdrawn event; while it may walk, only fills that do not re-level); the exit vCPU's
-entry, walks, accesses and exit (in exit mode, with the ring vCPU parked); the ring moves of
-`Ring.step` (hand, answer, take and resume, post, withdraw, park, reclaim and stop); in ring mode,
-the publishing of a flush of the VM, which the exit entry after the ring's leave then runs; the
-switch to ring mode; a reset with both vCPUs stopped; the kernel's writes. Where the code's policy
-picks among these (the switch rule, the spin budget, kicks), the model allows each.
+a posted or withdrawn event; fills only while no flush of the VM is owed, and, while the ring vCPU
+is not parked, only ones that do not re-level); walks, at any time, whether or not a vCPU runs and
+whether or not a flush of the VM is owed; the exit vCPU's entry, accesses and exit (in exit mode,
+with the ring vCPU parked); the ring moves of `Ring.step` (hand, answer, take and resume, post,
+withdraw, park, reclaim and stop); in ring mode, the publishing of a flush of the VM, which the exit
+entry after the ring's leave then runs; the switch to ring mode; a reset with both vCPUs stopped;
+the kernel's writes. Where the code's policy picks among these (the switch rule, the spin budget,
+kicks), the model allows each.
 
 `ring_handover` and `ring_quiet_owing_vm` hold in every reachable state.
 
@@ -118,21 +120,29 @@ vCPU is parked or spins on a posted or withdrawn event (`answer()` spins until o
 def HostFree (st : State) : Prop :=
   st.exitRun = false ∧ (st.ring = .parked ∨ st.word = Ring.POSTED ∨ st.word = Ring.WITHDRAWN)
 
-/-- The CPU owes a flush of the VM: its pending operation, its shadow's re-level flag, or the
-published orders ask for one. -/
+/-- The CPU owes a flush of the VM (`Runner::owes_vm`): its pending operation, its shadow's
+re-level flag, or the published orders ask for one. -/
 def OwesVm (st : State) : Prop :=
   st.pending = .vm ∨ st.shadow.relevelled = true ∨ (Tlb.words st.orders).vmFlush = true
 
+/-- The pool a CPU just made finds: `Shadow::new`'s empty lists over the pool's old words. -/
+def oldPool (k : Cpu) (old : Array (Array Word)) : Shadow.State :=
+  { Shadow.new k.pages k.poolIpa with pool := old }
+
 /-- A CPU just made (`Runner::new`), over memory `mem` of `len` bytes: a new shadow over the pool's
 old words (`Shadow::new` zeroes the root only), a pending flush of the VM, the cache as it was, exit
-mode, the ring word idle, the ring vCPU parked and no published orders. -/
+mode, the ring word idle, the ring vCPU parked and no published orders; its walks may read the
+images in `seen`. -/
 def State.fresh (k : Cpu) (len : Word) (mem : Word → Word) (old : Array (Array Word))
-    (c : Hw.Cache) (hist : List Event) : State :=
-  { len, mem, pgd := none,
-    shadow := ({ Shadow.new k.pages k.poolIpa with pool := old } : Shadow.State).zero 0,
-    pending := .vm, cache := c, hist := .reset :: hist, mode := .exit, word := Ring.IDLE,
-    exitRun := false, ring := .parked, orders := .none,
-    seen := [some (({ Shadow.new k.pages k.poolIpa with pool := old } : Shadow.State).zero 0)] }
+    (c : Hw.Cache) (hist : List Event) (seen : List (Option Shadow.State)) : State :=
+  { len, mem, pgd := none, shadow := (oldPool k old).zero 0, pending := .vm, cache := c,
+    hist := .reset :: hist, mode := .exit, word := Ring.IDLE, exitRun := false, ring := .parked,
+    orders := .none, seen }
+
+/-- The images a CPU's walks may read once it is made again over its pool: the ones they could read
+before, and in front of them `Shadow::new`'s zeros in the root, one store after another. -/
+def State.reseen (k : Cpu) (st : State) : List (Option Shadow.State) :=
+  images (oldPool k st.shadow.pool) ((Shadow.zeroStores 0).map .store) ++ st.seen
 
 /-- One fill (`Hw.Fill`) from an image in `seen`, and the floor it sets. The images newer than the
 one read stay, and so do the older ones back to the first host barrier; those before that barrier
@@ -158,18 +168,14 @@ inductive SeenFills (k : Cpu) : List (Option Shadow.State) → Hw.Cache → Hw.C
   | fill {seen seen' : List (Option Shadow.State)} {c c' c'' : Hw.Cache} :
       SeenFill k seen c seen' c' → SeenFills k seen' c' c'' → SeenFills k seen c c''
 
-/-- `SeenFills` with TTBR0 walks on; with them off, the cache stays as it is. -/
-def FillsIf (k : Cpu) : Bool → List (Option Shadow.State) → Hw.Cache → Hw.Cache → Prop
-  | true, seen, c, c' => SeenFills k seen c c'
-  | false, _, c, c' => c' = c
-
 /-- What the CPU, its two vCPUs, its two host threads and the kernel do. -/
 inductive Own (k : Cpu) : State → State → Prop
-  /-- A fill (`Runner::fill`). While the ring vCPU may walk, only one that would not re-level
+  /-- A fill (`Runner::fill`): only while no flush of the VM is owed (`owes_vm`; else it returns
+  and writes nothing), and, while the ring vCPU may walk, only one that would not re-level
   (`Runner::fill` stops the ring vCPU before any other, vcpu.rs `would_relevel`). -/
   | fill {st : State} {pgd va : Word} {a : Access} {ms : List (Word → Word)} {rd : Word → Word}
       {s' : Shadow.State} {r : Shadow.Fill} :
-      HostFree st → st.pgd = some pgd → ReadDuring (st.mem :: ms) rd →
+      HostFree st → ¬ OwesVm st → st.pgd = some pgd → ReadDuring (st.mem :: ms) rd →
       Shadow.fill (memOf st.len rd) st.len pgd va a st.shadow = (s', r) →
       (st.ring ≠ .parked → st.shadow.wouldRelevel va = false) →
       Own k st { st with
@@ -206,29 +212,29 @@ inductive Own (k : Cpu) : State → State → Prop
         shadow := s'
         pending := Tlb.merge st.pending op
         seen := images st.shadow ((Shadow.Op.clearRange b e).acts st.len st.shadow) ++ st.seen }
-  /-- A CPU reset, with both vCPUs stopped: the CPU is made again (after a remap too, which needs
-  every CPU gone). No walk reads the pool before the flush of the VM the
-  new CPU owes, so `seen` starts at the new image. -/
+  /-- A CPU reset, with both vCPUs stopped: the CPU is made again over its pool (after a remap too,
+  which needs every CPU gone, `Smp.Step.remap`). Its walks may still read every image they could
+  before. -/
   | reset {st : State} (len : Word) (mem : Word → Word) :
       st.exitRun = false → st.ring = .parked →
-      Own k st (State.fresh k len mem st.shadow.pool st.cache st.hist)
+      Own k st (State.fresh k len mem st.shadow.pool st.cache st.hist (st.reseen k))
   /-- The kernel, on any CPU, or EL0 writes the memory. -/
   | kernelWrite {st : State} (mem : Word → Word) : Own k st { st with mem }
   /-- The exit vCPU's entry (`Runner::enter`): `prepare_entry` publishes the merged orders, and the
   exit vCPU runs from `Lwk_resume`. Before the stub's `dsb ishst` the CPU may make any number of
-  fills from `seen`, each as `hwFill` makes one (walks on unless the orders flush the VM: then
-  `enter` sets TCR_EL1.EPD0, walks off, assumption 3h in docs/wall.md); after it, the stub runs the
-  orders from the current image (`StubRun`), and EL0 runs. -/
+  fills from `seen`, each as `hwFill` makes one; after it, the stub runs the orders with fills from
+  the current image around them (`StubRun`), and EL0 runs. When the orders flush the VM, `enter`
+  also sets TCR_EL1.EPD0 until that flush ran; the model does not use it. -/
   | enter {st : State} {c₁ c : Hw.Cache} :
       st.mode = .exit → st.ring = .parked → st.exitRun = false →
-      FillsIf k (!(Tlb.words st.toPublish).vmFlush) st.seen st.cache c₁ →
-      StubRun k st.shadow (!(Tlb.words st.toPublish).vmFlush)
-        (Stub.entry (Tlb.words st.toPublish) k.asid) c₁ c →
+      SeenFills k st.seen st.cache c₁ →
+      StubRun k st.shadow (Stub.entry (Tlb.words st.toPublish) k.asid) c₁ c →
       Own k st { st.publish with
         orders := .none, cache := c, exitRun := true, seen := [some st.publish.shadow] }
-  /-- The CPU fills its TLBs and walk caches while a vCPU may walk, from an image in `seen`. -/
+  /-- The CPU fills its TLBs and walk caches, from an image in `seen`. It may at any time: whether
+  or not a vCPU runs, and whether or not a flush of the VM is owed. -/
   | hwFill {st : State} {seen : List (Option Shadow.State)} {c : Hw.Cache} :
-      (st.exitRun = true ∨ st.ring ≠ .parked) → SeenFill k st.seen st.cache seen c →
+      SeenFill k st.seen st.cache seen c →
       Own k st { st with cache := c, seen }
   /-- An exit of the exit vCPU. -/
   | exit {st : State} : st.exitRun = true → Own k st { st with exitRun := false }
@@ -267,12 +273,12 @@ inductive Own (k : Cpu) : State → State → Prop
   | publishVm {st : State} :
       st.mode = .ring → HostFree st → (Tlb.words st.toPublish).vmFlush = true → Own k st st.publish
   /-- The ring vCPU takes the answer and resumes: the stub's `dsb ishst`, then its orders with
-  fills between them (walks on: ring mode never owes a flush of the VM), and EL0 runs. That DSB
+  fills around them, and EL0 runs. That DSB
   runs on the ring vCPU's PE, so it leaves `seen` as it is; the answer's DSB already cut it to
   the published image, and no host store comes between the answer and the take. -/
   | takeResume {st : State} {w : Word} {c : Hw.Cache} :
       st.ring = .stub → Ring.step st.word .vcpu .take = some w →
-      StubRun k st.shadow true (Stub.entry (Tlb.words st.orders) k.asid) st.cache c →
+      StubRun k st.shadow (Stub.entry (Tlb.words st.orders) k.asid) st.cache c →
       Own k st { st with word := w, ring := .el0, orders := .none, cache := c }
   /-- The ring vCPU's EL0 stops and the event is posted (by the stub, or by the ring thread for an
   exit the stub could not post). -/
@@ -293,21 +299,24 @@ inductive Own (k : Cpu) : State → State → Prop
       Own k st { st with mode := .exit, word := Ring.IDLE }
 
 /-- What can happen to the CPU: its own steps, and the rest of the lane's. Other CPUs, and walks
-through TTBR1, add only entries this CPU's EL0 can never use, and any entry may leave. In this
+through TTBR1, add only entries this CPU's EL0 can never use, except that they may add any leaf
+entry while this CPU owes a flush of the VM, which removes it; and any entry may leave. In this
 one-CPU model that is a premise; `Wall/Smp.lean` proves it of the lane's other CPUs, which add only
-entries of their own ASID and no global leaf (`own_new`). -/
+entries of their own ASID and, once a CPU of the lane has flushed the VM, no global leaf
+(`own_new`). -/
 inductive Step (k : Cpu) : State → State → Prop
   | own {st st' : State} : Own k st st' → Step k st st'
   | others {st : State} {c : Hw.Cache} :
-      (∀ e ∈ c.leaves, e ∈ st.cache.leaves ∨ ¬ Sys.SeenLeaf k e) →
+      (∀ e ∈ c.leaves, e ∈ st.cache.leaves ∨ ¬ Sys.SeenLeaf k e ∨ OwesVm st) →
       (∀ w ∈ c.walks, w ∈ st.cache.walks ∨ ¬ Sys.SeenWalk k w) →
       Step k st { st with cache := c }
 
-/-- The states a CPU reaches from being made. -/
+/-- The states a CPU reaches from being made, over any memory, any old words in its pool and
+anything in the TLBs and walk caches. -/
 inductive Reach (k : Cpu) : State → Prop
   | init (len : Word) (mem : Word → Word) (old : Array (Array Word)) (c : Hw.Cache) :
       old.size = k.pages → (∀ q ∈ old, q.size = ENTRIES) →
-      Reach k (State.fresh k len mem old c [])
+      Reach k (State.fresh k len mem old c [] [some ((oldPool k old).zero 0)])
   | step {st st' : State} : Reach k st → Step k st st' → Reach k st'
 
 /-! What every reachable state keeps. -/
@@ -389,8 +398,9 @@ theorem owes_of_toPublish {st : State} (h : st.toPublish = .vm) : OwesVm st := b
     · exact Or.inr (Or.inl h)
 
 theorem good_fresh (k : Cpu) (len : Word) (mem : Word → Word) (old : Array (Array Word))
-    (c : Hw.Cache) (hist : List Event) (hsize : old.size = k.pages)
-    (hrows : ∀ q ∈ old, q.size = ENTRIES) : Good k (State.fresh k len mem old c hist) :=
+    (c : Hw.Cache) (hist : List Event) (seen : List (Option Shadow.State))
+    (hsize : old.size = k.pages) (hrows : ∀ q ∈ old, q.size = ENTRIES) :
+    Good k (State.fresh k len mem old c hist seen) :=
   ⟨(inv_new len k.poolIpa k.pages old k.pages_gt hsize hrows k.ipa_aligned k.ipa_end).1, rfl, rfl,
     (fun h => by cases h), (fun h => absurd rfl h), fun _ => ⟨rfl, rfl⟩⟩
 
@@ -420,7 +430,7 @@ theorem good_step {k : Cpu} {st st' : State} (hg : Good k st) (hs : Step k st st
   | others _ _ => exact ⟨hg.inv, hg.ipa, hg.pages, hg.exitMode, hg.ringMode, hg.quiet⟩
   | own ho =>
     cases ho with
-    | @fill pgd va a ms rd s' r hfree _ _ hf hrl =>
+    | @fill pgd va a ms rd s' r hfree _ _ _ hf hrl =>
       obtain ⟨hinv', -, -, hipa, hpages, -⟩ := Shadow.fill_spec (memOf st.len rd) pgd va a hg.inv hf
       refine good_host hg hfree hinv' hipa hpages rfl rfl rfl fun hp hn ho => hn ?_
       have hkeep := (fill_keeps_levels hg.inv (memOf st.len rd) pgd va a (hrl hp)).2.1
@@ -476,7 +486,7 @@ theorem good_step {k : Cpu} {st st' : State} (hg : Good k st) (hs : Step k st st
       · exact Or.inr (Or.inr h)
     | reset len mem _ _ =>
       have hsh := hg.inv.1.shape
-      exact good_fresh k len mem st.shadow.pool st.cache st.hist (hsh.poolSize.trans hg.pages)
+      exact good_fresh k len mem st.shadow.pool st.cache st.hist _ (hsh.poolSize.trans hg.pages)
         fun q hq => by
           obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp hq
           exact hsh.pageSize i hi
@@ -488,7 +498,7 @@ theorem good_step {k : Cpu} {st st' : State} (hg : Good k st) (hs : Step k st st
           · cases h
           · simp [State.publish, Shadow.takePending] at h
           · simp [Tlb.words] at h⟩
-    | hwFill _ _ => exact ⟨hg.inv, hg.ipa, hg.pages, hg.exitMode, hg.ringMode, hg.quiet⟩
+    | hwFill _ => exact ⟨hg.inv, hg.ipa, hg.pages, hg.exitMode, hg.ringMode, hg.quiet⟩
     | exit hrun =>
       refine ⟨hg.inv, hg.ipa, hg.pages, (fun h => by cases h), fun h => ⟨(hg.ringMode h).1, rfl⟩,
         fun h => ⟨(hg.quiet h).1, rfl⟩⟩
@@ -549,7 +559,7 @@ theorem good_step {k : Cpu} {st st' : State} (hg : Good k st) (hs : Step k st st
 
 theorem reach_good {k : Cpu} {st : State} (h : Reach k st) : Good k st := by
   induction h with
-  | init len mem old c hsize hrows => exact good_fresh k len mem old c [] hsize hrows
+  | init len mem old c hsize hrows => exact good_fresh k len mem old c [] _ hsize hrows
   | step _ hs ih => exact good_step ih hs
 
 theorem take_eq {w w' : Word} (h : Ring.step w .vcpu .take = some w') :
@@ -571,7 +581,7 @@ translate with the CPU's one TTBR0 (`Fence.vcpuTtbr0`, its pool's root and ASID 
 EL0 starts on either only through a resume that runs the orders published for it: the ring vCPU's
 take and resume runs the published orders (`Stub.entry` of their words) after the stub's
 `dsb ishst`, the exit vCPU's entry runs the orders it publishes, after fills from `seen` one after
-another (`FillsIf`), each as a fill of a running vCPU.
+another (`SeenFills`).
 
 The local `tlbi aside1` the stub runs after a hand-over (`stub.rs:239-247`, asked for by the host
 when the CPU's other vCPU ran last) is left out. It removes only entries of the CPU's own ASID; the
@@ -586,12 +596,11 @@ theorem ring_handover {k : Sys.Cpu} {st : RSys.State} (h : RSys.Reach k st) :
         st.exitRun = false ∧ st.ring = .parked ∧ st'.exitRun = false ∧ st'.ring = .parked) ∧
       (st.ring ≠ .el0 → st'.ring = .el0 →
         st.word = Ring.ANSWERED ∧ st'.word = Ring.IDLE ∧ st'.orders = .none ∧
-        Sys.StubRun k st.shadow true (Stub.entry (Tlb.words st.orders) k.asid) st.cache
+        Sys.StubRun k st.shadow (Stub.entry (Tlb.words st.orders) k.asid) st.cache
           st'.cache) ∧
       (st.exitRun = false → st'.exitRun = true →
-        st'.orders = .none ∧ ∃ c₁, RSys.FillsIf k (!(Tlb.words st.toPublish).vmFlush) st.seen
-          st.cache c₁ ∧ Sys.StubRun k st.shadow (!(Tlb.words st.toPublish).vmFlush)
-            (Stub.entry (Tlb.words st.toPublish) k.asid) c₁ st'.cache) := by
+        st'.orders = .none ∧ ∃ c₁, RSys.SeenFills k st.seen st.cache c₁ ∧
+          Sys.StubRun k st.shadow (Stub.entry (Tlb.words st.toPublish) k.asid) c₁ st'.cache) := by
   have hg := reach_good h
   refine ⟨hg.exitMode, hg.ringMode, fun _ => rfl, fun st' hs => ?_⟩
   have same : ∀ st' : RSys.State, st'.mode = st.mode → st'.ring = st.ring →
@@ -600,12 +609,11 @@ theorem ring_handover {k : Sys.Cpu} {st : RSys.State} (h : RSys.Reach k st) :
         st.exitRun = false ∧ st.ring = .parked ∧ st'.exitRun = false ∧ st'.ring = .parked) ∧
       (st.ring ≠ .el0 → st'.ring = .el0 →
         st.word = Ring.ANSWERED ∧ st'.word = Ring.IDLE ∧ st'.orders = .none ∧
-        Sys.StubRun k st.shadow true (Stub.entry (Tlb.words st.orders) k.asid) st.cache
+        Sys.StubRun k st.shadow (Stub.entry (Tlb.words st.orders) k.asid) st.cache
           st'.cache) ∧
       (st.exitRun = false → st'.exitRun = true →
-        st'.orders = .none ∧ ∃ c₁, RSys.FillsIf k (!(Tlb.words st.toPublish).vmFlush) st.seen
-          st.cache c₁ ∧ Sys.StubRun k st.shadow (!(Tlb.words st.toPublish).vmFlush)
-            (Stub.entry (Tlb.words st.toPublish) k.asid) c₁ st'.cache) :=
+        st'.orders = .none ∧ ∃ c₁, RSys.SeenFills k st.seen st.cache c₁ ∧
+          Sys.StubRun k st.shadow (Stub.entry (Tlb.words st.toPublish) k.asid) c₁ st'.cache) :=
     fun st' hm hr he => ⟨fun h => absurd hm h, fun h1 h2 => absurd (hr ▸ h2) h1,
       fun h1 h2 => by rw [he, h1] at h2; cases h2⟩
   cases hs with
@@ -654,24 +662,84 @@ theorem ring_handover {k : Sys.Cpu} {st : RSys.State} (h : RSys.Reach k st) :
       exact ⟨fun _ => ⟨hrun, hring, hrun, hring⟩, fun _ h => absurd h (by rw [hring]; simp),
         fun h1 h2 => by rw [h1] at h2; cases h2⟩
 
+namespace RSys
+
+open Sys (Cpu)
+
+/-- The pool a CPU made again finds is the old one's, word for word. -/
+theorem oldPool_same {k : Cpu} {st : State} (hg : Good k st) :
+    (oldPool k st.shadow.pool).SamePool st.shadow := by
+  refine ⟨?_, ?_, fun q j => ?_⟩
+  · unfold oldPool Shadow.new
+    exact hg.ipa.symm
+  · unfold oldPool Shadow.new
+    exact hg.pages.symm
+  · unfold oldPool Shadow.State.load
+    rfl
+
+theorem zeroed_zero (s : Shadow.State) (p : Nat) : Shadow.Zeroed (s.zero p) s := by
+  refine ⟨rfl, rfl, fun q j => ?_⟩
+  rw [Shadow.State.load_zero]
+  split
+  · exact Or.inr rfl
+  · exact Or.inl rfl
+
+theorem zeroed_clearAll {len : Word} {s s' : Shadow.State} {op : TlbOp} (hinv : Shadow.Inv len s)
+    (hc : Shadow.clearAll s = (s', op)) : Shadow.Zeroed s' s := by
+  obtain rfl : (Shadow.clearAll s).1 = s' := by rw [hc]
+  have h := Shadow.SamePool.symm (Shadow.clearAllStores_apply hinv.1.shape)
+  exact (Shadow.SamePool.zeroed h).trans
+    (Shadow.zeroed_of_zeros hinv.1.shape (Shadow.clearAllStores_zero s))
+
+theorem zeroed_clearRange {len : Word} {s s' : Shadow.State} {op : TlbOp} {b e : Word}
+    (hinv : Shadow.Inv len s) (hc : Shadow.clearRange b e s = (s', op)) : Shadow.Zeroed s' s := by
+  obtain rfl : (Shadow.clearRange b e s).1 = s' := by rw [hc]
+  rw [← (Shadow.clearRangeStores_spec b e s).1]
+  exact Shadow.zeroed_of_zeros hinv.1.shape (Shadow.clearRangeStores_spec b e s).2
+
+/-- While a flush of the VM is owed, no step writes anything but zeros into the pool: the host fills
+nothing, and its clears, a reset's new root and the entry that runs the flush write zeros or
+nothing. -/
+theorem owing_zeroed {k : Cpu} {st st' : State} (hg : Good k st) (hv : OwesVm st)
+    (hs : Step k st st') : Shadow.Zeroed st'.shadow st.shadow := by
+  cases hs with
+  | others _ _ => exact Shadow.Zeroed.refl _
+  | own ho =>
+    cases ho with
+    | fill _ hn => exact absurd hv hn
+    | @flush b e s' op _ hc =>
+      by_cases he : e = 0
+      · rw [ite_eq_left he] at hc
+        exact zeroed_clearAll hg.inv hc
+      · rw [ite_eq_right he] at hc
+        exact zeroed_clearRange hg.inv hc
+    | setPgd _ hc => exact zeroed_clearAll hg.inv hc
+    | trimCode _ hc => exact zeroed_clearRange hg.inv hc
+    | reset => exact (zeroed_zero _ 0).trans (Shadow.SamePool.zeroed (oldPool_same hg))
+    | _ => exact ⟨rfl, rfl, fun _ _ => Or.inl rfl⟩
+
+end RSys
+
 open RSys in
-/-- No walk with TTBR0 walks on, by either vCPU, while a flush of the VM is owed. In every state the
-model reaches, if the CPU owes a flush of the VM (its pending operation, its shadow's re-level flag,
-or the published orders ask for one), the ring vCPU is parked and the exit vCPU stopped; and the
-only step out of such a state that lets a vCPU run is the exit vCPU's entry, which publishes a flush
-of the VM, starts with TTBR0 walks off (no fill before the stub's `dsb ishst` either; what walks off
-stops is assumption 3h in docs/wall.md), and runs TLBI VMALLE1IS before its first walk. So between a
-re-level, or the CPU's making, and the flush of the VM it queues, no vCPU of the CPU walks through
-TTBR0. -/
+/-- What happens while a flush of the VM is owed. In every state the model reaches, if the CPU owes
+a flush of the VM (its pending operation, its shadow's re-level flag, or the published orders ask
+for one), the ring vCPU is parked and the exit vCPU stopped; no step writes anything but zeros into
+the pool; and the only step out of such a state that lets a vCPU run is the exit vCPU's entry, which
+publishes a flush of the VM and runs TLBI VMALLE1IS before EL0: after it the CPU's cache holds only
+what it filled after that flush, from the pool as it is, whatever it walked before. So between a
+re-level, or the CPU's making, and the flush of the VM it queues, EL0 does not run, and each word of
+the pool is its value from when the flush became owed, or 0. -/
 theorem ring_quiet_owing_vm {k : Sys.Cpu} {st : RSys.State} (h : RSys.Reach k st)
     (hv : RSys.OwesVm st) :
     st.ring = .parked ∧ st.exitRun = false ∧
-    ∀ st', RSys.Step k st st' → (st'.exitRun = true ∨ st'.ring ≠ .parked) →
-      st'.exitRun = true ∧ st'.ring = .parked ∧ st.toPublish = .vm ∧
-      Sys.StubRun k st.shadow false [.vmalle1is] st.cache st'.cache := by
+    ∀ st', RSys.Step k st st' → Shadow.Zeroed st'.shadow st.shadow ∧
+      ((st'.exitRun = true ∨ st'.ring ≠ .parked) →
+        st'.exitRun = true ∧ st'.ring = .parked ∧ st.toPublish = .vm ∧
+        ∃ pool, Shadow.PoolView st.shadow pool ∧
+          Hw.Fill Hw.Cache.empty pool k.root k.asid st'.cache) := by
   have hg := reach_good h
   obtain ⟨hring, hrun⟩ := hg.quiet hv
-  refine ⟨hring, hrun, fun st' hs hlive => ?_⟩
+  refine ⟨hring, hrun, fun st' hs => ⟨owing_zeroed hg hv hs, fun hlive => ?_⟩⟩
   have stay : ∀ st' : RSys.State, st'.ring = st.ring → st'.exitRun = st.exitRun →
       (st'.exitRun = true ∨ st'.ring ≠ .parked) → False := fun st' hr he hl => by
     rcases hl with hl | hl
@@ -692,10 +760,8 @@ theorem ring_quiet_owing_vm {k : Sys.Cpu} {st : RSys.State} (h : RSys.Reach k st
       · exact (h rfl).elim
     | kernelWrite => exact (stay _ rfl rfl hlive).elim
     | @enter c₁ c _ _ _ hfi hstub =>
-      rw [hpub] at hfi hstub
-      have hc : c₁ = st.cache := hfi
-      subst hc
-      exact ⟨rfl, hring, hpub, hstub⟩
+      rw [hpub] at hstub
+      exact ⟨rfl, hring, hpub, Sys.stub_vm_fill hstub⟩
     | hwFill => exact (stay _ rfl rfl hlive).elim
     | exit h' => rw [hrun] at h'; cases h'
     | access => exact (stay _ rfl rfl hlive).elim
@@ -723,6 +789,7 @@ def k : Sys.Cpu := ⟨2, 0, 4, by decide, by decide, by decide, by decide⟩
 def st0 : RSys.State :=
   RSys.State.fresh k 0x10000 (fun _ => 0) (Array.replicate 4 (Array.replicate 512 0))
     Hw.Cache.empty []
+    [some ((oldPool k (Array.replicate 4 (Array.replicate 512 0))).zero 0)]
 
 theorem reach0 : RSys.Reach k st0 :=
   .init _ _ _ _ (Array.size_replicate ..)
@@ -758,15 +825,16 @@ theorem reach2 : RSys.Reach k st2 :=
     (.own (.reclaimStop rfl rfl rfl (Or.inr rfl)))
 
 /-- `ring_quiet_owing_vm` there: nothing is pending and the shadow has no flag, only the data page
-owes the flush of the VM; no vCPU runs, and the step that lets one run is the exit entry that runs
-TLBI VMALLE1IS, with TTBR0 walks off, first. -/
+owes the flush of the VM; no vCPU runs, every step only zeroes pool words, and the step that lets a
+vCPU run is the exit entry, after whose TLBI VMALLE1IS the cache is filled anew. -/
 example : st2.pending = .none ∧ st2.shadow.relevelled = false ∧ OwesVm st2 ∧
     st2.ring = .parked ∧ st2.exitRun = false ∧
-    ∀ st', RSys.Step k st2 st' → st'.exitRun = true ∨ st'.ring ≠ .parked →
-      Sys.StubRun k st2.shadow false [.vmalle1is] st2.cache st'.cache := by
+    ∀ st', RSys.Step k st2 st' → Shadow.Zeroed st'.shadow st2.shadow ∧
+      (st'.exitRun = true ∨ st'.ring ≠ .parked → ∃ pool, Shadow.PoolView st2.shadow pool ∧
+        Hw.Fill Hw.Cache.empty pool k.root k.asid st'.cache) := by
   have hv : OwesVm st2 := Or.inr (Or.inr (words_vm.mpr (toPublish_vm (st := st1) (Or.inl rfl))))
   obtain ⟨h1, h2, h3⟩ := ring_quiet_owing_vm reach2 hv
-  exact ⟨rfl, rfl, hv, h1, h2, fun st' hs hl => (h3 st' hs hl).2.2.2⟩
+  exact ⟨rfl, rfl, hv, h1, h2, fun st' hs => ⟨(h3 st' hs).1, fun hl => ((h3 st' hs).2 hl).2.2.2⟩⟩
 
 end RSysExample
 

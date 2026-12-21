@@ -1599,22 +1599,43 @@ theorem mid_spec {len : Word} {s m : State} (hinv : Inv len s)
     rw [hn1] at hp
     rw [hld, ite_eq_right (by omega), hxs p i (by omega)]
 
-theorem leafTable_mid (s : State) (va : Word) :
-    ∃ m, leafTable s va = leafTable.descend va m ROOT 0 ∧
-      (m = s ∨ m = { (clearAll s).1 with dropped := true } ∨
-        ∃ x, (x = s ∨ x = { (clearAll s).1 with dropped := true }) ∧ m = x.relevel) := by
-  unfold leafTable
+/-- A drop for room drops the tree, or changes nothing. -/
+theorem dropForRoom_eq (s : State) :
+    s.dropForRoom = s ∨ s.dropForRoom = { (clearAll s).1 with dropped := true } := by
+  unfold State.dropForRoom
+  split
+  · exact Or.inr rfl
+  · exact Or.inl rfl
+
+/-- `leaf_table` re-levels the pool and stops, or descends from a state `va`'s path fits in: the
+state as it was, or the tree dropped for room. -/
+theorem leafTable_cases (s : State) (va : Word) :
+    (s.relevels va = true ∧ leafTable s va = (s.dropForRoom.relevel, .relevelled)) ∨
+    (s.relevels va = false ∧ ∃ m, (m = s ∨ m = { (clearAll s).1 with dropped := true }) ∧
+      m.fits (m.missing va) = true ∧
+      leafTable s va = leafTable.found (leafTable.descend va m ROOT 0)) := by
+  have e : leafTable s va =
+      if s.fits (s.missing va) = true then leafTable.found (leafTable.descend va s ROOT 0)
+      else if s.dropForRoom.fits (s.dropForRoom.missing va) = true then
+        leafTable.found (leafTable.descend va s.dropForRoom ROOT 0)
+      else (s.dropForRoom.relevel, .relevelled) := rfl
   by_cases h1 : s.fits (s.missing va) = true
-  · exact ⟨s, by simp only [h1, ite_true], Or.inl rfl⟩
-  · by_cases h2 : s.free.all (·.isEmpty) = true
-    · by_cases h3 : ({ (clearAll s).1 with dropped := true } : State).fits
-          (({ (clearAll s).1 with dropped := true } : State).missing va) = true
-      · exact ⟨_, by simp only [h1, h2, h3, ite_true, ite_false, Bool.false_eq_true],
-          Or.inr (Or.inl rfl)⟩
-      · exact ⟨_, by simp only [h1, h2, h3, ite_true, ite_false, Bool.false_eq_true],
-          Or.inr (Or.inr ⟨_, Or.inr rfl, rfl⟩)⟩
-    · exact ⟨_, by simp only [h1, h2, ite_false, Bool.false_eq_true],
-        Or.inr (Or.inr ⟨s, Or.inl rfl, rfl⟩)⟩
+  · refine Or.inr ⟨by simp [State.relevels, h1], s, Or.inl rfl, h1, ?_⟩
+    rw [e, ite_eq_left h1]
+  · by_cases h2 : s.dropForRoom.fits (s.dropForRoom.missing va) = true
+    · refine Or.inr ⟨by simp [State.relevels, h2], s.dropForRoom, dropForRoom_eq s, h2, ?_⟩
+      rw [e, ite_eq_right h1, ite_eq_left h2]
+    · refine Or.inl ⟨by simp [State.relevels, h1, h2], ?_⟩
+      rw [e, ite_eq_right h1, ite_eq_right h2]
+
+theorem found_fst (t : State × Option Nat) : (leafTable.found t).1 = t.1 := by
+  obtain ⟨s, _ | p⟩ := t <;> rfl
+
+theorem found_table {t : State × Option Nat} {p : Nat}
+    (h : (leafTable.found t).2 = .table p) : t.2 = some p := by
+  obtain ⟨s, _ | q⟩ := t
+  · cases h
+  · exact congrArg some (Leaf.table.inj h)
 
 theorem leafTable_spec {len : Word} {s : State} (va : Word) (hinv : Inv len s) :
     Core len (leafTable s va).1 ∧ (leafTable s va).1.FirstPath ∧ Frame s (leafTable s va).1 ∧
@@ -1625,11 +1646,30 @@ theorem leafTable_spec {len : Word} {s : State} (va : Word) (hinv : Inv len s) :
     (s.relevelled = true → (leafTable s va).1.relevelled = true) ∧
     (Keeps s (leafTable s va).1 ∨ (leafTable s va).1.dropped = true ∨
       (leafTable s va).1.relevelled = true) ∧
-    (∀ p, (leafTable s va).2 = some p → (leafTable s va).1.tableAt va ROOT = some p) := by
+    (∀ p, (leafTable s va).2 = .table p → (leafTable s va).1.tableAt va ROOT = some p) := by
   have hc := hinv.core
   have hfp := hinv.1.firstPath
-  obtain ⟨m, hm, hmc⟩ := leafTable_mid s va
-  rw [hm]
+  rcases leafTable_cases s va with ⟨-, hm⟩ | ⟨-, m, hmc, -, hm⟩
+  · -- It re-levelled the pool and stopped.
+    rw [hm]
+    obtain ⟨hcr, hfr, hipa, hpages, hba, hdr, hrl, hkm, -⟩ := mid_spec hinv
+      (Or.inr (Or.inr ⟨s.dropForRoom, dropForRoom_eq s, rfl⟩))
+    refine ⟨hcr, ⟨Or.inl rfl, fun p hp _ hpn => ?_⟩, hfr, fun p k hp => ?_, hipa, hpages, hba,
+      hdr, hrl, hkm, fun p h => nomatch h⟩
+    · have hpn' : p < 1 := hpn
+      omega
+    · by_cases hp0 : p = 0
+      · obtain ⟨-, -, h0p⟩ := hc.lists.level_lt hp
+        rw [hp0, h0p.mp hp0]
+        exact Or.inl (Or.inl ⟨rfl, rfl⟩)
+      · have hn : s.dropForRoom.relevel.next ≤ p := by
+          show 1 ≤ p
+          omega
+        exact Or.inr ⟨rfl, hn, hfr p hn⟩
+  replace hmc : m = s ∨ m = { (clearAll s).1 with dropped := true } ∨
+      ∃ x, (x = s ∨ x = { (clearAll s).1 with dropped := true }) ∧ m = x.relevel :=
+    hmc.elim Or.inl fun h => Or.inr (Or.inl h)
+  rw [hm, found_fst]
   obtain ⟨hcm, hfm, hipa, hpages, hba, hdr, hrl, hkm, hnm⟩ := mid_spec hinv hmc
   have h0 : m.tableAt va (ROOT - ROOT) = some 0 := rfl
   obtain ⟨hcr, hkr, hfr, hnext, hlev, hipa', hpages', hdr', hrl', hba', hres⟩ :=
@@ -1653,7 +1693,7 @@ theorem leafTable_spec {len : Word} {s : State} (va : Word) (hinv : Inv len s) :
     · exact ⟨Or.inr (by omega), fun p hp hp3 _ => hlev p _ (hfpm.2 p hp hp3 (by omega))⟩
   refine ⟨hcr, hfpr, hfm.trans hfr hnext, ?_, by rw [hipa', hipa], by rw [hpages', hpages],
     by rw [hba', hba], fun h => by rw [hdr']; exact hdr h, fun h => by rw [hrl']; exact hrl h,
-    ?_, hres⟩
+    ?_, fun p hp => hres p (found_table hp)⟩
   · intro p k hp
     rcases hnm with ⟨h1, hrel | hkeep⟩ | ⟨-, -, hkeep⟩
     · obtain ⟨hn, hl⟩ := hfresh h1
@@ -1822,10 +1862,16 @@ theorem fill_spec {len : Word} {s s' : State} {r : Fill} (mem : Word → Option 
   rw [hlt] at hspec hf
   dsimp only at hspec
   obtain ⟨hcl, hfpl, hfrl, hkl, hipal, hpagesl, hbal, hdrl, hrll, hcovl, hresl⟩ := hspec
-  cases r1 with
-  | none =>
-    simp only [Prod.mk.injEq] at hf
-    obtain ⟨rfl, rfl⟩ := hf
+  -- A fill that got no leaf table: the re-levelling fill, or one refused a page.
+  have hstop : s' = s1 → Inv len s' ∧ Kept s s' ∧ Frame s s' ∧ s'.poolIpa = s.poolIpa ∧
+      s'.pages = s.pages ∧ (s.dropped = true → s'.dropped = true) ∧
+      (s.relevelled = true → s'.relevelled = true) ∧
+      (∀ va' n p, n ≤ ROOT → s.tableAt va' n = some p →
+        s'.tableAt va' n = some p ∨ s'.dropped = true ∨ s'.relevelled = true) ∧
+      (∀ va' d, s.leafOf va' = some d →
+        s'.leafOf va' = some d ∨ r = .upgraded (va' &&& ~~~(Lane.PAGE - 1)) ∨
+          s'.dropped = true ∨ s'.relevelled = true) := by
+    rintro rfl
     refine ⟨hcl.inv hfpl, hkl, hfrl, hipal, hpagesl, hdrl, hrll, fun va' n p hn h => ?_,
       fun va' d h => ?_⟩
     · rcases hcovl with hk | hd | hr
@@ -1836,7 +1882,14 @@ theorem fill_spec {len : Word} {s s' : State} {r : Fill} (mem : Word → Option 
       · exact Or.inl (hk.2 va' d h)
       · exact Or.inr (Or.inr (Or.inl hd))
       · exact Or.inr (Or.inr (Or.inr hr))
-  | some page =>
+  cases r1 with
+  | relevelled =>
+    simp only [Prod.mk.injEq] at hf
+    exact hstop hf.1.symm
+  | full =>
+    simp only [Prod.mk.injEq] at hf
+    exact hstop hf.1.symm
+  | table page =>
   simp only [] at hf
   have hpt : s1.tableAt va ROOT = some page := hresl page rfl
   have hlp : s1.Live page 0 := State.tableAt_live hcl va ROOT page (Nat.le_refl _) hpt

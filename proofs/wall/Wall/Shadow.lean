@@ -47,6 +47,17 @@ inductive Fill
   | upgraded (va : Word)
   /-- The kernel's tables refuse the access. -/
   | fault (a : Access)
+  /-- The pool was re-levelled and nothing else was written: the VM flush runs before any fill. -/
+  | relevelled
+  deriving DecidableEq, Repr
+
+/-- `Leaf`: what `leaf_table` found for a fill. -/
+inductive Leaf
+  | table (page : Nat)
+  /-- It re-levelled the pool and stopped. -/
+  | relevelled
+  /-- No page for a table. -/
+  | full
   deriving DecidableEq, Repr
 
 /-- `Shadow`: one vCPU's shadow tree over a pool of table pages. -/
@@ -162,15 +173,17 @@ def State.wouldRelevel (s : State) (va : Word) : Bool :=
   else decide (s.pages - s.next < (s.used.filter (·.isEmpty)).size)
 
 /-- `leaf_table`: the leaf table for `va`, made as needed. Short of tables, a fill drops the tree
-if no level has a free page, and re-levels the pool if it still does not fit. -/
-def leafTable (s : State) (va : Word) : State × Option Nat :=
-  let s :=
-    if s.fits (s.missing va) then s
-    else
-      let s := if s.free.all (·.isEmpty) then { (clearAll s).1 with dropped := true } else s
-      if s.fits (s.missing va) then s else s.relevel
-  descend s ROOT 0
+if no level has a free page, and re-levels the pool if it still does not fit; a re-level writes
+nothing else, so no word changes level before the VM flush. -/
+def leafTable (s : State) (va : Word) : State × Leaf :=
+  if s.fits (s.missing va) then found (descend s ROOT 0)
+  else
+    let s := if s.free.all (·.isEmpty) then { (clearAll s).1 with dropped := true } else s
+    if s.fits (s.missing va) then found (descend s ROOT 0) else (s.relevel, .relevelled)
 where
+  found : State × Option Nat → State × Leaf
+    | (s, some page) => (s, .table page)
+    | (s, none) => (s, .full)
   descend : State → Nat → Nat → State × Option Nat
     | s, 0, page => (s, some page)
     | s, l + 1, page =>
@@ -209,8 +222,9 @@ def fill (mem : Word → Option Word) (len pgd va : Word) (a : Access) (s : Stat
     | none => (s, .fault a)
     | some want =>
       match leafTable s va with
-      | (s, none) => (s, .fault a)
-      | (s, some page) =>
+      | (s, .relevelled) => (s, .relevelled)
+      | (s, .full) => (s, .fault a)
+      | (s, .table page) =>
         let i := (Lane.index va 0).toNat
         let old := s.load page i
         let s := s.store page i want

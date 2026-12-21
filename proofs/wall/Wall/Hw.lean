@@ -300,13 +300,12 @@ that descriptor's entry covers.
 
 Arm ARM (DDI 0487), "Translation Lookaside Buffers (TLBs)" (the CPU may walk and cache at any time,
 speculatively too), "Out-of-context translation regimes" (a PE makes no walk and caches no entry for
-a translation regime that is not in context: while the PE runs at EL2, the VM's EL1&0 regime is out
-of context, and nothing is filled for it; those rules speak of EL2 and EL3 only, so that nothing is
-filled for it while host code runs at EL0 with the vCPU stopped is not Arm-given but assumption 2 in
-docs/wall.md, about macOS) and "TLB maintenance requirements" (a translation table entry that gives
-a Translation fault, an Address size fault or an Access flag fault is never held in a TLB): an entry
-is added only for a descriptor that is valid at its level (`isTable`, `isLeaf`). Invalid entries are
-never cached, so a newly stored valid descriptor needs no TLBI to be seen, only the barriers. -/
+a translation regime that is not in context, as the VM's EL1&0 regime is while the PE runs at EL2;
+the model does not use this rule: it lets the CPU fill for the VM at any time, with no vCPU running
+too) and "TLB maintenance requirements" (a translation table entry that gives a Translation fault,
+an Address size fault or an Access flag fault is never held in a TLB): an entry is added only for a
+descriptor that is valid at its level (`isTable`, `isLeaf`). Invalid entries are never cached, so a
+newly stored valid descriptor needs no TLBI to be seen, only the barriers. -/
 inductive Fill (c : Cache) (pool : Word → Option Word) (root asid : Word) : Cache → Prop
   | refl : Fill c pool root asid c
   | leaf (c₁ : Cache) (va : Word) (k : Nat) (t : Word) (k' : Nat) (t' d vpn : Word) :
@@ -319,20 +318,6 @@ inductive Fill (c : Cache) (pool : Word → Option Word) (root asid : Word) : Ca
       Walks pool va k t k' t' → read pool va k' t' = some td → isTable k' td = true →
       Fill c pool root asid
         { c₁ with walks := ⟨asid, k', prefixAt va k', td &&& ADDR⟩ :: c₁.walks }
-
-/-- `FillIf on c pool root asid c'`: what the CPU may fill with TTBR0 walks on (`on`, TCR_EL1.EPD0 =
-0), as `Fill` says, or off (EPD0 = 1): then it makes no walk for an address TTBR0 translates, from
-the root or below a walk entry it holds, so it adds nothing.
-
-Arm ARM (DDI 0487), D24.2.200 TCR_EL1 (EPD0, bit 7: when 1, a TLB miss on a virtual address that is
-translated using TTBR0_EL1 generates a Translation fault, and no translation table walk is
-performed). That gives no walk from the root. That no walk continues below a walk entry cached while
-EPD0 was 0 the manual does not settle: TCR_EL1 lets EPD0 = 0 be cached in a TLB, walk caches
-included (D8.17, R_RVJDB), and asks for TLB invalidation after such a field changes (D8.17,
-R_VNRFW; K1.2.3). That half is an assumption of its own, 3h in docs/wall.md. -/
-def FillIf : Bool → Cache → (Word → Option Word) → Word → Word → Cache → Prop
-  | true, c, pool, root, asid, c' => Fill c pool root asid c'
-  | false, c, _, _, _, c' => c' = c
 
 /-- What a TLBI leaves of the cache.
 

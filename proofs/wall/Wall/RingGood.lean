@@ -31,10 +31,12 @@ the barrier floor of `SeenFill` drops the older runs, in which that page may not
 - Every leaf of the shadow came from a fill, with no flush or switch of its page since (`Sys.Prov`),
   and every access was legal (`Sys.Legal`).
 
-`RSys.reach_rgood`: every reachable state keeps it. `RSys.own_new`: a CPU's own step, in either
-mode, adds to the cache only entries of its own ASID and no global leaf, which `Wall/Smp.lean`
-needs for the lane. `RSys.owing_step`: with a flush of the VM owed and both vCPUs stopped, a step
-that keeps them stopped keeps it owed.
+`RSys.reach_rgood`: every reachable state keeps it. While a flush of the VM is owed, `RGood` says
+nothing about the images in `seen` nor the walk entries; `RSys.Based` does, and is what makes walks
+harmless then: they meet the pool as it was when the flush became owed, with some words zeroed.
+`RSys.own_new`: a CPU's own step, in either mode, adds to the cache only entries of its own ASID and
+no global leaf, which `Wall/Smp.lean` needs for the lane. `RSys.owing_step`: with a flush of the VM
+owed and both vCPUs stopped, a step that keeps them stopped keeps it owed.
 -/
 
 namespace Wall
@@ -139,6 +141,31 @@ theorem img_fill_placed (k : Cpu) {len : Word} {u m : State} (hc : Core len m) (
       rw [show ROOT - (n' + 1) = ROOT - n' - 1 by omega]
       exact hcl
     · exact ihw w hw' hsw
+
+/-- What the stub's run over image `u`, which looks like `m` to walks, adds to the cache: entries of
+the CPU's own ASID and no global leaf entry, when every walk entry the CPU could start from links a
+page of `m` with its level. -/
+theorem stub_own (k : Cpu) {len : Word} {u m : State} (hc : Core len m) (hu : u.Shape)
+    (hi : Inert u m) (hroot : k.root &&& Hw.ADDR = m.poolIpa) {ops : List Tlbi} {c c' : Hw.Cache}
+    (hrun : Sys.StubRun k u ops c c') :
+    (∀ w ∈ c.walks, SeenWalk k w → Placed m w) →
+    (∀ e ∈ c'.leaves, e ∈ c.leaves ∨ (e.asid = k.asid ∧ Hw.global e.desc = false)) ∧
+    (∀ w ∈ c'.walks, w ∈ c.walks ∨ w.asid = k.asid) := by
+  induction hrun with
+  | nil pool hv hf =>
+    exact fun hw => ⟨(img_fill_placed k hc hu hi hroot hv hf hw).2, Sys.fill_walks_own hf⟩
+  | @cons op ops c c₁ c' pool hv hf _ ih =>
+    intro hw
+    obtain ⟨hp₁, hl₁⟩ := img_fill_placed k hc hu hi hroot hv hf hw
+    have hw₁ := Sys.fill_walks_own hf
+    obtain ⟨hl₂, hw₂⟩ := ih fun w hw' hs => hp₁ w ((Hw.apply_sub op c₁).2 w hw') hs
+    refine ⟨fun e he => ?_, fun w hw' => ?_⟩
+    · rcases hl₂ e he with h | h
+      · exact hl₁ e ((Hw.apply_sub op c₁).1 e h)
+      · exact Or.inr h
+    · rcases hw₂ w hw' with h | h
+      · exact hw₁ w ((Hw.apply_sub op c₁).2 w h)
+      · exact Or.inr h
 
 /-- Where a walk of image `u`, which looks like `m` to walks, ends when it starts where walk entries
 that agree with `m` let it: on the table of `m`'s walk, and a valid word it reads there is `m`'s. -/
@@ -568,6 +595,10 @@ theorem descend_chain {len : Word} {s s' : State} {keep : Prop} {Img : State →
 /-- `fill` and its acts, unfolded as `Shadow.fill_cases` unfolds its stores. -/
 theorem fill_acts_cases (mem : Word → Option Word) (len pgd va : Word) (a : Access) (s : State) :
     ((Shadow.fill mem len pgd va a s).1 = s ∧ Shadow.fillActs mem len pgd va a s = []) ∨
+    (s.relevels va = true ∧
+      Shadow.fill mem len pgd va a s = (s.dropForRoom.relevel, .relevelled) ∧
+      Shadow.fillActs mem len pgd va a s = (Shadow.preStores s va).map .store) ∨
+    s.relevels va = false ∧
     ∃ table want t r, Shadow.leafTable.descend va (Shadow.midOf s va) ROOT 0 = (t, r) ∧
       ((r = none ∧ (Shadow.fill mem len pgd va a s).1 = t ∧
           Shadow.fillActs mem len pgd va a s =
@@ -602,14 +633,18 @@ theorem fill_acts_cases (mem : Word → Option Word) (len pgd va : Word) (a : Ac
     | some want =>
       simp only []
       rw [Shadow.leafTable_midOf]
+      by_cases hrel : s.relevels va = true
+      · rw [ite_eq_left hrel, ite_eq_left hrel]
+        exact Or.inr (Or.inl ⟨hrel, rfl, rfl⟩)
+      rw [ite_eq_right hrel, ite_eq_right hrel]
       cases hd : Shadow.leafTable.descend va (Shadow.midOf s va) ROOT 0 with
       | mk t r =>
-        refine Or.inr ⟨table, want, t, r, rfl, ?_⟩
+        refine Or.inr (Or.inr ⟨by simpa using hrel, table, want, t, r, rfl, ?_⟩)
         cases r with
         | none => exact Or.inl ⟨rfl, rfl, rfl⟩
         | some page =>
           refine Or.inr ⟨page, rfl, ?_, rfl⟩
-          simp only []
+          simp only [Shadow.leafTable.found]
           generalize Shadow.fillGroup mem len table page (Lane.index va 0).toNat
             (t.store page (Lane.index va 0).toNat want) = g
           obtain ⟨g1, g2⟩ := g
@@ -648,10 +683,13 @@ theorem fill_chain {len : Word} {s : State} (hinv : Shadow.Inv len s) (mem : Wor
   have hpoolm : (Shadow.midOf s va).poolIpa = s.poolIpa ∧ (Shadow.midOf s va).pages = s.pages := by
     have h1 := (Shadow.apply_poolOnly s (Shadow.preStores s va))
     exact ⟨hpre.1.symm.trans h1.1, hpre.2.1.symm.trans h1.2.1⟩
-  rcases fill_acts_cases mem len pgd va a s with ⟨e1, e2⟩ | ⟨table, want, t, r, hd, hr⟩
+  rcases fill_acts_cases mem len pgd va a s with ⟨e1, e2⟩ | ⟨h', -⟩ |
+    ⟨-, table, want, t, r, hd, hr⟩
   · rw [e2]
     refine ⟨s, h, ⟨hc, rfl, rfl, Grows.refl keep s, by rw [e1]; exact Grows.refl keep s⟩,
       by rw [e1]; exact Grows.refl keep s⟩
+  · rw [hrel] at h'
+    cases h'
   generalize hs' : (Shadow.fill mem len pgd va a s).1 = s' at hkl hcore' hr hI hR
   have hdspec := Shadow.descend_spec (len := len) va ROOT (Shadow.midOf s va) 0 (Nat.le_refl _)
     hcm rfl
@@ -802,40 +840,28 @@ theorem fill_flags {len : Word} {s : State} (hinv : Shadow.Inv len s) (mem : Wor
     ((Shadow.fill mem len pgd va a s).1 = s ∧ Shadow.fillActs mem len pgd va a s = []) ∨
       (s.wouldRelevel va = false ∧
         ((Shadow.fill mem len pgd va a s).1.dropped = false → s.fits (s.missing va) = true)) := by
-  rcases fill_acts_cases mem len pgd va a s with ⟨e1, e⟩ | ⟨table, want, t, r, hd, hr⟩
+  rcases fill_acts_cases mem len pgd va a s with ⟨e1, e⟩ | ⟨-, e1, -⟩ |
+    ⟨hrel, table, want, t, r, hd, hr⟩
   · exact Or.inl ⟨e1, e⟩
+  · rw [e1] at h
+    cases h
   right
-  have hcm := (Shadow.mid_spec hinv (Shadow.midOf_cases s va)).1
+  have hcm := (Shadow.mid_keeps hinv hrel).1
   have hds := Shadow.descend_spec (len := len) va ROOT (Shadow.midOf s va) 0 (Nat.le_refl _) hcm
     rfl
   rw [hd] at hds
-  have hfl : (Shadow.fill mem len pgd va a s).1.dropped = (Shadow.midOf s va).dropped ∧
-      (Shadow.fill mem len pgd va a s).1.relevelled = (Shadow.midOf s va).relevelled := by
+  have hfl : (Shadow.fill mem len pgd va a s).1.dropped = (Shadow.midOf s va).dropped := by
     rcases hr with ⟨-, e, -⟩ | ⟨page, -, e, -⟩
-    · rw [e]; exact ⟨hds.2.2.2.2.2.2.2.1, hds.2.2.2.2.2.2.2.2.1⟩
+    · rw [e]; exact hds.2.2.2.2.2.2.2.1
     · rw [e]
       have hpo := (Shadow.PoolOnly.store (Shadow.PoolOnly.refl t) page (Lane.index va 0).toNat
         want).trans (Shadow.fillGroup_poolOnly mem len table page (Lane.index va 0).toNat
           (t.store page (Lane.index va 0).toNat want))
-      exact ⟨hpo.2.2.2.2.2.1.trans hds.2.2.2.2.2.2.2.1,
-        hpo.2.2.2.2.2.2.trans hds.2.2.2.2.2.2.2.2.1⟩
-  have hrel : s.relevels va = false := by
-    cases hw : s.relevels va with
-    | false => rfl
-    | true =>
-      exfalso
-      have hm : (Shadow.midOf s va).relevelled = true := by
-        unfold State.relevels at hw
-        unfold Shadow.midOf
-        simp only [Bool.and_eq_true, Bool.not_eq_true'] at hw
-        rw [hw.1, hw.2]
-        rfl
-      rw [hfl.2, hm] at h
-      cases h
+      exact hpo.2.2.2.2.2.1.trans hds.2.2.2.2.2.2.2.1
   refine ⟨by rw [Shadow.would_relevel_eq hinv.1.shape]; exact hrel, fun hdr => ?_⟩
   rcases Shadow.mid_cases hrel with ⟨hf, -⟩ | ⟨-, -, e, -⟩
   · exact hf
-  · rw [hfl.1, e] at hdr
+  · rw [hfl, e] at hdr
     cases hdr
 
 end Img
@@ -1380,22 +1406,22 @@ theorem clearRange_chains {len : Word} {s s' : Shadow.State} {op : TlbOp} (b e :
 /-! `RGood` from the start and through every step. -/
 
 theorem rgood_fresh (k : Cpu) (len : Word) (mem : Word → Word) (old : Array (Array Word))
-    (c : Hw.Cache) (hist : List Event) (hsize : old.size = k.pages)
-    (hrows : ∀ q ∈ old, q.size = ENTRIES)
+    (c : Hw.Cache) (hist : List Event) (seen : List (Option Shadow.State))
+    (hsize : old.size = k.pages) (hrows : ∀ q ∈ old, q.size = ENTRIES)
     (hlegal : ∀ newer va a pa older, hist = newer ++ Event.access va a pa :: older →
       Sys.Legal older va a pa) :
-    RGood k (State.fresh k len mem old c hist) := by
-  have hvm : (State.fresh k len mem old c hist).toPublish = .vm := toPublish_vm (Or.inl rfl)
-  refine ⟨good_fresh k len mem old c hist hsize hrows, (fun h => by cases h),
+    RGood k (State.fresh k len mem old c hist seen) := by
+  have hvm : (State.fresh k len mem old c hist seen).toPublish = .vm := toPublish_vm (Or.inl rfl)
+  refine ⟨good_fresh k len mem old c hist seen hsize hrows, (fun h => by cases h),
     (fun h => absurd h idle_ne_posted), (fun h => absurd h idle_ne_answered), fun h => ?_,
     leaves_vm hvm, fun h => absurd hvm h, fun va d h => ?_,
     Sys.legal_cons (fun _ _ _ h => by cases h) hlegal⟩
   · rcases h with h | h <;> cases h
   · exfalso
-    have hz : ∀ j, (State.fresh k len mem old c hist).shadow.load 0 j = 0 := fun j => by
-      show (({ Shadow.new k.pages k.poolIpa with pool := old } : Shadow.State).zero 0).load 0 j = 0
+    have hz : ∀ j, (State.fresh k len mem old c hist seen).shadow.load 0 j = 0 := fun j => by
+      show ((oldPool k old).zero 0).load 0 j = 0
       rw [Shadow.State.load_zero, ite_eq_left rfl]
-    have h' : (State.fresh k len mem old c hist).shadow.leafOf va = some d := h
+    have h' : (State.fresh k len mem old c hist seen).shadow.leafOf va = some d := h
     rw [Shadow.noLeaf_of_root hz va] at h'
     cases h'
 
@@ -1491,13 +1517,14 @@ theorem rgood_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Step k st 
   | @others c hleav hwalk =>
     refine ⟨hgood, hg.el0, hg.posted, hg.answered, hg.idle, fun e he hs => ?_, fun hne => ?_,
       hg.prov, hg.legal⟩
-    · rcases hleav e he with h | h
+    · rcases hleav e he with h | h | h
       · exact hg.leaves e h hs
       · exact absurd hs h
+      · exact leaves_vm (c := c) (toPublish_vm h) e he hs
     · exact seenOk_cache (fun w hw hs => (hwalk w hw).resolve_right fun h => h hs) (hg.seen hne)
   | own ho =>
     cases ho with
-    | @fill pgd va a ms rd s' r hfree _ hrd hf hwr =>
+    | @fill pgd va a ms rd s' r hfree _ _ hrd hf hwr =>
       obtain ⟨-, hkept⟩ := inv_fill (memOf st.len rd) pgd va a hg.good.inv hf
       obtain ⟨hcl, hct, hdr, hrl, -, -⟩ := coverage_fill (memOf st.len rd) pgd va a hg.good.inv hf
       have hs' : s' = (Shadow.fill (memOf st.len rd) st.len pgd va a st.shadow).1 := by rw [hf]
@@ -1590,7 +1617,7 @@ theorem rgood_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Step k st 
       exact ⟨keep, fun h _ => hk h, hch⟩
     | reset len mem _ _ =>
       have hsh := hg.good.inv.1.shape
-      exact rgood_fresh k len mem st.shadow.pool st.cache st.hist
+      exact rgood_fresh k len mem st.shadow.pool st.cache st.hist _
         (hsh.poolSize.trans hg.good.pages)
         (fun q hq => by
           obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp hq
@@ -1604,15 +1631,10 @@ theorem rgood_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Step k st 
           ∀ w ∈ c₁.walks, SeenWalk k w →
             (WalkOk st.shadow w ∨ st.toPublish.Wide) ∧
               (Placed st.shadow w ∨ st.toPublish = .vm) := by
-        cases hv : (Tlb.words st.toPublish).vmFlush with
-        | true =>
-          have e1 := words_vm.mp hv
-          exact ⟨leaves_vm e1, fun _ _ _ => by rw [e1]; exact ⟨Or.inr trivial, Or.inr rfl⟩⟩
-        | false =>
-          rw [hv] at hfi
-          have hne : st.toPublish ≠ .vm := fun h => by rw [h] at hv; cases hv
-          obtain ⟨hl, _, hso⟩ :=
-            seen_fills (show SeenFills k st.seen st.cache c₁ from hfi) hg.leaves (hg.seen hne)
+        by_cases hv : st.toPublish = .vm
+        · -- The flush of the VM takes whatever the CPU held and filled before it.
+          exact ⟨leaves_vm hv, fun _ _ _ => by rw [hv]; exact ⟨Or.inr trivial, Or.inr rfl⟩⟩
+        · obtain ⟨hl, _, hso⟩ := seen_fills hfi hg.leaves (hg.seen hv)
           refine ⟨hl, fun w hw hs => ?_⟩
           obtain ⟨h1, h2⟩ := seenOk_walks hg.good.ipa hso w hw hs
           exact ⟨h1, Or.inl h2⟩
@@ -1631,7 +1653,7 @@ theorem rgood_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Step k st 
       · have h' := (hg.answered h).1
         rw [hring] at h'
         cases h'
-    | @hwFill seen c _ hfill =>
+    | @hwFill seen c hfill =>
       have hsame : st.seen = [some st.shadow] → seen = [some st.shadow] :=
         fun h => seenFill_single hfill h
       refine ⟨hgood, hg.el0, hg.posted, fun h => ?_, fun h => ?_, ?_, fun hv => ?_, hg.prov,
@@ -1724,20 +1746,12 @@ theorem rgood_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Step k st 
     | @takeResume w c hring htake hstub =>
       obtain ⟨hw0, hw1⟩ := take_eq htake
       obtain ⟨-, hp, hd, hr, hseen⟩ := hg.answered hw0
-      have hq : ¬ OwesVm st := fun h => by
-        have := (hg.good.quiet h).1
-        rw [hring] at this
-        cases this
-      have hvf : (Tlb.words st.orders).vmFlush = false := by
-        cases h : (Tlb.words st.orders).vmFlush
-        · rfl
-        · exact absurd (Or.inr (Or.inr h)) hq
       have ht : st.toPublish = readback st.orders := toPublish_quiet hp hd hr
       have hwr : Tlb.words (readback st.orders) = Tlb.words st.orders :=
         (words_round_trip.1 st.orders []).2.2.1
-      have hrun' : StubRun k st.shadow (!(Tlb.words (readback st.orders)).vmFlush)
-          (Stub.entry (Tlb.words (readback st.orders)) k.asid) st.cache c := by
-        rw [hwr, hvf]
+      have hrun' : StubRun k st.shadow (Stub.entry (Tlb.words (readback st.orders)) k.asid)
+          st.cache c := by
+        rw [hwr]
         exact hstub
       have hl := hg.leaves
       have hwk := hg.walks
@@ -1803,7 +1817,7 @@ theorem rgood_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Step k st 
 theorem reach_rgood {k : Cpu} {st : State} (h : Reach k st) : RGood k st := by
   induction h with
   | init len mem old c hsize hrows =>
-    exact rgood_fresh k len mem old c [] hsize hrows (fun newer _ _ _ _ hh => by simp at hh)
+    exact rgood_fresh k len mem old c [] _ hsize hrows (fun newer _ _ _ _ hh => by simp at hh)
   | step _ hs ih => exact rgood_step ih hs
 
 
@@ -1846,54 +1860,276 @@ theorem seenFills_own {k : Cpu} {len : Word} {s : Shadow.State} {O : TlbOp}
       · exact o2 w h
       · exact Or.inr h
 
-/-- What a CPU's own step adds to the cache the lane's CPUs share, in either mode: entries of its
-own ASID and no global leaf entry. Every walk it makes with TTBR0 walks on, on either vCPU, starts
-at its root or below a walk entry that links a page of its pool with its level: a fill from an image
-in `seen` reads a page of the image's run, and an entry that owes a flush of the VM starts with
-walks off and turns them on only after that flush. That walks off also stops walks from walk entries
-cached before is assumption 3h in docs/wall.md. -/
-theorem own_new {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Own k st st') :
+/-- A CPU's own step adds walk entries of its own ASID only, whatever the cache holds. -/
+theorem own_walks {k : Cpu} {st st' : State} (hs : Own k st st') :
+    ∀ w ∈ st'.cache.walks, w ∈ st.cache.walks ∨ w.asid = k.asid := by
+  have stub : ∀ {s : Shadow.State} {ops : List Tlbi} {c c' : Hw.Cache}, StubRun k s ops c c' →
+      ∀ w ∈ c'.walks, w ∈ c.walks ∨ w.asid = k.asid := by
+    intro s ops c c' hr
+    induction hr with
+    | nil pool _ hf => exact Sys.fill_walks_own hf
+    | @cons op ops c c₁ c' pool _ hf _ ih =>
+      intro w hw
+      rcases ih w hw with h | h
+      · exact Sys.fill_walks_own hf w ((Hw.apply_sub op c₁).2 w h)
+      · exact Or.inr h
+  have fill : ∀ {seen seen' : List (Option Shadow.State)} {c c' : Hw.Cache},
+      SeenFill k seen c seen' c' → ∀ w ∈ c'.walks, w ∈ c.walks ∨ w.asid = k.asid := by
+    intro _ _ _ _ hf
+    cases hf with
+    | mk _ hfill => exact Sys.fill_walks_own hfill
+  have fills : ∀ {seen : List (Option Shadow.State)} {c c' : Hw.Cache},
+      SeenFills k seen c c' → ∀ w ∈ c'.walks, w ∈ c.walks ∨ w.asid = k.asid := by
+    intro _ _ _ hf
+    induction hf with
+    | done => exact fun w hw => Or.inl hw
+    | fill h1 _ ih =>
+      intro w hw
+      rcases ih w hw with h | h
+      · exact fill h1 w h
+      · exact Or.inr h
+  cases hs with
+  | enter _ _ _ hfi hstub =>
+    intro w hw
+    rcases stub hstub w hw with h | h
+    · exact fills hfi w h
+    · exact Or.inr h
+  | hwFill hfill => exact fill hfill
+  | takeResume _ _ hstub => exact stub hstub
+  | _ => exact fun w hw => Or.inl hw
+
+/-! While a flush of the VM is owed.
+
+The host then writes nothing but zeros into the pool (`owing_zeroed`), so there is one shadow state
+`s0`, the shadow when the flush became owed, such that each pool word is `s0`'s word there or 0, in
+each image made since, and every walk entry the CPU could start below links a page with the level
+the walk expects in `s0`; the older images still in `seen` form runs whose states have levels of
+`s0`'s, as they did before. So a walk in that window meets on each page the kind of words its level
+has in `s0`, and is harmless for the same reason as outside the window.
+
+`s0` is, for a fill that re-levels the pool, the shadow before that fill; for a reset or a remap,
+the shadow before it, or, when a flush was owed already, that window's own `s0`; for a CPU of a lane
+just opened, its new shadow. A second re-level cannot come in the window, since no fill does. -/
+
+/-- `s0` (over a memory of `len0` bytes) is the state the CPU's walks meet, for cache `c`: it holds
+the shadow's invariant, every pool word is its word or 0, and the images of `seen` form runs over it
+(`SeenOk` with every entry about to be flushed), in which every walk entry of `c` a walk could start
+below links a page with its level. -/
+structure Base (k : Cpu) (st : State) (c : Hw.Cache) (len0 : Word) (s0 : Shadow.State) :
+    Prop where
+  inv : Shadow.Inv len0 s0
+  ipa : s0.poolIpa = k.poolIpa
+  words : Shadow.Zeroed st.shadow s0
+  seen : SeenOk k len0 s0 .vm c st.seen
+
+/-- While the CPU owes a flush of the VM, its walks meet one such state. -/
+def Based (k : Cpu) (st : State) (c : Hw.Cache) : Prop :=
+  OwesVm st → ∃ len0 s0, Base k st c len0 s0
+
+/-- Every walk entry a walk could start below links a page of `s0` with its level. -/
+theorem Base.placed {k : Cpu} {st : State} {c : Hw.Cache} {len0 : Word} {s0 : Shadow.State}
+    (h : Base k st c len0 s0) : ∀ w ∈ c.walks, SeenWalk k w → Placed s0 w :=
+  fun w hw hs => (seenOk_walks h.ipa h.seen w hw hs).2
+
+theorem Base.root {k : Cpu} {st : State} {c : Hw.Cache} {len0 : Word} {s0 : Shadow.State}
+    (h : Base k st c len0 s0) : k.root &&& Hw.ADDR = s0.poolIpa := by
+  rw [h.ipa]; exact k.root_addr
+
+/-- Runs that hold for some operation owed hold for a flush of the VM. -/
+theorem seenOk_vm {k : Cpu} {len : Word} {s : Shadow.State} {O : TlbOp} {c : Hw.Cache}
+    {seen : List (Option Shadow.State)} (h : SeenOk k len s O c seen) :
+    SeenOk k len s .vm c seen := by
+  obtain ⟨M, hch, hrun, hg⟩ := h
+  have hR : ∀ R, RunOk k len s O c R → RunOk k len s .vm c R :=
+    fun R ⟨h1, h2, h3, h4⟩ => ⟨h1, h2, ⟨h3.1, fun h => absurd trivial h⟩,
+      fun w hw hs => ⟨(h4 w hw hs).1, fun h => absurd trivial h⟩⟩
+  refine ⟨M, hch.mono (fun M u ⟨hu, m, hmc, hmi, hms, _⟩ => ⟨hu, m, hmc, hmi, hms,
+    fun h => absurd trivial h⟩) hR (fun _ _ h => ⟨h.1, fun h' => absurd trivial h'⟩), hR M hrun,
+    ⟨hg.1, fun h => absurd trivial h⟩⟩
+
+/-- Every reachable state has such a state: while no flush of the VM is owed, the shadow itself. -/
+theorem base_of {k : Cpu} {st : State} (hg : RGood k st) {c : Hw.Cache} (hb : Based k st c)
+    (hc : ∀ w ∈ c.walks, SeenWalk k w → w ∈ st.cache.walks) : ∃ len0 s0, Base k st c len0 s0 := by
+  by_cases hv : OwesVm st
+  · exact hb hv
+  · exact ⟨st.len, st.shadow, hg.good.inv, hg.good.ipa, Shadow.Zeroed.refl _,
+      seenOk_cache hc (seenOk_vm (hg.seen fun h => hv (owes_of_toPublish h)))⟩
+
+/-- The images of stores of zeros over a pool that is `s0`'s with words zeroed come in front of
+runs over `s0`. -/
+theorem seen_zeros {k : Cpu} {len0 : Word} {s0 u : Shadow.State} {c : Hw.Cache}
+    {seen : List (Option Shadow.State)} (hinv : Shadow.Inv len0 s0) (hipa : s0.poolIpa = k.poolIpa)
+    (hu : u.Shape) (hz : Shadow.Zeroed u s0) {l : List Shadow.Store} (hl : ∀ st ∈ l, st.value = 0)
+    (h : SeenOk k len0 s0 .vm c seen) :
+    SeenOk k len0 s0 .vm c (images u (l.map .store) ++ seen) := by
+  have hw := seenOk_walks hipa h
+  obtain ⟨M, hch, hrun, hg⟩ := h
+  refine ⟨s0, chain_stores l u seen (fun n _ _ => ⟨Shadow.apply_shape hu _, s0, hinv.core,
+      Shadow.Zeroed.inert ((Shadow.zeroed_of_zeros hu fun st h =>
+        hl st (List.mem_of_mem_take h)).trans hz), Same.refl s0, fun h => absurd trivial h⟩)
+      (.split hrun hrun.2.2.1 hg hch),
+    ⟨hinv.core, hipa, Grows.refl _ s0, fun w hw' hs => ⟨(hw w hw' hs).2,
+      fun h => absurd trivial h⟩⟩, Grows.refl _ s0⟩
+
+theorem oldPool_shape {k : Cpu} {st : State} (hg : Good k st) :
+    (oldPool k st.shadow.pool).Shape := by
+  have hsh := hg.inv.1.shape
+  unfold oldPool Shadow.new
+  exact ⟨k.pages_gt, hsh.poolSize.trans hg.pages, hsh.pageSize, k.ipa_aligned, k.ipa_end,
+    by simp [Shadow.LEVELS], by simp [Shadow.LEVELS], Nat.one_pos,
+    by have := k.pages_gt; show 1 ≤ k.pages; omega⟩
+
+/-- A step into, or inside, the window keeps `s0`: it is a walk, or it leaves the cache and zeroes
+pool words at most. -/
+theorem base_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Own k st st')
+    (hv : OwesVm st') :
+    (st'.cache = st.cache ∧ ∀ c len0 s0, Base k st c len0 s0 → Base k st' c len0 s0) ∨
+      ∃ seen c, SeenFill k st.seen st.cache seen c ∧ st' = { st with cache := c, seen } := by
+  have hsh := hg.good.inv.1.shape
+  -- A step that publishes orders without a flush of the VM, or runs the orders, owes none.
+  have nov : ∀ {st₂ : State}, st₂.pending = .none → st₂.shadow.relevelled = false →
+      (Tlb.words st₂.orders).vmFlush = false → ¬ OwesVm st₂ := by
+    rintro st₂ h1 h2 h3 (h | h | h)
+    · rw [h1] at h; cases h
+    · rw [h2] at h; cases h
+    · rw [h3] at h; cases h
+  have zeros : ∀ {st₂ : State} {u : Shadow.State} (l : List Shadow.Store), u.Shape →
+      Shadow.Zeroed u st.shadow → (∀ x ∈ l, x.value = 0) → Shadow.Zeroed st₂.shadow st.shadow →
+      st₂.seen = images u (l.map .store) ++ st.seen →
+      ∀ c len0 s0, Base k st c len0 s0 → Base k st₂ c len0 s0 := by
+    intro st₂ u l hu huz hl hz hseen c len0 s0 hb
+    refine ⟨hb.inv, hb.ipa, hz.trans hb.words, ?_⟩
+    rw [hseen]
+    exact seen_zeros hb.inv hb.ipa hu (huz.trans hb.words) hl hb.seen
+  cases hs with
+  | @fill pgd va a ms rd s' r hfree hn _ _ hf _ =>
+    left
+    refine ⟨rfl, ?_⟩
+    have hs' : s' = (Shadow.fill (memOf st.len rd) st.len pgd va a st.shadow).1 := by rw [hf]
+    rcases fill_acts_cases (memOf st.len rd) st.len pgd va a st.shadow with
+      ⟨e1, e2⟩ | ⟨-, e1, e2⟩ | ⟨hrel, -⟩
+    · refine zeros [] hsh (Shadow.Zeroed.refl _) (fun _ h => nomatch h) ?_ ?_
+      · show Shadow.Zeroed s' st.shadow
+        rw [hs', e1]
+        exact Shadow.Zeroed.refl _
+      · show images st.shadow (Shadow.fillActs (memOf st.len rd) st.len pgd va a st.shadow) ++
+          st.seen = _
+        rw [e2]
+        rfl
+    · refine zeros _ hsh (Shadow.Zeroed.refl _) (Shadow.preStores_zero st.shadow va) ?_ ?_
+      · show Shadow.Zeroed s' st.shadow
+        rw [hs']
+        exact (Shadow.fill_relevels hg.good.inv (memOf st.len rd) pgd va a
+          (by rw [e1])).2.2.2.1
+      · show images st.shadow (Shadow.fillActs (memOf st.len rd) st.len pgd va a st.shadow) ++
+          st.seen = _
+        rw [e2]
+    · -- A fill that does not re-level owes no flush of the VM.
+      exfalso
+      have hkeep := (Shadow.fill_keeps hg.good.inv (memOf st.len rd) pgd va a
+        (by rw [Shadow.would_relevel_eq hsh]; exact hrel)).2.1
+      rw [← hs'] at hkeep
+      rcases hv with h | h | h
+      · exact merge_ne_vm (fun e => hn (Or.inl e)) (upgradeOp_ne_vm r) h
+      · exact hn (Or.inr (Or.inl (hkeep.symm.trans h)))
+      · exact hn (Or.inr (Or.inr h))
+  | @flush b e s' op _ hc =>
+    left
+    refine ⟨rfl, ?_⟩
+    by_cases he : e = 0
+    · rw [ite_eq_left he] at hc
+      exact zeros _ hsh (Shadow.Zeroed.refl _) (Shadow.clearAllStores_zero st.shadow)
+        (zeroed_clearAll hg.good.inv hc) (by rw [ite_eq_left he] <;> rfl)
+    · rw [ite_eq_right he] at hc
+      exact zeros _ hsh (Shadow.Zeroed.refl _) (Shadow.clearRangeStores_spec b e st.shadow).2
+        (zeroed_clearRange hg.good.inv hc) (by rw [ite_eq_right he] <;> rfl)
+  | setPgd _ hc =>
+    exact Or.inl ⟨rfl, zeros _ hsh (Shadow.Zeroed.refl _) (Shadow.clearAllStores_zero st.shadow)
+      (zeroed_clearAll hg.good.inv hc) rfl⟩
+  | @trimCode b e s' op _ hc =>
+    exact Or.inl ⟨rfl, zeros _ hsh (Shadow.Zeroed.refl _)
+      (Shadow.clearRangeStores_spec b e st.shadow).2 (zeroed_clearRange hg.good.inv hc) rfl⟩
+  | reset =>
+    have hsame := oldPool_same hg.good
+    exact Or.inl ⟨rfl, zeros _ (oldPool_shape hg.good) (Shadow.SamePool.zeroed hsame)
+      (Shadow.zeroStores_zero 0) ((zeroed_zero _ 0).trans (Shadow.SamePool.zeroed hsame)) rfl⟩
+  | hwFill hfill => exact Or.inr ⟨_, _, hfill, rfl⟩
+  | enter => exact absurd hv (nov rfl rfl rfl)
+  | hand _ _ _ _ hvm => exact absurd hv (nov rfl rfl hvm)
+  | answer _ _ _ hvm => exact absurd hv (nov rfl rfl hvm)
+  | answerLost _ _ _ hvm => exact absurd hv (nov rfl rfl hvm)
+  | takeResume hring _ _ =>
+    exfalso
+    have hv' : OwesVm st := by
+      rcases hv with h | h | h
+      · exact Or.inl h
+      · exact Or.inr (Or.inl h)
+      · cases h
+    have := (hg.good.quiet hv').1
+    rw [hring] at this
+    cases this
+  | publishVm =>
+    exact Or.inl ⟨rfl, fun c len0 s0 hb => ⟨hb.inv, hb.ipa,
+      ⟨hb.words.1, hb.words.2.1, hb.words.2.2⟩, hb.seen⟩⟩
+  | _ => exact Or.inl ⟨rfl, fun c len0 s0 hb => ⟨hb.inv, hb.ipa, hb.words, hb.seen⟩⟩
+
+/-- The barrier floor of a walk does not depend on what it caches. -/
+theorem seenFill_none {k : Cpu} {seen seen' : List (Option Shadow.State)} {c c' c₀ : Hw.Cache}
+    (hf : SeenFill k seen c seen' c') : SeenFill k seen c₀ seen' c₀ := by
+  cases hf with
+  | mk hv _ => exact .mk hv .refl
+
+/-- A walk keeps `s0`. -/
+theorem base_fill {k : Cpu} {st : State} {c c' c₂ : Hw.Cache} {seen : List (Option Shadow.State)}
+    {len0 : Word} {s0 : Shadow.State} (hb : Base k st c len0 s0)
+    (hf : SeenFill k st.seen c seen c') : Base k { st with cache := c₂, seen } c' len0 s0 :=
+  ⟨hb.inv, hb.ipa, hb.words, (seen_fill (leaves_vm rfl) hb.seen hf).2⟩
+
+/-- A CPU's own step keeps `Based`, for the cache as it is. -/
+theorem based_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Own k st st')
+    (hb : Based k st st.cache) : Based k st' st'.cache := by
+  intro hv
+  obtain ⟨len0, s0, h⟩ := base_of hg hb fun _ h _ => h
+  rcases base_step hg hs hv with ⟨hc, h1⟩ | ⟨seen, c, hf, rfl⟩
+  · rw [hc]
+    exact ⟨len0, s0, h1 _ _ _ h⟩
+  · exact ⟨len0, s0, base_fill h hf⟩
+
+/-- A CPU's own step keeps `Based` for an empty cache: its images form runs over `s0`, whatever
+walk entries there are. -/
+theorem based_step_empty {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Own k st st')
+    (hb : Based k st Hw.Cache.empty) : Based k st' Hw.Cache.empty := by
+  intro hv
+  obtain ⟨len0, s0, h⟩ := base_of hg hb fun w h _ => by simp [Hw.Cache.empty] at h
+  rcases base_step hg hs hv with ⟨-, h1⟩ | ⟨seen, c, hf, rfl⟩
+  · exact ⟨len0, s0, h1 _ _ _ h⟩
+  · exact ⟨len0, s0, base_fill h (seenFill_none hf)⟩
+
+/-- What a CPU's own step adds to the cache the lane's CPUs share, in either mode, with a flush of
+the VM owed or not: entries of its own ASID and no global leaf entry. Every walk it makes, on either
+vCPU, starts at its root or below a walk entry that links a page with the level the walk expects
+there, in the shadow, or, while a flush of the VM is owed, in the state `s0` of `Based`; and every
+image it may read is that state's pool with words zeroed, or an older image of the same runs. -/
+theorem own_new {k : Cpu} {st st' : State} (hg : RGood k st) (hb : Based k st st.cache)
+    (hs : Own k st st') :
     (∀ e ∈ st'.cache.leaves, e ∈ st.cache.leaves ∨ (e.asid = k.asid ∧ Hw.global e.desc = false)) ∧
     (∀ w ∈ st'.cache.walks, w ∈ st.cache.walks ∨ w.asid = k.asid) := by
+  refine ⟨?_, own_walks hs⟩
+  obtain ⟨len0, s0, h⟩ := base_of hg hb fun _ h _ => h
   cases hs with
   | @enter c₁ c _ _ _ hfi hstub =>
-    cases hv : (Tlb.words st.toPublish).vmFlush with
-    | true =>
-      rw [hv] at hfi hstub
-      have hc : c₁ = st.cache := hfi
-      subst hc
-      exact Sys.stub_own k hg.good.inv hg.good.root hstub (fun h => by cases h)
-    | false =>
-      rw [hv] at hfi hstub
-      have hne : st.toPublish ≠ .vm := fun h => by rw [h] at hv; cases hv
-      have hfi' : SeenFills k st.seen st.cache c₁ := hfi
-      obtain ⟨o1, o2⟩ := seenFills_own hfi' hg.leaves (hg.seen hne)
-      obtain ⟨-, _, hso⟩ := seen_fills hfi' hg.leaves (hg.seen hne)
-      obtain ⟨s1, s2⟩ := Sys.stub_own k hg.good.inv hg.good.root hstub
-        (fun _ w hw hs => (seenOk_walks hg.good.ipa hso w hw hs).2)
-      refine ⟨fun e he => ?_, fun w hw => ?_⟩
-      · rcases s1 e he with h | h
-        · exact o1 e h
-        · exact Or.inr h
-      · rcases s2 w hw with h | h
-        · exact o2 w h
-        · exact Or.inr h
-  | @hwFill seen c hlive hfill =>
-    have hne : st.toPublish ≠ .vm := fun h => by
-      obtain ⟨hr, he⟩ := hg.good.quiet (owes_of_toPublish h)
-      rcases hlive with h1 | h1
-      · rw [he] at h1
-        cases h1
-      · exact h1 hr
-    exact seenFill_own (hg.seen hne) hfill
-  | @takeResume w c hring _ hstub =>
-    have hne : st.toPublish ≠ .vm := fun h => by
-      have hr := (hg.good.quiet (owes_of_toPublish h)).1
-      rw [hring] at hr
-      cases hr
-    exact Sys.stub_own k hg.good.inv hg.good.root hstub
-      (fun _ w hw hs => (hg.walks w hw hs).2.resolve_right hne)
-  | _ => exact ⟨fun e he => Or.inl he, fun w hw => Or.inl hw⟩
+    obtain ⟨o1, -⟩ := seenFills_own hfi (leaves_vm rfl) h.seen
+    obtain ⟨-, _, hso⟩ := seen_fills hfi (leaves_vm rfl) h.seen
+    obtain ⟨s1, -⟩ := stub_own k h.inv.core hg.good.inv.1.shape h.words.inert h.root hstub
+      (fun w hw hs => (seenOk_walks h.ipa hso w hw hs).2)
+    intro e he
+    rcases s1 e he with h' | h'
+    · exact o1 e h'
+    · exact Or.inr h'
+  | hwFill hfill => exact (seenFill_own h.seen hfill).1
+  | takeResume _ _ hstub =>
+    exact (stub_own k h.inv.core hg.good.inv.1.shape h.words.inert h.root hstub h.placed).1
+  | _ => exact fun e he => Or.inl he
 
 /-- While a CPU owes a flush of the VM with both vCPUs stopped, a step that keeps both stopped
 keeps the flush owed. -/
@@ -1913,7 +2149,7 @@ theorem owing_step {k : Cpu} {st st' : State} (hg : Good k st) (hv : OwesVm st)
   | others _ _ => exact hv
   | own ho =>
     cases ho with
-    | @fill pgd va a ms rd s' r _ _ _ hf _ =>
+    | @fill pgd va a ms rd s' r _ _ _ _ hf _ =>
       exact host (coverage_fill (memOf st.len rd) pgd va a hg.inv hf).2.2.2.1
     | @flush b e s' op _ hc =>
       by_cases he : e = 0

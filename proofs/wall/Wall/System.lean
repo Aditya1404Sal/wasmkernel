@@ -191,26 +191,18 @@ def SeenLeaf (k : Cpu) (e : Hw.LeafEntry) : Prop :=
 def SeenWalk (k : Cpu) (w : Hw.WalkEntry) : Prop :=
   ∃ va, Hw.inRange va = true ∧ w.covers k.asid va = true
 
-/-- Whether TTBR0 walks are on after TLB order `op`, `on` before it: the stub turns them on after a
-flush of the VM (TLBI VMALLE1IS, DSB ISH, then TCR_EL1.EPD0 = 0 and ISB) and leaves them as they
-were after any other order. What walks off stops is assumption 3h in docs/wall.md. -/
-def walksAfter (on : Bool) : Tlbi → Bool
-  | .vmalle1is => true
-  | _ => on
-
-/-- The stub at a resume, entered with TTBR0 walks on or off (`on`): it runs its TLB orders in
-turn while the CPU may fill before each order and after the last, from a pool that does not change
-meanwhile, but only while walks are on (`Hw.FillIf`).
+/-- The stub at a resume: it runs its TLB orders in turn while the CPU may fill before each order
+and after the last, from a pool that does not change meanwhile. The stub also sets TCR_EL1.EPD0
+around a flush of the VM; the model does not use it, so the CPU may fill before that order too.
 
 Arm ARM (DDI 0487), "Translation Lookaside Buffers (TLBs)": while the VM's EL1&0 regime is in
 context the CPU may walk and cache at any time, the stub's own run at EL1 included. -/
-inductive StubRun (k : Cpu) (s : Shadow.State) : Bool → List Tlbi → Hw.Cache → Hw.Cache → Prop
-  | nil {on : Bool} {c c' : Hw.Cache} (pool : Word → Option Word) : PoolView s pool →
-      Hw.FillIf on c pool k.root k.asid c' → StubRun k s on [] c c'
-  | cons {on : Bool} {op : Tlbi} {ops : List Tlbi} {c c₁ c' : Hw.Cache}
-      (pool : Word → Option Word) :
-      PoolView s pool → Hw.FillIf on c pool k.root k.asid c₁ →
-      StubRun k s (walksAfter on op) ops (Hw.apply op c₁) c' → StubRun k s on (op :: ops) c c'
+inductive StubRun (k : Cpu) (s : Shadow.State) : List Tlbi → Hw.Cache → Hw.Cache → Prop
+  | nil {c c' : Hw.Cache} (pool : Word → Option Word) : PoolView s pool →
+      Hw.Fill c pool k.root k.asid c' → StubRun k s [] c c'
+  | cons {op : Tlbi} {ops : List Tlbi} {c c₁ c' : Hw.Cache} (pool : Word → Option Word) :
+      PoolView s pool → Hw.Fill c pool k.root k.asid c₁ →
+      StubRun k s ops (Hw.apply op c₁) c' → StubRun k s (op :: ops) c c'
 
 /-! A cached entry agrees with the shadow. -/
 
@@ -421,25 +413,30 @@ theorem fill_allOk (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv 
   · exact h.1 e h1 hs
   · exact h1
 
-/-- A flush of the VM, entered with TTBR0 walks off: the CPU fills nothing before it, and what it
-fills after agrees with the shadow. That walks off also stops walks from walk entries cached before
-is assumption 3h in docs/wall.md. -/
+/-- After a flush of the VM the cache holds only what the CPU filled after it, from the pool as it
+is, whatever it held and whatever the CPU filled before. -/
+theorem stub_vm_fill {k : Cpu} {s : Shadow.State} {c c' : Hw.Cache}
+    (hrun : StubRun k s [.vmalle1is] c c') :
+    ∃ pool, PoolView s pool ∧ Hw.Fill Hw.Cache.empty pool k.root k.asid c' := by
+  cases hrun with
+  | cons _ _ _ hrest =>
+    cases hrest with
+    | nil pool hv hf => exact ⟨pool, hv, hf⟩
+
+/-- A flush of the VM: every entry the cache holds after it agrees with the shadow. It needs nothing
+of the cache before. -/
 theorem stub_vm (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv len s)
     (hroot : k.root &&& Hw.ADDR = s.poolIpa) {c c' : Hw.Cache}
-    (hrun : StubRun k s false [.vmalle1is] c c') : AllOk k s c' := by
-  cases hrun with
-  | cons pool₁ _ _ hrest =>
-    cases hrest with
-    | nil pool₂ hv₂ hf₂ =>
-      have hf : Hw.Fill Hw.Cache.empty pool₂ k.root k.asid c' := hf₂
-      exact fill_allOk k hinv hroot hv₂ hf (allOk_empty k s)
+    (hrun : StubRun k s [.vmalle1is] c c') : AllOk k s c' := by
+  obtain ⟨pool, hv, hf⟩ := stub_vm_fill hrun
+  exact fill_allOk k hinv hroot hv hf (allOk_empty k s)
 
 /-- A flush of the ASID, when every leaf entry EL0 could use is not global and every walk entry
 links a page with its level: what the CPU fills before it is removed, what it fills after agrees
 with the shadow. -/
 theorem stub_asid (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv len s)
     (hroot : k.root &&& Hw.ADDR = s.poolIpa) {c c' : Hw.Cache}
-    (hrun : StubRun k s true [.aside1is k.asid] c c')
+    (hrun : StubRun k s [.aside1is k.asid] c c')
     (hl : ∀ e ∈ c.leaves, SeenLeaf k e → Hw.global e.desc = false)
     (hw : ∀ w ∈ c.walks, SeenWalk k w → Placed s w) : AllOk k s c' := by
   cases hrun with
@@ -468,7 +465,7 @@ theorem stub_asid (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv l
 /-- A page list: each listed page's entries go, the walk entries agree throughout. -/
 theorem stub_pages (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv len s)
     (hroot : k.root &&& Hw.ADDR = s.poolIpa) :
-    ∀ (ps : List Word) {c c' : Hw.Cache}, StubRun k s true (ps.map (Tlbi.vae1is k.asid)) c c' →
+    ∀ (ps : List Word) {c c' : Hw.Cache}, StubRun k s (ps.map (Tlbi.vae1is k.asid)) c c' →
       (∀ w ∈ c.walks, SeenWalk k w → WalkOk s w) →
       (∀ e ∈ c.leaves, SeenLeaf k e →
         (LeafOk s e ∨ ∃ v ∈ ps, Hw.page v = e.vpn) ∧ Hw.global e.desc = false) →
@@ -506,16 +503,16 @@ theorem stub_pages (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv 
             · exact hv'
         · exact ⟨Or.inl hok, hng⟩
 
-/-- The stub's TLB orders for the owed operation, with fills between any two of them while TTBR0
-walks are on, leave only entries that agree with the shadow. -/
+/-- The stub's TLB orders for the owed operation, with fills before, between and after them, leave
+only entries that agree with the shadow. -/
 theorem stub_ok (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv len s)
     (hroot : k.root &&& Hw.ADDR = s.poolIpa) {O : TlbOp} {c c' : Hw.Cache}
     (hl : ∀ e ∈ c.leaves, SeenLeaf k e →
       (LeafOk s e ∨ O.Hits e) ∧ (Hw.global e.desc = false ∨ O = .vm))
     (hw : ∀ w ∈ c.walks, SeenWalk k w → (WalkOk s w ∨ O.Wide) ∧ (Placed s w ∨ O = .vm))
-    (hrun : StubRun k s (!(Tlb.words O).vmFlush) (Stub.entry (Tlb.words O) k.asid) c c') :
+    (hrun : StubRun k s (Stub.entry (Tlb.words O) k.asid) c c') :
     AllOk k s c' := by
-  have hasid : O ≠ .vm → StubRun k s true [.aside1is k.asid] c c' → AllOk k s c' := fun hne hr =>
+  have hasid : O ≠ .vm → StubRun k s [.aside1is k.asid] c c' → AllOk k s c' := fun hne hr =>
     stub_asid k hinv hroot hr
       (fun e he hs => ((hl e he hs).2).resolve_right hne)
       (fun w hw' hs => ((hw w hw' hs).2).resolve_right hne)
@@ -552,53 +549,6 @@ theorem fill_walks_own {pool : Word → Option Word} {root asid : Word} {c c' : 
     rcases List.mem_cons.mp hw with rfl | hw
     · exact Or.inr rfl
     · exact ih w hw
-
-/-- What the stub's run adds to the cache: entries of the CPU's own ASID and no global leaf entry,
-when every walk entry the CPU could start from links a page with its level while TTBR0 walks are
-on. -/
-theorem stub_own (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv len s)
-    (hroot : k.root &&& Hw.ADDR = s.poolIpa) {on : Bool} {ops : List Tlbi} {c c' : Hw.Cache}
-    (hrun : StubRun k s on ops c c')
-    (hw : on = true → ∀ w ∈ c.walks, SeenWalk k w → Placed s w) :
-    (∀ e ∈ c'.leaves, e ∈ c.leaves ∨ (e.asid = k.asid ∧ Hw.global e.desc = false)) ∧
-    (∀ w ∈ c'.walks, w ∈ c.walks ∨ w.asid = k.asid) := by
-  have step : ∀ {on : Bool} {c c₁ : Hw.Cache} {pool : Word → Option Word}, PoolView s pool →
-      Hw.FillIf on c pool k.root k.asid c₁ →
-      (on = true → ∀ w ∈ c.walks, SeenWalk k w → Placed s w) →
-      (∀ e ∈ c₁.leaves, e ∈ c.leaves ∨ (e.asid = k.asid ∧ Hw.global e.desc = false)) ∧
-      (∀ w ∈ c₁.walks, w ∈ c.walks ∨ w.asid = k.asid) ∧
-      (on = true → ∀ w ∈ c₁.walks, SeenWalk k w → Placed s w) := by
-    intro on c c₁ pool hv hf hw
-    cases on with
-    | false =>
-      have h : c₁ = c := hf
-      subst h
-      exact ⟨fun e he => Or.inl he, fun w hw' => Or.inl hw', fun h => by cases h⟩
-    | true =>
-      have hf' : Hw.Fill c pool k.root k.asid c₁ := hf
-      obtain ⟨hw₁, hl₁⟩ := fill_placed k hinv hroot hv hf' (hw rfl)
-      exact ⟨hl₁, fill_walks_own hf', fun _ => hw₁⟩
-  induction hrun with
-  | nil pool hv hf =>
-    obtain ⟨hl, hw', -⟩ := step hv hf hw
-    exact ⟨hl, hw'⟩
-  | @cons on op ops c c₁ c' pool hv hf _ ih =>
-    obtain ⟨hl₁, hw₁, hp₁⟩ := step hv hf hw
-    have hp₂ : walksAfter on op = true →
-        ∀ w ∈ (Hw.apply op c₁).walks, SeenWalk k w → Placed s w := by
-      intro hon w hw' hsw
-      cases op with
-      | vmalle1is => simp [Hw.apply, Hw.Cache.empty] at hw'
-      | aside1is a => exact hp₁ hon w ((Hw.apply_sub _ c₁).2 w hw') hsw
-      | vae1is a v => exact hp₁ hon w ((Hw.apply_sub _ c₁).2 w hw') hsw
-    obtain ⟨hl₂, hw₂⟩ := ih hp₂
-    refine ⟨fun e he => ?_, fun w hw' => ?_⟩
-    · rcases hl₂ e he with h | h
-      · exact hl₁ e ((Hw.apply_sub op c₁).1 e h)
-      · exact Or.inr h
-    · rcases hw₂ w hw' with h | h
-      · exact hw₁ w ((Hw.apply_sub op c₁).2 w h)
-      · exact Or.inr h
 
 /-! Histories, and what a clear by the host does to the shadow. -/
 

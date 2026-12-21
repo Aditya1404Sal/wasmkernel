@@ -169,6 +169,24 @@ theorem load_apply_inert {s : State} (h : s.Shape) :
       · exact Or.inl rfl
     · exact Or.inr e
 
+/-- Stores of zeros leave each word as it was or 0. -/
+theorem load_apply_zero {s : State} (h : s.Shape) :
+    ∀ {l : List Store}, (∀ st ∈ l, st.value = 0) → ∀ q j,
+      (s.apply l).load q j = s.load q j ∨ (s.apply l).load q j = 0 := by
+  intro l
+  induction l generalizing s with
+  | nil => intro _ q j; exact Or.inl rfl
+  | cons st l ih =>
+    intro hl q j
+    rw [apply_cons]
+    rcases ih (State.store_shape h _ _ _) (fun x hx => hl x (List.mem_cons_of_mem _ hx)) q j
+      with e | e
+    · rw [e, load_store_any h]
+      split
+      · exact Or.inr (hl st List.mem_cons_self)
+      · exact Or.inl rfl
+    · exact Or.inr e
+
 /-- The stores of `l`, each into a word with bit 0 clear at the time it lands. -/
 def Fresh : State → List Store → Prop
   | _, [] => True
@@ -259,11 +277,38 @@ theorem inert_of_zeros {m : State} (hm : m.Shape) {l : List Store}
   ⟨(apply_poolOnly m l).1, (apply_poolOnly m l).2.1,
     fun _ _ _ i => load_apply_inert hm hl _ i⟩
 
-theorem zeroStores_zero (p : Nat) : ∀ st ∈ zeroStores p, st.value &&& 1 = 0 := by
+/-- `u` is `m`'s pool with some words zeroed: every word of `u` is `m`'s word or 0. -/
+def Zeroed (u m : State) : Prop :=
+  u.poolIpa = m.poolIpa ∧ u.pages = m.pages ∧ ∀ p i, u.load p i = m.load p i ∨ u.load p i = 0
+
+theorem Zeroed.refl (m : State) : Zeroed m m := ⟨rfl, rfl, fun _ _ => Or.inl rfl⟩
+
+theorem Zeroed.trans {a b c : State} (h₁ : Zeroed a b) (h₂ : Zeroed b c) : Zeroed a c := by
+  refine ⟨h₁.1.trans h₂.1, h₁.2.1.trans h₂.2.1, fun p i => ?_⟩
+  rcases h₁.2.2 p i with e | e
+  · rw [e]; exact h₂.2.2 p i
+  · exact Or.inr e
+
+theorem SamePool.zeroed {u v : State} (h : u.SamePool v) : Zeroed u v :=
+  ⟨h.1, h.2.1, fun p i => Or.inl (h.2.2 p i)⟩
+
+/-- A walk reads a pool with words zeroed as it reads the old one, or stops earlier. -/
+theorem Zeroed.inert {u m : State} (h : Zeroed u m) : Inert u m :=
+  ⟨h.1, h.2.1, fun p _ _ i => (h.2.2 p i).imp id fun e => by rw [e]; rfl⟩
+
+theorem zeroed_of_zeros {s : State} (h : s.Shape) {l : List Store}
+    (hl : ∀ st ∈ l, st.value = 0) : Zeroed (s.apply l) s :=
+  ⟨(apply_poolOnly s l).1, (apply_poolOnly s l).2.1, load_apply_zero h hl⟩
+
+theorem zeroStores_zero (p : Nat) : ∀ st ∈ zeroStores p, st.value = 0 := by
   intro st h
   simp only [zeroStores, List.mem_map] at h
   obtain ⟨_, _, rfl⟩ := h
-  simp
+  rfl
+
+theorem zeroStores_bit0 (p : Nat) : ∀ st ∈ zeroStores p, st.value &&& 1 = 0 := fun st h => by
+  rw [zeroStores_zero p st h]
+  rfl
 
 theorem bit0_of_isTable {k : Nat} {d : Word} (h : Hw.isTable k d = true) : d &&& 1 ≠ 0 := by
   have h3 := (isTable_spec h).2
@@ -745,7 +790,7 @@ theorem descend_covers {len : Word} {s s' : State} {keep : Prop} (va : Word) :
         | some c =>
           simp only []
           obtain ⟨hc2, hk2, -, -, hlev, -, -, -, -, -, htab2, -⟩ := descend_step hl hc hp hch ha
-          have hz := zeroStores_zero c
+          have hz := zeroStores_bit0 c
           have hs0 := apply_shape hc.shape (zeroStores c)
           have hsh1 := (alloc_effect hc.shape ha).2.1
           refine Prefixes.append (fun n => hself _ (inert_of_zeros hc.shape
@@ -765,30 +810,56 @@ theorem descend_covers {len : Word} {s s' : State} {keep : Prop} (va : Word) :
             exact ⟨fun va' n p hn hp' => hk2.1 va' n p hn (h1' va' n p hn hp'),
               h2'.trans (descend_step_noNew hl hc hp ha)⟩
 
-/-- The state `leafTable` descends from. -/
+/-- The state `leafTable` descends from when it does not re-level. -/
 def midOf (s : State) (va : Word) : State :=
-  if s.fits (s.missing va) then s
-  else if s.dropForRoom.fits (s.dropForRoom.missing va) then s.dropForRoom
-  else s.dropForRoom.relevel
+  if s.fits (s.missing va) then s else s.dropForRoom
 
 theorem leafTable_midOf (s : State) (va : Word) :
-    leafTable s va = leafTable.descend va (midOf s va) ROOT 0 := rfl
+    leafTable s va =
+      if s.relevels va = true then (s.dropForRoom.relevel, .relevelled)
+      else leafTable.found (leafTable.descend va (midOf s va) ROOT 0) := by
+  have e : leafTable s va =
+      if s.fits (s.missing va) = true then leafTable.found (leafTable.descend va s ROOT 0)
+      else if s.dropForRoom.fits (s.dropForRoom.missing va) = true then
+        leafTable.found (leafTable.descend va s.dropForRoom ROOT 0)
+      else (s.dropForRoom.relevel, .relevelled) := rfl
+  rw [e]
+  unfold midOf State.relevels
+  by_cases h1 : s.fits (s.missing va) = true
+  · simp [h1]
+  · by_cases h2 : s.dropForRoom.fits (s.dropForRoom.missing va) = true
+    · simp [h1, h2]
+    · simp [h1, h2]
 
-/-- The stores `leafTable` makes before it descends: the drop for room's clear of the root, then
-the re-level's. -/
+/-- The stores `leafTable` makes before it descends, or stops: the drop for room's clear of the
+root, then the re-level's. All of them are zeros (`preStores_zero`). -/
 def preStores (s : State) (va : Word) : List Store :=
   if s.fits (s.missing va) then []
   else
     (if s.free.all (·.isEmpty) then clearAllStores s else []) ++
       (if s.dropForRoom.fits (s.dropForRoom.missing va) then [] else zeroStores 0)
 
+theorem preStores_zero (s : State) (va : Word) : ∀ st ∈ preStores s va, st.value = 0 := by
+  intro st h
+  unfold preStores at h
+  split at h
+  · cases h
+  · rcases List.mem_append.mp h with h | h
+    · split at h
+      · exact clearAllStores_zero s st h
+      · cases h
+    · split at h
+      · cases h
+      · exact zeroStores_zero 0 st h
+
 theorem preStores_apply {s : State} (h : s.Shape) (va : Word) :
-    (s.apply (preStores s va)).SamePool (midOf s va) := by
-  unfold preStores midOf
+    (s.apply (preStores s va)).SamePool
+      (if s.relevels va = true then s.dropForRoom.relevel else midOf s va) := by
+  unfold preStores midOf State.relevels
   by_cases h1 : s.fits (s.missing va) = true
-  · rw [ite_eq_left h1, ite_eq_left h1]
+  · simp only [h1, ite_true, Bool.not_true, Bool.false_and, Bool.false_eq_true, ite_false]
     exact SamePool.refl s
-  · rw [ite_eq_right h1, ite_eq_right h1, apply_append]
+  · have h1f : s.fits (s.missing va) = false := by simpa using h1
     have hd : (s.apply (if s.free.all (·.isEmpty) then clearAllStores s else [])).SamePool
         s.dropForRoom := by
       unfold State.dropForRoom
@@ -798,9 +869,12 @@ theorem preStores_apply {s : State} (h : s.Shape) (va : Word) :
       · rw [ite_eq_right h2, ite_eq_right h2]
         exact SamePool.refl s
     by_cases h3 : s.dropForRoom.fits (s.dropForRoom.missing va) = true
-    · rw [ite_eq_left h3, ite_eq_left h3]
+    · simp only [h1f, h3, ite_true, Bool.not_true, Bool.and_false, Bool.false_eq_true, ite_false,
+        List.append_nil]
       exact hd
-    · rw [ite_eq_right h3, ite_eq_right h3]
+    · have h3f : s.dropForRoom.fits (s.dropForRoom.missing va) = false := by simpa using h3
+      simp only [h1f, h3f, ite_true, Bool.not_false, Bool.and_true, Bool.false_eq_true, ite_false,
+        apply_append]
       exact SamePool.trans (zeroStores_apply (apply_shape h _) 0)
         (SamePool.trans (SamePool.zero hd 0) ⟨rfl, rfl, fun _ _ => rfl⟩)
 
@@ -826,7 +900,7 @@ theorem mid_cases {s : State} {va : Word} (h : s.relevels va = false) :
     have e : s.dropForRoom = { (clearAll s).1 with dropped := true } := by
       unfold State.dropForRoom; rw [ite_eq_left h2]
     refine Or.inr ⟨h1f, h2, ?_, ?_⟩
-    · rw [ite_eq_right h1, ite_eq_left h, e]
+    · rw [ite_eq_right h1, e]
     · rw [ite_eq_right h1, ite_eq_left h, ite_eq_left h2, List.append_nil]
 
 /-- What the state `leafTable` descends from keeps, without a re-level. -/
@@ -835,9 +909,11 @@ theorem mid_keeps {len : Word} {s : State} (hinv : Inv len s) {va : Word}
     Core len (midOf s va) ∧ (∀ p k, s.HasLevel p k → (midOf s va).HasLevel p k) ∧
       (midOf s va).relevelled = s.relevelled ∧ (midOf s va).next = s.next ∧
       (s.apply (preStores s va)).SamePool (midOf s va) := by
+  have hpre := preStores_apply hinv.1.shape va
+  rw [ite_eq_right (by rw [h]; decide)] at hpre
   have hc := hinv.core
   obtain ⟨hca, hlev, hnext, -, -, -, -, hrl, -⟩ := clearAll_spec hc
-  refine ⟨(mid_spec hinv ?_).1, ?_, ?_, ?_, preStores_apply hinv.1.shape va⟩
+  refine ⟨(mid_spec hinv ?_).1, ?_, ?_, ?_, hpre⟩
   · rcases mid_cases h with ⟨-, e, -⟩ | ⟨-, -, e, -⟩
     · exact Or.inl e
     · exact Or.inr (Or.inl e)
@@ -852,7 +928,7 @@ theorem fillGroup_poolOnly (mem : Word → Option Word) (len table : Word) (page
   rw [(fillGroup_stores mem len table page i s).1]
   exact apply_poolOnly _ _
 
-/-- `fill`'s stores, in the code's order. -/
+/-- `fill`'s stores, in the code's order. A re-levelling fill makes only `preStores`. -/
 def fillStores (mem : Word → Option Word) (len pgd va : Word) (a : Access) (s : State) :
     List Store :=
   match Lane.leafEntry mem pgd va with
@@ -862,36 +938,24 @@ def fillStores (mem : Word → Option Word) (len pgd va : Word) (a : Access) (s 
     match (Lane.leafAttr w).filter (fun _ => w.allows a) with
     | none => []
     | some want =>
-      preStores s va ++ descendStores va (midOf s va) ROOT 0 ++
-        match leafTable.descend va (midOf s va) ROOT 0 with
-        | (_, none) => []
-        | (t, some page) =>
-          ⟨page, (Lane.index va 0).toNat, want⟩ ::
-            groupStores mem len table page (Lane.index va 0).toNat
-              (List.range' ((Lane.index va 0).toNat / BATCH * BATCH) BATCH)
-              (t.store page (Lane.index va 0).toNat want)
+      if s.relevels va = true then preStores s va
+      else
+        preStores s va ++ descendStores va (midOf s va) ROOT 0 ++
+          match leafTable.descend va (midOf s va) ROOT 0 with
+          | (_, none) => []
+          | (t, some page) =>
+            ⟨page, (Lane.index va 0).toNat, want⟩ ::
+              groupStores mem len table page (Lane.index va 0).toNat
+                (List.range' ((Lane.index va 0).toNat / BATCH * BATCH) BATCH)
+                (t.store page (Lane.index va 0).toNat want)
 
-theorem midOf_cases (s : State) (va : Word) :
-    midOf s va = s ∨ midOf s va = { (clearAll s).1 with dropped := true } ∨
-      ∃ x, (x = s ∨ x = { (clearAll s).1 with dropped := true }) ∧ midOf s va = x.relevel := by
-  unfold midOf State.dropForRoom
-  by_cases h1 : s.fits (s.missing va) = true
-  · exact Or.inl (by rw [ite_eq_left h1])
-  · rw [ite_eq_right h1]
-    by_cases h2 : s.free.all (·.isEmpty) = true
-    · simp only [h2, ite_true]
-      split
-      · exact Or.inr (Or.inl rfl)
-      · exact Or.inr (Or.inr ⟨_, Or.inr rfl, rfl⟩)
-    · simp only [h2, Bool.false_eq_true, ite_false]
-      split
-      · exact Or.inl rfl
-      · exact Or.inr (Or.inr ⟨_, Or.inl rfl, rfl⟩)
-
-/-- `fill` and its stores, unfolded: nothing, or the descent from `midOf` to `t`, then for a leaf
-table `page` the leaf's store and `fill_group`'s. -/
+/-- `fill` and its stores, unfolded: nothing; a re-level; or the descent from `midOf` to `t`, then
+for a leaf table `page` the leaf's store and `fill_group`'s. -/
 theorem fill_cases (mem : Word → Option Word) (len pgd va : Word) (a : Access) (s : State) :
     ((fill mem len pgd va a s).1 = s ∧ fillStores mem len pgd va a s = []) ∨
+    (s.relevels va = true ∧ fill mem len pgd va a s = (s.dropForRoom.relevel, .relevelled) ∧
+      fillStores mem len pgd va a s = preStores s va) ∨
+    s.relevels va = false ∧
     ∃ table want t r, leafTable.descend va (midOf s va) ROOT 0 = (t, r) ∧
       ((r = none ∧ (fill mem len pgd va a s).1 = t ∧
           fillStores mem len pgd va a s =
@@ -922,14 +986,18 @@ theorem fill_cases (mem : Word → Option Word) (len pgd va : Word) (a : Access)
     | some want =>
       simp only []
       rw [leafTable_midOf]
+      by_cases hrel : s.relevels va = true
+      · rw [ite_eq_left hrel, ite_eq_left hrel]
+        exact Or.inr (Or.inl ⟨hrel, rfl, rfl⟩)
+      rw [ite_eq_right hrel, ite_eq_right hrel]
       cases hd : leafTable.descend va (midOf s va) ROOT 0 with
       | mk t r =>
-        refine Or.inr ⟨table, want, t, r, rfl, ?_⟩
+        refine Or.inr (Or.inr ⟨by simpa using hrel, table, want, t, r, rfl, ?_⟩)
         cases r with
         | none => exact Or.inl ⟨rfl, rfl, rfl⟩
         | some page =>
           refine Or.inr ⟨page, rfl, ?_, rfl⟩
-          simp only []
+          simp only [leafTable.found]
           generalize fillGroup mem len table page (Lane.index va 0).toNat
             (t.store page (Lane.index va 0).toNat want) = g
           obtain ⟨g1, g2⟩ := g
@@ -945,9 +1013,11 @@ theorem fill_keeps {len : Word} {s : State} (hinv : Inv len s) (mem : Word → O
       s.next ≤ (fill mem len pgd va a s).1.next := by
   have hrel : s.relevels va = false := by rw [← would_relevel_eq hinv.1.shape]; exact hrl
   obtain ⟨hcm, hsm, hrm, hnm, -⟩ := mid_keeps hinv hrel
-  rcases fill_cases mem len pgd va a s with ⟨e, -⟩ | ⟨table, want, t, r, hd, hr⟩
+  rcases fill_cases mem len pgd va a s with ⟨e, -⟩ | ⟨h, -⟩ | ⟨-, table, want, t, r, hd, hr⟩
   · rw [e]
     exact ⟨fun _ _ h => h, rfl, Nat.le_refl _⟩
+  · rw [hrel] at h
+    cases h
   · obtain ⟨-, -, -, hnext, hlev, -, -, -, hrl', -, -⟩ :=
       descend_spec va ROOT (midOf s va) 0 (Nat.le_refl _) hcm rfl
     rw [hd] at hnext hlev hrl'
@@ -970,17 +1040,21 @@ theorem fillStores_apply {len : Word} {s : State} (hinv : Inv len s) (mem : Word
     (pgd va : Word) (a : Access) :
     (s.apply (fillStores mem len pgd va a s)).SamePool (fill mem len pgd va a s).1 := by
   have hsh := hinv.1.shape
-  rcases fill_cases mem len pgd va a s with ⟨e1, e2⟩ | ⟨table, want, t, r, hd, hr⟩
+  rcases fill_cases mem len pgd va a s with ⟨e1, e2⟩ | ⟨hrel, e1, e2⟩ |
+    ⟨hrel, table, want, t, r, hd, hr⟩
   · rw [e1, e2]
     exact SamePool.refl s
-  · have hcm := (mid_spec hinv (midOf_cases s va)).1
+  · rw [e1, e2]
+    have h := preStores_apply hsh va
+    rwa [ite_eq_left hrel] at h
+  · obtain ⟨hcm, -, -, -, hpre⟩ := mid_keeps hinv hrel
     have hdesc := descendStores_apply va ROOT (midOf s va) 0 hcm.shape
     have hct := (descend_spec va ROOT (midOf s va) 0 (Nat.le_refl _) hcm rfl).1
     rw [hd] at hdesc hct
     have hu := apply_shape hsh (preStores s va)
     have h1 : ((s.apply (preStores s va)).apply
         (descendStores va (midOf s va) ROOT 0)).SamePool t :=
-      SamePool.trans (SamePool.apply hu hcm.shape (preStores_apply hsh va) _) hdesc
+      SamePool.trans (SamePool.apply hu hcm.shape hpre _) hdesc
     rcases hr with ⟨-, e1, e2⟩ | ⟨page, -, e1, e2⟩
     · rw [e1, e2, apply_append, apply_append]
       exact h1
@@ -992,6 +1066,69 @@ theorem fillStores_apply {len : Word} {s : State} (hinv : Inv len s) (mem : Word
       rw [← (fillGroup_stores mem len table page (Lane.index va 0).toNat
         (t.store page (Lane.index va 0).toNat want)).1]
       exact ⟨rfl, rfl, fun _ _ => rfl⟩
+
+/-- A fill that re-levels the pool writes only zeros and maps nothing: every pool word after it,
+and after each of its stores, is the word before it or 0, and no address has a leaf. It is a fill
+`would_relevel` is true for. -/
+theorem fill_relevels {len : Word} {s : State} (hinv : Inv len s) (mem : Word → Option Word)
+    (pgd va : Word) (a : Access) (h : (fill mem len pgd va a s).2 = .relevelled) :
+    s.wouldRelevel va = true ∧ (fill mem len pgd va a s).1 = s.dropForRoom.relevel ∧
+      fillStores mem len pgd va a s = preStores s va ∧ Zeroed (fill mem len pgd va a s).1 s ∧
+      ∀ va', (fill mem len pgd va a s).1.leafOf va' = none := by
+  have hsh := hinv.1.shape
+  have hcase : s.relevels va = true ∧
+      fill mem len pgd va a s = (s.dropForRoom.relevel, .relevelled) := by
+    unfold fill at h ⊢
+    cases hle : Lane.leafEntry mem pgd va with
+    | none => rw [hle] at h; cases h
+    | some te =>
+      obtain ⟨table, e⟩ := te
+      rw [hle] at h
+      dsimp only at h ⊢
+      cases hf : (Lane.leafAttr (Lane.kernelLeaf len e)).filter
+          (fun _ => (Lane.kernelLeaf len e).allows a) with
+      | none => rw [hf] at h; cases h
+      | some want =>
+        rw [hf] at h
+        dsimp only at h ⊢
+        rw [leafTable_midOf] at h ⊢
+        by_cases hrel : s.relevels va = true
+        · rw [ite_eq_left hrel]
+          exact ⟨hrel, rfl⟩
+        · exfalso
+          rw [ite_eq_right hrel] at h
+          generalize leafTable.descend va (midOf s va) ROOT 0 = t at h
+          obtain ⟨t, _ | page⟩ := t
+          · cases h
+          · simp only [leafTable.found] at h
+            split at h <;> cases h
+  obtain ⟨hrel, e⟩ := hcase
+  have hst : fillStores mem len pgd va a s = preStores s va := by
+    rcases fill_cases mem len pgd va a s with ⟨e1, -⟩ | ⟨-, -, e2⟩ | ⟨h0, -⟩
+    · -- A state equal to its own re-level still stores what `preStores` says.
+      unfold fillStores
+      unfold fill at h
+      cases hle : Lane.leafEntry mem pgd va with
+      | none => rw [hle] at h; cases h
+      | some te =>
+        obtain ⟨table, e'⟩ := te
+        rw [hle] at h
+        dsimp only at h ⊢
+        cases hf : (Lane.leafAttr (Lane.kernelLeaf len e')).filter
+            (fun _ => (Lane.kernelLeaf len e').allows a) with
+        | none => rw [hf] at h; cases h
+        | some want => exact ite_eq_left hrel
+    · exact e2
+    · rw [hrel] at h0; cases h0
+  have hz := fillStores_apply hinv mem pgd va a
+  rw [hst] at hz
+  have hzd := (SamePool.zeroed (SamePool.symm hz)).trans
+    (zeroed_of_zeros hsh (preStores_zero s va))
+  refine ⟨by rw [would_relevel_eq hsh]; exact hrel, by rw [e], hst, hzd, fun va' => ?_⟩
+  rw [e]
+  refine noLeaf_of_root (fun j => ?_) va'
+  show (s.dropForRoom.zero 0).load 0 j = 0
+  rw [State.load_zero, ite_eq_left rfl]
 
 /-- Every image during a fill without a re-level is inert over a state with `Core` between the
 fill's ends; when the path fits, that state keeps the old tables and has only old or new leaves. -/
@@ -1010,10 +1147,12 @@ theorem fill_covers {len : Word} {s : State} (hinv : Inv len s) (mem : Word → 
     rcases mid_cases hrel with ⟨-, e, -⟩ | ⟨e, -⟩
     · exact e
     · rw [h] at e; cases e
-  rcases fill_cases mem len pgd va a s with ⟨e1, e2⟩ | ⟨table, want, t, r, hd, hr⟩
+  rcases fill_cases mem len pgd va a s with ⟨e1, e2⟩ | ⟨h, -⟩ | ⟨-, table, want, t, r, hd, hr⟩
   · rw [e2]
     exact Prefixes.nil ⟨s, hc, Inert.refl s, fun _ _ h => h, hkl,
       fun _ => ⟨fun _ _ _ _ h => h, fun _ _ h => Or.inl h⟩⟩
+  · rw [hrel] at h
+    cases h
   generalize hs' : (fill mem len pgd va a s).1 = s' at hkl hcore' hr
   have hpreP : Prefixes (Covers len s s' (s.fits (s.missing va) = true)) s (preStores s va) := by
     rcases mid_cases hrel with ⟨-, -, e⟩ | ⟨-, -, -, e⟩
@@ -1170,7 +1309,7 @@ theorem Act.stores_map (l : List Store) : Act.stores (l.map .store) = l := by
   | cons a l ih => simp [Act.stores, ih]
 
 /-- `descendStores` with the `dsb ishst` `Shadow::alloc` runs after it zeroes a new table page
-(`shadow.rs:767-772`): the zeros reach every walker before the store that links the page. -/
+(`shadow.rs:789-794`): the zeros reach every walker before the store that links the page. -/
 def descendActs (va : Word) : State → Nat → Nat → List Act
   | _, 0, _ => []
   | s, l + 1, page =>
@@ -1209,14 +1348,16 @@ def fillActs (mem : Word → Option Word) (len pgd va : Word) (a : Access) (s : 
     match (Lane.leafAttr w).filter (fun _ => w.allows a) with
     | none => []
     | some want =>
-      (preStores s va).map .store ++ descendActs va (midOf s va) ROOT 0 ++
-        List.map Act.store (match leafTable.descend va (midOf s va) ROOT 0 with
-          | (_, none) => []
-          | (t, some page) =>
-            ⟨page, (Lane.index va 0).toNat, want⟩ ::
-              groupStores mem len table page (Lane.index va 0).toNat
-                (List.range' ((Lane.index va 0).toNat / BATCH * BATCH) BATCH)
-                (t.store page (Lane.index va 0).toNat want))
+      if s.relevels va = true then (preStores s va).map .store
+      else
+        (preStores s va).map .store ++ descendActs va (midOf s va) ROOT 0 ++
+          List.map Act.store (match leafTable.descend va (midOf s va) ROOT 0 with
+            | (_, none) => []
+            | (t, some page) =>
+              ⟨page, (Lane.index va 0).toNat, want⟩ ::
+                groupStores mem len table page (Lane.index va 0).toNat
+                  (List.range' ((Lane.index va 0).toNat / BATCH * BATCH) BATCH)
+                  (t.store page (Lane.index va 0).toNat want))
 
 theorem fillActs_stores (mem : Word → Option Word) (len pgd va : Word) (a : Access)
     (s : State) : Act.stores (fillActs mem len pgd va a s) = fillStores mem len pgd va a s := by
@@ -1226,8 +1367,10 @@ theorem fillActs_stores (mem : Word → Option Word) (len pgd va : Word) (a : Ac
   · dsimp only
     split
     · rfl
-    · rw [Act.stores_append, Act.stores_append, Act.stores_map, descendActs_stores,
-        Act.stores_map]
+    · split
+      · exact Act.stores_map _
+      · rw [Act.stores_append, Act.stores_append, Act.stores_map, descendActs_stores,
+          Act.stores_map]
 
 /-- The operation's stores and the host's barriers among them, in the code's order. Only a fill
 has barriers: one after each new table page's zeros. -/
@@ -1323,22 +1466,18 @@ theorem ring_fill_walks {len : Word} {s : State} (hinv : Inv len s) {op : Op} (h
 
 open Shadow in
 /-- `would_relevel` (`State.wouldRelevel`) is exactly `leaf_table`'s choice to re-level for `va`:
-it equals the branch condition, and `leafTable` descends from the re-levelled pool exactly when it
-is true. It needs only the pool's three level lists. -/
+it equals the branch condition, and `leafTable` stops with the re-levelled pool, having written
+nothing else, exactly when it is true; when it is false, `leafTable` descends from the state as it
+was, or from the tree dropped for room. It needs only the pool's three level lists. -/
 theorem would_relevel_exact {s : State} (h : s.Shape) (va : Word) :
     s.wouldRelevel va = s.relevels va ∧
-    leafTable s va = leafTable.descend va
-      (if s.wouldRelevel va then s.dropForRoom.relevel
-        else if s.fits (s.missing va) then s else s.dropForRoom) ROOT 0 := by
+    leafTable s va =
+      if s.wouldRelevel va = true then (s.dropForRoom.relevel, .relevelled)
+      else leafTable.found (leafTable.descend va
+        (if s.fits (s.missing va) then s else s.dropForRoom) ROOT 0) := by
   refine ⟨would_relevel_eq h va, ?_⟩
   rw [leafTable_midOf, would_relevel_eq h]
-  congr 1
-  unfold midOf State.relevels
-  by_cases h1 : s.fits (s.missing va) = true
-  · simp [h1]
-  · by_cases h2 : s.dropForRoom.fits (s.dropForRoom.missing va) = true
-    · simp [h1, h2]
-    · simp [h1, h2]
+  rfl
 
 open Shadow in
 /-- A fill that `would_relevel` says does not re-level keeps every page with a level at that
@@ -1514,16 +1653,24 @@ theorem inv5 : Inv 0x10000 (Shadow.new 5 0x4000_0000) :=
 theorem invBefore : Inv 0x10000 before :=
   inv_fill' (inv_clearAll (inv_fill' (inv_fill' inv5 _) _) (Prod.eta _).symm).1 _
 
-/-- `would_relevel` says the fill of 0x4000_0000 re-levels, and the fill does. -/
-example : before.wouldRelevel 0x4000_0000 = true ∧ (fill' before 0x4000_0000).relevelled = true :=
-  by native_decide
+/-- `would_relevel` says the fill of 0x4000_0000 re-levels, and the fill does, and maps nothing. -/
+example : before.wouldRelevel 0x4000_0000 = true ∧
+    (fill mem 0x10000 0 0x4000_0000 .read before).2 = .relevelled ∧
+    (fill' before 0x4000_0000).relevelled = true ∧
+    (fill' before 0x4000_0000).leafOf 0x4000_0000 = none := by
+  native_decide
 
-/-- `would_relevel_exact` on it: `leafTable` descends from the re-levelled pool. -/
-example : leafTable before 0x4000_0000 =
-    leafTable.descend 0x4000_0000 before.dropForRoom.relevel ROOT 0 := by
+/-- `would_relevel_exact` on it: `leafTable` stops with the re-levelled pool. -/
+example : leafTable before 0x4000_0000 = (before.dropForRoom.relevel, .relevelled) := by
   have hw : before.wouldRelevel 0x4000_0000 = true := by native_decide
   rw [(would_relevel_exact invBefore.1.shape 0x4000_0000).2, hw]
   rfl
+
+/-- `fill_relevels` on it: after its 512 stores every pool word is what it was or 0. -/
+example : fillStores mem 0x10000 0 0x4000_0000 .read before = preStores before 0x4000_0000 ∧
+    Zeroed (fill' before 0x4000_0000) before :=
+  have h := fill_relevels invBefore mem 0 0x4000_0000 .read (by native_decide)
+  ⟨h.2.2.1, h.2.2.2.1⟩
 
 /-- `fill_keeps_levels` on the fill before it, which takes three pages back from their free lists
 without a re-level. -/

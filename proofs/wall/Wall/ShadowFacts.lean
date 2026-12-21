@@ -785,26 +785,27 @@ theorem descend_noNew {len : Word} (va : Word) :
 /-- Finding the leaf table adds no leaf. -/
 theorem leafTable_noNew {len : Word} {s : State} (va : Word) (hinv : Inv len s) :
     NoNew s (leafTable s va).1 := by
-  obtain ⟨m, hm, hmc⟩ := leafTable_mid s va
-  have hcm := (mid_spec hinv hmc).1
+  rcases leafTable_cases s va with ⟨-, hm⟩ | ⟨-, m, hmc, -, hm⟩
+  · rw [hm]
+    intro va' d h
+    have hz : ∀ j, s.dropForRoom.relevel.load 0 j = 0 := fun j => by
+      show (s.dropForRoom.zero 0).load 0 j = 0
+      rw [State.load_zero, ite_eq_left rfl]
+    rw [noLeaf_of_root hz va'] at h
+    cases h
+  have hcm := (mid_spec hinv (hmc.elim Or.inl fun h => Or.inr (Or.inl h))).1
   have hsm : NoNew s m := by
-    rcases hmc with rfl | rfl | ⟨x, -, rfl⟩
+    rcases hmc with rfl | rfl
     · exact NoNew.refl _
     · intro va' d h
       have e : ({ (clearAll s).1 with dropped := true } : State).leafOf va' =
           (clearAll s).1.leafOf va' := rfl
       rw [e, clearAll_noLeaf hinv.core] at h
       cases h
-    · intro va' d h
-      have hz : ∀ j, x.relevel.load 0 j = 0 := fun j => by
-        show (x.zero 0).load 0 j = 0
-        rw [State.load_zero, ite_eq_left rfl]
-      rw [noLeaf_of_root hz va'] at h
-      cases h
-  rw [hm]
+  rw [hm, found_fst]
   exact hsm.trans (descend_noNew va ROOT m 0 (Nat.le_refl _) hcm rfl)
 
-/-! A fill always gets its leaf table. -/
+/-! A fill always gets its leaf table, or re-levels the pool. -/
 
 /-- How many of the levels below `n` have no free page. -/
 def emptyBelow (s : State) (n : Nat) : Nat :=
@@ -920,58 +921,27 @@ theorem descend_some {len : Word} (va : Word) :
             simp at hcnt
             omega
 
-/-- The state `leaf_table` descends from, with why it fits. -/
-theorem leafTable_fits (s : State) (va : Word) :
-    ∃ m, leafTable s va = leafTable.descend va m ROOT 0 ∧
-      ((m = s ∧ s.fits (s.missing va) = true) ∨
-       (m = { (clearAll s).1 with dropped := true } ∧ m.fits (m.missing va) = true) ∨
-       ∃ x, (x = s ∨ x = { (clearAll s).1 with dropped := true }) ∧ m = x.relevel) := by
-  unfold leafTable
-  by_cases h1 : s.fits (s.missing va) = true
-  · exact ⟨s, by simp only [h1, ite_true], Or.inl ⟨rfl, h1⟩⟩
-  · by_cases h2 : s.free.all (·.isEmpty) = true
-    · by_cases h3 : ({ (clearAll s).1 with dropped := true } : State).fits
-          (({ (clearAll s).1 with dropped := true } : State).missing va) = true
-      · exact ⟨_, by simp only [h1, h2, h3, ite_true, ite_false, Bool.false_eq_true],
-          Or.inr (Or.inl ⟨rfl, h3⟩)⟩
-      · exact ⟨_, by simp only [h1, h2, h3, ite_true, ite_false, Bool.false_eq_true],
-          Or.inr (Or.inr ⟨_, Or.inr rfl, rfl⟩)⟩
-    · exact ⟨_, by simp only [h1, h2, ite_false, Bool.false_eq_true],
-        Or.inr (Or.inr ⟨s, Or.inl rfl, rfl⟩)⟩
-
-/-- A fill with more pages than levels (`ROOT < pages`, which `Shadow::new` asserts) always gets
-its leaf table, a re-levelling fill too. -/
+/-- `leaf_table` never runs out of pages: with more pages than levels (`ROOT < pages`, which
+`Shadow::new` asserts) it finds the leaf table, or it re-levels the pool and stops. -/
 theorem leafTable_some {len : Word} {s : State} (va : Word) (hinv : Inv len s) :
-    ∃ p, (leafTable s va).2 = some p := by
-  obtain ⟨m, hm, hmc⟩ := leafTable_fits s va
+    (leafTable s va).2 = .relevelled ∨ ∃ p, (leafTable s va).2 = .table p := by
+  rcases leafTable_cases s va with ⟨-, hm⟩ | ⟨-, m, hmc, hfit, hm⟩
+  · exact Or.inl (by rw [hm])
+  have hcm := (mid_spec hinv (hmc.elim Or.inl fun h => Or.inr (Or.inl h))).1
+  simp only [State.fits, decide_eq_true_eq] at hfit
+  obtain ⟨p, hp⟩ := descend_some va ROOT m 0 (Nat.le_refl _) hcm rfl (by
+    rw [← fits_count m _ (by rw [hcm.shape.freeSize]; exact missing_le m va ROOT 0)]
+    exact hfit)
+  refine Or.inr ⟨p, ?_⟩
   rw [hm]
-  have hmc' : m = s ∨ m = { (clearAll s).1 with dropped := true } ∨
-      ∃ x, (x = s ∨ x = { (clearAll s).1 with dropped := true }) ∧ m = x.relevel := by
-    rcases hmc with ⟨h, -⟩ | ⟨h, -⟩ | h
-    · exact Or.inl h
-    · exact Or.inr (Or.inl h)
-    · exact Or.inr (Or.inr h)
-  have hcm := (mid_spec hinv hmc').1
-  have hfits : ∀ t : State, t.Shape → t.fits (t.missing va) = true →
-      emptyBelow t (State.missing.go t va ROOT 0) ≤ t.pages - t.next := by
-    intro t hsh h
-    simp only [State.fits, decide_eq_true_eq] at h
-    rw [← fits_count t _ (by rw [hsh.freeSize]; exact missing_le t va ROOT 0)]
-    exact h
-  refine descend_some va ROOT m 0 (Nat.le_refl _) hcm rfl ?_
-  rcases hmc with ⟨rfl, h⟩ | ⟨-, h⟩ | ⟨x, -, rfl⟩
-  · exact hfits _ hcm.shape h
-  · exact hfits _ hcm.shape h
-  · have hn : x.relevel.next = 1 := rfl
-    have hpg := hcm.shape.pages
-    have h1 := emptyBelow_le x.relevel (State.missing.go x.relevel va ROOT 0)
-    have h2 := missing_le x.relevel va ROOT 0
-    have h3 : ROOT = 3 := rfl
-    rw [hn]
-    omega
+  generalize leafTable.descend va m ROOT 0 = t at hp
+  obtain ⟨u, q⟩ := t
+  obtain rfl : q = some p := hp
+  rfl
 
 /-- A fill that fails changes nothing: the only refusals are the kernel's and the access's, which
-come before the shadow changes, since the leaf table is always found (`leafTable_some`). -/
+come before the shadow changes, since the leaf table is then found, or the pool re-levelled
+(`leafTable_some`). -/
 theorem fill_fault_keeps {len : Word} {s s' : State} (mem : Word → Option Word) (pgd va : Word)
     (a : Access) {a' : Access} (hinv : Inv len s) (hf : fill mem len pgd va a s = (s', .fault a')) :
     s' = s := by
@@ -991,12 +961,13 @@ theorem fill_fault_keeps {len : Word} {s s' : State} (mem : Word → Option Word
     exact (Prod.mk.inj hf).1.symm
   | some want =>
   rw [hwant] at hf
-  obtain ⟨pg, hpg⟩ := leafTable_some va hinv
+  have hpg := leafTable_some va hinv
   cases hlt : leafTable s va with
   | mk s1 r1 =>
   rw [hlt] at hf hpg
   dsimp only at hpg
-  subst hpg
+  rcases hpg with rfl | ⟨pg, rfl⟩
+  · cases (Prod.mk.inj hf).2
   simp only [] at hf
   generalize fillGroup mem len table pg (Lane.index va 0).toNat
     (s1.store pg (Lane.index va 0).toNat want) = g at hf
@@ -1119,12 +1090,15 @@ theorem fill_prov {len : Word} {s s' : State} {r : Fill} (word : Word → Word) 
     (Option.filter_eq_some_iff.mp hwant).1
   have hnew := leafTable_noNew va hinv
   obtain ⟨hcl, -, -, -, -, -, -, -, -, -, hresl⟩ := leafTable_spec va hinv
-  obtain ⟨pg, hpg⟩ := leafTable_some va hinv
+  have hpg := leafTable_some va hinv
   cases hlt : leafTable s va with
   | mk s1 r1 =>
   rw [hlt] at hf hnew hcl hresl hpg
   dsimp only at hnew hcl hresl hpg
-  subst hpg
+  rcases hpg with rfl | ⟨pg, rfl⟩
+  · -- It re-levelled the pool and mapped nothing.
+    obtain rfl : s1 = s' := (Prod.mk.inj hf).1
+    exact Or.inl (hnew va' d hd)
   simp only [] at hf
   have hpt : s1.tableAt va ROOT = some pg := hresl pg rfl
   have hlp : s1.Live pg 0 := State.tableAt_live hcl va ROOT pg (Nat.le_refl _) hpt

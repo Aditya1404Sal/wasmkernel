@@ -228,7 +228,8 @@ after that fill: from the address of a page with its level before the fill, whic
 lost and lies at or past the new `next` (`fill_old_levels`), a walk of the pool image after the
 fill reaches only pool pages with a level before or after the fill that matches the walk's, and
 ends in no block, no Contiguous and no global leaf. `clears_old_walks` carries this across the
-clears after the fill; a second fill before the flush of the VM a re-level queues is outside it. -/
+clears after the fill; no second fill comes before the flush of the VM a re-level queues
+(`RSys.Own.fill`). -/
 theorem fill_old_walks {len : Word} {s s' : State} {r : Fill} (mem : Word → Option Word)
     (pgd va : Word) (a : Access) (hinv : Shadow.Inv len s)
     (hf : Shadow.fill mem len pgd va a s = (s', r)) {va' : Word} {k : Nat} {t : Word} {p : Nat}

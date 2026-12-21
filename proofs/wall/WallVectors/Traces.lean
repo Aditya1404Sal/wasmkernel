@@ -149,6 +149,7 @@ def fillText : Shadow.Fill → String
   | .mapped false => "mapped/-"
   | .upgraded va => "upgraded/" ++ hex64 va
   | .fault a => "fault/" ++ Leaf.accessText a
+  | .relevelled => "relevelled"
 
 def tlbText : TlbOp → String
   | .none => "none"
@@ -181,8 +182,8 @@ def Run.hashField (r : Run) : Run × String :=
   let h := poolHash r.st
   ({ r with hash := h }, if h == r.hash then "-" else hex64 h)
 
-/-- What a fill does to the pool before it maps: `drop` if it drops the tree for room, `relevel`
-if it re-levels the pool (`leaf_table`'s two paths), else nothing. -/
+/-- What a fill does to the pool before it maps: `drop` if it drops the tree for room; `relevel` if
+it re-levels the pool and stops (`leaf_table`'s two paths); else nothing. -/
 def poolPath (r : Run) (va : Word) (a : Access) : Option String :=
   match Lane.leafEntry r.mem.read r.p.pgd va with
   | none => none
@@ -205,7 +206,7 @@ def Run.exec (r : Run) (op : Op) : Run :=
     let (st, f) := Shadow.fill r.mem.read r.p.len r.p.pgd va a r.st
     let (r, h) := { r with st }.hashField
     let hot := match f with
-      | .fault _ => r.hot
+      | .fault _ | .relevelled => r.hot
       | _ => r.hot.push va
     let line := " ".intercalate ["fill", tag, hex64 va, Leaf.accessText a, relevel, fillText f, h]
     { r with hot := hot, lines := r.lines.push line }
@@ -485,7 +486,7 @@ def dropTrace : Params × List Op :=
 
 /-- Re-level: five leaf tables under one level-1 table fill a pool of 8 pages; after a clear of
 everything, a second fill in a new root entry finds no free level-2 and level-1 page while leaf
-tables are free, and re-levels the pool. -/
+tables are free, and re-levels the pool; the same fill maps after the flush of the VM is taken. -/
 def relevelTrace : Params × List Op :=
   let near (k : Nat) : Word := (5 <<< 39) + (BitVec.ofNat 64 k <<< 21)
   let far (k : Nat) : Word := BitVec.ofNat 64 (6 + k) <<< 39
@@ -498,7 +499,8 @@ def relevelTrace : Params × List Op :=
    setupNear ++ setupFar ++
      (List.range 5).flatMap (fun k => [Op.fill "plain" (near k) .read, Op.pending]) ++
      [.clearAll, .fill "plain" (far 0) .read, .pending, .fill "plain" (far 1) .read, .pending,
-      .pending, .fill "plain" (near 0) .read, .fill "plain" (far 2) .exec, .fill "plain" (far 2) .read,
+      .pending, .fill "plain" (far 1) .read, .pending, .fill "plain" (near 0) .read,
+      .fill "plain" (far 2) .exec, .fill "plain" (far 2) .read,
       .pending, .clear "all" 0 TOP])
 
 /-- Upgrade: a leaf mapped read-only, a write fault while D is clear, the kernel sets D, and the

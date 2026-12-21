@@ -234,7 +234,8 @@ batched - <n> <hash>
   `write`, which does not touch the shadow.
 - `fill`: `Shadow::fill(memory, pgd, va, access)`; `relevel` is `would_relevel(va)` before the
   fill (`1` or `0`, `State.wouldRelevel`); `result` is `mapped/x` or `mapped/-` (the `exec` flag),
-  `upgraded/<va>`, or `fault/<access>`.
+  `upgraded/<va>`, `fault/<access>`, or `relevelled` (the pool was re-levelled and nothing was
+  mapped).
 - `write`: the kernel changes word `pa` of its memory to `word` (8-aligned, inside the memory).
 - `clear`: `clear_range(start, end)`. `clearall`: `clear_all()`. `pending`: `take_pending()`.
   `batched`: `take_batched()`, a count. `op` is `none`, `asid`, `vm`, or `pages/` with the pages
@@ -243,8 +244,8 @@ batched - <n> <hash>
   the memory to a leaf), `near` (sharing a mapped address's tables down to a level), `again` (a
   mapped address again), `outside` (through a table entry at or past the memory's end), `pool`
   (through a table entry into the pool's IPA range), `random`, `plain` (hand-made); a fill that
-  drops the tree for room is tagged `drop` and one that re-levels the pool `relevel`, by the
-  model. Writes: `setup` (hand-made tables), `unmap`, `dirty`, `rights`, `remap`, `outside`,
+  drops the tree for room is tagged `drop` and one that re-levels the pool and stops `relevel`, by
+  the model. Writes: `setup` (hand-made tables), `unmap`, `dirty`, `rights`, `remap`, `outside`,
   `pool`, `retarget`, `random`. Clears: `page`, `few`, `group`, `all` (every user address),
   `empty` (`end <= start`), `high` (`start` at or above 2^48), `past` (`end` past 2^48), `random`.
 - Names: six traces made by hand, one per path of the pool, come first: `drop` (drop for room),
