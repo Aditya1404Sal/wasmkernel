@@ -549,7 +549,7 @@ theorem walk_read (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv l
   obtain ⟨hn, p, hp, ht⟩ := start_ok k hroot hw hva hs
   have hlp := Shadow.State.tableAt_live hinv.core (untag va) n p hn hp
   have hwi := Shadow.walks_view hinv hv hws p hlp.hasLevel hn ht
-  obtain ⟨hn', p', hp', ht'⟩ := Shadow.walk_follows hinv hwi p hn hp ht
+  obtain ⟨hn', p', hp', ht'⟩ := Shadow.walk_follows hinv.core hwi p hn hp ht
   have hlp' := Shadow.State.tableAt_live hinv.core (untag va) n' p' hn' hp'
   have hri := Shadow.image_read hinv.1.shape (Shadow.live_lt_pages hinv.core hlp') ht' va n'
   have hrp : Hw.read pool va n' t' = some (s.load p' (Hw.index va n').toNat) := hv _ _ hri
@@ -593,7 +593,7 @@ theorem fill_ok (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv len
     rcases List.mem_cons.mp he with rfl | he
     · right
       obtain ⟨hn', p', hp', ht', hri, -⟩ := walk_read k hinv hroot hv ihw hr hs hws hrd
-      obtain ⟨rfl, hty, hct, hg, hleaf⟩ := Shadow.walk_leaf hinv hr hn' hp' ht' hri hlf
+      obtain ⟨rfl, hty, hct, hg, hleaf⟩ := Shadow.walk_leaf hinv.core hr hn' hp' ht' hri hlf
       have hs0 : Hw.span 3 d = 0 := by simp [Hw.span, hct]
       have hvpn : vpn = Hw.page va := by simpa [hs0] using hspan
       refine ⟨fun va2 hr2 hp2 => ?_, hg⟩
@@ -922,7 +922,7 @@ theorem Good.fetch {k : Cpu} {st : State} (hg : Good k st) (hrun : st.running = 
     exact (hall.1 e he ⟨va, hr, hu⟩).1 va hr hpg
   | walk n t n' t' l hr hs hws hrd hlf =>
     obtain ⟨hn', p', hp', ht', hri, -⟩ := walk_read k hg.inv hg.root hv hall.2 hr hs hws hrd
-    obtain ⟨rfl, h3, hct, -, hleaf⟩ := Shadow.walk_leaf hg.inv hr hn' hp' ht' hri hlf
+    obtain ⟨rfl, h3, hct, -, hleaf⟩ := Shadow.walk_leaf hg.inv.core hr hn' hp' ht' hri hlf
     rw [Hw.asPage_page l _ h3 hct]
     exact hleaf
 

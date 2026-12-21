@@ -158,13 +158,12 @@ theorem child_type {s : State} {d : Word} {c : Nat} (h : s.child d = some c) :
 
 /-- A walk of the pool image from the table of the shadow's walk for `va` at Arm level `n` follows
 the shadow's walk: it reaches the table of that walk at its own level. -/
-theorem walk_follows {len : Word} {s : State} (hinv : Inv len s) {va : Word}
+theorem walk_follows {len : Word} {s : State} (hc : Core len s) {va : Word}
     {n : Nat} {t : Word} {n' : Nat} {t' : Word} (hw : Hw.Walks s.image va n t n' t') :
     ∀ p, n ≤ ROOT → s.tableAt (untag va) n = some p → t.toNat = s.poolIpa.toNat + p * 4096 →
       n' ≤ ROOT ∧ ∃ p', s.tableAt (untag va) n' = some p' ∧
         t'.toNat = s.poolIpa.toNat + p' * 4096 := by
-  have hc := hinv.core
-  have hsh := hinv.1.shape
+  have hsh := hc.shape
   have h3 : ROOT = 3 := rfl
   induction hw with
   | here k t =>
@@ -177,7 +176,7 @@ theorem walk_follows {len : Word} {s : State} (hinv : Inv len s) {va : Word}
     have hld := Option.some.inj hr
     obtain ⟨hk3, hty⟩ := isTable_spec htab
     have e : ROOT - (ROOT - k) = k := by omega
-    obtain ⟨-, hwd, -⟩ := inv_hw_words hinv hlive.hasLevel (hw_index_lt va k)
+    obtain ⟨-, hwd, -⟩ := core_hw_words hc hlive.hasLevel (hw_index_lt va k)
     obtain ⟨-, c, -, hc0, hcp, hadd⟩ := hwd (by rw [e, hld]; exact htab)
     rw [hld] at hadd
     have hnext : s.tableAt (untag va) (k + 1) = some c := by
@@ -187,20 +186,19 @@ theorem walk_follows {len : Word} {s : State} (hinv : Inv len s) {va : Word}
 
 /-- A leaf a walk of the pool image reads on the shadow's path for `va` is the shadow's leaf for
 `va`: a page descriptor at level 3, not global, without the Contiguous bit. -/
-theorem walk_leaf {len : Word} {s : State} (hinv : Inv len s) {va : Word}
+theorem walk_leaf {len : Word} {s : State} (hc : Core len s) {va : Word}
     (hva : Hw.inRange va = true) {k : Nat} {t : Word} {p : Nat} (hk : k ≤ ROOT)
     (hp : s.tableAt (untag va) k = some p) (ht : t.toNat = s.poolIpa.toNat + p * 4096) {d : Word}
     (hr : Hw.read s.image va k t = some d) (hl : Hw.isLeaf k d = true) :
     k = 3 ∧ d &&& 0b11 = 0b11 ∧ d &&& Hw.CONTIGUOUS = 0 ∧ Hw.global d = false ∧
       s.leafOf (untag va) = some d := by
-  have hc := hinv.core
-  have hsh := hinv.1.shape
+  have hsh := hc.shape
   have h3 : ROOT = 3 := rfl
   have hlive := State.tableAt_live hc (untag va) k p hk hp
   rw [image_read hsh (live_lt_pages hc hlive) ht] at hr
   have hld := Option.some.inj hr
   have e : ROOT - (ROOT - k) = k := by omega
-  obtain ⟨-, -, hwl⟩ := inv_hw_words hinv hlive.hasLevel (hw_index_lt va k)
+  obtain ⟨-, -, hwl⟩ := core_hw_words hc hlive.hasLevel (hw_index_lt va k)
   obtain ⟨h0, hg, hct, -⟩ := hwl (by rw [e, hld]; exact hl)
   rw [hld] at hg hct
   have hk3 : k = 3 := by omega

@@ -122,7 +122,12 @@ theorem asid_ne (K : Cpus) {i j : Fin K.n} (hj : j ≠ i) : (K.k j).asid ≠ (K.
   have := i.isLt
   apply hj
   apply Fin.ext
-  apply (l2_asids K.n hn j.val j.isLt i.val i.isLt).2.2
+  have hij := (l2_asids K.n hn j.val j.isLt i.val i.isLt .exit .exit).2.2.2.mp
+  have hj' := (l2_asids K.n hn j.val j.isLt j.val j.isLt .exit .exit).1
+  have hi' := (l2_asids K.n hn i.val i.isLt i.val i.isLt .exit .exit).1
+  apply hij
+  apply BitVec.eq_of_toNat_eq
+  rw [hj', hi']
   simp only [Fence.asid]
   omega
 

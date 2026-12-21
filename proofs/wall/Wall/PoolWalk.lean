@@ -85,16 +85,19 @@ def WalkSafe (len : Word) (s : State) (L : Nat → Nat → Prop) : Prop :=
       level = 0 ∧ Hw.global (s.load p i) = false ∧ s.load p i &&& Hw.CONTIGUOUS = 0 ∧
         (s.load p i &&& Hw.ADDR).setWidth 65 + 4096 ≤ len.setWidth 65)
 
-/-- The invariant makes the pages' own levels safe to walk. -/
-theorem Inv.walkSafe {len : Word} {s : State} (hinv : Inv len s) : WalkSafe len s s.HasLevel := by
+/-- `Core` makes the pages' own levels safe to walk. -/
+theorem Core.walkSafe {len : Word} {s : State} (hc : Core len s) : WalkSafe len s s.HasLevel := by
   intro p level hp
-  have hc := hinv.core
   obtain ⟨hpn, hl3, -⟩ := hc.lists.level_lt hp
-  refine ⟨by have := hinv.1.shape.nextLe; omega, hl3, fun i hi => ?_⟩
-  obtain ⟨-, ht, hlf⟩ := inv_hw_words hinv hp hi
+  refine ⟨by have := hc.shape.nextLe; omega, hl3, fun i hi => ?_⟩
+  obtain ⟨-, ht, hlf⟩ := core_hw_words hc hp hi
   refine ⟨fun h => ?_, hlf⟩
   obtain ⟨hk, c, hcl, -, hcp, hadd⟩ := ht h
   exact ⟨hk, c, hcl, hcp, hadd⟩
+
+/-- The invariant makes the pages' own levels safe to walk. -/
+theorem Inv.walkSafe {len : Word} {s : State} (hinv : Inv len s) : WalkSafe len s s.HasLevel :=
+  hinv.core.walkSafe
 
 /-- A walk from the address of a page with an `L` level stays on pool pages of the walk's `L`
 level. -/

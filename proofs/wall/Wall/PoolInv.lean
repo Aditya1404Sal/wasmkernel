@@ -2448,7 +2448,7 @@ level is a table descriptor of a pool page with the next level, or a page descri
 level with nG set, no Contiguous bit and its page inside the memory of `len` bytes, or invalid.
 No word is a block descriptor (Arm ARM (DDI 0487), "Translation table descriptor formats": bits
 1:0 = 0b01 at levels 1 and 2), so no walk of the pool gives one. -/
-theorem inv_hw_words {len : Word} {s : State} (hinv : Shadow.Inv len s) {p level : Nat}
+theorem core_hw_words {len : Word} {s : State} (hc : Core len s) {p level : Nat}
     (hp : s.HasLevel p level) {i : Nat} (hi : i < ENTRIES) :
     level ≤ ROOT ∧
     (Hw.isTable (ROOT - level) (s.load p i) = true →
@@ -2457,7 +2457,6 @@ theorem inv_hw_words {len : Word} {s : State} (hinv : Shadow.Inv len s) {p level
     (Hw.isLeaf (ROOT - level) (s.load p i) = true →
       level = 0 ∧ Hw.global (s.load p i) = false ∧ s.load p i &&& Hw.CONTIGUOUS = 0 ∧
         (s.load p i &&& Hw.ADDR).setWidth 65 + 4096 ≤ len.setWidth 65) := by
-  have hc := hinv.core
   have hl3 := (hc.lists.level_lt hp).2.1
   refine ⟨hl3, fun ht => ?_, fun hlf => ?_⟩
   · rcases hc.word hp hi with h0 | ⟨hk, c, hcl, hd⟩ | ⟨rfl, -⟩
@@ -2491,6 +2490,18 @@ theorem inv_hw_words {len : Word} {s : State} (hinv : Shadow.Inv len s) {p level
         decide
       · rw [show Hw.ADDR = Lane.OA from rfl]
         exact (l1_inside len e _ he).2
+
+/-- `core_hw_words` for a shadow with the whole invariant. -/
+theorem inv_hw_words {len : Word} {s : State} (hinv : Shadow.Inv len s) {p level : Nat}
+    (hp : s.HasLevel p level) {i : Nat} (hi : i < ENTRIES) :
+    level ≤ ROOT ∧
+    (Hw.isTable (ROOT - level) (s.load p i) = true →
+      0 < level ∧ ∃ c, s.HasLevel c (level - 1) ∧ 0 < c ∧ c < s.pages ∧
+        (s.load p i &&& Hw.ADDR).toNat = s.poolIpa.toNat + c * 4096) ∧
+    (Hw.isLeaf (ROOT - level) (s.load p i) = true →
+      level = 0 ∧ Hw.global (s.load p i) = false ∧ s.load p i &&& Hw.CONTIGUOUS = 0 ∧
+        (s.load p i &&& Hw.ADDR).setWidth 65 + 4096 ≤ len.setWidth 65) :=
+  core_hw_words hinv.core hp hi
 
 example : ROOT ≤ ROOT :=
   (inv_hw_words inv_new_four (Or.inl ⟨rfl, rfl⟩) (i := 0) (by decide)).1

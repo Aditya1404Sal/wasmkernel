@@ -45,12 +45,24 @@ operand is the page's VA[55:12] (`ubfx x4, x4, #12, #44`) with the ASID (`orr x4
 the stub clears the three words and issues `dsb ish` (label 3) before it goes on to EL0.
 
 The only return to EL0 that skips `Lwk_resume` is the WFI and WFE path of `Lwk_el0_sync`, which
-takes no exit, so the host has queued nothing since the last pass. The list is built here only, so
-a further step at resume is one more element of it. -/
+takes no exit, so the host has queued nothing since the last pass. Two steps of `Lwk_resume` are not
+in the list: the `dsb ishst` it starts with (`stub.rs:209`), which makes the host's pool stores
+reach the walker (the ring-mode model, `Wall/RingSys.lean`, has it), and the local `tlbi aside1`
+after label 3 (`stub.rs:239-247`), run once after a hand-over between the CPU's two vCPUs. That one
+removes only entries of the CPU's own ASID; leaving it out only lets the cache hold more. -/
 def entry (w : Tlb.Words) (asid : Word) : List Tlbi :=
   if w.vmFlush then [.vmalle1is]
   else if w.asidFlush || decide (Tlb.MAX_PAGES < w.pages.length) then [.aside1is asid]
   else w.pages.map (.vae1is asid)
+
+/-- The TLBIs `Lwk_resume` issues for the raw data-page words `r`, as it reads them: `cbz` on
+`vm_flush`, `cbnz` on `asid_flush`, `b.hi` on a `tlbi_count` above `MAX_TLBI_PAGES`, then one
+`tlbi vae1is` for each of the first `tlbi_count` slots (none for a count of 0, `cbz x1, 3f`). For
+the words `prepare_entry` writes this is `entry` (`words_round_trip`). -/
+def resume (r : Tlb.Raw) (asid : Word) : List Tlbi :=
+  if r.vm ≠ 0 then [.vmalle1is]
+  else if r.asid ≠ 0 ∨ Tlb.MAX_PAGES < r.count.toNat then [.aside1is asid]
+  else (r.slots.take r.count.toNat).map (.vae1is asid)
 
 end Stub
 

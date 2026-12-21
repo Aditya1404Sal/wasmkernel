@@ -294,16 +294,33 @@ example : tcrOk ⟨true, true, true, true⟩ (tcr ⟨true, true, true, true⟩) 
 
 /-! L2.e ASIDs. -/
 
-/-- L2.e ASIDs. CPU `i` uses ASID `i + 1` (the ASID field of its TTBR0, `l2_ttbr_roots`): for up
-to 64 CPUs it is never 0, below 256 (it fits an 8-bit ASID, whatever TCR_EL1.AS), and no two CPUs
-share one. -/
+/-- L2.e ASIDs. Each vCPU of CPU `i`, the exit vCPU and the ring vCPU, runs with ASID `i + 1`
+(`asid i`, the ASID field of the TTBR0 both use, `l2_ttbr_roots`): for up to 64 CPUs it is never 0
+and below 256 (it fits an 8-bit ASID, whatever TCR_EL1.AS), and two vCPUs share an ASID exactly when
+they are the two vCPUs of one CPU. -/
 theorem l2_asids (cpus : Nat) (hcpus : cpus ≤ MAX_VCPUS) :
-    ∀ i < cpus, ∀ j < cpus, asid i ≠ 0 ∧ asid i < 256 ∧ (asid i = asid j → i = j) := by
-  intro i hi j hj
-  simp only [asid, MAX_VCPUS] at *
-  omega
+    ∀ i < cpus, ∀ j < cpus, ∀ v w : Vcpu,
+      (vcpuTtbr0 cpus i v >>> 48).toNat = asid i ∧ asid i ≠ 0 ∧ asid i < 256 ∧
+      (vcpuTtbr0 cpus i v >>> 48 = vcpuTtbr0 cpus j w >>> 48 ↔ i = j) := by
+  intro i hi j hj v w
+  have hai := (l2_ttbr_roots cpus i hcpus hi).2.2.1
+  have haj := (l2_ttbr_roots cpus j hcpus hj).2.2.1
+  refine ⟨hai, by simp [asid], by simp only [asid, MAX_VCPUS] at *; omega, ?_⟩
+  constructor
+  · intro h
+    have h2 := congrArg BitVec.toNat h
+    simp only [vcpuTtbr0] at h2
+    rw [hai, haj] at h2
+    simp only [asid] at h2
+    omega
+  · rintro rfl
+    rfl
 
-example : asid 63 ≠ asid 0 := fun h =>
-  absurd ((l2_asids 64 (by decide) 63 (by decide) 0 (by decide)).2.2 h) (by decide)
+example : vcpuTtbr0 64 63 .ring >>> 48 ≠ vcpuTtbr0 64 0 .exit >>> 48 := fun h =>
+  absurd ((l2_asids 64 (by decide) 63 (by decide) 0 (by decide) .ring .exit).2.2.2.mp h)
+    (by decide)
+
+example : vcpuTtbr0 64 5 .ring >>> 48 = vcpuTtbr0 64 5 .exit >>> 48 :=
+  (l2_asids 64 (by decide) 5 (by decide) 5 (by decide) .ring .exit).2.2.2.mpr rfl
 
 end Wall

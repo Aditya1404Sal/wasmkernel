@@ -120,7 +120,8 @@ with the type bits 0b11. -/
 def poolTableDesc (poolIpa : Word) (page : Nat) : Word :=
   (poolIpa + BitVec.ofNat 64 page * 4096) ||| Lane.TYPE
 
-/-- The ASID of CPU `cpu` (`ttbr0` in vcpu.rs: `index + 1`, in TTBR0 bits 48 and up). -/
+/-- The ASID of CPU `cpu` (`ttbr0` in vcpu.rs: `index + 1`, in TTBR0 bits 48 and up). Both vCPUs
+of the CPU use it: the exit vCPU and, in ring mode, the ring vCPU run with the same TTBR0. -/
 def asid (cpu : Nat) : Nat := cpu + 1
 
 /-- `ttbr0` in vcpu.rs for CPU `cpu` of `cpus`: the root of its shadow, which is the first page of
@@ -128,6 +129,16 @@ its pool (`Runner::new` gives the shadow the pool at `HostLayout::pool`), with i
 and up. -/
 def ttbr0 (cpus cpu : Nat) : Word :=
   BitVec.ofNat 64 (poolSlot cpus cpu).ipa ||| (BitVec.ofNat 64 (asid cpu) <<< 48)
+
+/-- The two vCPUs of a CPU: the exit vCPU, and the ring vCPU ring mode adds. -/
+inductive Vcpu
+  | exit
+  | ring
+  deriving DecidableEq, Repr
+
+/-- The TTBR0_EL1 vCPU `v` of CPU `cpu` runs with: `ttbr0` for both (`start_ring` in vcpu.rs builds
+the ring vCPU's with `ttbr0` too). -/
+def vcpuTtbr0 (cpus cpu : Nat) (_v : Vcpu) : Word := ttbr0 cpus cpu
 
 /-- TTBR1_EL1 as `fixed_registers` in vm.rs sets it: the first page of the tables slot. -/
 def ttbr1 : Word := BitVec.ofNat 64 tablesSlot.ipa
