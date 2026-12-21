@@ -266,9 +266,13 @@ impl Fs for HostDir {
             f();
         }
         link_at(sdir.as_fd(), &sname, ddir.as_fd(), &dname).map_err(|e| io_err(path, &e))?;
-        // A swap between the check and linkat is undone: the new name must be the file checked.
-        let made = stat_at(ddir.as_fd(), &dname).ok();
-        if made.is_none_or(|m| (m.st_dev, m.st_ino) != (want.st_dev, want.st_ino)) {
+        // A swap between the check and linkat is undone: the new name must be the file checked. The
+        // type counts too: ext4 gives a removed file's inode number to the symlink made next.
+        let same = |m: &libc::stat| {
+            (m.st_dev, m.st_ino) == (want.st_dev, want.st_ino) && is(m, libc::S_IFREG)
+        };
+        let made = stat_at(ddir.as_fd(), &dname);
+        if !made.is_ok_and(|m| same(&m)) {
             let _ = unlink_at(ddir.as_fd(), &dname, 0);
             return Err(FsError::new(
                 Errno::Eperm,
