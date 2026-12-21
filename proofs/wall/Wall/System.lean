@@ -929,8 +929,8 @@ theorem descend_some {len : Word} (va : Word) :
           show emptyBelow s1 l ≤ s1.pages - s1.next
           obtain ⟨-, -, -, -, -, hpg, -, -, -, hcase⟩ := alloc_effect hc.shape ha
           rcases hcase with ⟨ys, -, hfr, hn⟩ | ⟨hfe, -, -, hfr, hn⟩
-          · rw [emptyBelow_congr (s := s) (s' := s1) (n := l) (fun k hk => by rw [hfr k, ite_eq_right (by omega)]),
-              hpg, hn]
+          · rw [emptyBelow_congr (s := s) (s' := s1) (n := l)
+                (fun k hk => by rw [hfr k, ite_eq_right (by omega)]), hpg, hn]
             omega
           · rw [emptyBelow_congr (s := s) (s' := s1) (n := l) (fun k _ => hfr k), hpg, hn]
             rw [hfe] at hcnt
@@ -1061,7 +1061,8 @@ theorem fillGroup_words {len : Word} (mem : Word → Option Word) (table : Word)
           have hld := State.load_store' hshu page j0 d hpp' hj512
           refine ⟨State.store_shape hshu _ _ _, hpu, ?_⟩
           show (u.store page j d).load page j0 = s.load page j0 ∨
-            ∃ e', _ ∧ Lane.leafAttr (Lane.kernelLeaf len e') = some ((u.store page j d).load page j0)
+            ∃ e', _ ∧
+              Lane.leafAttr (Lane.kernelLeaf len e') = some ((u.store page j d).load page j0)
           rw [hld]
           split
           · rename_i hpj
@@ -1091,7 +1092,8 @@ theorem leafEntryFrom_nb (mem : Word → Option Word) {va va' : Word} :
     have hs : ∀ v, Lane.leafEntryFrom mem v (l + 1) t =
         (Lane.checkedAdd t (Lane.index v (l + 1) * 8)).bind fun x =>
           (Lane.load mem x).bind fun e =>
-            if (e &&& Lane.Pte.V == 0 || e &&& (Lane.Pte.R ||| Lane.Pte.W ||| Lane.Pte.X) != 0) = true
+            if (e &&& Lane.Pte.V == 0 ||
+                e &&& (Lane.Pte.R ||| Lane.Pte.W ||| Lane.Pte.X) != 0) = true
             then none
             else Lane.leafEntryFrom mem v l (Lane.ptePa e) := fun _ => rfl
     rw [hs] at h
@@ -1829,8 +1831,8 @@ theorem fill_ok (k : Cpu) {len : Word} {s : Shadow.State} (hinv : Shadow.Inv len
       obtain ⟨-, c2, hcl, hc0, hcp, hadd⟩ := htw (by rw [e, hld]; exact htb)
       rw [hld] at hadd
       have hnext : s.tableAt (untag va) (n' + 1) = some c2 := by
-        rw [Shadow.State.tableAt_succ, hp', Option.bind_some, Shadow.index_untag va (n := n') (by omega),
-          hld]
+        rw [Shadow.State.tableAt_succ, hp', Option.bind_some,
+          Shadow.index_untag va (n := n') (by omega), hld]
         exact Shadow.child_of_addr hinv.1.shape hty hadd hc0 hcp
       refine ⟨⟨show n' + 1 ≤ ROOT by omega, c2, (?_ : s.HasLevel c2 (ROOT - (n' + 1))), hadd⟩,
         fun va2 _ hpre => ?_⟩

@@ -102,7 +102,8 @@ HA = HD = 0, HPD0 = HPD1 = 0 and DS = 0; in SCTLR_EL1, M = 1, C = 1, WXN = 0 and
 the registers the lane writes. Others it cannot write also bear on AP and UXN; they are assumed
 (item 3a below). One write differs from these values: an entry that owes a flush of the whole VM
 (a CPU's first, and the first after a re-level) starts with EPD0 = 1 (`Vm::tcr_walks_off`), so no
-TTBR0 walk runs on stale walk caches before the flush; the stub sets EPD0 back to 0 after it.
+TTBR0 walk runs on stale walk caches before the flush (items 1 and 3h below); the stub sets EPD0
+back to 0 after it.
 
 Layer 3, taking access away (`shadow.rs`: `Shadow` with its fills, clears, drop for room and
 re-level, `merge` and `tlb_words`; `vcpu.rs`: `Runner`'s flushes, `set_pgd`, the flush of the VM a
@@ -118,7 +119,7 @@ the EL1 stub's TLB orders, as the specification `Stub.entry`; what Arm lets the 
 | The TLB orders. TLBI VMALLE1IS empties the TLBs; TLBI ASIDE1IS leaves no entry of the ASID but global leaves; TLBI VAE1IS leaves nothing the ASID could use for the address, walk-cache entries included, so EL0 then translates it only by a new walk from the root. | `hw_vmall_empties`, `hw_asid_removes`, `hw_va_removes`, `hw_va_fresh` | `Wall/Hw.lean` |
 | The stub. Its TLB orders for the data-page words remove everything the words ask, and for the words `tlb_words` gives an operation, everything the operation asks, whatever its page count. | `stub_entry_covers`, `stub_entry_covers_op` | `Wall/Stub.lean` |
 | Flush coverage. Every fill, range clear and clear of everything that removes or changes a leaf, or a table of a walk, returns or leaves pending an operation that covers it: the page, a flush by ASID, or a flush of the VM after a re-level. `merge` and `tlb_words` only widen an operation, and `tlb_words` turns a page list longer than 32 pages into a flush by ASID. | `coverage_fill`, `coverage_clearRange`, `coverage_clearAll`, `merge_widens`, `words_widens` | `Wall/Coverage.lean` |
-| Other CPUs. A CPU adds to the TLBs only entries of its own ASID and no global leaf: while its TTBR0 walks are on, every walk entry it could start from links a page of its own pool with the level the walk expects there, and an entry that owes a flush of the VM, when such entries may link pages of another level, starts with TTBR0 walks off and turns them on only after that flush. So each CPU's view of the lane is a run of the one-CPU model, in which other CPUs only add entries it can never use and remove entries. | `Sys.own_new`, `Smp.reach_view` | `Wall/System.lean`, `Wall/Smp.lean` |
+| Other CPUs. A CPU adds to the TLBs only entries of its own ASID and no global leaf: while its TTBR0 walks are on, every walk entry it could start from links a page of its own pool with the level the walk expects there, and an entry that owes a flush of the VM, when such entries may link pages of another level, starts with TTBR0 walks off and turns them on only after that flush. So each CPU's view of the lane is a run of the one-CPU model, in which other CPUs only add entries it can never use and remove entries. That the real CPU keeps to the model's walks off rests on items 1, 2 and 3h below. | `Sys.own_new`, `Smp.reach_view` | `Wall/System.lean`, `Wall/Smp.lean` |
 | No stale access. On a lane of any number of CPUs sharing the TLBs, while a CPU's vCPU runs, every page descriptor the CPU may translate a user address with, from a TLB entry or by a walk from TTBR0's base or from a cached walk entry, is its shadow's current leaf for the address's untagged form; where the shadow has none, the access faults. | `l3_no_stale` | `Wall/Layer3.lean` |
 | Remap and reset. A CPU made anew (at a reset, and after a remap, which needs every CPU of the lane gone) has no leaf and owes a flush of the VM, over any old pool words and whatever the TLBs still hold. While it is stopped every step keeps that flush owed; the next entry starts with TTBR0 walks off and the stub runs the flush, so when EL0 runs the CPU holds only entries filled after the flush. | `l3_remap_reset` | `Wall/Layer3.lean` |
 | The legal TLB statement. On every CPU of the lane, every access EL0 makes, at its untagged address, was allowed to the same page by kwemu's walk of the kernel's tables as some earlier fill read them, and since that fill this CPU had no flush of that page, no flush of everything, no switch of address space and no reset. | `l3_legal_tlb` | `Wall/Layer3.lean` |
@@ -144,14 +145,16 @@ No stray entry is cached before a flush. After a re-level, and in a CPU made ane
 CPU cached earlier may link pool pages that now have another level, or old words. A walk below one
 could read a leaf table as the table above it and take its words, which the guest controls, as
 table descriptors into the memory, and could then cache a global leaf, which every ASID matches, for
-any page stage 2 maps. Only a TTBR0 walk made before the stub's TLBI VMALLE1IS could do that, and an
-entry that owes that flush starts with TCR_EL1.EPD0 = 1: the CPU makes no TTBR0 walk, from the root
-or below a cached walk entry, until the stub has run TLBI VMALLE1IS and DSB ISH and cleared EPD0.
-With walks on, every walk entry a CPU starts from links a page of its own pool with its level, so
-it adds only entries of its own ASID and no global leaf (`Sys.own_new`); no two CPUs share an ASID
-(`l2_asids`), so no CPU's entries serve another, and each CPU's view of the lane is a run of the
-one-CPU model (`Smp.reach_view`). Every such run keeps one invariant (`Sys.Good`), and the three
-theorems follow from it.
+any page stage 2 maps. Only a TTBR0 walk made before the stub's TLBI VMALLE1IS could do that. While
+the vCPU is stopped the CPU makes no walk of its regime at all (item 2 below; the model has no fill
+then, `Own.hwFill` needs the vCPU running). An entry that owes that flush starts with
+TCR_EL1.EPD0 = 1, so the CPU makes no TTBR0 walk from the root (item 1) and continues none below a
+cached walk entry (item 3h, which the manual does not settle) until the stub has run TLBI
+VMALLE1IS and DSB ISH and cleared EPD0. With walks on, every walk entry a CPU starts from links a
+page of its own pool with its level, so it adds only entries of its own ASID and no global leaf
+(`Sys.own_new`); no two CPUs share an ASID (`l2_asids`), so no CPU's entries serve another, and
+each CPU's view of the lane is a run of the one-CPU model (`Smp.reach_view`). Every such run keeps
+one invariant (`Sys.Good`), and the three theorems follow from it.
 
 The layer-3 model of `Shadow`, `merge` and `tlb_words` is tested against the code: on every
 replayed trace a real `Shadow` makes the same choices as the model and leaves the same words in its
@@ -184,7 +187,7 @@ How the walls rest on these:
   makes, from the root or from a cached walk entry, reads only such words is `walks_in_pool` with
   the invariant behind `l3_no_stale`: a cached walk entry links a pool page with the level the
   walk expects there, or a flush of the VM is owed, and then the CPU makes no TTBR0 walk until the
-  stub has run it (`Sys.own_new`).
+  stub has run it (`Sys.own_new`; items 2 and 3h below).
 - The inner wall, for one translation: the lane never grants more than kwemu (the first part of
   `l1_walk_agrees`, `l1_rights`, `l1_inside`), and grants what kwemu grants up to the known
   differences (`l1_progress`, the last part of `l1_walk_agrees`). Over time: `l3_no_stale` and
@@ -206,8 +209,8 @@ Choices in the model:
 - The lane's CPUs take steps one at a time, and a CPU's entry, with its stub's TLB orders and the
   fills between them, is one step. Steps of other CPUs that a real run makes during it only add
   entries of their own ASIDs, which this CPU cannot use, or remove entries, so they could come
-  before or after it. Each CPU has one vCPU, as in exit mode; ring mode's second vCPU is not
-  modelled.
+  before or after it. This is an argument, not proven: the model has no finer interleaving. Each
+  CPU has one vCPU, as in exit mode; ring mode's second vCPU is not modelled.
 - The EL1 half's entries come from TTBR1, which gives EL0 nothing; the model lets them appear at any
   time as entries no user address matches. An address whose bits 55 to 48 are not zero is
   translated through TTBR1 (T0SZ = T1SZ = 16, TBI0 = 1, `l2_registers`), where EL0 has no right
@@ -272,15 +275,23 @@ The proofs and the tests rest on these:
    and walk caches, and TLBI (including: an invalid entry is never cached; TLBI by ASID and TLBI by
    VA without "last level" also remove walk-cache entries for that ASID or address; IS variants
    reach every core of the inner shareable domain that Hypervisor.framework runs vCPUs on; with
-   TCR_EL1.EPD0 = 1 the CPU makes no walk for an address TTBR0 translates, from the root or below a
-   walk entry it cached while EPD0 was 0, so it caches nothing for such addresses, and a write of
-   EPD0 takes effect at the next context synchronization: the vCPU's entry, the stub's ISB).
+   TCR_EL1.EPD0 = 1 a TLB miss on an address TTBR0 translates makes no walk from TTBR0's base; a
+   write of EPD0 takes effect at the next context synchronization: the vCPU's entry, the stub's
+   ISB; clearing it needs no TLBI, since its value 1 is never cached. Whether EPD0 = 1 also stops a
+   walk continued from a walk entry cached while it was 0 is item 3h, not this item).
 2. Hypervisor.framework applies stage 2 as mapped and keeps the VM's TLB state correct when it moves
    a vCPU between cores. It runs the VM's EL1&0 translation regime with stage 1 as the lane's
    SCTLR_EL1 and TCR_EL1 set it: HCR_EL2.DC = 0 (with DC = 1, stage 1 acts as off, so EL0
    addresses would be VM addresses and reach every slot stage 2 maps), HCR_EL2.TGE = 0 (with
    TGE = 1, EL0's accesses would no longer go through the stage 1 the lane sets), and no EL2
-   control changes what AP and UXN mean. The lane neither writes nor checks HCR_EL2.
+   control changes what AP and UXN mean. The lane neither writes nor checks HCR_EL2. While a vCPU
+   is stopped, the CPU makes no walk of its EL1&0 translation regime and caches nothing from it:
+   not while the host runs at EL2, which Arm's out-of-context rules forbid (D8.1.5, R_NRJPP,
+   R_FKCKH), and not while the vCPU's thread or other host code runs at host EL0 (HCR_EL2.E2H =
+   TGE = 1), which those rules do not cover, since they speak of EL2 and EL3 only; so this part is
+   an assumption about macOS and Hypervisor.framework. The model has no fill while a vCPU is
+   stopped (`Own.hwFill` needs `running`), and the paragraph on stray entries above leans on it: the
+   window a re-level opens starts while the vCPU is stopped, with its last TCR_EL1 (EPD0 = 0).
 3. The EL1 stub does what its specification in the model says: before EL0 runs after every exit,
    it runs the queued TLB operation, then `dsb ish` (its WFI and WFE path returns to EL0 without an
    exit, and the host has queued nothing since); after a flush of the whole VM it clears EPD0 only
@@ -306,7 +317,8 @@ The proofs and the tests rest on these:
 
    3c. The Lean text of Arm's rules (EL0 permissions, walks, TLB, walk caches, TLBI) is a faithful
    reading of the Arm Architecture Reference Manual. Nothing tests it; it rests on review against
-   the manual's sections, which the Lean files cite by title.
+   the manual's sections, which the Lean files cite by title. Where the manual does not settle a
+   rule the model needs, the rule is an item of its own (3h).
 
    3d. The Lean text of kwemu's `translate` (unkernel commit d972500, `src/emu/kwemu.zig`) is a
    faithful reading of it. kwemu is not in this repository, so no test checks this; it rests on
@@ -328,6 +340,23 @@ The proofs and the tests rest on these:
    clears after it (`clears_old_walks`); for the whole window up to that flush they rest on this
    rule, since a second fill can write the pages that lost their level. The three layer-3 theorems
    do not need it. Ring mode needs it until its proof.
+
+   3h. With TCR_EL1.EPD0 = 1 the CPU continues no TTBR0 walk from a walk-cache entry it cached
+   while EPD0 was 0, so it caches nothing for an address TTBR0 translates until the stub clears
+   EPD0 (`Hw.FillIf` with walks off). The manual does not settle this. The EPD0 field text
+   (D24.2.200, TCR_EL1) says a TLB miss on such an address makes no walk. But TCR_EL1's
+   description lets EPD0's value 0 be cached in a TLB, and a TLB entry includes walk caches (D8.16,
+   R_RVJDB); it asks for TLB invalidation after such a field changes (D8.17, R_VNRFW), without
+   which the CPU may act on the old value (K1.2.3). Here the only TLBI that would do that is the
+   stub's TLBI VMALLE1IS, the one that ends the window. Linux's KVM relies on the same reading in
+   its workaround for CPUs with the speculative-AT errata: it sets EPD0 and EPD1, then ISB, with no
+   TLBI, to stop walks. Not tested: the lane's tests check TCR_EL1 and the stub's order, not what
+   the CPU caches. A lane of one CPU does not need it (an argument, not a Lean proof): whatever
+   that CPU caches before the stub's TLBI VMALLE1IS, that TLBI removes before EL0 runs, and the
+   stub touches no TTBR0 address. With two or more CPUs, the reading for the real CPU of
+   `Sys.own_new` and `Smp.reach_view` rests on it, and through them that of the three layer-3
+   theorems on such a lane and of the outer wall against the lane's own slots. The outer wall
+   against the host and other sandboxes does not: stage 2 bounds every walk.
 4. The host Rust code outside the modelled functions is memory-safe and checks every guest address
    through `GuestView` (tested by the existing suites, not proven).
 5. wasmtime isolates the guest kernel's wasm, as it does without the lane.
@@ -346,18 +375,19 @@ Also read from the code, and not proven; tested only where an item says so:
   words are tested for that page count among others).
 - `prepare_entry` writes the words `tlb_words` returns into the CPU's data page (`tlb_words` itself
   is tested).
-- An entry that owes a flush of the VM, the data page's `vm_flush` word set, starts with TCR_EL1.EPD0
-  = 1 (`Runner::enter`, `Vm::tcr_walks_off`), and the stub runs TLBI VMALLE1IS, DSB ISH, then clears
-  EPD0 and runs ISB, with only loads and stores through SP (its data page, through TTBR1) and no DC
-  or IC by address before. The model has it as `Own.enter` and `StubRun`. Checked by the lane's
-  tests, not proven: `the_stub_turns_ttbr0_walks_on_only_after_the_vm_flush` (`src/stub.rs`) reads
-  the stub's code; `an_entry_owing_a_vm_flush_starts_with_ttbr0_walks_off` (`tests/engine.rs`)
-  reads TCR_EL1 through `test_tcr` and counts entries through `test_vm_flush_probe`.
-- `Runner`'s TLB bookkeeping, as the system model (`Sys.Step`) has it: `Runner::new` starts with a
-  pending flush of the VM; `flush` and `set_pgd` merge what `clear_range` and `clear_all` return into
-  the pending operation; `fill` merges an upgrade's page; `prepare_entry` runs its code-page range
-  clears, then gives the stub the pending operation merged with what `take_pending` returns. Only
-  the first, for a CPU made after a remap, is checked, by the remap test above.
+- An entry that owes a flush of the VM, the data page's `vm_flush` word set, starts with
+  TCR_EL1.EPD0 = 1 (`Runner::enter`, `Vm::tcr_walks_off`), and the stub runs TLBI VMALLE1IS, DSB
+  ISH, then clears EPD0 and runs ISB, with only loads and stores through SP (its data page, through
+  TTBR1) and no DC or IC by address before. The model has it as `Own.enter` and `StubRun`. Checked
+  by the lane's tests, not proven: `the_stub_turns_ttbr0_walks_on_only_after_the_vm_flush`
+  (`src/stub.rs`) reads the stub's code; `an_entry_owing_a_vm_flush_starts_with_ttbr0_walks_off`
+  (`tests/engine.rs`) reads TCR_EL1 through `test_tcr` and counts entries through
+  `test_vm_flush_probe`.
+- `Runner`'s TLB bookkeeping, as the system model (`Sys.Own`) has it: `Runner::new` starts with a
+  pending flush of the VM; `flush` and `set_pgd` merge what `clear_range` and `clear_all` return
+  into the pending operation; `fill` merges an upgrade's page; `prepare_entry` runs its code-page
+  range clears, then gives the stub the pending operation merged with what `take_pending` returns.
+  Only the first, for a CPU made after a remap, is checked, by the remap test above.
 - Each CPU's shadow is made over that CPU's own pool slot (`Runner::new`), and the vCPU's TTBR0 is
   built from that shadow's root. (That a new `Shadow`'s root is its pool's first page is asserted
   for every trace.)

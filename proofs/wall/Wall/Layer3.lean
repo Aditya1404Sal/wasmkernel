@@ -115,10 +115,11 @@ example (K : Smp.Cpus) {L : Smp.State K.n} (h : Smp.Reach K L) (i : Fin K.n)
   cases hnone
 
 /-! A trace of CPU 0 of a two-CPU lane, each CPU with a shadow pool of four pages (`Shadow::new`
-needs more pages than levels); CPU 1 is made and does nothing. The kernel's memory of 32 KiB holds tables at 0, 0x1000, 0x2000 and 0x3000 that
-map the user page at 0x40_0000 to the page at 0x4000 with PTE 0x10d7 (page 4 with V, R, W, U, A
-and D). The kernel switches to those tables, the CPU fills 0x40_0000 for a read, enters, and EL0
-reads the page through a walk from TTBR0's base. -/
+needs more pages than levels); CPU 1 is made and does nothing. The kernel's memory of 32 KiB
+holds tables at 0, 0x1000, 0x2000 and 0x3000 that map the user page at 0x40_0000 to the page at
+0x4000 with PTE 0x10d7 (page 4 with V, R, W, U, A and D). The kernel switches to those tables,
+the CPU fills 0x40_0000 for a read, enters, and EL0 reads the page through a walk from TTBR0's
+base. -/
 
 namespace L3Example
 

@@ -323,9 +323,12 @@ inductive Fill (c : Cache) (pool : Word → Option Word) (root asid : Word) : Ca
 0), as `Fill` says, or off (EPD0 = 1): then it makes no walk for an address TTBR0 translates, from
 the root or below a walk entry it holds, so it adds nothing.
 
-Arm ARM (DDI 0487), the TCR_EL1 description (EPD0, bit 7: when 1, a TLB miss on a virtual address
-that is translated using TTBR0_EL1 generates a Translation fault, and no translation table walk is
-performed). -/
+Arm ARM (DDI 0487), D24.2.200 TCR_EL1 (EPD0, bit 7: when 1, a TLB miss on a virtual address that is
+translated using TTBR0_EL1 generates a Translation fault, and no translation table walk is
+performed). That gives no walk from the root. That no walk continues below a walk entry cached while
+EPD0 was 0 the manual does not settle: TCR_EL1 lets EPD0 = 0 be cached in a TLB, walk caches
+included (D8.16, R_RVJDB), and asks for TLB invalidation after such a field changes (D8.17,
+R_VNRFW; K1.2.3). That half is an assumption of its own, 3h in docs/wall.md. -/
 def FillIf : Bool → Cache → (Word → Option Word) → Word → Word → Cache → Prop
   | true, c, pool, root, asid, c' => Fill c pool root asid c'
   | false, c, _, _, _, c' => c' = c

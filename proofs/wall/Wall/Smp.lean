@@ -62,10 +62,12 @@ def fresh (K : Cpus) (len : Word) (mem : Word → Word) (c : Hw.Cache)
   { len, mem, cache := c, cpu := fun i => Local.of (Sys.State.fresh (K.k i) len mem (old i) c []) }
 
 /-- Leaf entry `e` serves no user address, under any ASID: an entry of the upper half. -/
-def NoUserLeaf (e : Hw.LeafEntry) : Prop := ∀ asid va, Hw.inRange va = true → e.usable asid va = false
+def NoUserLeaf (e : Hw.LeafEntry) : Prop :=
+  ∀ asid va, Hw.inRange va = true → e.usable asid va = false
 
 /-- No walk for a user address starts below walk entry `w`, under any ASID. -/
-def NoUserWalk (w : Hw.WalkEntry) : Prop := ∀ asid va, Hw.inRange va = true → w.covers asid va = false
+def NoUserWalk (w : Hw.WalkEntry) : Prop :=
+  ∀ asid va, Hw.inRange va = true → w.covers asid va = false
 
 /-- What can happen to the lane. -/
 inductive Step (K : Cpus) : State K.n → State K.n → Prop
@@ -127,7 +129,8 @@ theorem asid_ne (K : Cpus) {i j : Fin K.n} (hj : j ≠ i) : (K.k j).asid ≠ (K.
 /-- Each CPU's view of a reachable lane state is a state the one-CPU model reaches: another CPU's
 step writes the memory and adds only entries of that CPU's ASID and no global leaf, which this CPU
 can never use. -/
-theorem reach_view {K : Cpus} {L : State K.n} (h : Reach K L) : ∀ j, Sys.Reach (K.k j) (L.view j) := by
+theorem reach_view {K : Cpus} {L : State K.n} (h : Reach K L) :
+    ∀ j, Sys.Reach (K.k j) (L.view j) := by
   induction h with
   | init len mem c old hsize hrows =>
     intro j
