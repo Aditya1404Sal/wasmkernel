@@ -1170,8 +1170,7 @@ theorem Act.stores_map (l : List Store) : Act.stores (l.map .store) = l := by
   | cons a l ih => simp [Act.stores, ih]
 
 /-- `descendStores` with the `dsb ishst` `Shadow::alloc` runs after it zeroes a new table page
-(shadow.rs:752-757 in lane commit 6fe1b27): the zeros reach every walker before the store that
-links the page. -/
+(`shadow.rs:767-772`): the zeros reach every walker before the store that links the page. -/
 def descendActs (va : Word) : State → Nat → Nat → List Act
   | _, 0, _ => []
   | s, l + 1, page =>

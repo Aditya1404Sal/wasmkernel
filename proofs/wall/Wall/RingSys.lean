@@ -19,17 +19,17 @@ alone is the case in which no step starts ring mode. A store to the tables is ob
 only after a DSB run by the PE that made it (Arm ARM (DDI 0487), D8.2.6, R_SPVBD). The host changes
 the pool by 64-bit stores (`Wall/Stores.lean`): each host operation adds the image after each of its
 stores to `seen`, and `none` for each `dsb ishst` it runs among them (`Op.acts`: `Shadow::alloc`'s,
-shadow.rs:752-757 in lane commit 6fe1b27, between a new table page's zeros and the store that links
-it).
+`shadow.rs:767-772`, added in commit 6fe1b27, between a new table page's zeros and the store that
+links it).
 A fill reads one image of `seen`, each entry single-copy atomically (B2.2.1); a walk whose entries
 come from different images is several fills, joined by the walk entries they cache. The host's
 barriers keep walks from going back past them (`SeenFill`). `seen` becomes the current image alone
 at a DSB after which no walk reads an older one: the kernel thread's `dsb ishst` before it answers
-or hands over (`Runner::answer`, vcpu.rs:692-697 in 6fe1b27, after the last pool and data-page store
-of the event and before the answer's compare-and-swap or the hand's store), and at an exit entry the
-stub's `dsb ishst` (`stub.rs:209`), on the PE of the host thread that made the stores. The
-`dsb ishst` before `hv_vcpu_run` (vcpu.rs:989-994 in 6fe1b27) covers only a move of that thread
-after it; a move between the stores and a DSB rests on assumption 2 in docs/wall.md.
+or hands over (`Runner::answer`, `vcpu.rs:692-697`, after the last pool and data-page store of the
+event and before the answer's compare-and-swap or the hand's store), and at an exit entry the stub's
+`dsb ishst` (`stub.rs:209`), on the PE of the host thread that made the stores. The `dsb ishst`
+before `hv_vcpu_run` (`vcpu.rs:988-993`) covers only a move of that thread after it; a move between
+the stores and a DSB rests on assumption 2 in docs/wall.md.
 
 Steps: the host operations (only with the exit vCPU stopped, and the ring vCPU parked or spinning on
 a posted or withdrawn event; while it may walk, only fills that do not re-level); the exit vCPU's
@@ -259,7 +259,7 @@ inductive Own (k : Cpu) : State → State → Prop
       Own k st { st.publish with seen := [some st.publish.shadow] }
   /-- Ring mode's (5) for orders that flush the VM: `prepare_entry` has published them, so from here
   only the data page owes the flush, and the kernel thread runs no entry. It leaves the ring
-  (`leave_ring`: `withdraw`, `park` and `reclaimStop`, vcpu.rs:364-370 in 6fe1b27), and the orders
+  (`leave_ring`: `withdraw`, `park` and `reclaimStop`, `vcpu.rs:364-370`), and the orders
   stay unrun until the exit entry merges them; the kernel may run, and the host fill and flush,
   before that. No barrier runs, so `seen` stays. -/
   | publishVm {st : State} :
