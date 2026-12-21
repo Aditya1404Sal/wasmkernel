@@ -15,9 +15,9 @@ mkdir -p "$logs"
 log=$logs/$name.log
 say() { echo "$*" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 
-# The ring latency test needs a quiet machine, so it never runs beside others.
+# The ring latency test (a_ring_round_trip...) needs a quiet machine, so it never runs beside others.
 cargo test --no-fail-fast "$@" -- --show-output --test-threads="$threads" \
-	--skip a_ring_round_trip_is_under_half_an_exit >"$log" 2>&1
+	--skip a_ring_round_trip >"$log" 2>&1
 code=$?
 failed=$(sed -nE 's/^test (.*) \.\.\. FAILED$/\1/p' "$log" | sort -u)
 if [ $code -ne 0 ] && [ -z "$failed" ]; then
