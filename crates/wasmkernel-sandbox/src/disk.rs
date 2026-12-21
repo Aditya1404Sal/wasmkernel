@@ -117,6 +117,9 @@ pub(crate) fn make(path: &Path, mib: u32) -> io::Result<()> {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn sparse_copy(from: &Path, to: &Path) -> io::Result<()> {
     const CHUNK: usize = 1 << 20;
+    /// ext4's block: a smaller step saves nothing, a larger one stores zeros around small blocks.
+    const BLOCK: usize = 4096;
+    let is_zero = |b: &[u8]| b.iter().all(|b| *b == 0);
     let mut src = File::open(from)?;
     let mut dst = File::create(to)?;
     let mut buf = vec![0u8; CHUNK];
@@ -131,10 +134,20 @@ fn sparse_copy(from: &Path, to: &Path) -> io::Result<()> {
         if got == 0 {
             break;
         }
-        if buf[..got].iter().all(|b| *b == 0) {
-            dst.seek(SeekFrom::Current(got as i64))?;
-        } else {
-            dst.write_all(&buf[..got])?;
+        // Neighbouring blocks of one kind go in one seek or one write.
+        let mut at = 0;
+        while at < got {
+            let zero = is_zero(&buf[at..got.min(at + BLOCK)]);
+            let mut end = got.min(at + BLOCK);
+            while end < got && is_zero(&buf[end..got.min(end + BLOCK)]) == zero {
+                end = got.min(end + BLOCK);
+            }
+            if zero {
+                dst.seek(SeekFrom::Current((end - at) as i64))?;
+            } else {
+                dst.write_all(&buf[at..end])?;
+            }
+            at = end;
         }
         if got < CHUNK {
             break;
@@ -328,6 +341,34 @@ mod tests {
         );
         assert!(allocated_bytes(&dst).unwrap() < 4 << 20);
         assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), old);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A new ext4 has a few small blocks far apart; each must not cost the copy a whole read.
+    #[test]
+    fn sparse_copy_of_small_blocks_far_apart_stays_small() {
+        let d = dir("sparse-blocks");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        let f = File::create(&src).unwrap();
+        f.set_len((64 << 20) + 100).unwrap();
+        let put = |at: u64, bytes: &[u8]| {
+            std::os::unix::fs::FileExt::write_all_at(&f, bytes, at).unwrap();
+        };
+        for mib in (0..64).step_by(4) {
+            put((mib << 20) + (300 << 10), &[7; 4096]);
+        }
+        put((64 << 20) + 99, &[9]);
+        drop(f);
+        sparse_copy(&src, &dst).unwrap();
+        assert!(
+            fs::read(&src).unwrap() == fs::read(&dst).unwrap(),
+            "bytes differ"
+        );
+        let (from, to) = (
+            allocated_bytes(&src).unwrap(),
+            allocated_bytes(&dst).unwrap(),
+        );
+        assert!(to <= from + (1 << 20), "{to} against {from}");
         let _ = fs::remove_dir_all(&d);
     }
 
