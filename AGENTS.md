@@ -2857,6 +2857,13 @@ The second-to-last test line runs the `wall_` vector tests of `wasmkernel-lane`
 cover, also run from `proofs/wall/`: `lake build`, which must print no
 warning, and `lake exe wall-vectors --check`, which must exit 0.
 
+GitHub runs the lines above on Linux arm64 for each pull request and each push to
+main (`.github/workflows/ci.yml`), without the ring latency test, and the Golem
+tool's checks. `scripts/check-tests.sh NAME THREADS CARGO_TEST_ARGS...` runs one
+test line with the full check's rules for skips and for failed tests; use it on a Mac
+too. The lane's machine tests need an arm64 Mac, so CI does not run them. The kernel
+set and the test files come from the release `test-files-1`.
+
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
 
 On macOS, `cargo test` runs through `scripts/macos-sign-run.sh`, which signs test binaries and the CLI with the hypervisor entitlement.

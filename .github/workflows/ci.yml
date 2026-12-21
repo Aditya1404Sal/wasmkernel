@@ -24,6 +24,9 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # The tests compile and run a kernel: unoptimized they take hours on a small machine. The debug
+  # assertions and the overflow checks stay on.
+  CARGO_PROFILE_DEV_OPT_LEVEL: 2
   # The check's release tests build without the shipping profile's slow link.
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
@@ -69,7 +72,7 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -85,6 +88,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.part }}
+          cache-on-failure: true
       - name: kernel set and test files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -127,11 +131,13 @@ jobs:
           done
       - name: core tests
         if: matrix.part == 'core'
-        run: scripts/check-tests.sh core 4 -p wasmkernel --all-features
+        timeout-minutes: 60
+        run: scripts/check-tests.sh core 2 -p wasmkernel --all-features
       - name: every other crate's tests
         if: matrix.part == 'crates'
+        timeout-minutes: 60
         run: >-
-          scripts/check-tests.sh crates 4 --workspace --exclude wasmkernel-guest --exclude wasmkernel
+          scripts/check-tests.sh crates 2 --workspace --exclude wasmkernel-guest --exclude wasmkernel
           --all-features
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
