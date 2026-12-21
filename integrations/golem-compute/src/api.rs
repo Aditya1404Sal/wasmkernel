@@ -5,9 +5,11 @@
 //! here, so it tests on the host.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use golem_rust::http::Uri;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -82,15 +84,37 @@ const CREATE_DEADLINE_MS: u64 = 660_000;
 const DEADLINE_MS: u64 = 60_000;
 const JSON: &str = "application/json";
 
-/// The server's base URL, from `--server` or the default, without a trailing `/`.
+/// The server's base URL, from `--server` or the default, without a trailing `/`. The key goes
+/// to this server, so plain `http://` is for a loopback host only.
 pub fn base_url(server: Option<&str>) -> Result<String, ComputeError> {
     let url = server.unwrap_or(DEFAULT_SERVER).trim_end_matches('/');
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(ComputeError::OutOfRange(format!(
-            "--server must be an http:// or https:// URL, not {url:?}"
-        )));
+    let refused = |why: &str| ComputeError::OutOfRange(format!("--server {url:?} {why}"));
+    let uri = Uri::try_from(url).map_err(|_| refused("is not a URL"))?;
+    let Some(authority) = uri.authority() else {
+        return Err(refused("must be an http:// or https:// URL"));
+    };
+    if authority.as_str().contains('@') {
+        return Err(refused("must not carry a user name"));
     }
-    Ok(url.to_string())
+    match uri.scheme_str() {
+        Some("https") => Ok(url.to_string()),
+        Some("http") if is_loopback(authority.host()) => Ok(url.to_string()),
+        Some("http") => Err(refused(
+            "is plain http:// to a host that is not loopback (127.0.0.0/8, ::1 or localhost): \
+             use https://, since the account's key goes to that server",
+        )),
+        _ => Err(refused("must be an http:// or https:// URL")),
+    }
+}
+
+/// `localhost`, or an IP literal in 127.0.0.0/8 or `[::1]`.
+fn is_loopback(host: &str) -> bool {
+    let ip = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    host.eq_ignore_ascii_case("localhost")
+        || ip
+            .unwrap_or(host)
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn create_body(c: &Create) -> Vec<u8> {
@@ -720,6 +744,45 @@ mod tests {
             base_url(Some("ftp://h")),
             Err(ComputeError::OutOfRange(_))
         ));
+    }
+
+    #[test]
+    fn plain_http_goes_only_to_a_loopback_server() {
+        for ok in [
+            "http://127.0.0.1:7878",
+            "http://127.0.0.2:7878/",
+            "http://[::1]:7878",
+            "http://localhost:7878",
+            "http://LOCALHOST",
+            "https://compute.example.com",
+            "https://203.0.113.7:8443",
+        ] {
+            assert_eq!(base_url(Some(ok)).unwrap(), ok.trim_end_matches('/'));
+        }
+        for refused in [
+            "http://192.168.1.20:7878",
+            "http://10.0.0.1",
+            "http://compute.example.com",
+            "http://203.0.113.7:7878",
+            "http://[::ffff:127.0.0.1]:7878",
+            "http://localhost.example.com",
+            "http://127.0.0.1@attacker.example",
+            "https://127.0.0.1@attacker.example",
+            "127.0.0.1:7878",
+            "http://",
+        ] {
+            let e = base_url(Some(refused)).unwrap_err();
+            assert!(matches!(e, ComputeError::OutOfRange(_)), "{refused}: {e:?}");
+        }
+        assert_eq!(
+            base_url(Some("http://compute.example.com")).unwrap_err(),
+            ComputeError::OutOfRange(
+                "--server \"http://compute.example.com\" is plain http:// to a host that is not \
+                 loopback (127.0.0.0/8, ::1 or localhost): use https://, since the account's key \
+                 goes to that server"
+                    .into()
+            )
+        );
     }
 
     #[test]

@@ -163,9 +163,9 @@ impl From<&ComputeError> for ComputeError {
 pub trait Compute {
     /// Creates a sandbox and starts it. Without `--name` the server picks a unique name
     /// (`sb-` and 8 hex digits); a name that exists is an error. A setting left out takes its
-    /// default; one over the plan's cap is an error that names the cap. A temporary sandbox is
-    /// deleted after `--idle-minutes` without a call; `--keep` makes one that stays until
-    /// `delete`.
+    /// default, lowered to the plan's cap when the cap is smaller; one given over the plan's cap
+    /// is an error that names the cap. A temporary sandbox is deleted after `--idle-minutes`
+    /// without a call; `--keep` makes one that stays until `delete`.
     #[command(annotations(
         read_only = false,
         destructive = false,
@@ -222,8 +222,9 @@ pub trait Compute {
     /// Runs a shell script in a sandbox, as root unless `--as-user`, and waits for its end or
     /// its time limit. Returns how it ended (`status`, `signal`, `timed_out` or `interrupted`,
     /// with the code), stdout and stderr as text (marked binary when not UTF-8), whether the
-    /// output was cut, how long it ran, and the hosts the sandbox's network refused. A non-zero
-    /// exit is a result, not an error.
+    /// output was cut, how long it ran, and the hosts the sandbox's network refused. A connect
+    /// to an IP address or a private address is refused too but never shows in `blocked`: the
+    /// script only sees its connect fail. A non-zero exit is a result, not an error.
     #[command(annotations(
         read_only = false,
         destructive = false,

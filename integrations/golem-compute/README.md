@@ -41,6 +41,21 @@ request has one. In the acceptance, Golem was killed during a `run` and during a
 the restart each call was sent again with the same key, the server ran it once, and the agent got
 the first answer.
 
+## The key and `--server`
+
+The key goes to whatever `--server` names, and the agent fills `--server` on each call, so a
+model steered by text in a sandbox's output can name any server. Bound it in the agent's
+permission card:
+
+- The card's network grant must pin the server's host and port
+  (`network() @ ?agent : connect : <host>:<port>`, as in Acceptance below). Golem checks each
+  HTTP send against the card's grants, so the key can reach only the hosts the card allows.
+- Never use Golem's default card with this tool: its network grant is a wildcard, so an agent
+  could send the key to any server.
+- The tool refuses plain `http://` to a host that is not loopback (127.0.0.0/8, `::1` or
+  `localhost`), so the key never crosses a network in clear text. `https://` may name any
+  host: there the card is the only bound.
+
 ## Acceptance
 
 `acceptance/` runs the spec's eight scenarios on a local Golem: `config.toml` is the
@@ -57,7 +72,7 @@ kernel set's folder filled in.
 - `golem-cli` takes the topmost `golem.yaml` above its folder, so build and deploy the agent with
   `-A acceptance/agent/golem.yaml`.
 - An agent that calls the tool with its key in the secret `compute_key` needs these five card
-  lines (`127.0.0.1:7878` is the server):
+  lines (`127.0.0.1:7878` is the server, pinned as the section above asks):
 
   ```
   tool(?component/compute) @ ?agent : invoke : *
@@ -66,3 +81,39 @@ kernel set's folder filled in.
   secret(?env) @ ?agent : hold : compute_key
   secret(?env) @ ?agent : reveal : compute_key
   ```
+
+### A local Golem without npm
+
+The acceptance ran on a Golem built from source at b1031f68. Its `cargo make` tasks also build
+the three built-in tools that need npm, so build it without them:
+
+1. In the Golem checkout, build the server and the CLI with plain cargo:
+   `cargo build -p golem --bin golem -p golem-cli --bin golem-cli`.
+2. Build the five Rust built-ins with that `golem-cli`, in each of `builtin-tools/bash`,
+   `builtin-tools/filesystem-tools`, `builtin-tools/python`, `builtin-tools/web-fetch` and
+   `plugins/otlp-exporter`: `golem-cli build -P release --force-build --yes`, then
+   `golem-cli exec -P release copy`, which puts the `.wasm` where the server looks
+   (`builtin-artifacts.json`). `python` and `web-fetch` need `GOLEM_RUST_PATH` set to the
+   checkout's `sdks/rust/golem-rust`.
+3. The three npm built-ins, `git_tool`, `javascript_tools` and `typescript_tools`, need npm. The
+   published v1.6.1 components do not provision at b1031f68 (their `golem:agent/guest` is
+   older). Without npm, build Rust stand-ins (`wasm32-wasip2` components made with
+   `golem-rust`'s `tool_definition`) with the same tool names and versions as their sources
+   at that commit: `git` 0.1.15 (`builtin-tools/git`), `node` 0.1.10 and `npm` and `npx`
+   10.9.9+golem.9 (`builtin-tools/js-ts-tools/javascript-tools`), and `tsc` 5.9.2+golem.9
+   (`builtin-tools/js-ts-tools/typescript-tools`). A stand-in only answers that the tool is
+   not there; no scenario uses these tools. Point the server's config at them:
+
+   ```toml
+   [advanced.registry_service.builtin_artifacts.source_overrides.git_tool]
+   url = "file:///path/to/stand-ins/git_tool.wasm"
+
+   [advanced.registry_service.builtin_artifacts.source_overrides.javascript_tools]
+   url = "file:///path/to/stand-ins/javascript_tools.wasm"
+
+   [advanced.registry_service.builtin_artifacts.source_overrides.typescript_tools]
+   url = "file:///path/to/stand-ins/typescript_tools.wasm"
+   ```
+
+4. Start it with `golem server run --data-dir <folder> --config <that config>` (add
+   `--clean --yes` for a fresh start).
