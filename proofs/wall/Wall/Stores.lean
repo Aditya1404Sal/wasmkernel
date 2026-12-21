@@ -10,7 +10,9 @@ pool one 64-bit word at a time (`store`, a Release store; `zero` is `ENTRIES` st
 ring mode the ring vCPU's walker may read the pool between any two of them. `fillStores`,
 `clearRangeStores` and `clearAllStores` list the stores of a fill, a range clear and a clear of the
 whole tree in the code's order; applying a list gives the operation's pool (`stores_apply`).
-`ring_fill_walks` says what a walk meets at the pool image after every prefix of them.
+`Op.acts` adds the `dsb ishst` that `Shadow::alloc` runs between a new table page's zeros and the
+store that links it. `ring_fill_walks` says what a walk meets at the pool image after every prefix
+of the stores.
 `would_relevel_exact` and `fill_keeps_levels` tie the ring's re-level stop (`would_relevel`) to
 `leafTable`.
 -/
@@ -1142,6 +1144,134 @@ theorem op_covers {len : Word} {s : State} (hinv : Inv len s) {op : Op} (hok : o
     exact covers_zeros hinv.core (fun p k h => ((clearAll_spec hinv.core).2.1 p k).mpr h)
       (clearAllStores_zero s)
 
+/-! The host's barriers among the stores. -/
+
+/-- What the host does to the pool: a 64-bit store, or a `dsb ishst` on its core. -/
+inductive Act
+  | store (st : Store)
+  | dsb
+  deriving DecidableEq, Repr
+
+/-- The stores among `l`, in order. -/
+def Act.stores : List Act → List Store
+  | [] => []
+  | .store st :: l => st :: Act.stores l
+  | .dsb :: l => Act.stores l
+
+theorem Act.stores_append (l₁ l₂ : List Act) :
+    Act.stores (l₁ ++ l₂) = Act.stores l₁ ++ Act.stores l₂ := by
+  induction l₁ with
+  | nil => rfl
+  | cons a l ih => cases a <;> simp [Act.stores, ih]
+
+theorem Act.stores_map (l : List Store) : Act.stores (l.map .store) = l := by
+  induction l with
+  | nil => rfl
+  | cons a l ih => simp [Act.stores, ih]
+
+/-- `descendStores` with the `dsb ishst` `Shadow::alloc` runs after it zeroes a new table page
+(shadow.rs:752-757 in lane commit 993e807): the zeros reach every walker before the store that
+links the page. -/
+def descendActs (va : Word) : State → Nat → Nat → List Act
+  | _, 0, _ => []
+  | s, l + 1, page =>
+    let i := (Lane.index va (l + 1)).toNat
+    match s.child (s.load page i) with
+    | some c => descendActs va s l c
+    | none =>
+      match s.alloc l with
+      | (_, none) => []
+      | (s1, some c) =>
+        (zeroStores c).map .store ++ .dsb :: .store ⟨page, i, Fence.poolTableDesc s1.poolIpa c⟩ ::
+          descendActs va (s1.store page i (Fence.poolTableDesc s1.poolIpa c)) l c
+
+theorem descendActs_stores (va : Word) : ∀ (l : Nat) (s : State) (page : Nat),
+    Act.stores (descendActs va s l page) = descendStores va s l page := by
+  intro l
+  induction l with
+  | zero => intro _ _; rfl
+  | succ l ih =>
+    intro s page
+    simp only [descendActs, descendStores]
+    split
+    · exact ih _ _
+    · split
+      · rfl
+      · rw [Act.stores_append, Act.stores_map]
+        simp only [Act.stores, ih]
+
+/-- `fillStores` with `alloc`'s barriers, in the code's order. -/
+def fillActs (mem : Word → Option Word) (len pgd va : Word) (a : Access) (s : State) :
+    List Act :=
+  match Lane.leafEntry mem pgd va with
+  | none => []
+  | some (table, e) =>
+    let w := Lane.kernelLeaf len e
+    match (Lane.leafAttr w).filter (fun _ => w.allows a) with
+    | none => []
+    | some want =>
+      (preStores s va).map .store ++ descendActs va (midOf s va) ROOT 0 ++
+        List.map Act.store (match leafTable.descend va (midOf s va) ROOT 0 with
+          | (_, none) => []
+          | (t, some page) =>
+            ⟨page, (Lane.index va 0).toNat, want⟩ ::
+              groupStores mem len table page (Lane.index va 0).toNat
+                (List.range' ((Lane.index va 0).toNat / BATCH * BATCH) BATCH)
+                (t.store page (Lane.index va 0).toNat want))
+
+theorem fillActs_stores (mem : Word → Option Word) (len pgd va : Word) (a : Access)
+    (s : State) : Act.stores (fillActs mem len pgd va a s) = fillStores mem len pgd va a s := by
+  unfold fillActs fillStores
+  split
+  · rfl
+  · dsimp only
+    split
+    · rfl
+    · rw [Act.stores_append, Act.stores_append, Act.stores_map, descendActs_stores,
+        Act.stores_map]
+
+/-- The operation's stores and the host's barriers among them, in the code's order. Only a fill
+has barriers: one after each new table page's zeros. -/
+def Op.acts (len : Word) (s : State) : Op → List Act
+  | .fill mem pgd va a => fillActs mem len pgd va a s
+  | .clearRange b e => (clearRangeStores b e s).map .store
+  | .clearAll => (clearAllStores s).map .store
+
+theorem acts_stores (len : Word) (s : State) (op : Op) :
+    Act.stores (op.acts len s) = op.stores len s := by
+  cases op with
+  | fill mem pgd va a => exact fillActs_stores mem len pgd va a s
+  | clearRange b e => exact Act.stores_map _
+  | clearAll => exact Act.stores_map _
+
+/-- The pool images during `l` from `u`, oldest first: the image after each store, and `none` for
+each barrier. -/
+def actImages : State → List Act → List (Option State)
+  | _, [] => []
+  | u, .store st :: l =>
+    some (u.store st.page st.index st.value) :: actImages (u.store st.page st.index st.value) l
+  | u, .dsb :: l => none :: actImages u l
+
+/-- Each image during `l` is the image after a prefix of `l`'s stores, so `ring_fill_walks`
+applies to it. -/
+theorem actImages_prefix : ∀ (l : List Act) (s img : State), some img ∈ actImages s l →
+    ∃ n, img = s.apply ((Act.stores l).take n) := by
+  intro l
+  induction l with
+  | nil => intro _ _ h; cases h
+  | cons a l ih =>
+    intro s img h
+    cases a with
+    | store st =>
+      rcases List.mem_cons.mp h with h | h
+      · exact ⟨1, by cases h; rfl⟩
+      · obtain ⟨n, hn⟩ := ih _ _ h
+        exact ⟨n + 1, by rw [hn]; rfl⟩
+    | dsb =>
+      rcases List.mem_cons.mp h with h | h
+      · cases h
+      · exact ih _ _ h
+
 end Wall.Shadow
 
 namespace Wall
@@ -1164,9 +1294,10 @@ root at level 0, or the table below a walk entry that agreed with the shadow bef
 as `WalkOk` says) and ends in a leaf, ends in the shadow's leaf for `va` before the operation or
 after it.
 
-The image is one prefix of the stores, each word whole, old or new: that the walker reads each
-64-bit word single-copy atomically and sees the stores in their order is assumption 3i in
-`docs/wall.md`. -/
+The image is one prefix of the stores, each word whole, old or new: a walk reads each entry
+single-copy atomically, as the host's aligned 64-bit stores are (Arm ARM (DDI 0487), B2.2.1). A
+walk whose words come from different images is, in `Wall/RingSys.lean`, fills from several images
+joined by the walk entries they cache. -/
 theorem ring_fill_walks {len : Word} {s : State} (hinv : Inv len s) {op : Op} (hok : op.Ok s)
     (n : Nat) :
     (∀ {va : Word} {k : Nat} {t : Word} {k' : Nat} {t' : Word} {p : Nat},
@@ -1342,6 +1473,11 @@ example : (s0.apply ((op.stores 0x10000 s0).take 513)).load 0 0 =
     (s0.apply ((op.stores 0x10000 s0).take 513)).load 1 0 = 0 := by
   native_decide
 
+/-- In `Op.acts` the barrier comes between page 1's zeros and the store that links it. -/
+example : (op.acts 0x10000 s0)[512]? = some .dsb ∧
+    (op.acts 0x10000 s0)[513]? = some (.store ⟨0, 0, Fence.poolTableDesc 0x4000_0000 1⟩) := by
+  native_decide
+
 theorem op_ok : op.Ok s0 := by
   show s0.wouldRelevel 0x40_0000 = false
   native_decide
@@ -1360,9 +1496,9 @@ example {va : Word} (hva : Hw.inRange va = true) {k' : Nat} {t' d : Word}
   (ring_fill_walks inv_new_four op_ok 513).2 op_keeps hva (Nat.zero_le _) rfl (by decide) hw hr
     hl
 
-/-- The traces' re-level: a five-page shadow, fills of 0x40_0000 and 0x60_0000, a clear of
-everything, a fill of 0x40_0000 again. A fill of 0x4000_0000 then needs a table of a level with no
-free page while another level still has one. -/
+/-- A re-level like the traces' one: a five-page shadow, fills of 0x40_0000 and 0x60_0000, a clear
+of everything, a fill of 0x40_0000 again. A fill of 0x4000_0000 then needs a table of a level with
+no free page while another level still has one. -/
 def before : State :=
   fill' (clearAll (fill' (fill' (Shadow.new 5 0x4000_0000) 0x40_0000) 0x60_0000)).1 0x40_0000
 
