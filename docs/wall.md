@@ -36,13 +36,15 @@ untagged address, where kwemu refuses it. The inner wall is therefore stated on 
 (bits 55 to 0). A tagged address gets the same page with the same rights as its untagged address,
 never more.
 
-How far this is proven today: one translation (layer 1), the fixed fence around the sandbox
-(layer 2) and taking access away (layer 3: the shadow pool over time, its flushes, what the CPU may
-cache, and the legal TLB statement) are proven, for exit mode, on a lane of any number of CPUs that
-share the TLBs. In exit mode the host changes a CPU's shadow only while that CPU's vCPU is stopped.
-Ring mode, the polled rings, is tested, proof to come. The proofs are
-about a Lean model of the code; the next sections say which part of the walls rests on what, which
-parts of the code are tied to the model by tests, and which are read from the code.
+How far this is proven today: one translation (layer 1), the fixed fence around the sandbox (layer
+2) and taking access away (layer 3: the shadow pool over time, its flushes, what the CPU may cache,
+and the legal TLB statement) are proven, for exit mode, on a lane of any number of CPUs that share
+the TLBs. In exit mode the host changes a CPU's shadow only while that CPU's vCPU is stopped. Ring
+mode, the polled rings, is tested, proof to come. Exit mode is `--lane-rings off` (the `lane_rings`
+option set to `RingMode::Off`). The default, `auto`, moves busy CPUs to ring mode. Since a lane's
+CPUs share the TLBs, a lane with any CPU in ring mode is tested, not proven, for all its CPUs. The
+proofs are about a Lean model of the code; the next sections say which part of the walls rests on
+what, which parts of the code are tied to the model by tests, and which are read from the code.
 
 ### Known differences from kwemu
 
@@ -123,7 +125,7 @@ the EL1 stub's TLB orders, as the specification `Stub.entry`; what Arm lets the 
 | No stale access. On a lane of any number of CPUs sharing the TLBs, while a CPU's vCPU runs, every page descriptor the CPU may translate a user address with, from a TLB entry or by a walk from TTBR0's base or from a cached walk entry, is its shadow's current leaf for the address's untagged form; where the shadow has none, the access faults. | `l3_no_stale` | `Wall/Layer3.lean` |
 | Remap and reset. A CPU made anew (at a reset, and after a remap, which needs every CPU of the lane gone) has no leaf and owes a flush of the VM, over any old pool words and whatever the TLBs still hold. While it is stopped every step keeps that flush owed; the next entry starts with TTBR0 walks off and the stub runs the flush, so when EL0 runs the CPU holds only entries filled after the flush. | `l3_remap_reset` | `Wall/Layer3.lean` |
 | The legal TLB statement. On every CPU of the lane, every access EL0 makes, at its untagged address, was allowed to the same page by kwemu's walk of the kernel's tables as some earlier fill read them, and since that fill this CPU had no flush of that page, no flush of everything, no switch of address space and no reset. | `l3_legal_tlb` | `Wall/Layer3.lean` |
-| Ring mode, the polled rings: the CPU may walk the pool between any two of the host's stores, and a CPU's two vCPUs share one ASID. | tested, proof to come | none |
+| Ring mode, the polled rings (`--lane-rings auto`, the default, and `on`): the CPU may walk the pool between any two of the host's stores, and a CPU's two vCPUs share one ASID. Since the lane's CPUs share the TLBs, a lane with any CPU in ring mode is tested only, for every one of its CPUs. | tested, proof to come | none |
 
 `l3_no_stale`, `l3_remap_reset` and `l3_legal_tlb` are proven on a model of the lane's CPUs over
 time. Each CPU (`Wall/System.lean`) has the kernel's memory, its shadow, the operation it owes
@@ -163,8 +165,8 @@ also checked on the real pool's words at the start of every trace and after ever
 can change them. `Runner`'s bookkeeping and the stub are modelled as read from the code (below).
 
 The stub flushes at most 32 pages one by one. `tlb_words` turns a longer page list into a flush by
-ASID, and `merge` turns two page lists longer than 32 pages together into one (`words_widens`,
-`merge_widens`).
+ASID, and `merge` turns two page lists longer than 32 pages together into a flush by ASID
+(`words_widens`, `merge_widens`).
 
 How the walls rest on these:
 
@@ -213,8 +215,8 @@ Choices in the model:
   CPU has one vCPU, as in exit mode; ring mode's second vCPU is not modelled.
 - The EL1 half's entries come from TTBR1, which gives EL0 nothing; the model lets them appear at any
   time as entries no user address matches. An address whose bits 55 to 48 are not zero is
-  translated through TTBR1 (T0SZ = T1SZ = 16, TBI0 = 1, `l2_registers`), where EL0 has no right
-  (`l2_ttbr1_no_el0`).
+  translated through TTBR1 when bit 55 is set, and takes a Translation fault otherwise (T0SZ =
+  T1SZ = 16, TBI0 = 1, `l2_registers`); through TTBR1 EL0 has no right (`l2_ttbr1_no_el0`).
 - A fill reads each table word of the kernel's at some moment during the fill, maybe a different
   moment for each word; the kernel may write its memory between them.
 - The test knob `widen_next`, which exists only in test builds (`cfg(test)` or the `test-hooks`
@@ -290,8 +292,10 @@ The proofs and the tests rest on these:
    R_FKCKH), and not while the vCPU's thread or other host code runs at host EL0 (HCR_EL2.E2H =
    TGE = 1), which those rules do not cover, since they speak of EL2 and EL3 only; so this part is
    an assumption about macOS and Hypervisor.framework. The model has no fill while a vCPU is
-   stopped (`Own.hwFill` needs `running`), and the paragraph on stray entries above leans on it: the
-   window a re-level opens starts while the vCPU is stopped, with its last TCR_EL1 (EPD0 = 0).
+   stopped (`Own.hwFill` needs `running`). The exit-mode model (a host operation is one step) leans
+   on it, and so all three layer-3 theorems do; so does the paragraph on stray entries above: the
+   window a re-level opens starts while the vCPU is stopped, with its last TCR_EL1 (EPD0 = 0). Not
+   tested.
 3. The EL1 stub does what its specification in the model says: before EL0 runs after every exit,
    it runs the queued TLB operation, then `dsb ish` (its WFI and WFE path returns to EL0 without an
    exit, and the host has queued nothing since); after a flush of the whole VM it clears EPD0 only
@@ -411,7 +415,9 @@ Also read from the code, and not proven; tested only where an item says so:
 - No proof for ring mode, the polled rings: layer 3 is proven for exit mode, in which the host
   writes a CPU's pool only while its vCPU is stopped. Ring mode lets the CPU walk the pool between
   any two of the host's stores and has a CPU's two vCPUs share one ASID; it is tested, proof to
-  come. An entry that owes a flush of the VM leaves ring mode and runs by exit, with TTBR0 walks
+  come. Exit mode is `--lane-rings off`; the default, `auto`, moves busy CPUs to ring mode, and a
+  lane with any CPU in ring mode is tested only, for every one of its CPUs, since they share the
+  TLBs. An entry that owes a flush of the VM leaves ring mode and runs by exit, with TTBR0 walks
   off, and a fill that would re-level the pool stops the ring vCPU first
   (`a_re_level_under_rings_waits_for_the_ring_vcpu_to_stop` in `tests/engine.rs`).
 

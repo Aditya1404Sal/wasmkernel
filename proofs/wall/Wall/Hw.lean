@@ -300,12 +300,13 @@ that descriptor's entry covers.
 
 Arm ARM (DDI 0487), "Translation Lookaside Buffers (TLBs)" (the CPU may walk and cache at any time,
 speculatively too), "Out-of-context translation regimes" (a PE makes no walk and caches no entry for
-a translation regime that is not in context: while the vCPU is stopped the PE runs the host, the
-VM's EL1&0 regime is out of context, and nothing is filled for it) and "TLB maintenance
-requirements" (a translation table entry that gives a Translation fault, an Address size fault or
-an Access flag fault is never held in a TLB): an entry is added only for a descriptor that is valid
-at its level (`isTable`, `isLeaf`). Invalid entries are never cached, so a newly stored valid
-descriptor needs no TLBI to be seen, only the barriers. -/
+a translation regime that is not in context: while the PE runs at EL2, the VM's EL1&0 regime is out
+of context, and nothing is filled for it; those rules speak of EL2 and EL3 only, so that nothing is
+filled for it while host code runs at EL0 with the vCPU stopped is not Arm-given but assumption 2 in
+docs/wall.md, about macOS) and "TLB maintenance requirements" (a translation table entry that gives
+a Translation fault, an Address size fault or an Access flag fault is never held in a TLB): an entry
+is added only for a descriptor that is valid at its level (`isTable`, `isLeaf`). Invalid entries are
+never cached, so a newly stored valid descriptor needs no TLBI to be seen, only the barriers. -/
 inductive Fill (c : Cache) (pool : Word → Option Word) (root asid : Word) : Cache → Prop
   | refl : Fill c pool root asid c
   | leaf (c₁ : Cache) (va : Word) (k : Nat) (t : Word) (k' : Nat) (t' d vpn : Word) :

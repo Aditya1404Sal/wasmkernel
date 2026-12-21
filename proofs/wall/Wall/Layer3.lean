@@ -41,9 +41,10 @@ entries may not, starts with walks off and turns them on only after that flush. 
 ASID (`l2_asids`), so no CPU uses another's entries (`Smp.reach_view`).
 
 The model has no TTBR1 walk: with T0SZ = T1SZ = 16 and TBI0 = 1 (`l2_registers`), the CPU translates
-an EL0 address through TTBR0 when its bits 55 to 48 are zero (`Hw.inRange`) and through TTBR1
-otherwise, and TTBR1 gives EL0 no right (`l2_ttbr1_no_el0`). Walk and leaf entries of TTBR1's tables
-serve no user address, and the model lets them come and go at any time (`Smp.Step.others`). -/
+an EL0 address through TTBR0 when its bits 55 to 48 are zero (`Hw.inRange`), through TTBR1 when bit
+55 is set, and gives a Translation fault otherwise; TTBR1 gives EL0 no right (`l2_ttbr1_no_el0`).
+Walk and leaf entries of TTBR1's tables serve no user address, and the model lets them come and go
+at any time (`Smp.Step.others`). -/
 theorem l3_no_stale (K : Smp.Cpus) {L : Smp.State K.n} (h : Smp.Reach K L) (i : Fin K.n)
     (hrun : (L.cpu i).running = true) {pool : Word → Option Word}
     (hpool : Shadow.PoolView (L.cpu i).shadow pool) {va d : Word}
