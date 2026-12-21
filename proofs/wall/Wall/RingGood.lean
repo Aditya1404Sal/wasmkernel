@@ -872,10 +872,6 @@ theorem vm_wide : TlbOp.Wide .vm := trivial
 theorem wider_wide {x y : TlbOp} (hy : y.Wide) (hvm : x = .vm → y = .vm) : Wider x y :=
   ⟨fun e _ => wide_hits hy e, fun va _ => wide_covers hy va, fun _ => hy, hvm⟩
 
-theorem merge_eq_vm {x y : TlbOp} (h : Tlb.merge x y = .vm) : x = .vm ∨ y = .vm := by
-  cases x <;> cases y <;> first | exact Or.inl rfl | exact Or.inr rfl | cases h |
-    (rw [Tlb.merge_pages] at h; split at h <;> cases h)
-
 theorem merge_assoc (x y z : TlbOp) :
     Tlb.merge (Tlb.merge x y) z = Tlb.merge x (Tlb.merge y z) := by
   cases x <;> cases y <;> cases z <;> try rfl
@@ -984,21 +980,6 @@ theorem publish_toPublish (st : State) : st.publish.toPublish = readback st.toPu
   show Tlb.merge (readback st.toPublish) (Sys.owedOf .none (Shadow.takePending st.shadow).1) = _
   unfold Sys.owedOf
   simp [Shadow.takePending, merge_none_right]
-
-/-- Owing a flush of the VM is publishing one. -/
-theorem owes_of_toPublish {st : State} (h : st.toPublish = .vm) : OwesVm st := by
-  unfold State.toPublish at h
-  rcases merge_eq_vm h with h | h
-  · right; right
-    have hw := (words_round_trip.1 st.orders []).2.2.1
-    have hr : readback st.orders = .vm := h
-    unfold readback at hr
-    rw [hr] at hw
-    rw [← hw]
-    rfl
-  · rcases Sys.vm_owed h with h | h
-    · exact Or.inl h
-    · exact Or.inr (Or.inl h)
 
 /-! The invariant. -/
 
@@ -1730,6 +1711,16 @@ theorem rgood_step {k : Cpu} {st st' : State} (hg : RGood k st) (hs : Step k st 
           rw [hrun] at h'
           cases h'
         · exact absurd h hnel
+    | publishVm _ _ hvm =>
+      have hv : st.toPublish = .vm := words_vm.mp hvm
+      obtain ⟨hr0, he0⟩ := hg.good.quiet (owes_of_toPublish hv)
+      have hv' : st.publish.toPublish = .vm := by rw [publish_toPublish, hv]; rfl
+      refine ⟨hgood, hg.el0, hg.posted, fun h => ?_, fun h => ?_, leaves_vm hv',
+        fun h => absurd hv' h, hg.prov, hg.legal⟩
+      · exact absurd ((hg.answered h).1.symm.trans hr0) (by decide)
+      · rcases h with h | h
+        · exact absurd (he0.symm.trans h) (by decide)
+        · exact absurd (hr0.symm.trans h) (by decide)
     | @takeResume w c hring htake hstub =>
       obtain ⟨hw0, hw1⟩ := take_eq htake
       obtain ⟨-, hp, hd, hr, hseen⟩ := hg.answered hw0
@@ -1948,6 +1939,7 @@ theorem owing_step {k : Cpu} {st st' : State} (hg : Good k st) (hv : OwesVm st)
     | answerLost _ _ _ hvm =>
       rw [hpub] at hvm
       cases hvm
+    | publishVm _ _ hvm => exact Or.inr (Or.inr hvm)
     | takeResume h =>
       rw [hr0] at h
       cases h

@@ -34,9 +34,10 @@ after it; a move between the stores and a DSB rests on assumption 2 in docs/wall
 Steps: the host operations (only with the exit vCPU stopped, and the ring vCPU parked or spinning on
 a posted or withdrawn event; while it may walk, only fills that do not re-level); the exit vCPU's
 entry, walks, accesses and exit (in exit mode, with the ring vCPU parked); the ring moves of
-`Ring.step` (hand, answer, take and resume, post, withdraw, park, reclaim and stop); the switch to
-ring mode; a reset with both vCPUs stopped; the kernel's writes. Where the code's policy picks
-among these (the switch rule, the spin budget, kicks), the model allows each.
+`Ring.step` (hand, answer, take and resume, post, withdraw, park, reclaim and stop); in ring mode,
+the publishing of a flush of the VM, which the exit entry after the ring's leave then runs; the
+switch to ring mode; a reset with both vCPUs stopped; the kernel's writes. Where the code's policy
+picks among these (the switch rule, the spin budget, kicks), the model allows each.
 
 `ring_handover` and `ring_quiet_owing_vm` hold in every reachable state.
 
@@ -240,7 +241,7 @@ inductive Own (k : Cpu) : State → State → Prop
       Own k st { st with mode := .ring }
   /-- Ring mode's (5) for a parked ring vCPU: `prepare_entry`, the kernel thread's `dsb ishst`,
   the hand, and the ring thread runs the ring vCPU in the stub. Only orders without a flush of the
-  VM (an entry that owes one goes through an exit). -/
+  VM (`publishVm` has the others). -/
   | hand {st : State} {w : Word} :
       st.mode = .ring → st.ring = .parked → st.exitRun = false →
       Ring.step st.word .kernel .hand = some w → (Tlb.words st.toPublish).vmFlush = false →
@@ -256,6 +257,13 @@ inductive Own (k : Cpu) : State → State → Prop
       st.mode = .ring → st.exitRun = false → st.word = Ring.WITHDRAWN →
       (Tlb.words st.toPublish).vmFlush = false →
       Own k st { st.publish with seen := [some st.publish.shadow] }
+  /-- Ring mode's (5) for orders that flush the VM: `prepare_entry` has published them, so from here
+  only the data page owes the flush, and the kernel thread runs no entry. It leaves the ring
+  (`leave_ring`: `withdraw`, `park` and `reclaimStop`, vcpu.rs:364-370 in 6fe1b27), and the orders
+  stay unrun until the exit entry merges them; the kernel may run, and the host fill and flush,
+  before that. No barrier runs, so `seen` stays. -/
+  | publishVm {st : State} :
+      st.mode = .ring → HostFree st → (Tlb.words st.toPublish).vmFlush = true → Own k st st.publish
   /-- The ring vCPU takes the answer and resumes: the stub's `dsb ishst`, then its orders with
   fills between them (walks on: ring mode never owes a flush of the VM), and EL0 runs. That DSB
   runs on the ring vCPU's PE, so it leaves `seen` as it is; the answer's DSB already cut it to
@@ -358,6 +366,25 @@ theorem toPublish_vm {st : State} (h : OwesVm st) : st.toPublish = .vm := by
   · have e : (Shadow.takePending st.shadow).2 = .vm := by simp [Shadow.takePending, h]
     rw [e, merge_vm_right, merge_vm_right]
   · rw [words_vm.mp h, readback_vm, merge_vm_left]
+
+theorem merge_eq_vm {x y : TlbOp} (h : Tlb.merge x y = .vm) : x = .vm ∨ y = .vm := by
+  cases x <;> cases y <;> first | exact Or.inl rfl | exact Or.inr rfl | cases h |
+    (rw [Tlb.merge_pages] at h; split at h <;> cases h)
+
+/-- A state that publishes a flush of the VM owes one. -/
+theorem owes_of_toPublish {st : State} (h : st.toPublish = .vm) : OwesVm st := by
+  unfold State.toPublish at h
+  rcases merge_eq_vm h with h | h
+  · right; right
+    have hw := (words_round_trip.1 st.orders []).2.2.1
+    have hr : readback st.orders = .vm := h
+    unfold readback at hr
+    rw [hr] at hw
+    rw [← hw]
+    rfl
+  · rcases Sys.vm_owed h with h | h
+    · exact Or.inl h
+    · exact Or.inr (Or.inl h)
 
 theorem good_fresh (k : Cpu) (len : Word) (mem : Word → Word) (old : Array (Array Word))
     (c : Hw.Cache) (hist : List Event) (hsize : old.size = k.pages)
@@ -491,6 +518,9 @@ theorem good_step {k : Cpu} {st st' : State} (hg : Good k st) (hs : Step k st st
       · simp [State.publish, Shadow.takePending] at h
       · rw [show (Tlb.words (st.publish.orders)).vmFlush = false from hvm] at h
         cases h
+    | publishVm _ _ hvm =>
+      have hq := hg.quiet (owes_of_toPublish (words_vm.mp hvm))
+      exact ⟨(inv_takePending hg.inv).1, hg.ipa, hg.pages, hg.exitMode, hg.ringMode, fun _ => hq⟩
     | takeResume hring _ _ =>
       have hlive : st.ring ≠ .parked := by rw [hring]; simp
       refine ⟨hg.inv, hg.ipa, hg.pages, fun h => ?_, fun _ => hg.ringMode hlive, fun h => ?_⟩
@@ -606,6 +636,7 @@ theorem ring_handover {k : Sys.Cpu} {st : RSys.State} (h : RSys.Reach k st) :
       cases h'
     | answer => exact same _ rfl rfl rfl
     | answerLost => exact same _ rfl rfl rfl
+    | publishVm => exact same _ rfl rfl rfl
     | takeResume hring htake hstub =>
       obtain ⟨hw, hw'⟩ := take_eq htake
       exact ⟨fun h => absurd rfl h, fun _ _ => ⟨hw, hw', rfl, hstub⟩,
@@ -672,6 +703,7 @@ theorem ring_quiet_owing_vm {k : Sys.Cpu} {st : RSys.State} (h : RSys.Reach k st
       cases hvm
     | answer => exact (stay _ rfl rfl hlive).elim
     | answerLost => exact (stay _ rfl rfl hlive).elim
+    | publishVm => exact (stay _ rfl rfl hlive).elim
     | takeResume h' => rw [hring] at h'; cases h'
     | post h' => rw [hring] at h'; cases h'
     | withdraw => exact (stay _ rfl rfl hlive).elim
@@ -713,6 +745,26 @@ example : Fence.vcpuTtbr0 k.cpus k.cpu .ring = Fence.vcpuTtbr0 k.cpus k.cpu .exi
     fun st' hs hm => ?_⟩
   obtain ⟨-, -, h3, h4⟩ := ((ring_handover reach1).2.2.2 st' hs).1 hm
   exact ⟨h3, h4⟩
+
+/-- A new CPU's first entry under rings `on`: `prepare_entry` publishes the flush of the VM the CPU
+owes, and the kernel thread leaves the ring without running it. -/
+def st2 : RSys.State := { st1.publish with mode := .exit, word := Ring.IDLE }
+
+theorem reach2 : RSys.Reach k st2 :=
+  .step (.step reach1 (.own (.publishVm rfl ⟨rfl, Or.inl rfl⟩
+      (words_vm.mpr (toPublish_vm (Or.inl rfl))))))
+    (.own (.reclaimStop rfl rfl rfl (Or.inr rfl)))
+
+/-- `ring_quiet_owing_vm` there: nothing is pending and the shadow has no flag, only the data page
+owes the flush of the VM; no vCPU runs, and the step that lets one run is the exit entry that runs
+TLBI VMALLE1IS, with TTBR0 walks off, first. -/
+example : st2.pending = .none ∧ st2.shadow.relevelled = false ∧ OwesVm st2 ∧
+    st2.ring = .parked ∧ st2.exitRun = false ∧
+    ∀ st', RSys.Step k st2 st' → st'.exitRun = true ∨ st'.ring ≠ .parked →
+      Sys.StubRun k st2.shadow false [.vmalle1is] st2.cache st'.cache := by
+  have hv : OwesVm st2 := Or.inr (Or.inr (words_vm.mpr (toPublish_vm (st := st1) (Or.inl rfl))))
+  obtain ⟨h1, h2, h3⟩ := ring_quiet_owing_vm reach2 hv
+  exact ⟨rfl, rfl, hv, h1, h2, fun st' hs hl => (h3 st' hs hl).2.2.2⟩
 
 end RSysExample
 
