@@ -2861,7 +2861,7 @@ Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-was
 
 On macOS, `cargo test` runs through `scripts/macos-sign-run.sh`, which signs test binaries and the CLI with the hypervisor entitlement.
 
-The `rust` blocks of `README.md` and `crates/wasmkernel-sandbox/README.md` are doctests of `wasmkernel-sandbox` (`no_run`), so the test line above compiles them. Change a README's code and the crate's API together.
+The `rust` blocks of `README.md`, `docs/usage.md` and `crates/wasmkernel-sandbox/README.md` are doctests of `wasmkernel-sandbox` (`no_run`), so the test line above compiles them. Change a README's code and the crate's API together.
 
 The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root) and the lane's tests on a kernel set without lane support (`has no lane support`: set Q on macOS; set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL` runs them). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set Q's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
 

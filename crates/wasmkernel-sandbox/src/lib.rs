@@ -77,7 +77,8 @@
 //! # Prepare, egress and state folders
 //!
 //! - `Config::prepare` runs once as root in the base, exactly as given. The library adds nothing
-//!   before it, so a `prepare` that uses `apk` starts with `/etc/kw-apk-enable &&`.
+//!   before it, so a `prepare` that installs from Alpine's `community` packages starts with
+//!   `/etc/kw-apk-enable &&`.
 //! - `prepare` needs `Config::egress` to reach the package mirror. The default is `Egress::None`:
 //!   no connection and no DNS. Each DNS lookup is asked too: `Egress::AllowHosts` answers NXDOMAIN
 //!   for a name it does not list, and an `Egress::Policy` closure gets scheme "dns".
@@ -141,6 +142,11 @@ use registry::{Inner, OwnerState};
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]
 struct WorkspaceReadme;
+
+/// The recipes in the usage guide compile as written.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/usage.md")]
+struct UsageGuide;
 
 /// The example in this crate's README compiles as written.
 #[cfg(doctest)]

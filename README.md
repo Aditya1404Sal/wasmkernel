@@ -71,7 +71,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - The first run builds the base that every sandbox starts from: it compiles the kernel (about 0.5 s, then cached), boots it and runs `prepare`, which installs Python from the Alpine mirror (about 4 s).
 - Later runs load the base from `saves/`, and `open("task-42")` restores the saved sandbox. The whole program then takes about 0.8 s.
 
-`prepare` runs once as root in the base, exactly as given. A `prepare` that uses `apk` starts with `/etc/kw-apk-enable &&`, and it needs `egress` to reach the package mirror: the default, `Egress::None`, allows no connection and no DNS.
+`prepare` runs once as root in the base, exactly as given. `/etc/kw-apk-enable` adds Alpine's `community` packages to the `main` ones. An `apk add` needs `egress` to reach the package mirror: the default, `Egress::None`, allows no connection and no DNS.
+
+**Next: [Using wasmkernel](docs/usage.md)**, a guide with a short recipe for each task: read a result, stream output, copy files, open the network, fork, save, serve several users, and use it over HTTP from another language.
 
 ## Requirements
 
