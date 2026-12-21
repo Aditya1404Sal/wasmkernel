@@ -15,6 +15,7 @@ import Wall.Stub
 import Wall.PoolInv
 import Wall.Coverage
 import Wall.PoolWalk
+import Wall.ShadowFacts
 import Wall.System
 import Wall.Smp
 import Wall.Layer3
