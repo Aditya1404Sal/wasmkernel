@@ -257,8 +257,9 @@ batched - <n> <hash>
   end. The draws are in `WallVectors/Traces.lean`; the seed is `0x74726163` ("trac").
 - Besides each value, the test asserts that the traces drop the tree and re-level the pool (at
   least 50 `pending` results `asid` and 50 `vm`, which `take_pending` gives only after a drop or a
-  re-level, 50 fills tagged each, and 50 fills with `relevel` 1), change the kernel's tables (at least 500 writes), and meet
-  tables outside the memory and in the pool's IPA range, counted from the memory each fill reads:
+  re-level, 50 fills tagged each, and 50 fills with `relevel` 1), change the kernel's tables (at
+  least 500 writes), and meet tables outside the memory and in the pool's IPA range, counted from
+  the memory each fill reads:
   at least 100 fills whose walk loads its root entry and that `leaf_entry` then refuses because a
   table lies outside the memory (found with `outside_memory`; a root past the memory's end does
   not count), and at least 50 fills whose walk reaches, through a table entry, a table at an

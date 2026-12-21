@@ -46,7 +46,20 @@ changes a CPU's shadow only while that CPU's vCPU is stopped; in ring mode also 
 vCPU waits at EL1 in the stub after a post or a withdraw, and the CPU may then walk the pool between
 any two of the host's stores. The proofs are about a Lean model of the code; the next sections say
 which part of the walls rests on what, which parts of the code are tied to the model by tests, and
-which are read from the code.
+which are read from the code. What they assume about the CPU and macOS, part of it untested, is
+listed under "What is assumed".
+
+The words used here: each CPU of the sandbox has a host thread, called the kernel thread, which runs
+that CPU's part of the wasm kernel, and a vCPU, the exit vCPU, which runs the user code at EL0 above
+the stub, the lane's small EL1 code. In exit mode each event of the user code (a system call, a
+fault, an interrupt, the end of a time slice) stops the vCPU; the kernel thread handles it and
+enters the vCPU again. In ring mode a second vCPU, the ring vCPU, runs the user code on a host
+thread of its own, and the two sides pass the CPU to and fro through the ring word, in a page they
+share (the data page). The kernel thread gives the stopped ring vCPU the CPU (a hand). At an event
+the ring vCPU's side sets the word (a post) and waits, mostly in the stub at EL1; the kernel thread
+handles the event and sets the word (an answer); the ring vCPU's side sees the answer (a take) and
+goes on to EL0, mostly with no exit. When the answer takes too long, or when the kernel thread wants
+the CPU back, a post not yet answered is taken back (a withdraw), and the ring vCPU stops.
 
 ### Known differences from kwemu
 
@@ -126,12 +139,12 @@ CPU cache, as `Wall/Hw.lean` models it):
 | The TLB orders. TLBI VMALLE1IS empties the TLBs; TLBI ASIDE1IS leaves no entry of the ASID but global leaves; TLBI VAE1IS leaves nothing the ASID could use for the address, walk-cache entries included, so EL0 then translates it only by a new walk from the root. | `hw_vmall_empties`, `hw_asid_removes`, `hw_va_removes`, `hw_va_fresh` | `Wall/Hw.lean` |
 | The stub. Its TLB orders for the data-page words remove everything the words ask, and for the words `tlb_words` gives an operation, everything the operation asks, whatever its page count. | `stub_entry_covers`, `stub_entry_covers_op` | `Wall/Stub.lean` |
 | Flush coverage. Every fill, range clear and clear of everything that removes or changes a leaf, or a table of a walk, returns or leaves pending an operation that covers it: the page, a flush by ASID, or a flush of the VM after a re-level. `merge` and `tlb_words` only widen an operation, and `tlb_words` turns a page list longer than 32 pages into a flush by ASID. | `coverage_fill`, `coverage_clearRange`, `coverage_clearAll`, `merge_widens`, `words_widens` | `Wall/Coverage.lean` |
-| Other CPUs. A CPU, on either of its vCPUs, adds to the TLBs, through TTBR0, only entries of its own ASID and no global leaf: while its TTBR0 walks are on, every walk entry it could start from links a page of its own pool with the level the walk expects there, also in every pool image its walks may still read, and an entry that owes a flush of the VM, when such entries may link pages of another level, starts with TTBR0 walks off and turns them on only after that flush. So each CPU's view of the lane is a run of the two-vCPU model, in which other CPUs only add entries it can never use and remove entries. That the real CPU keeps to the model's walks off and to its reads of the pool rests on items 1, 2, 3h and 3i below. | `RSys.own_new`, `Smp.reach_view` | `Wall/RingGood.lean`, `Wall/Smp.lean` |
+| Other CPUs. A CPU, on either of its vCPUs, adds to the TLBs, through TTBR0, only entries of its own ASID and no global leaf: while its TTBR0 walks are on, every walk entry it could start from links a page of its own pool with the level the walk expects there, also in every pool image its walks may still read, and an entry that owes a flush of the VM, when such entries may link pages of another level, starts with TTBR0 walks off and turns them on only after that flush. So each CPU's view of the lane is a run of the two-vCPU model, in which other CPUs only add entries it can never use and remove entries. That the real CPU keeps to the model's walks off and to its reads of the pool rests on items 1, 2, 3, 3e, 3h and 3i below. | `RSys.own_new`, `Smp.reach_view` | `Wall/RingGood.lean`, `Wall/Smp.lean` |
 | No stale access. On a lane of 1 to 64 CPUs sharing the TLBs, in either mode, with switches, while EL0 runs on either vCPU of a CPU, every page descriptor the CPU may translate a user address with, from a TLB entry or by a walk from TTBR0's base or from a cached walk entry, is its shadow's current leaf for the address's untagged form; where the shadow has none, the access faults. | `l3_no_stale` | `Wall/Layer3.lean` |
 | Remap and reset. A CPU made anew (one CPU at its reset, and every CPU after a remap, which needs every CPU of the lane gone) has no leaf and owes a flush of the VM, over any old pool words, whatever the TLBs still hold and whatever happened on it before. In either mode, with switches: while a CPU owes a flush of the VM its ring vCPU is parked and its exit vCPU stopped, and every step of the lane keeps the flush owed and both stopped but the CPU's exit entry, which starts with TTBR0 walks off (`ring_quiet_owing_vm`) and whose stub runs the flush, so when EL0 runs the CPU holds only entries filled after the flush. | `l3_remap_reset`, `ring_quiet_owing_vm` | `Wall/Layer3.lean`, `Wall/RingSys.lean` |
 | The legal TLB statement. On every CPU of the lane, in either mode, with switches, every access EL0 makes, on either vCPU, at its untagged address, was allowed to the same page by kwemu's walk of the kernel's tables as some earlier fill read them, and since that fill this CPU had no flush of that page, no flush of everything, no switch of address space and no reset. | `l3_legal_tlb` | `Wall/Layer3.lean` |
 | The ring word. For every 64-bit word, actor and move, `ring::step` gives a word exactly for the seven moves of `ring.rs`: the vCPU side posts from IDLE, the kernel thread hands a stopped ring vCPU the CPU from IDLE or answers a post, either side withdraws a post, the vCPU side takes an answer, the kernel thread reclaims a withdrawn event. Every other word, the unknown ones included, moves nowhere, and only POSTED is contended. After an answer no withdraw moves the word, and after a withdraw neither an answer nor a take does. | `ring_protocol` | `Wall/Ring.lean` |
-| Re-levels wait for the ring vCPU. `would_relevel`, on which `Runner::fill` leaves the ring before a fill, is exactly the fill's choice to re-level; a fill it says does not re-level keeps every page with a level at that level, keeps the re-level flag and does not lower `next`. | `would_relevel_exact`, `fill_keeps_levels` | `Wall/Stores.lean` |
+| Re-levels wait for the ring vCPU. `would_relevel`, on which `Runner::fill` leaves the ring before a fill, is exactly the choice to re-level of a fill the kernel's tables allow (one they refuse changes nothing); a fill it says does not re-level keeps every page with a level at that level, keeps the re-level flag and does not lower `next`. | `would_relevel_exact`, `fill_keeps_levels` | `Wall/Stores.lean` |
 | Orders left unrun. The words `prepare_entry` writes for an operation, read back as `orders_left` reads them (`left_op`), cover every page the operation covers, remove everything it removes and give the same words again; and the stub, for any data-page words, runs the TLB orders `Stub.entry` gives for what they read back as. So orders an answer leaves unrun and the exit entry merges back are never narrowed. | `words_round_trip` | `Wall/Stores.lean` |
 | Walks during a host operation. The host changes the pool by 64-bit stores, and the ring vCPU's walks may read the pool between any two of them; the stores of a fill, a range clear or a clear of everything give its pool. For a fill that would not re-level, a range clear or a clear of everything, at the pool after every prefix of its stores: every walk from the root or from a page that had a level before the operation reads only pool pages with the level it expects and ends in no block, no Contiguous and no global leaf; and, unless a fill drops the tree for room, a walk for an address from the table of the shadow's walk for it ends, if in a leaf, in the shadow's leaf from before or after the operation. | `ring_fill_walks`, `Shadow.stores_apply` | `Wall/Stores.lean` |
 | The two vCPUs. In every state the model reaches: the exit vCPU runs only in exit mode with the ring vCPU parked, the ring vCPU is live only in ring mode with the exit vCPU stopped, and the mode changes only with both stopped; both translate with the CPU's one TTBR0; and EL0 starts on either only through a resume that runs the orders published for it (the ring vCPU's take, or the exit vCPU's entry). | `ring_handover` | `Wall/RingSys.lean` |
@@ -183,20 +196,20 @@ TCR_EL1.EPD0 = 1, so the CPU makes no TTBR0 walk from the root (item 1) and cont
 cached walk entry (item 3h, which the manual does not settle) until the stub has run TLBI VMALLE1IS
 and DSB ISH and cleared EPD0. With walks on, every walk entry a CPU starts from links a page of its
 own pool with its level, also when a walk reads the pool in the middle of a host operation: the
-images between two of the host's barriers look to a walk like one state, whose levels the shadow
-keeps, and whose upper tables it keeps unless a flush of the ASID is owed (`RSys.reach_rgood`); and
-after a walk read an image made after a barrier, no walk reads one from before it (item 3i). So a
-CPU adds only entries of its own ASID and no global leaf (`RSys.own_new`); no two CPUs share an ASID
-(`l2_asids`), so no CPU's entries serve another, and each CPU's view of the lane is a run of the
-two-vCPU model (`Smp.reach_view`). Every such run keeps one invariant (`RSys.reach_rgood`), and the
-three theorems follow from it.
+images between two of the host's barriers look to a walk like states with the same levels and upper
+tables; the shadow keeps those levels, and those upper tables unless a flush of the ASID is owed
+(`RSys.reach_rgood`); and after a walk read an image made after a barrier, no walk reads one from
+before it (item 3i). So a CPU adds only entries of its own ASID and no global leaf (`RSys.own_new`);
+no two CPUs share an ASID (`l2_asids`), so no CPU's entries serve another, and each CPU's view of
+the lane is a run of the two-vCPU model (`Smp.reach_view`). Every such run keeps one invariant
+(`RSys.reach_rgood`), and the three theorems follow from it.
 
 The layer-3 model of `Shadow`, `merge`, `tlb_words`, `left_op` and the ring word is tested against
-the code: on every replayed trace a real `Shadow` makes the same choices as the model, `would_relevel`
-included, and leaves the same words in its pool, and `merge`, `tlb_words`, `left_op` and
-`ring::step` give what the model gives (next section). The pool invariant is
-also checked on the real pool's words at the start of every trace and after every operation that
-can change them. `Runner`'s bookkeeping and the stub are modelled as read from the code (below).
+the code: on every replayed trace a real `Shadow` makes the same choices as the model,
+`would_relevel` included, and leaves the same words in its pool, and `merge`, `tlb_words`, `left_op`
+and `ring::step` give what the model gives (next section). The pool invariant is also checked on the
+real pool's words at the start of every trace and after every operation that can change them.
+`Runner`'s bookkeeping and the stub are modelled as read from the code (below).
 
 The stub flushes at most 32 pages one by one. `tlb_words` turns a longer page list into a flush by
 ASID, and `merge` turns two page lists longer than 32 pages together into a flush by ASID
@@ -223,14 +236,19 @@ How the walls rest on these:
   makes, from the root or from a cached walk entry, reads only such words is `walks_in_pool` with
   the invariant behind `l3_no_stale`: a cached walk entry links a pool page with the level the
   walk expects there, or a flush of the VM is owed, and then the CPU makes no TTBR0 walk until the
-  stub has run it (`RSys.own_new`; items 2, 3h and 3i below).
+  stub has run it (`RSys.own_new`). For the real CPU this rests on the same items as the layer-3
+  theorems in the next bullet, items 2, 3, 3e, 3h and 3i below among them.
 - The inner wall, for one translation: the lane never grants more than kwemu (the first part of
   `l1_walk_agrees`, `l1_rights`, `l1_inside`), and grants what kwemu grants up to the known
   differences (`l1_progress`, the last part of `l1_walk_agrees`). Over time: `l3_no_stale` and
   `l3_legal_tlb`, which use layer 1, say that EL0 translates only with the shadow's current leaves
-  and that each access was allowed by kwemu's walk with no flush or switch since. They assume the
-  stub runs the queued flush (item 3 below) and, for the inner wall, the kernel flushes (item 7
-  below).
+  and that each access was allowed by kwemu's walk with no flush or switch since. For the real CPU
+  the layer-3 theorems rest on what layers 1 and 2 rest on (items 1, 3a, 3c, 3d, 4, 5 and 6 below),
+  on items 2, 3, 3b, 3e, 3f and 3i and, on a lane of two or more CPUs, on 3h. They also rest on the
+  code being as the lists after the items say, in ring mode with the ring word carrying the orders
+  between two cores. Items 2, 3e, 3h and 3i and what the ring word carries are not tested; 3b and 3f
+  are read from the code; item 3, the stub, is tested only in part. The inner wall also needs the
+  kernel's flushes (item 7).
 
 Choices in the model:
 
@@ -239,15 +257,16 @@ Choices in the model:
   grants holds also for the lane's real settings (HA = HD = 0). `l1_progress` is the other way
   round, a lower bound on what the CPU grants; it holds for the real settings because every leaf
   the lane builds has AF = 1 and no DBM (`l1_shape`).
-- The replayed traces start from an all-zero pool. The proofs start a CPU from any old words in
-  its pool (`inv_new`, `RSys.State.fresh`): `Shadow::new` zeroes only the root, and after a CPU reset
+- The replayed traces start from an all-zero pool. The proofs start a CPU from any old words in its
+  pool (`inv_new`, `RSys.State.fresh`): `Shadow::new` zeroes only the root, and after a CPU reset
   the old pages keep their words.
 - The lane's CPUs take steps one at a time. A CPU's entry, with its stub's TLB orders and the fills
   between them, is one step, and so is each of the host's operations, in either mode, with every
   pool image it leaves kept for this CPU's later walks. Steps of other CPUs that a real run makes
   during one only add entries of their own ASIDs, which this CPU cannot use, or remove entries, so
-  they could come before or after it. This is an argument, not proven: the model has no finer
-  interleaving.
+  they could come before or after it. This CPU's own ring vCPU may withdraw its post and stop during
+  a host operation; those moves read neither the pool nor the orders, so they too could come before
+  or after it. This is an argument, not proven: the model has no finer interleaving.
 - A CPU's walks may read any pool image since its stub's last `dsb ishst` (in ring mode, since the
   kernel thread's `dsb ishst` before its last answer or hand), back to the last of the host's
   barriers a walk has read past, each word as one of the host's stores left it. The model needs no
@@ -262,9 +281,13 @@ Choices in the model:
   through TTBR1 EL0 has no right (`l2_ttbr1_no_el0`).
 - A fill reads each table word of the kernel's at some moment during the fill, maybe a different
   moment for each word; the kernel may write its memory between them.
-- The test knob `widen_next`, which exists only in test builds (`cfg(test)` or the `test-hooks`
-  feature) and widens one fill on purpose, is not in the model of `fill`: the proofs cover builds
-  without it.
+- Two test knobs of the shadow, which exist only in test builds (`cfg(test)` or the `test-hooks`
+  feature), are not in the model: `widen_next` widens one fill on purpose, and `keep` makes range
+  clears leave one page's leaf in place. The proofs cover builds without them.
+- The ring thread's fatal path (`post_fatal`, `ring.rs:488-496`) is not in the model. When the ring
+  vCPU stops in a way the code does not expect, its thread posts that as the event and parks, and
+  the kernel thread ends the machine when it reads it. If an event was posted already and the kernel
+  thread withdraws it first, the CPU goes on in exit mode, as after any withdraw.
 - `outside_memory`, with which the lane counts and logs a refused walk that met a table or a page
   outside the memory, is a diagnostic. It is outside the model and outside the claim.
 - `judge` serves check mode (`--lane-check`), a diagnostic; `l1_judge_sound` says what an accepted
@@ -304,38 +327,39 @@ its data page, the flush of the VM that `l3_remap_reset` starts from.
 
 Three of the lane's machine tests (`tests/engine.rs`, arm64 macOS) check gates the ring-mode model
 takes from the code as conditions of its steps:
-`an_entry_owing_a_vm_flush_starts_with_ttbr0_walks_off` (`tests/engine.rs:2368`), that a new
-CPU's first entry, which owes the VM's flush, goes by exit with TTBR0 walks off under rings `off`
-and `on`, and that later entries owe none; `a_re_level_under_rings_waits_for_the_ring_vcpu_to_stop`
-(`tests/engine.rs:2400`), that under rings `on` the ring vCPU stops before a re-level and the entry
-after it goes by exit with TTBR0 walks off; and `the_two_vcpus_flush_their_asid_on_switch`
-(`tests/engine.rs:2292`), that with the mode flipping every slice the guest never reads through a
-mapping removed while the other vCPU was active.
+`an_entry_owing_a_vm_flush_starts_with_ttbr0_walks_off`, that a new CPU's first entry, which owes
+the VM's flush, goes by exit with TTBR0 walks off under rings `off` and `on`, and that later entries
+owe none; `a_re_level_under_rings_waits_for_the_ring_vcpu_to_stop`, that under rings `on` the ring
+vCPU stops before a re-level and the entry after it goes by exit with TTBR0 walks off; and
+`the_two_vcpus_flush_their_asid_on_switch`, that with the mode flipping every slice the guest never
+reads through a mapping removed while the other vCPU was active.
 
 The trace test also asserts that the traces reach the paths that matter, counting from what the
 code returns and from the memory each fill reads: at least 50 `take_pending` results of each of a
 flush by ASID (which only a drop for room leaves) and a flush of the VM (which only a re-level
-leaves), and 50 fills the model marks as each; at least 500 writes to the kernel's tables between
-operations; at least 100 fills whose walk loads its root entry and then meets a table outside the
-memory; at least 50 fills whose walk meets a table at an address in the pool's range of VM
-addresses; and that the pool invariant was checked on at least 30,000 pool states, at least
-15,000 of them with a leaf. At the time of writing: 489 and 120 `take_pending` results, 793 and
-125 marked fills, 4,954 writes, 4,240 fills meeting a table outside the memory, 2,981 meeting a
-table in the pool's range, and 30,138 pool states checked, 19,947 of them with a leaf.
+leaves), and 50 fills the model marks as each; at least 50 fills before which `would_relevel` says
+yes; at least 500 writes to the kernel's tables between operations; at least 100 fills whose walk
+loads its root entry and then meets a table outside the memory; at least 50 fills whose walk meets a
+table at an address in the pool's range of VM addresses; and that the pool invariant was checked on
+at least 30,000 pool states, at least 15,000 of them with a leaf. At the time of writing: 489 and
+120 `take_pending` results, 793 and 125 marked fills, 364 fills with a yes of `would_relevel` (the
+kernel's tables refuse the other 239), 4,954 writes, 4,240 fills meeting a table outside the memory,
+2,981 meeting a table in the pool's range, and 30,138 pool states checked, 19,947 of them with a
+leaf.
 
 ## What is assumed
 
 The proofs and the tests rest on these:
 
 1. The CPU follows the Arm Architecture Reference Manual (DDI 0487; the section numbers on this page
-   are those of issue N.a) for EL0 permissions, table walks, the TLB and walk caches, and TLBI
-   (including: an invalid entry is never cached; TLBI by ASID and TLBI by VA without "last level"
-   also remove walk-cache entries for that ASID or address; IS variants reach every core of the
-   inner shareable domain that Hypervisor.framework runs vCPUs on; with TCR_EL1.EPD0 = 1 a TLB miss
-   on an address TTBR0 translates makes no walk from TTBR0's base; a write of EPD0 takes effect at
-   the next context synchronization: the vCPU's entry, the stub's ISB; clearing it needs no TLBI,
-   since its value 1 is never cached. Whether EPD0 = 1 also stops a walk continued from a walk entry
-   cached while it was 0 is item 3h, not this item).
+   are those of issue N.a) for EL0 permissions, table walks, the TLB and walk caches, the memory
+   order of load-acquire and store-release, and TLBI (including: an invalid entry is never cached;
+   TLBI by ASID and TLBI by VA without "last level" also remove walk-cache entries for that ASID or
+   address; IS variants reach every core of the inner shareable domain that Hypervisor.framework
+   runs vCPUs on; with TCR_EL1.EPD0 = 1 a TLB miss on an address TTBR0 translates makes no walk from
+   TTBR0's base; a write of EPD0 takes effect at the next context synchronization: the vCPU's entry,
+   the stub's ISB; clearing it needs no TLBI, since its value 1 is never cached. Whether EPD0 = 1
+   also stops a walk continued from a walk entry cached while it was 0 is item 3h, not this item).
 2. Hypervisor.framework applies stage 2 as mapped and keeps the VM's TLB state correct when it moves
    a vCPU between cores. It runs the VM's EL1&0 translation regime with stage 1 as the lane's
    SCTLR_EL1 and TCR_EL1 set it: HCR_EL2.DC = 0 (with DC = 1, stage 1 acts as off, so EL0
@@ -353,13 +377,16 @@ The proofs and the tests rest on these:
    entries above: the window a re-level opens starts with both vCPUs stopped, with their last
    TCR_EL1 (EPD0 = 0). Not tested.
 
-   The host makes its table and pool stores visible to the CPU's walks with three `dsb ishst`: in
+   The host makes its pool stores visible to the CPU's walks with three `dsb ishst`: in
    `Runner::answer` before an answer or a hand (`vcpu.rs:692-697`), before `hv_vcpu_run`
    (`vcpu.rs:988-993`), and in `Shadow::alloc` between a new table page's zeros and the store that
    links it (`shadow.rs:767-772`). Each makes the stores before it visible to walks on other cores
    only if it runs on the core that made them. If macOS moves the thread between its stores and
    its DSB, this rests on XNU's context switch running a DSB on the old core (read from XNU's
-   source, not documented). The DSB before `hv_vcpu_run` covers only a move after it. Not tested.
+   source, not documented). The DSB before `hv_vcpu_run` covers only a move after it. The EL1 tables
+   are not among these stores: the thread that opens the lane stores each of their words once, over
+   zero, before the VM exists, so a walk reads a word whole or finds no entry and faults. Not
+   tested.
 3. The EL1 stub does what its specification in the model says: before EL0 runs, after every exit and
    after every answer the ring vCPU takes (in ring mode EL0 mostly resumes that way, with no exit),
    it runs the queued TLB operation, then `dsb ish` (its WFI and WFE path returns to EL0 without an
@@ -389,26 +416,30 @@ The proofs and the tests rest on these:
    3c. The Lean text of Arm's rules (EL0 permissions, walks, TLB, walk caches, TLBI) is a faithful
    reading of the Arm Architecture Reference Manual. Nothing tests it; it rests on review against
    the manual's sections, which the Lean files cite by title. Where the manual does not settle a
-   rule the model needs, the rule is an item of its own (3h).
+   rule the model needs, the rule is an item of its own (3h, 3i).
 
    3d. The Lean text of kwemu's `translate` (unkernel commit d972500, `src/emu/kwemu.zig`) is a
    faithful reading of it. kwemu is not in this repository, so no test checks this; it rests on
    review against that source. A functional cross-check: the lane's machine tests run kwtest, the
    guest test program that passes on kwemu, on the lane.
 
-   3e. With two TLB entries for one address, the CPU translates with one of them or raises a TLB
-   conflict abort; it does not combine them. The lane's upgrade writes a new leaf over a valid one
-   without break-before-make, while the vCPU is stopped or, in ring mode, while the ring vCPU waits
-   at EL1 in the stub with TTBR0 walks on, so its TLB may then hold the old leaf and the new one.
-   The stub touches no TTBR0 address there, and it flushes the page before EL0 runs (item 3);
-   `l3_no_stale` shows that every entry EL0 can use gives the shadow's current leaf, so the entries
-   EL0 can meet agree.
+   3e. With two TLB entries (walk entries included) for one address, the CPU translates with one of
+   them or raises a TLB conflict abort; it does not combine them. The lane writes a new leaf with no
+   TLBI since the old one, that is, without break-before-make: an upgrade writes it over the old
+   leaf, and a flush of a page and its refill before the next resume, as at a copy-on-write fault,
+   clears the old leaf and writes the new one, to another page. After a drop for room the same holds
+   for walk entries. The lane does this while the vCPU is stopped or, in ring mode, while the ring
+   vCPU waits at EL1 in the stub with TTBR0 walks on, so until the stub's flush the TLB may hold the
+   old entry and the new one. The stub touches no TTBR0 address there, and it runs the queued flush
+   before EL0 runs (item 3); `l3_no_stale` shows that every entry EL0 can use gives the shadow's
+   current leaf, so the entries EL0 can meet agree. Not tested.
 
    3f. Hypervisor.framework's own returns to EL0 without the stub (after a kick, a cancelled run or
    a virtual timer), and the ring thread's re-runs of the ring vCPU (`ring.rs:442`,
    `vcpu.rs:972-1037`), change nothing EL0 can use: the host changes no shadow word and no
-   data-page word on them, so nothing is queued that the stub has not run. A re-run returns to
-   where the vCPU was, to EL0 only if it was at EL0, and nothing changes while EL0 runs.
+   data-page word on them (read from the code), so nothing is queued that the stub has not run. A
+   re-run returns to where the vCPU was, to EL0 only if it was at EL0, and nothing changes while EL0
+   runs.
 
    3h. With TCR_EL1.EPD0 = 1 the CPU continues no TTBR0 walk from a walk-cache entry it cached
    while EPD0 was 0, so it caches nothing for an address TTBR0 translates until the stub clears
@@ -501,8 +532,22 @@ In ring mode, also read from the code, each with its test or none:
   says. The word's rule is tested (`ring.txt`); the assembly is in the trusted base (item 3).
 - A take goes on at `Lwk_resume` (`stub.rs:199`), so the stub runs the orders the answer published
   before EL0 runs, as after an exit. When the ring thread takes the answer instead, the ring vCPU
-  resumes after the stub's exit or at its first entry, which both go on there too (`stub.rs:200-208`).
-  Not checked at run time; what the stub runs there is item 3.
+  resumes after the stub's exit or at its first entry, which both go on there too
+  (`stub.rs:200-208`). Not checked at run time; what the stub runs there is item 3.
+- The ring word carries the orders between two cores. The kernel thread writes the order words in
+  the data page (`vcpu.rs:642-647`) before it moves the ring word with release order
+  (`ring.rs:160-171`). The ring vCPU's side reads the moved word with acquire order before the stub
+  reads the order words: the stub with LDAR or LDAXR (`stub.rs:177`, `stub.rs:186`), the ring thread
+  with an acquire load (`ring.rs:471-479`); after a hand it is woken through a mutex the kernel
+  thread locks after the move (`ring.rs:284-290`, `ring.rs:393-411`). The other way round, the stub
+  clears the order words (`stub.rs:249-251`) before a post or a withdraw moves the ring word with
+  release order (the stub's STLR and STLXR, `stub.rs:173` and `stub.rs:190`, or the ring thread),
+  and the kernel thread reads them only after an acquire load of the moved word (`vcpu.rs:702`,
+  `vcpu.rs:720`). Arm's acquire loads and store-release give this order (B2.6.10, Load-Acquire,
+  Load-AcquirePC, and Store-Release). Without it the stub could take an answer, read older order
+  words, and let EL0 run without the queued flush. The model has each side as one step: `hand` and
+  `answer` publish the orders and move the word, and `takeResume` takes the word, runs those orders
+  and clears them. Not tested.
 
 ## What is not claimed
 
