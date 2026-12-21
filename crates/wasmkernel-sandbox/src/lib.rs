@@ -100,6 +100,7 @@
 mod base;
 mod command;
 mod config;
+mod disk;
 mod egress;
 mod error;
 mod fork;
@@ -115,6 +116,11 @@ mod slot;
 mod store;
 #[cfg(test)]
 mod testing;
+/// The unit tests have their own `testing` above.
+#[cfg(not(test))]
+#[doc(hidden)]
+#[path = "testing_hooks.rs"]
+pub mod testing;
 
 use std::fmt;
 use std::sync::Arc;
@@ -123,6 +129,7 @@ pub use command::{Cmd, Exit, Limits, Output, Stream, Who};
 pub use config::{Config, HostLimits, Idle, IdleAction, Kernels, MapShare, Stats};
 pub use egress::{Egress, EgressRequest};
 pub use error::{Error, Limit};
+pub use names::check_name;
 pub use running::{Guard, OutputStream, Running};
 pub use wasmkernel::{CpuEngine, Download, KernelSet, PinnedSet, SET_Q, Snapshot};
 

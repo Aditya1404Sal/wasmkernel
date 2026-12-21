@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use wasmkernel::{Distro, KernelSet, Net, Options, Snapshot, Vsock, default_cache_dir};
+use wasmkernel::{DataArg, Distro, KernelSet, Net, Options, Snapshot, Vsock, default_cache_dir};
 
 use crate::config::Config;
 
@@ -15,6 +15,7 @@ pub(crate) fn options(
     set: &KernelSet,
     net: Net,
     restore: Option<Arc<Snapshot>>,
+    data: Option<DataArg>,
 ) -> Options {
     Options {
         kernel: Some(set.kernel().to_path_buf()),
@@ -35,7 +36,7 @@ pub(crate) fn options(
         net: Some(net),
         cache_dir: cfg.cache_dir.clone().or_else(default_cache_dir),
         disks: Vec::new(),
-        data: None,
+        data,
         restore,
         ..Options::default()
     }
@@ -62,7 +63,7 @@ mod tests {
                 ..Config::default()
             };
             let net = Net::cli(NetBackendKind::Direct, None);
-            assert_eq!(options(&cfg, &set, net, None).cpu_engine, engine);
+            assert_eq!(options(&cfg, &set, net, None, None).cpu_engine, engine);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

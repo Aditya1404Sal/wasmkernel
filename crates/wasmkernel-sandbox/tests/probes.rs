@@ -4,7 +4,8 @@
 //! Measurements run by hand (`-- --ignored --nocapture`): the room between the host's task count
 //! and the guest's (`headroom`, Ruling 10), the mappings of a busy sandbox (`maps_at_cpus`,
 //! L17, Linux) and the acceptance numbers F1 to F9, F11 (`numbers`) and F12 (`numbers_idle`, in
-//! its own process: run each with `--exact`).
+//! its own process: run each with `--exact`). `WASMKERNEL_NUMBERS_DISK_MIB` gives `numbers`'
+//! sandboxes a data disk of that size.
 
 mod common;
 
@@ -340,18 +341,25 @@ mod numbers {
         Some((snap.parse().ok()?, start.parse().ok()?))
     }
 
+    /// The data disk copy's ms at the point, in a fork line of a sandbox with a data disk.
+    pub fn copy_ms(line: &str) -> Option<f64> {
+        let rest = line.split(", disk copy ").nth(1)?;
+        rest.split_once(" ms")?.0.parse().ok()
+    }
+
     pub fn ms(since: Instant) -> f64 {
         since.elapsed().as_secs_f64() * 1000.0
     }
 
-    /// `median / p95 / n` and the first value of a list of values.
+    /// `median / p90 / p95 / n` and the first value of a list of values.
     pub fn stat(label: &str, unit: &str, mut v: Vec<f64>) {
         let first = v[0];
         v.sort_by(f64::total_cmp);
         let at = |q: f64| v[(((v.len() - 1) as f64) * q).ceil() as usize];
         println!(
-            "NUMBERS {label}: median {:.1} p95 {:.1} min {:.1} max {:.1} first {:.1} {unit} (n={})",
+            "NUMBERS {label}: median {:.2} p90 {:.2} p95 {:.2} min {:.2} max {:.2} first {:.2} {unit} (n={})",
             at(0.5),
+            at(0.9),
             at(0.95),
             v[0],
             v[v.len() - 1],
@@ -411,24 +419,28 @@ mod numbers {
 #[test]
 #[ignore = "F1 to F9, F11, F12: prints the numbers, run by hand"]
 fn numbers() {
-    use numbers::{fork_ms, install, lines, ms, proc, raw_bytes, stat};
+    use numbers::{copy_ms, fork_ms, install, lines, ms, proc, raw_bytes, stat};
     use std::time::Instant;
 
     let Some(set) = test_set() else { return };
     install();
     let cpus = set.cpus;
-    println!("NUMBERS cpus={cpus}");
+    let disk_mib = std::env::var("WASMKERNEL_NUMBERS_DISK_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
+    println!("NUMBERS cpus={cpus} data_disk_mib={disk_mib:?}");
     let save_dir = common::TempDir::new();
     let mut c = config(&set);
     c.limits.max_sandboxes_per_owner = 16;
     c.save_dir = Some(save_dir.0.clone());
+    c.data_disk_mib = disk_mib;
     let sbs = Sandboxes::new(c.clone()).unwrap();
     sbs.prepare().unwrap();
     let parent = sbs.open("parent").unwrap();
     parent.run("true", Limits::default()).unwrap();
 
     // F1 to F4 and F5: forks of a prepared sandbox.
-    let (mut f1, mut f2, mut f3, mut f4) = (vec![], vec![], vec![], vec![]);
+    let (mut f1, mut f2, mut f3, mut f4, mut copies) = (vec![], vec![], vec![], vec![], vec![]);
     lines().clear();
     for i in 0..20 {
         let t = Instant::now();
@@ -444,10 +456,14 @@ fn numbers() {
             f2.push(snap);
             f3.push(start);
         }
+        copies.extend(copy_ms(l));
     }
     stat("F1 fork call to return", "ms", f1);
     stat("F2 parent snapshot pause (logged)", "ms", f2);
     stat("F3 child start (logged)", "ms", f3);
+    if !copies.is_empty() {
+        stat("F2a data disk copy at the point (logged)", "ms", copies);
+    }
     stat("F4 first true in a new child", "ms", f4);
     let (rss1, threads1, maps1) = proc();
     let child = parent.fork("idle-child").unwrap();

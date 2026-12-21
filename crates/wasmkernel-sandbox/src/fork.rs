@@ -2,19 +2,23 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! Fork, snapshot and open_from (§6.8): the parent's state now, from a live snapshot with no
-//! cache drop or from a suspended parent's file, and a new sandbox started from it.
+//! cache drop or from a suspended parent's file, and a new sandbox started from it. With data
+//! disks the child starts on a copy of the parent's: the live disk copied at the snapshot's
+//! point, or a suspended parent's saved disk.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use wasmkernel::Snapshot;
+use wasmkernel::{DataArg, Snapshot};
 
 use crate::Opened;
 use crate::command::end_reason;
+use crate::disk;
 use crate::error::Error;
 use crate::names::check_name;
 use crate::registry::{InFlight, Inner, OwnerState};
-use crate::save::{Held, OpGuard, snapshot_now};
+use crate::save::{Held, OpGuard, snapshot_copying, snapshot_now};
 use crate::slot::{Op, Slot, lock};
 use crate::store;
 
@@ -28,6 +32,10 @@ impl Inner {
     ) -> Result<Opened, Error> {
         let (slot, inflight) = self.claim_new(owner, child)?;
         slot.set_forked_from(parent);
+        let disk = match self.child_disk(owner, &slot) {
+            Ok(disk) => disk,
+            Err(e) => return self.finish_start(owner, &slot, Err(e), inflight),
+        };
         let held = match self.begin_op(owner, parent, Op::Fork) {
             Ok(held) => held,
             Err(e) => return self.finish_start(owner, &slot, Err(e), inflight),
@@ -36,8 +44,8 @@ impl Inner {
         crate::testing::FORK_HELD.pass();
         let permit = self.permits.acquire();
         let began = Instant::now();
-        let snap = match self.state_now(owner, parent, held, "fork") {
-            Ok(snap) => snap,
+        let (snap, copied) = match self.state_now(owner, parent, held, "fork", disk.as_deref()) {
+            Ok(taken) => taken,
             Err(e) => {
                 drop(permit);
                 return self.finish_start(owner, &slot, Err(e), inflight);
@@ -45,8 +53,12 @@ impl Inner {
         };
         let paused = began.elapsed();
         let began = Instant::now();
+        let data = disk.map(|file| DataArg {
+            file,
+            template: None,
+        });
         // The snapshot moves into the child's options: the fork keeps no handle of it (step 6).
-        let booted = self.boot(owner, &slot, snap);
+        let booted = self.boot(owner, &slot, snap, data);
         let started = began.elapsed();
         drop(permit);
         let booted = booted
@@ -59,10 +71,13 @@ impl Inner {
                 ))
             });
         let opened = self.finish_start(owner, &slot, booted, inflight)?;
+        let copy = copied.map_or_else(String::new, |took| {
+            format!(", disk copy {:.3} ms", took.as_secs_f64() * 1000.0)
+        });
         tracing::info!(
             owner = %owner.key,
             sandbox = child,
-            "{}: fork {parent} -> {child}: snapshot {} ms, start {} ms",
+            "{}: fork {parent} -> {child}: snapshot {} ms, start {} ms{copy}",
             self.config.log_prefix,
             paused.as_millis(),
             started.as_millis()
@@ -70,11 +85,37 @@ impl Inner {
         Ok(opened)
     }
 
+    /// The live disk of a fork's new sandbox, recorded in its slot before anything is copied
+    /// there, so a failed fork removes what it made; None without data disks.
+    fn child_disk(&self, owner: &OwnerState, slot: &Slot) -> Result<Option<PathBuf>, Error> {
+        let Some(paths) = self.disk_paths() else {
+            return Ok(None);
+        };
+        let file = paths.new_live_disk(&owner.okey, slot.name()).map_err(|e| {
+            Error::Other(format!("the fork failed: the data disk was not made: {e}"))
+        })?;
+        slot.set_disk(&file);
+        Ok(Some(file))
+    }
+
+    /// A snapshot a caller keeps has no data disk, so with one configured there are no such
+    /// snapshots.
+    fn no_free_snapshot(&self) -> Result<(), Error> {
+        match self.config.data_disk_mib {
+            Some(_) => Err(Error::NotSupported(
+                "a free-standing snapshot has no data disk".into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// A live copy of the sandbox `name`'s state, by fork's rule; the machine runs on.
     pub(crate) fn snapshot(&self, owner: &OwnerState, name: &str) -> Result<Arc<Snapshot>, Error> {
+        self.no_free_snapshot()?;
         let held = self.begin_op(owner, name, Op::Snapshot)?;
         let _permit = self.permits.acquire();
-        self.state_now(owner, name, held, "snapshot")
+        self.state_now(owner, name, held, "snapshot", None)
+            .map(|(snap, _)| snap)
     }
 
     /// A new sandbox `name` started from `snap`; a start that fails is `RestoreFailed`.
@@ -84,10 +125,11 @@ impl Inner {
         name: &str,
         snap: Arc<Snapshot>,
     ) -> Result<Opened, Error> {
+        self.no_free_snapshot()?;
         let (slot, inflight) = self.claim_new(owner, name)?;
         let booted = {
             let _permit = self.permits.acquire();
-            self.boot(owner, &slot, snap)
+            self.boot(owner, &slot, snap, None)
         };
         let booted = booted
             .map(|machine| (machine, Opened::Forked))
@@ -122,34 +164,67 @@ impl Inner {
     }
 
     /// The state of `name` now: a snapshot with no cache drop under its op (cleared on return),
-    /// or a suspended one's saved file. The caller holds a start permit.
+    /// or a suspended one's saved file. With `disk_to`, its data disk is copied there: the live
+    /// disk at the snapshot's point (with how long that held the machine), or the saved disk. The
+    /// caller holds a start permit.
     fn state_now(
         &self,
         owner: &OwnerState,
         name: &str,
         held: Held,
         what: &str,
-    ) -> Result<Arc<Snapshot>, Error> {
+        disk_to: Option<&Path>,
+    ) -> Result<(Arc<Snapshot>, Option<Duration>), Error> {
         let (slot, machine) = match held {
             Held::Running(slot, machine) => (slot, machine),
             Held::Suspended => {
-                let file = self.save_paths()?.snapshot(&owner.okey, name);
-                return store::read_saved(&file).map(Arc::new).map_err(|e| match e {
-                    Error::RestoreFailed(text) => {
-                        Error::Other(format!("the {what} failed: {text}"))
-                    }
-                    e => e,
-                });
+                return self
+                    .saved_state(owner, name, what, disk_to)
+                    .map(|snap| (snap, None));
             }
         };
         let taken = {
             let _op = OpGuard(&slot);
-            snapshot_now(&machine, false, false, what)
+            match disk_to {
+                None => snapshot_now(&machine, false, false, what).map(|snap| (snap, None)),
+                Some(to) => self.live_disk(&slot).and_then(|from| {
+                    let from =
+                        from.ok_or_else(|| Error::Other(format!("{name} has no data disk")))?;
+                    let (snap, took) = snapshot_copying(&machine, false, &from, to, what)?;
+                    Ok((snap, Some(took)))
+                }),
+            }
         };
         if let Err(Error::SandboxEnded(_)) = &taken {
             self.settle(owner, &slot);
         }
         taken
+    }
+
+    /// A suspended sandbox's saved state; with `disk_to`, the saved disk it restores with is
+    /// copied there. No machine runs, so the copy may come at any time.
+    fn saved_state(
+        &self,
+        owner: &OwnerState,
+        name: &str,
+        what: &str,
+        disk_to: Option<&Path>,
+    ) -> Result<Arc<Snapshot>, Error> {
+        let failed = |e: Error| match e {
+            Error::RestoreFailed(text) => Error::Other(format!("the {what} failed: {text}")),
+            e => e,
+        };
+        let paths = self.save_paths()?;
+        let snap = store::read_saved(&paths.snapshot(&owner.okey, name)).map_err(failed)?;
+        if let Some(to) = disk_to {
+            let from = store::saved_disk(paths, &owner.okey, name, &snap).map_err(failed)?;
+            disk::clone(&from, to).map_err(|e| {
+                Error::Other(format!(
+                    "the {what} failed: the saved disk was not copied: {e}"
+                ))
+            })?;
+        }
+        Ok(Arc::new(snap))
     }
 }
 

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+# $schema: https://schema.golem.cloud/app/golem/2.0.0-dev.1/golem.schema.json
+manifestVersion: 2.0.0
+app: wasmkernel-compute
+
+components:
+  wasmkernel:compute:
+    dir: "."
+    templates: rust
+
+# toolReleases may only publish a tool declared here.
+tools:
+  compute:
+    component: wasmkernel:compute
+
+toolReleases:
+  local:
+    compute: {}
+
+environments:
+  local:
+    server: local
+    componentPresets: release

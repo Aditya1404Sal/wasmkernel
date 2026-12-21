@@ -1,0 +1,5 @@
+# Written by golem build: its agent guides and skills, and the generated tool clients.
+AGENTS.md
+.agents/
+.claude
+golem-temp/

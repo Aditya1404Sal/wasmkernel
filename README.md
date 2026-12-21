@@ -127,6 +127,9 @@ unkernel-rs is another Rust host for the same kernel on wasmtime. Its README des
 | [`wasmkernel-sandbox`](crates/wasmkernel-sandbox/README.md) | Named sandboxes: open, run, files, save, fork, limits, egress. No async runtime. |
 | [`wasmkernel-wit`](crates/wasmkernel-wit/README.md) | The `wasmkernel:sandbox@0.1.0` WIT and a host binding that serves it to wasmtime components. |
 | [`wasmkernel-guest`](crates/wasmkernel-guest/README.md) | The same interface as a Rust API for agents built for `wasm32-wasip2`. |
+| [`wasmkernel-server`](crates/wasmkernel-server/README.md) | An HTTP service that runs sandboxes for several accounts: keys, plan caps, lifetimes, idempotent calls and usage files. |
+
+[`integrations/golem-compute`](integrations/golem-compute/README.md) is the Golem tool `compute`: Golem agents create sandboxes on a `wasmkernel-server` and run commands in them. It is its own workspace, and `acceptance/run.sh` in it runs the end-to-end acceptance on a local Golem.
 
 ## Examples
 

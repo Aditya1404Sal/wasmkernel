@@ -9,17 +9,18 @@
 //! machine call (SB1).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use wasmkernel::{Control, Exit as MachineExit, KernelSet, Machine, Snapshot};
+use wasmkernel::{Control, DataArg, Exit as MachineExit, KernelSet, Machine, Snapshot};
 
-use crate::base::{self, BaseCell};
+use crate::base::{self, BaseCell, BaseDisk};
 use crate::command::end_reason;
 use crate::config::{Config, Stats};
+use crate::disk;
 use crate::egress;
 use crate::error::{Error, Limit};
 use crate::keeper::Keeper;
@@ -233,6 +234,10 @@ impl Inner {
         };
         let id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
         let default_owner = Arc::new(OwnerState::new(id, default));
+        let paths = config.save_dir.as_deref().map(Paths::new);
+        if let Some(paths) = &paths {
+            paths.clear_live();
+        }
         let registry = Registry {
             shut: false,
             slots: 0,
@@ -243,7 +248,7 @@ impl Inner {
                 free: Mutex::new(config.limits.concurrent_starts),
                 freed: Condvar::new(),
             },
-            paths: config.save_dir.as_deref().map(Paths::new),
+            paths,
             config,
             set,
             registry: Mutex::new(registry),
@@ -277,7 +282,10 @@ impl Inner {
             let key = base::base_key(&self.config, &self.set);
             if let Some(paths) = &self.paths {
                 let file = paths.base(&key);
-                if file.is_file() {
+                // A base state made with a data disk restores only onto a copy of that disk.
+                let disk_kept =
+                    self.config.data_disk_mib.is_none() || disk::exists(&paths.base_disk(&key));
+                if file.is_file() && disk_kept {
                     match store::read_saved(&file) {
                         Ok(snap) => return Ok(Arc::new(snap)),
                         Err(e) => tracing::warn!(
@@ -298,7 +306,15 @@ impl Inner {
                 control
             };
             self.bases_built.fetch_add(1, Ordering::SeqCst);
-            let made = base::build(&self.config, &self.set, control, covered);
+            let files = self
+                .paths
+                .as_ref()
+                .filter(|_| self.config.data_disk_mib.is_some())
+                .map(|paths| (paths.base_disk(&key), paths.base(&key)));
+            let disk = files
+                .as_ref()
+                .map(|(file, snapshot)| BaseDisk { file, snapshot });
+            let made = base::build(&self.config, &self.set, control, covered, disk);
             *lock(&self.building) = None;
             let made = made?;
             if let Some(paths) = &self.paths
@@ -504,6 +520,15 @@ impl Inner {
         }
         slot.notify();
         self.release(owner);
+        // After the slots: a removal can log, and the subscriber is embedder code.
+        self.drop_disk(slot);
+    }
+
+    /// Removes the live data disk `slot` recorded, after its machine has ended; none is fine.
+    fn drop_disk(&self, slot: &Slot) {
+        if let Some(file) = slot.take_disk() {
+            disk::remove(&file);
+        }
     }
 
     /// The machine of `slot`: from its saved state if it has one, else from the base unless
@@ -532,9 +557,27 @@ impl Inner {
             None => Source::Base(self.base(true)?),
         };
         let _permit = self.permits.acquire();
-        let (snap, opened) = match source {
-            Source::Saved(file) => (Arc::new(store::read_saved(&file)?), Opened::Restored),
-            Source::Base(base) => (base, Opened::Fresh),
+        // The disk it copies: the base's, or the saved disk the saved state records for its
+        // snapshot (a save records it before the snapshot's rename).
+        let (snap, opened, from) = match source {
+            Source::Saved(file) => {
+                let snap = store::read_saved(&file)?;
+                let from = match self.disk_paths() {
+                    Some(paths) => Some(store::saved_disk(paths, &owner.okey, slot.name(), &snap)?),
+                    None => None,
+                };
+                (Arc::new(snap), Opened::Restored, from)
+            }
+            Source::Base(base) => {
+                let key = base::base_key(&self.config, &self.set);
+                let from = self.disk_paths().map(|paths| paths.base_disk(&key));
+                (base, Opened::Fresh, from)
+            }
+        };
+        let restored = opened == Opened::Restored;
+        let data = match (self.disk_paths(), &from) {
+            (Some(paths), Some(from)) => Some(self.new_disk(paths, owner, slot, from, restored)?),
+            _ => None,
         };
         #[cfg(test)]
         crate::testing::BEFORE_BOOT.pass();
@@ -542,7 +585,7 @@ impl Inner {
         if crate::testing::PANIC_BEFORE_BOOT.swap(false, Ordering::SeqCst) {
             panic!("a start that panics");
         }
-        let machine = self.boot(owner, slot, snap).map_err(|e| {
+        let machine = self.boot(owner, slot, snap, data).map_err(|e| {
             if opened == Opened::Restored {
                 return Error::RestoreFailed(format!("exit {}: {}", e.code, e.reason));
             }
@@ -556,16 +599,52 @@ impl Inner {
         Ok((machine, opened))
     }
 
+    /// The data disk of a start: a copy of `from`, the base's disk for a new sandbox or the
+    /// saved disk for a `restored` one (the saved disk is never written), at a path no other start
+    /// has had.
+    fn new_disk(
+        &self,
+        paths: &Paths,
+        owner: &OwnerState,
+        slot: &Slot,
+        from: &Path,
+        restored: bool,
+    ) -> Result<DataArg, Error> {
+        let fail = |e: std::io::Error| match restored {
+            true => Error::RestoreFailed(format!("the saved disk was not copied: {e}")),
+            false => Error::Other(format!("the data disk was not made: {e}")),
+        };
+        // A slot that starts again (a wake) has no machine on its earlier disk.
+        self.drop_disk(slot);
+        let file = paths
+            .new_live_disk(&owner.okey, slot.name())
+            .and_then(|file| disk::clone(from, &file).map(|()| file))
+            .map_err(fail)?;
+        slot.set_disk(&file);
+        Ok(DataArg {
+            file,
+            template: None,
+        })
+    }
+
+    /// The save folder's paths when sandboxes have a data disk, which needs a `save_dir`.
+    pub(crate) fn disk_paths(&self) -> Option<&Paths> {
+        self.paths
+            .as_ref()
+            .filter(|_| self.config.data_disk_mib.is_some())
+    }
+
     /// A machine for `slot` that starts from `snap`; the caller holds a start permit.
     pub(crate) fn boot(
         &self,
         owner: &OwnerState,
         slot: &Slot,
         snap: Arc<Snapshot>,
+        data: Option<DataArg>,
     ) -> Result<Machine, MachineExit> {
         let net = egress::net(&self.config, &owner.key, slot.name());
         let (out, log) = slot.writers();
-        let opts = options(&self.config, &self.set, net, Some(snap));
+        let opts = options(&self.config, &self.set, net, Some(snap), data);
         Machine::start(opts, Control::new(), out, log).map_err(|e| e.exit)
     }
 
@@ -689,6 +768,8 @@ impl Inner {
         drop(machine);
         self.live.fetch_sub(1, Ordering::SeqCst);
         self.release(owner);
+        // After the slots, as the line below: a removal can log.
+        self.drop_disk(slot);
         // Last: the subscriber is embedder code, and a panic in it must not keep the slots.
         tracing::info!(
             owner = %owner.key,
@@ -914,6 +995,8 @@ impl Inner {
             self.live.fetch_sub(1, Ordering::SeqCst);
             self.release(owner);
         }
+        // Its machine has ended (a suspended sandbox has none).
+        self.drop_disk(slot);
         Ok(())
     }
 

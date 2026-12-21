@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+[package]
+name = "wasmkernel-compute"
+description = "The Golem tool compute: wasmkernel sandboxes for Golem agents, through wasmkernel-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+
+[dependencies]
+golem-rust = { git = "https://github.com/golemcloud/golem", rev = "b1031f68bb7f7938f8004f5025401f1ceae6a8ce", features = ["export_golem_agentic"] }
+# The specs golem-cli expects, so `golem build` leaves this file as it is.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"

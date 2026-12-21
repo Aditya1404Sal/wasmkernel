@@ -1,0 +1,602 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! The HTTP API under `/v1`: JSON in and out, a bearer key per account, and an `Idempotency-Key`
+//! on any call that changes state. Every `Service` call blocks, so each runs in
+//! `spawn_blocking`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use wasmkernel_sandbox::{Exit, StateView};
+
+use crate::auth;
+use crate::b64;
+use crate::config::{Account, Network};
+use crate::idempotency::{self, Answer, Begin, Store};
+use crate::service::{
+    AccountView, MAX_FILE_BYTES, RunRequest, RunResult, SandboxView, Service, ServiceError,
+};
+use crate::settings::Requested;
+
+/// A request body: a file or stdin at the library's cap, as base64 when it is stdin, and room for
+/// the rest of a run's JSON. axum's own default of 2 MB is too small for either.
+const BODY_LIMIT: usize = MAX_FILE_BYTES / 3 * 4 + (1 << 20);
+
+#[derive(Clone)]
+struct App {
+    service: Arc<Service>,
+    store: Arc<Store>,
+    detached: Arc<Detached>,
+}
+
+/// The keyed calls running in tasks of their own, which outlive a client that went away.
+#[derive(Default)]
+struct Detached {
+    running: Mutex<usize>,
+    ended: Notify,
+}
+
+/// One running keyed call; its drop counts it out.
+struct Running(Arc<Detached>);
+
+impl Detached {
+    fn begin(self: &Arc<Self>) -> Running {
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Running(self.clone())
+    }
+
+    fn count(&self) -> usize {
+        *self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns once none runs.
+    async fn none(&self) {
+        loop {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            ended.await;
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = self.0.running.lock().unwrap_or_else(|e| e.into_inner());
+        *running -= 1;
+        if *running == 0 {
+            self.0.ended.notify_waiters();
+        }
+    }
+}
+
+pub fn router(service: Arc<Service>) -> Router {
+    app(service).0
+}
+
+/// Serves the API on `listener` until `stop` completes. Then it takes no new request, lets the
+/// open ones end, and returns once every keyed call has stored its answer, also one whose
+/// client went away: only then may the service shut down.
+pub async fn serve(
+    listener: TcpListener,
+    service: Arc<Service>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let (router, detached) = app(service);
+    let served = axum::serve(listener, router)
+        .with_graceful_shutdown(stop)
+        .await;
+    detached.none().await;
+    served
+}
+
+fn app(service: Arc<Service>) -> (Router, Arc<Detached>) {
+    let store = Store::new(&service.config().state_dir);
+    let detached = Arc::new(Detached::default());
+    let app = App {
+        service,
+        store,
+        detached: detached.clone(),
+    };
+    let router = Router::new()
+        .route("/v1/sandboxes", post(create).get(list))
+        .route("/v1/sandboxes/{name}", get(show).delete(delete))
+        .route("/v1/sandboxes/{name}/run", post(run))
+        .route("/v1/sandboxes/{name}/files", get(read_file).put(write_file))
+        .route("/v1/sandboxes/{name}/fork", post(fork))
+        .route("/v1/sandboxes/{name}/keep", post(keep))
+        .route("/v1/account", get(account))
+        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not-found", "no such route") })
+        .layer(middleware::from_fn_with_state(app.clone(), gate))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state(app);
+    (router, detached)
+}
+
+struct ApiError {
+    status: StatusCode,
+    kind: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> ApiError {
+        ApiError {
+            status,
+            kind,
+            message: message.into(),
+        }
+    }
+
+    fn bad(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::BAD_REQUEST, "out-of-range", message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({"error": {"kind": self.kind, "message": self.message}});
+        (self.status, Json(body)).into_response()
+    }
+}
+
+impl From<ServiceError> for ApiError {
+    fn from(e: ServiceError) -> ApiError {
+        use ServiceError as E;
+        let (status, kind) = match &e {
+            E::OverCap(_) => (StatusCode::BAD_REQUEST, "over-cap"),
+            E::OutOfRange(_) => (StatusCode::BAD_REQUEST, "out-of-range"),
+            E::UnknownTemplate(_) => (StatusCode::BAD_REQUEST, "unknown-template"),
+            E::BadName(_) => (StatusCode::BAD_REQUEST, "bad-name"),
+            E::File(_) => (StatusCode::BAD_REQUEST, "file-error"),
+            E::NotFound(_) => (StatusCode::NOT_FOUND, "not-found"),
+            E::NameTaken(_) => (StatusCode::CONFLICT, "name-taken"),
+            E::Busy(_) => (StatusCode::CONFLICT, "busy"),
+            E::Quota(_) => (StatusCode::TOO_MANY_REQUESTS, "quota"),
+            E::ServerFull(_) => (StatusCode::SERVICE_UNAVAILABLE, "server-full"),
+            E::Internal(detail) => {
+                // The detail can name host paths: it goes to the log, never to the client.
+                eprintln!("wasmkernel-server: internal error: {detail}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
+            }
+        };
+        // `Display` of `Internal` is already generic.
+        ApiError::new(status, kind, e.to_string())
+    }
+}
+
+/// Runs a blocking service call off the async threads.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, ServiceError> + Send + 'static,
+) -> Result<T, ApiError> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r.map_err(ApiError::from),
+        Err(e) => Err(ServiceError::Internal(format!("service call failed: {e}")).into()),
+    }
+}
+
+/// The key check, the idempotency check and the body limit, before any handler.
+async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
+    let Some(account) = auth::authenticate(app.service.config(), req.headers()).cloned() else {
+        return ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or unknown key: send Authorization: Bearer <key>",
+        )
+        .into_response();
+    };
+    let (mut parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
+        return ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "over-cap",
+            format!("the request body is over the limit of {BODY_LIMIT} bytes"),
+        )
+        .into_response();
+    };
+    let changes = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let key = match parts.headers.get("idempotency-key").filter(|_| changes) {
+        None => None,
+        Some(v) => match v.to_str() {
+            Ok(k) if !k.is_empty() && k.len() <= 255 => Some(k.to_string()),
+            _ => {
+                return ApiError::bad("Idempotency-Key must be 1 to 255 visible ASCII characters")
+                    .into_response();
+            }
+        },
+    };
+    let guard = match key {
+        None => None,
+        Some(key) => {
+            let target = parts
+                .uri
+                .path_and_query()
+                .map_or(parts.uri.path(), |p| p.as_str());
+            let hash = idempotency::request_hash(parts.method.as_str(), target, &bytes);
+            match app.store.begin(&account.id, &key, &hash).await {
+                Begin::Replay(a) => return replay(a),
+                Begin::Reused => {
+                    return ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "idempotency-key-reused",
+                        "this Idempotency-Key was used for a different request",
+                    )
+                    .into_response();
+                }
+                Begin::Run(g) => Some(g),
+            }
+        }
+    };
+    parts.extensions.insert(account);
+    let req = Request::from_parts(parts, Body::from(bytes));
+    let Some(guard) = guard else {
+        return next.run(req).await;
+    };
+    // The service call cannot be cancelled, so its answer must be stored even when the client
+    // goes away: the work runs in its own task, and dropping this future only detaches it.
+    let running = app.detached.begin();
+    let task = tokio::spawn(async move {
+        let _running = running;
+        let (head, body) = next.run(req).await.into_parts();
+        let body = to_bytes(body, usize::MAX).await.ok()?;
+        let answer = Answer {
+            status: head.status.as_u16(),
+            content_type: head
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            body: body.to_vec(),
+        };
+        guard.finish(&answer).await;
+        Some((head, body))
+    });
+    match task.await {
+        Ok(Some((head, body))) => Response::from_parts(head, Body::from(body)),
+        _ => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
+        .into_response(),
+    }
+}
+
+fn replay(a: Answer) -> Response {
+    let mut resp = Response::new(Body::from(a.body));
+    *resp.status_mut() = StatusCode::from_u16(a.status).unwrap_or(StatusCode::OK);
+    if let Some(ct) = a.content_type.and_then(|c| c.parse().ok()) {
+        resp.headers_mut().insert(CONTENT_TYPE, ct);
+    }
+    resp
+}
+
+/// The JSON body of a request, `{}` when it is empty.
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    let body = if body.iter().all(u8::is_ascii_whitespace) {
+        &b"{}"[..]
+    } else {
+        body
+    };
+    serde_json::from_slice(body).map_err(|e| ApiError::bad(format!("bad request body: {e}")))
+}
+
+fn unix(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn sandbox_json(v: &SandboxView) -> Value {
+    let state = match v.state {
+        StateView::Running => "running",
+        StateView::Suspended => "suspended",
+        StateView::Ended => "ended",
+        StateView::SavedOnly => "saved",
+    };
+    json!({
+        "name": v.name,
+        "template": v.template,
+        "cpus": v.cpus,
+        "memory_mib": v.memory_mib,
+        "disk_mib": v.disk_mib,
+        "idle_minutes": v.idle_minutes,
+        "keep": v.keep,
+        "state": state,
+        "created_at": unix(v.created_at),
+        "expires_at": v.expires_at.map(unix),
+    })
+}
+
+fn exit_json(exit: Exit) -> Value {
+    match exit {
+        Exit::Status(c) => json!({"kind": "status", "code": c}),
+        Exit::Signal(s) => json!({"kind": "signal", "code": s}),
+        Exit::TimedOut => json!({"kind": "timed_out", "code": null}),
+        Exit::Interrupted => json!({"kind": "interrupted", "code": null}),
+    }
+}
+
+fn run_json(r: &RunResult) -> Value {
+    json!({
+        "exit": exit_json(r.exit),
+        "stdout_b64": b64::encode(&r.stdout),
+        "stderr_b64": b64::encode(&r.stderr),
+        "truncated": r.truncated,
+        "duration_ms": u64::try_from(r.duration.as_millis()).unwrap_or(u64::MAX),
+        "blocked": r.blocked.iter().map(|(host, port)| json!({"host": host, "port": port})).collect::<Vec<_>>(),
+    })
+}
+
+fn account_json(v: &AccountView) -> Value {
+    let p = &v.plan;
+    json!({
+        "id": v.id,
+        "plan": {
+            "max_cpus": p.max_cpus,
+            "max_memory_mib": p.max_memory_mib,
+            "max_disk_mib": p.max_disk_mib,
+            "max_time_limit_secs": p.max_time_limit_secs,
+            "max_idle_secs": p.max_idle_secs,
+            "max_age_secs": p.max_age_secs,
+            "max_live": p.max_live,
+            "max_kept": p.max_kept,
+            "max_kept_bytes": p.max_kept_bytes,
+            "network": match p.network { Network::Mirrors => "mirrors", Network::Open => "open" },
+            "templates": p.templates,
+        },
+        "use": {
+            "live": v.usage.live,
+            "kept": v.usage.kept,
+            "kept_bytes": v.usage.kept_bytes,
+            "cpus": v.usage.cpus,
+            "memory_mib": v.usage.memory_mib,
+            "disk_mib": v.usage.disk_mib,
+        },
+    })
+}
+
+type Reply = Result<Response, ApiError>;
+
+fn json_reply(status: StatusCode, v: Value) -> Reply {
+    Ok((status, Json(v)).into_response())
+}
+
+#[derive(Deserialize)]
+struct CreateBody {
+    name: Option<String>,
+    template: Option<String>,
+    cpus: Option<u32>,
+    memory_mib: Option<u64>,
+    disk_mib: Option<u32>,
+    idle_minutes: Option<u32>,
+    keep: Option<bool>,
+}
+
+async fn create(
+    State(app): State<App>,
+    Extension(account): Extension<Account>,
+    body: Bytes,
+) -> Reply {
+    let b: CreateBody = parse(&body)?;
+    let req = Requested {
+        name: b.name,
+        template: b.template,
+        cpus: b.cpus,
+        memory_mib: b.memory_mib,
+        disk_mib: b.disk_mib,
+        idle_minutes: b.idle_minutes,
+        keep: b.keep.unwrap_or(false),
+    };
+    let view = blocking(move || app.service.create(&account, req)).await?;
+    json_reply(StatusCode::CREATED, sandbox_json(&view))
+}
+
+async fn list(State(app): State<App>, Extension(account): Extension<Account>) -> Reply {
+    let views = blocking(move || app.service.list(&account)).await?;
+    let all: Vec<Value> = views.iter().map(sandbox_json).collect();
+    json_reply(StatusCode::OK, json!({"sandboxes": all}))
+}
+
+async fn show(
+    State(app): State<App>,
+    Extension(account): Extension<Account>,
+    Path(name): Path<String>,
+) -> Reply {
+    let view = blocking(move || app.service.show(&account, &name)).await?;
+    json_reply(StatusCode::OK, sandbox_json(&view))
+}
+
+async fn delete(
+    State(app): State<App>,
+    Extension(account): Extension<Account>,
+    Path(name): Path<String>,
+) -> Reply {
+    blocking(move || app.service.delete(&account, &name)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+struct RunBody {
+    script: String,
+    cwd: Option<String>,
+    env: Option<BTreeMap<String, String>>,
+    stdin_b64: Option<String>,
+    timeout_ms: Option<u64>,
+    as_user: Option<bool>,
+}
+
+async fn run(
+    State(app): State<App>,
+    Extension(account): Extension<Account>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Reply {
+    let b: RunBody = parse(&body)?;
+    let stdin = match b.stdin_b64 {
+        None => Vec::new(),
+        Some(text) => b64::decode(&text).ok_or_else(|| ApiError::bad("stdin_b64 is not base64"))?,
+    };
+    let req = RunRequest {
+        script: b.script,
+        cwd: b.cwd,
+        env: b.env.unwrap_or_default().into_iter().collect(),
+        stdin,
+        timeout: b.timeout_ms,
+        as_user: b.as_user.unwrap_or(false),
+    };
+    let out = blocking(move || app.service.run(&account, &name, req)).await?;
+    json_reply(StatusCode::OK, run_json(&out))
+}
+
+fn file_path(q: &HashMap<String, String>) -> Result<String, ApiError> {
+    q.get("path")
+        .filter(|p| !p.is_empty())
+        .cloned()
+        .ok_or_else(|| ApiError::bad("the query needs path=<file in the sandbox>"))
+}
+
+async fn write_file(
+    State(app): State<App>,
+    Extension(account): Extension<Account>,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Reply {
+    let path = file_path(&q)?;
+    let n = blocking(move || {
+        app.service
+            .write_file(&account, &name, &path, body.to_vec())
+    })
+    .await?;
+    json_reply(StatusCode::OK, json!({"bytes": n}))
+}
+
+async fn read_file(
+    State(app): State<App>,
+    Extension(account): Extension<Account>,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Reply {
+    let path = file_path(&q)?;
+    let bytes = blocking(move || app.service.read_file(&account, &name, &path)).await?;
+    Ok(([(CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+}
+
+#[derive(Deserialize)]
+struct ForkBody {
+    new_name: Option<String>,
+}
+
+async fn fork(
+    State(app): State<App>,
+    Extension(account): Extension<Account>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Reply {
+    let b: ForkBody = parse(&body)?;
+    let view = blocking(move || app.service.fork(&account, &name, b.new_name)).await?;
+    json_reply(StatusCode::CREATED, sandbox_json(&view))
+}
+
+async fn keep(
+    State(app): State<App>,
+    Extension(account): Extension<Account>,
+    Path(name): Path<String>,
+) -> Reply {
+    let saved = blocking(move || app.service.keep(&account, &name)).await?;
+    json_reply(StatusCode::OK, json!({"kept": true, "saved_bytes": saved}))
+}
+
+async fn account(State(app): State<App>, Extension(account): Extension<Account>) -> Reply {
+    let view = blocking(move || app.service.account_view(&account)).await?;
+    json_reply(StatusCode::OK, account_json(&view))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn none_waits_for_every_running_call() {
+        let d = Arc::new(Detached::default());
+        d.none().await;
+        let (a, b) = (d.begin(), d.begin());
+        let waiter = {
+            let d = d.clone();
+            tokio::spawn(async move { d.none().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(a);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        drop(b);
+        waiter.await.unwrap();
+    }
+
+    #[test]
+    fn an_internal_error_shows_no_detail() {
+        let e = ApiError::from(ServiceError::Internal("open /Users/x/state: denied".into()));
+        assert_eq!(
+            (e.status, e.kind),
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        );
+        assert_eq!(e.message, "internal error");
+    }
+
+    #[test]
+    fn every_error_has_its_kind_and_status() {
+        let s = |t: &str| t.to_string();
+        let cases = [
+            (ServiceError::BadName(s("x")), 400, "bad-name"),
+            (ServiceError::File(s("x")), 400, "file-error"),
+            (ServiceError::NotFound(s("x")), 404, "not-found"),
+            (ServiceError::NameTaken(s("x")), 409, "name-taken"),
+            (ServiceError::Busy(s("x")), 409, "busy"),
+            (ServiceError::Quota(s("x")), 429, "quota"),
+            (ServiceError::ServerFull(s("x")), 503, "server-full"),
+        ];
+        for (e, status, kind) in cases {
+            let a = ApiError::from(e);
+            assert_eq!((a.status.as_u16(), a.kind), (status, kind));
+        }
+    }
+
+    #[test]
+    fn the_body_limit_carries_a_file_at_the_cap_as_base64() {
+        assert!(BODY_LIMIT > MAX_FILE_BYTES.div_ceil(3) * 4);
+    }
+
+    #[test]
+    fn exits_map_to_kinds() {
+        assert_eq!(
+            exit_json(Exit::Signal(9)),
+            json!({"kind": "signal", "code": 9})
+        );
+        assert_eq!(
+            exit_json(Exit::TimedOut),
+            json!({"kind": "timed_out", "code": null})
+        );
+        assert_eq!(
+            exit_json(Exit::Interrupted),
+            json!({"kind": "interrupted", "code": null})
+        );
+    }
+}

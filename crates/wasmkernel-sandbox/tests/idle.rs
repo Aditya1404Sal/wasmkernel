@@ -18,7 +18,7 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 use wasmkernel_sandbox::{
-    Config, Error, Exit, Idle, IdleAction, Info, Limits, Opened, OwnerSpec, Sandboxes, State,
+    Cmd, Config, Error, Exit, Idle, IdleAction, Info, Limits, Opened, OwnerSpec, Sandboxes, State,
     StateView, Who,
 };
 
@@ -278,6 +278,57 @@ fn a_failed_idle_save_keeps_the_sandbox_running() {
     assert!(failed, "no warn line within {limit:?}");
     assert_eq!(a.state().unwrap(), State::Running);
     assert_eq!(a.read_file("f", Who::User).unwrap(), b"second");
+    sbs.shutdown();
+}
+
+/// The data disks (`*.kwdisk`) under `dir`.
+fn kwdisks(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            match e.path().is_dir() {
+                true => stack.push(e.path()),
+                false if e.file_name().to_string_lossy().ends_with(".kwdisk") => {
+                    found.push(e.path());
+                }
+                false => {}
+            }
+        }
+    }
+    found
+}
+
+/// A suspend whose write fails after the live disk moved: the disk moves back, and the sandbox
+/// starts again on it from the suspend's snapshot.
+#[test]
+fn a_failed_suspend_with_a_data_disk_runs_on_its_live_disk() {
+    let Some(set) = test_set() else { return };
+    record_warnings();
+    let dir = TempDir::new();
+    let prefix = "idle-failed-disk";
+    let sbs = sandboxes(&set, Some(&dir.0), |c| {
+        c.log_prefix = prefix.into();
+        c.data_disk_mib = Some(1024);
+    });
+    let a = sbs.open("a").unwrap();
+    stdout(&a, Cmd::new("echo first > /root/f").root());
+    a.save().unwrap();
+    stdout(&a, Cmd::new("echo second > /root/f").root());
+    let folder = owner_dir(&dir.0);
+    // A folder where the snapshot goes: its write fails after the disk moved, before the commit.
+    let snap = folder.join("a.kwsnap.zst");
+    fs::remove_file(&snap).unwrap();
+    fs::create_dir(&snap).unwrap();
+    let limit = slack(Duration::from_secs(5));
+    let failed = eventually(limit, || warned(prefix, "the suspend failed") > 0);
+    assert!(failed, "no warn line within {limit:?}");
+    // A use, so no second suspend starts while the files are looked at.
+    assert_eq!(stdout(&a, Cmd::new("cat /root/f").root()), "second\n");
+    assert_eq!(a.state().unwrap(), State::Running);
+    let (saved, live) = (kwdisks(&folder), kwdisks(&dir.0.join("v1").join("live")));
+    assert_eq!((saved.len(), live.len()), (1, 1), "{saved:?} {live:?}");
+    fs::remove_dir(&snap).unwrap();
     sbs.shutdown();
 }
 
