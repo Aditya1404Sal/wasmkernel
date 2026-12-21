@@ -319,6 +319,17 @@ inductive Fill (c : Cache) (pool : Word → Option Word) (root asid : Word) : Ca
       Fill c pool root asid
         { c₁ with walks := ⟨asid, k', prefixAt va k', td &&& ADDR⟩ :: c₁.walks }
 
+/-- `FillIf on c pool root asid c'`: what the CPU may fill with TTBR0 walks on (`on`, TCR_EL1.EPD0 =
+0), as `Fill` says, or off (EPD0 = 1): then it makes no walk for an address TTBR0 translates, from
+the root or below a walk entry it holds, so it adds nothing.
+
+Arm ARM (DDI 0487), the TCR_EL1 description (EPD0, bit 7: when 1, a TLB miss on a virtual address
+that is translated using TTBR0_EL1 generates a Translation fault, and no translation table walk is
+performed). -/
+def FillIf : Bool → Cache → (Word → Option Word) → Word → Word → Cache → Prop
+  | true, c, pool, root, asid, c' => Fill c pool root asid c'
+  | false, c, _, _, _, c' => c' = c
+
 /-- What a TLBI leaves of the cache.
 
 Arm ARM (DDI 0487), "A64 System instructions for TLB maintenance" (the TLBI VAE1IS, TLBI ASIDE1IS

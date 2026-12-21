@@ -405,6 +405,64 @@ info: 'Wall.clears_old_walks' depends on axioms: [propext,
 #print axioms Wall.clears_old_walks
 
 /--
+info: 'Wall.Sys.own_new' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound,
+ Wall.l1_inside._native.bv_decide.ax_1_42,
+ Wall.l1_shape._native.bv_decide.ax_1_42,
+ Wall.l2_ttbr_roots._native.bv_decide.ax_1_16,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_12,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_17,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_22,
+ Wall.Shadow.desc_low._native.bv_decide.ax_1_6,
+ Wall.Shadow.leaf_shape._native.bv_decide.ax_1_7]
+-/
+#guard_msgs in
+#print axioms Wall.Sys.own_new
+
+/--
+info: 'Wall.Smp.reach_view' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound,
+ Wall.covers_hits._native.bv_decide.ax_1_7,
+ Wall.entry_addr._native.bv_decide.ax_1_10,
+ Wall.entry_addr._native.bv_decide.ax_1_5,
+ Wall.index_le._native.bv_decide.ax_1_5,
+ Wall.kernelLeaf_of_kwEnd._native.bv_decide.ax_1_41,
+ Wall.l1_inside._native.bv_decide.ax_1_42,
+ Wall.l1_rights._native.bv_decide.ax_1_42,
+ Wall.l1_rights._native.bv_decide.ax_1_47,
+ Wall.l1_rights._native.bv_decide.ax_1_52,
+ Wall.l1_shape._native.bv_decide.ax_1_42,
+ Wall.l2_ttbr_roots._native.bv_decide.ax_1_16,
+ Wall.pte_table._native.bv_decide.ax_1_40,
+ Wall.pte_table._native.bv_decide.ax_1_45,
+ Wall.Hw.asPage_page._native.bv_decide.ax_1_10,
+ Wall.Shadow.clearIn_gone._native.bv_decide.ax_1_11,
+ Wall.Shadow.clearRange_clears._native.bv_decide.ax_1_11,
+ Wall.Shadow.clearRange_clears._native.bv_decide.ax_1_5,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_12,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_17,
+ Wall.Shadow.desc_bits._native.bv_decide.ax_1_22,
+ Wall.Shadow.desc_low._native.bv_decide.ax_1_6,
+ Wall.Shadow.index_untag._native.bv_decide.ax_1_10,
+ Wall.Shadow.index_untag._native.bv_decide.ax_1_15,
+ Wall.Shadow.index_untag._native.bv_decide.ax_1_20,
+ Wall.Shadow.index_untag._native.bv_decide.ax_1_25,
+ Wall.Shadow.leafOf_page._native.bv_decide.ax_1_13,
+ Wall.Shadow.leafOf_page._native.bv_decide.ax_1_18,
+ Wall.Shadow.leafOf_page._native.bv_decide.ax_1_23,
+ Wall.Shadow.leafOf_page._native.bv_decide.ax_1_8,
+ Wall.Shadow.leaf_shape._native.bv_decide.ax_1_7,
+ Wall.Shadow.page_base._native.bv_decide.ax_1_5,
+ Wall.Shadow.page_eq_of_index._native.bv_decide.ax_1_7,
+ Wall.Shadow.untag_va._native.bv_decide.ax_1_8,
+ Wall.Shadow.walk_leaf._native.bv_decide.ax_1_7]
+-/
+#guard_msgs in
+#print axioms Wall.Smp.reach_view
+
+/--
 info: 'Wall.l3_no_stale' depends on axioms: [propext,
  Classical.choice,
  Quot.sound,
