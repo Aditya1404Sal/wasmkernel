@@ -2315,23 +2315,32 @@ fn the_two_vcpus_flush_their_asid_on_switch() {
     r.k.write_user(DATA, &1u64.to_le_bytes());
     r.syscall();
     r.k.serve(SYSCALL);
-    // Switches alone: one TLBI each.
+    // Switches alone: one TLBI each. A run that switches and ends on an empty budget before it
+    // enters leaves its flush owed, and the next switch's flush covers both.
     let before = r.lane.stats();
-    for _ in 0..200_000 {
-        r.syscall();
-        r.k.serve(SYSCALL);
-        let d = delta(&r.lane.stats(), &before);
-        if d.ring_on + d.ring_off >= 200 {
+    let (mut last, mut owed, mut flushes) = (r.lane.stats(), false, 0);
+    for _ in 0..400_000 {
+        let ev = r.run();
+        assert!(matches!(ev, SYSCALL | BUDGET), "{}", r.describe(ev));
+        r.k.serve(ev);
+        let now = r.lane.stats();
+        let step = delta(&now, &last);
+        owed |= step.ring_on + step.ring_off > 0;
+        if owed && step.events_ring + step.events_exit > 0 {
+            owed = false;
+            flushes += 1;
+        }
+        last = now;
+        let d = delta(&last, &before);
+        if d.ring_on + d.ring_off >= 200 && !owed {
             break;
         }
     }
-    // The run after the last switch ran its flush.
-    r.syscall();
-    r.k.serve(SYSCALL);
-    let d = delta(&r.lane.stats(), &before);
-    println!("switches only: {d:?}");
-    assert!(d.ring_on + d.ring_off >= 200, "{d:?}");
-    assert_eq!(d.tlbi, d.ring_on + d.ring_off, "{d:?}");
+    let d = delta(&last, &before);
+    println!("switches only: {flushes} flushes wanted, {d:?}");
+    let switches = d.ring_on + d.ring_off;
+    assert!(switches >= 200, "{d:?}");
+    assert!((flushes..=switches).contains(&d.tlbi), "{flushes}: {d:?}");
     // Remaps at switch points and between them.
     let (mut want, mut calls, mut remaps) = (1u64, 0u64, 0u64);
     let remap = |r: &mut Rig, want: &mut u64| {
