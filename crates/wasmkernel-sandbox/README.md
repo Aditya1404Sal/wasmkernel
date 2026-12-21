@@ -28,14 +28,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The [quick start](../../README.md#quick-start) shows how to get the kernel set and add the crate. The numbers and their sources are in the [top README](../../README.md#what-it-costs) and in the crate docs (`cargo doc -p wasmkernel-sandbox --open`).
+The [quick start](../../README.md#quick-start) shows how to get the kernel set and add the crate, and the [usage guide](../../docs/usage.md) has a recipe for each task. The numbers and their sources are in the [top README](../../README.md#what-it-costs) and in the crate docs (`cargo doc -p wasmkernel-sandbox --open`).
 
 ## Config
 
 - `kernels`: `Kernels::Set(KernelSet)` for files you have, or `Kernels::Download(Download)` for the pinned set.
 - `cpus`: 1 to 16. The default is 2.
 - `memory_mib`: 256 to 4096. The default is 512.
-- `prepare`: run once as root in the base, exactly as given. The library adds nothing before it, so a `prepare` that uses `apk` starts with `/etc/kw-apk-enable &&`. The default is empty.
+- `prepare`: run once as root in the base, exactly as given. The library adds nothing before it, so a `prepare` that installs from Alpine's `community` packages starts with `/etc/kw-apk-enable &&`. The default is empty.
   Before it the base sets the guest's `kernel.threads-max` (32 below `limits.max_tasks`) and RCU's `jiffies_till_first_fqs` to 0, so a fork or save right after a command does not wait for RCU grace periods at 2 or more CPUs.
 - `egress`: `Egress::None` (the default: no connection and no DNS), `Egress::allow_hosts([...])` (exact names, or `*.` for subdomains) or `Egress::Policy(..)`, a closure that runs on the machine's `net-policy` threads and must not block. `prepare` needs `egress` to reach the package mirror.
   - A rule by name binds the first request of a connection only: the library sniffs the first TLS ClientHello's SNI or HTTP request's Host and connects there. Later requests on a kept-alive HTTP connection, and the Host inside TLS, are not seen, so allowing a CDN-hosted name can reach other sites on that CDN.
