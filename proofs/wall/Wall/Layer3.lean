@@ -7,7 +7,8 @@ import Wall.Smp
 Layer 3: the shadow and the TLBs over time, for the lane's CPUs in exit mode and in ring mode, with
 the switches between them. `Wall/RingSys.lean` models one CPU with its two vCPUs (the host changes
 its shadow only while both are stopped or the ring vCPU waits at EL1 after a post or a withdraw, and
-walks may read any pool image since the stub's last `dsb ishst`); `Wall/RingGood.lean` proves what
+walks may read any pool image since the last `dsb ishst` before EL0 ran: the stub's in exit mode,
+the kernel thread's before its last answer or hand in ring mode); `Wall/RingGood.lean` proves what
 every reachable state of it keeps; `Wall/Smp.lean` puts the lane's CPUs together over one shared
 cache, and shows each CPU's view to be a run of the two-vCPU model.
 
@@ -503,6 +504,13 @@ theorem reach_c0 {L : Smp.State lane.n} {st : State} (h : Smp.Reach lane L) (hv 
 translates 0x40_0000 with its shadow's leaf for it. -/
 example : (L10.cpu c0).shadow.leafOf (untag va) = some leaf :=
   l3_no_stale lane lane10 c0 (Or.inr rfl) (Shadow.PoolView.refl _) fetch10
+
+/-- `ring_handover` at that take, from the stub to EL0: it takes the answer and leaves no order
+unrun. -/
+example : st9.word = Ring.ANSWERED ∧ st10.word = Ring.IDLE ∧ st10.orders = .none :=
+  have h := (ring_handover (reach_c0 lane9 (Smp.view_set_self _ _ rfl))).2.2.2 _ (.own own10)
+  have h := h.2.1 nofun rfl
+  ⟨h.1, h.2.1, h.2.2.1⟩
 
 /-- L3.g in ring mode: that read was legal, by the fill before it. -/
 example : Legal st10.hist (untag va) .read (leaf &&& Hw.ADDR) :=

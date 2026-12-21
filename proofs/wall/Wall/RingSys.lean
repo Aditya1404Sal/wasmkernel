@@ -42,7 +42,9 @@ picks among these (the switch rule, the spin budget, kicks), the model allows ea
 `ring_handover` and `ring_quiet_owing_vm` hold in every reachable state.
 
 Left out: the ring thread's fatal path (`post_fatal`, `ring.rs:488-496`), which posts and parks
-with the word POSTED; the machine stops at the next `decode`, so no step follows it. Walks read the
+with the word POSTED; the machine stops at the next `decode`, so no step follows it. If an event was
+posted already, the thread only parks: an answer then stops the machine, and a recall is `withdraw`
+and `park` in the other order. Walks read the
 pool: copies of table entries a CPU may keep by physical address (allowed when
 ID_AA64MMFR1_EL1.nTLBPA is 0) are not modelled.
 -/
