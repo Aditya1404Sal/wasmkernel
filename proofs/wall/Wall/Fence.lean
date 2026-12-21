@@ -155,7 +155,7 @@ structure Features where
   deriving DecidableEq, Repr
 
 /-- `tcr`: T0SZ = T1SZ = 16, 4 KiB granules, inner shareable write-back walks for both halves,
-IPS 36 bits, AS with 16-bit ASIDs, TBI0 = 1, HA = HD = 0, E0PD1 with FEAT_E0PD. -/
+IPS 36 bits, AS with 16-bit ASIDs, TBI0 = 1, TBI1 = 0, HA = HD = 0, E0PD1 with FEAT_E0PD. -/
 def tcr (f : Features) : Word :=
   let walk : Word := 1 ||| (1 <<< 2) ||| (3 <<< 4)
   let v : Word := 16 ||| (walk <<< 8) ||| (16 <<< 16) ||| (walk <<< 24) ||| (2 <<< 30) |||
@@ -197,6 +197,8 @@ translation tables", "Address tagging"):
   at most 64, fit either size.
 - TBI0 = 1 (bit 37): an EL0 address translates as its untagged address, bits 55 to 0, the form the
   inner wall is stated in.
+- TBI1 = 0 (bit 38): in the upper half the top byte counts, so TTBR1 translates only addresses whose
+  bits 63 to 48 are all ones, and any other address with bit 55 set faults.
 - HA = HD = 0 (bits 39, 40): the walker never writes a descriptor (the pool and the tables are
   read-only at stage 2); AF = 0 faults and DBM is ignored.
 - HPD0 = HPD1 = 0 (bits 41, 42): APTable and UXNTable count, so the TTBR1 table descriptors take
@@ -214,7 +216,7 @@ def tcrOk (f : Features) (v : Word) : Bool :=
     field v 14 2 == 0b00 && field v 16 6 == 16 && field v 22 1 == 0 && field v 23 1 == 0 &&
     field v 24 2 == 0b01 && field v 26 2 == 0b01 && field v 28 2 == 0b11 &&
     field v 30 2 == 0b10 && 1 ≤ field v 32 3 && field v 32 3 ≤ 5 &&
-    (field v 36 1 == 1) == f.asid16 && field v 37 1 == 1 &&
+    (field v 36 1 == 1) == f.asid16 && field v 37 1 == 1 && field v 38 1 == 0 &&
     field v 39 1 == 0 && field v 40 1 == 0 && field v 41 1 == 0 && field v 42 1 == 0 &&
     field v 59 1 == 0
 

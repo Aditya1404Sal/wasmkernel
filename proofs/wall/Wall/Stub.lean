@@ -37,7 +37,8 @@ namespace Stub
 
 /-- The TLBIs the stub issues before it returns to EL0, for the data-page words `w` and the ASID
 `asid` in TTBR0_EL1 (bits 63:48; CPU `i`'s is `Fence.asid i`). It mirrors `Lwk_resume` in
-`stub.rs`, which every first run (`Lwk_entry`) and every return after an exit passes through:
+`stub.rs`, which every first run (`Lwk_entry`) passes through, every return after an exit, and, in
+ring mode, every answer the stub takes in its spin, with no exit (`stub.rs:196-199`):
 `vm_flush` set gives `tlbi vmalle1is`; else `asid_flush` set, or `tlbi_count` above
 `MAX_TLBI_PAGES` (`b.hi 4f`), gives `tlbi aside1is` (label 4); else one `tlbi vae1is` per listed
 page, in order (the loop at label 2), and none for an empty list (`cbz x1, 3f`). Each `vae1is`
@@ -45,13 +46,13 @@ operand is the page's VA[55:12] (`ubfx x4, x4, #12, #44`) with the ASID (`orr x4
 the stub clears the three words and issues `dsb ish` (label 3) before it goes on to EL0.
 
 The only return to EL0 that skips `Lwk_resume` is the WFI and WFE path of `Lwk_el0_sync`, which
-takes no exit, so the host has queued nothing since the last pass. Two steps of `Lwk_resume` are not
-in the list: the `dsb ishst` it starts with (`stub.rs:209`), which in exit mode makes the host's
-pool stores reach the walker, the vCPU's thread having made them (the ring-mode model,
-`Wall/RingSys.lean`, has it; in ring mode the kernel thread's own `dsb ishst` does that), and the
-local `tlbi aside1` after label 3 (`stub.rs:239-247`), run once after a hand-over between the CPU's
-two vCPUs. That one removes only entries of the CPU's own ASID; leaving it out only lets the cache
-hold more. -/
+takes no exit and posts nothing, so the host has queued nothing since the last pass. Two steps of
+`Lwk_resume` are not in the list: the `dsb ishst` it starts with (`stub.rs:209`), which in exit mode
+makes the host's pool stores reach the walker, the vCPU's thread having made them (the ring-mode
+model, `Wall/RingSys.lean`, has it; in ring mode the kernel thread's own `dsb ishst` does that), and
+the local `tlbi aside1` after label 3 (`stub.rs:239-247`), run once after a hand-over between the
+CPU's two vCPUs. That one removes only entries of the CPU's own ASID; leaving it out only lets the
+cache hold more. -/
 def entry (w : Tlb.Words) (asid : Word) : List Tlbi :=
   if w.vmFlush then [.vmalle1is]
   else if w.asidFlush || decide (Tlb.MAX_PAGES < w.pages.length) then [.aside1is asid]

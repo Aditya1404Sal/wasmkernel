@@ -1535,11 +1535,17 @@ example : ∀ p k,
   (fill_keeps_levels (inv_clearAll (inv_fill' (inv_fill' inv5 _) _) (Prod.eta _).symm).1 mem 0
     0x40_0000 .read (by native_decide)).1
 
-/-- `words_round_trip`: 33 pages read back as a flush by ASID, the stub flushing by ASID for raw
-words with a count above 32. -/
-example : Tlb.ofWords ((Tlb.words (.pages ((List.range 33).map (BitVec.ofNat 64 <| · * 4096)))).raw
-    []) = .asid ∧ Stub.resume ⟨0, 0, 33, []⟩ 1 = [.aside1is 1] := by
-  decide
+/-- `words_round_trip`: 33 pages, too many for the stub's list, read back as an operation that still
+covers one of them; two pages read back as they were, over old slots; and for raw words with a count
+above 32 the stub runs what their read-back asks for, a flush by ASID. -/
+example :
+    (Tlb.ofWords ((Tlb.words (.pages ((List.range 33).map (BitVec.ofNat 64 <| · * 4096)))).raw
+      [])).Covers 0x5123 ∧
+    Tlb.ofWords ((Tlb.words (.pages [0x1000, 0x5000])).raw [7, 7, 7]) = .pages [0x1000, 0x5000] ∧
+    Stub.resume ⟨0, 0, 33, []⟩ 1 = [.aside1is 1] :=
+  ⟨(words_round_trip.1 _ []).1 _ (show TlbOp.Covers (.pages _) _ by unfold TlbOp.Covers; decide),
+    (words_round_trip.1 _ _).2.2.2 (fun p h => by cases h; decide) (by simp),
+    (words_round_trip.2 _ _).trans (by decide)⟩
 
 end StoresExample
 

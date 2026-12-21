@@ -23,20 +23,22 @@ cache, and shows each CPU's view to be a run of the two-vCPU model.
 The examples at the end run CPU 0 of a two-CPU lane through a trace with both modes: fills, an exit
 entry, ring mode with a hand, a take and an access, a post with a fill while the ring vCPU waits and
 a walk over an image in `seen`, an answer, and the ring's leave before a fill that re-levels the
-pool. CPU 1 stays in exit mode.
+pool. Two branches of it follow: a walk over the pool in the middle of a fill that links a new table
+page, and CPU 1 running in exit mode while CPU 0's EL0 runs on its ring vCPU.
 -/
 
 namespace Wall
 
 open Sys (Cpu Event Legal upgradeOp StubRun)
 
-/-- L3.e No stale access. On a lane of any number of CPUs sharing one cache, each in exit mode or in
-ring mode, while EL0 runs on either vCPU of CPU `i`, every page descriptor it may translate a user
-address `va` with, from a leaf entry the cache holds or from a walk that starts at TTBR0's base or
-below a walk entry the cache holds and reads the pool as it is, is the shadow's current leaf for
-`va`'s untagged address. So where the shadow has no leaf the access faults, and two entries for one
-address cannot disagree. The walk's root is the pool's first page by layer 2 (`l2_ttbr_roots`,
-through `Cpu.root_addr`), the same for both vCPUs, so nothing about TTBR0 is assumed.
+/-- L3.e No stale access. On a lane of 1 to 64 CPUs (`Cpu.cpus_le`) sharing one cache, each in exit
+mode or in ring mode, while EL0 runs on either vCPU of CPU `i`, every page descriptor it may
+translate a user address `va` with, from a leaf entry the cache holds or from a walk that starts at
+TTBR0's base or below a walk entry the cache holds and reads the pool as it is, is the shadow's
+current leaf for `va`'s untagged address. So where the shadow has no leaf the access faults, and two
+entries for one address cannot disagree. The walk's root is the pool's first page by layer 2
+(`l2_ttbr_roots`, through `Cpu.root_addr`), the same for both vCPUs, so nothing about TTBR0 is
+assumed.
 
 The other CPUs fill the same cache. A CPU adds only entries of its own ASID and no global leaf, on
 either vCPU (`RSys.own_new`): every walk it makes with TTBR0 walks on starts at its root or below a
@@ -45,12 +47,12 @@ still read, and an entry that owes a flush of the VM, when walk entries may not,
 off and turns them on only after that flush. No two CPUs share an ASID (`l2_asids`), so no CPU uses
 another's entries (`Smp.reach_view`).
 
-The model has no TTBR1 walk: with T0SZ = T1SZ = 16 and TBI0 = 1 (`l2_registers`) and TBI1 = 0 (the
-value `Fence.tcr` writes), the CPU translates an EL0 address through TTBR0 when its bits 55 to 48
-are zero (`Hw.inRange`), through TTBR1 only when its bits 63 to 48 are all ones, and gives a
-Translation fault for any other address with bits 55 to 48 not zero; TTBR1 gives EL0 no right
-(`l2_ttbr1_no_el0`). Walk and leaf entries of TTBR1's tables serve no user address, and the model
-lets them come and go at any time (`Smp.Step.others`). -/
+The model has no TTBR1 walk: with T0SZ = T1SZ = 16, TBI0 = 1 and TBI1 = 0 (`l2_registers`), the CPU
+translates an EL0 address through TTBR0 when its bits 55 to 48 are zero (`Hw.inRange`), through
+TTBR1 only when its bits 63 to 48 are all ones, and gives a Translation fault for any other address
+with bits 55 to 48 not zero; TTBR1 gives EL0 no right (`l2_ttbr1_no_el0`). Walk and leaf entries of
+TTBR1's tables serve no user address, and the model lets them come and go at any time
+(`Smp.Step.others`). -/
 theorem l3_no_stale (K : Smp.Cpus) {L : Smp.State K.n} (h : Smp.Reach K L) (i : Fin K.n)
     (hrun : (L.cpu i).exitRun = true ∨ (L.cpu i).ring = .el0) {pool : Word → Option Word}
     (hpool : Shadow.PoolView (L.cpu i).shadow pool) {va d : Word}
@@ -68,18 +70,20 @@ example (K : Smp.Cpus) {L : Smp.State K.n} (h : Smp.Reach K L) (i : Fin K.n)
   rw [l3_no_stale K h i hrun hpool hf] at hnone
   cases hnone
 
-/-- L3.f Remap and reset. A CPU made anew, over any memory and over its pool's old words, with
-whatever the TLBs still hold, in exit mode with its ring vCPU parked: its shadow has no leaf, and it
-owes a flush of the VM (`Runner::new`'s pending operation). While a CPU of a reachable lane owes a
-flush of the VM, its ring vCPU is parked and its exit vCPU stopped, so no vCPU of it walks with
-TTBR0 walks on (`ring_quiet_owing_vm`); every step of the lane keeps the flush owed and both vCPUs
-stopped, but the CPU's exit entry, which starts with TTBR0 walks off and whose stub runs the flush
-first: after it the CPU holds only entries it filled after the flush, from the current pool. A remap
-needs every CPU of the lane gone first (`Lane::remap`), so after a remap every CPU is made anew
-(`Smp.fresh`). -/
+/-- L3.f Remap and reset. A CPU made anew (`RSys.State.fresh`, what `Own.reset` gives one CPU of a
+running lane and `Smp.fresh` every CPU), over any memory and over its pool's old words, with
+whatever the TLBs still hold and whatever happened on it before, in exit mode with its ring vCPU
+parked: its shadow has no leaf, and it owes a flush of the VM (`Runner::new`'s pending operation).
+While a CPU of a reachable lane owes a flush of the VM, its ring vCPU is parked and its exit vCPU
+stopped, so no vCPU of it walks with TTBR0 walks on (`ring_quiet_owing_vm`); every step of the lane
+keeps the flush owed and both vCPUs stopped, but the CPU's exit entry, which starts with TTBR0 walks
+off and whose stub runs the flush first: after it the CPU holds only entries it filled after the
+flush, from the current pool. A remap needs every CPU of the lane gone first (`Lane::remap`), so
+after a remap every CPU is made anew (`Smp.fresh`). -/
 theorem l3_remap_reset (K : Smp.Cpus) :
-    (∀ len mem c old i va, ((Smp.fresh K len mem c old).cpu i).shadow.leafOf va = none ∧
-      RSys.OwesVm ((Smp.fresh K len mem c old).view i)) ∧
+    (∀ i len mem old c hist va,
+      (RSys.State.fresh (K.k i) len mem old c hist).shadow.leafOf va = none ∧
+        RSys.OwesVm (RSys.State.fresh (K.k i) len mem old c hist)) ∧
     ∀ {L : Smp.State K.n}, Smp.Reach K L → ∀ i, RSys.OwesVm (L.view i) →
       (L.cpu i).exitRun = false ∧ (L.cpu i).ring = .parked ∧
       ∀ L', Smp.Step K L L' →
@@ -87,9 +91,9 @@ theorem l3_remap_reset (K : Smp.Cpus) :
         ((L'.cpu i).exitRun = true ∧ (L'.cpu i).ring = .parked ∧ ∃ pool,
           Shadow.PoolView (L.cpu i).shadow pool ∧
             Hw.Fill Hw.Cache.empty pool (K.k i).root (K.k i).asid L'.cache) := by
-  refine ⟨fun len mem c old i va => ⟨Shadow.noLeaf_of_root (fun j => ?_) va, Or.inl rfl⟩,
+  refine ⟨fun i len mem old c hist va => ⟨Shadow.noLeaf_of_root (fun j => ?_) va, Or.inl rfl⟩,
     fun {L} hL i hv => ?_⟩
-  · show (({ Shadow.new (K.k i).pages (K.k i).poolIpa with pool := old i } : Shadow.State).zero
+  · show (({ Shadow.new (K.k i).pages (K.k i).poolIpa with pool := old } : Shadow.State).zero
       0).load 0 j = 0
     rw [Shadow.State.load_zero, ite_eq_left rfl]
   have hR := Smp.reach_view hL i
@@ -133,18 +137,18 @@ theorem l3_legal_tlb (K : Smp.Cpus) {L : Smp.State K.n} (h : Smp.Reach K L) (i :
       Legal older va a pa :=
   (RSys.reach_rgood (Smp.reach_view h i)).legal
 
-/-! A trace of CPU 0 of a two-CPU lane, each CPU with a shadow pool of five pages; CPU 1 is made
-and stays in exit mode. The kernel's memory of 32 KiB holds tables at 0, 0x1000 and 0x2000, and
-leaf tables at 0x3000 and 0x6000 (through 0x5000): 0x40_0000 and 0x60_0000 map the page at 0x4000
-(PTE 0x10d7: V, R, W, U, A and D), 0x4000_0000 the page at 0x7000. CPU 0 switches to those tables,
-fills 0x40_0000 and 0x60_0000 (five pool pages), switches again (a clear of everything frees them to
-their levels) and fills 0x40_0000 again (three of them back). It enters by exit, flushing the VM,
-and goes to ring mode: the hand, the take and EL0's read of 0x40_0000. Then a post; while the ring
-vCPU waits, the kernel maps 0x40_1000 to the page at 0x7000 and the host fills it, and the CPU
-caches the leaf from that pool image before the answer; after the take, EL0 reads 0x40_1000 through
-the TLB. Then the ring's leave (a post, the withdraw, the park, the reclaim) and the fill of
-0x4000_0000, which needs a table of a level with no free page while another level has one: it
-re-levels the pool, and the exit entry flushes the VM with TTBR0 walks off. -/
+/-! A trace of CPU 0 of a two-CPU lane, each CPU with a shadow pool of five pages; CPU 1 is made and
+takes no step (it does in the last branch below). The kernel's memory of 32 KiB holds tables at 0,
+0x1000 and 0x2000, and leaf tables at 0x3000 and 0x6000 (through 0x5000): 0x40_0000 and 0x60_0000
+map the page at 0x4000 (PTE 0x10d7: V, R, W, U, A and D), 0x4000_0000 the page at 0x7000. CPU 0
+switches to those tables, fills 0x40_0000 and 0x60_0000 (five pool pages), switches again (a clear
+of everything frees them to their levels) and fills 0x40_0000 again (three of them back). It enters
+by exit, flushing the VM, and goes to ring mode: the hand, the take and EL0's read of 0x40_0000.
+Then a post; while the ring vCPU waits, the kernel maps 0x40_1000 to the page at 0x7000 and the host
+fills it, and the CPU caches the leaf from that pool image before the answer; after the take, EL0
+reads 0x40_1000 through the TLB. Then the ring's leave (a post, the withdraw, the park, the reclaim)
+and the fill of 0x4000_0000, which needs a table of a level with no free page while another level
+has one: it re-levels the pool, and the exit entry flushes the VM with TTBR0 walks off. -/
 
 namespace L3Example
 
@@ -211,8 +215,8 @@ def fillAt (st : State) (v : Word) : State :=
     seen := images st.shadow
       ((Shadow.Op.fill (memOf st.len st.mem) 0 v .read).acts st.len st.shadow) ++ st.seen }
 
-theorem fill_own (st : State) (v : Word) (hf : HostFree st) (hp : st.pgd = some 0)
-    (hw : st.ring ≠ .parked → st.shadow.wouldRelevel v = false) : Own cpu st (fillAt st v) :=
+theorem fill_own {k : Cpu} (st : State) (v : Word) (hf : HostFree st) (hp : st.pgd = some 0)
+    (hw : st.ring ≠ .parked → st.shadow.wouldRelevel v = false) : Own k st (fillAt st v) :=
   .fill (ms := []) hf hp (fun _ => ⟨st.mem, List.mem_singleton_self _, rfl⟩) (Prod.eta _).symm hw
 
 /-- The kernel's switch to the tables at 0 (`kw_set_pgd`): a clear of everything. -/
@@ -224,7 +228,7 @@ def switchAt (st : State) : State :=
     hist := .switch 0 :: st.hist
     seen := images st.shadow (Shadow.Op.clearAll.acts st.len st.shadow) ++ st.seen }
 
-theorem switch_own (st : State) (hf : HostFree st) : Own cpu st (switchAt st) :=
+theorem switch_own {k : Cpu} (st : State) (hf : HostFree st) : Own k st (switchAt st) :=
   .setPgd hf (Prod.eta _).symm
 
 /-- The exit entry, whose stub flushes the VM; the CPU fills nothing yet. -/
@@ -232,17 +236,17 @@ def enterAt (st : State) : State :=
   { st.publish with
     orders := .none, cache := Hw.Cache.empty, exitRun := true, seen := [some st.publish.shadow] }
 
-theorem enter_own (st : State) (hm : st.mode = .exit) (hr : st.ring = .parked)
-    (he : st.exitRun = false) (hv : st.toPublish = .vm) : Own cpu st (enterAt st) := by
-  have hfi : FillsIf cpu (!(Tlb.words st.toPublish).vmFlush) st.seen st.cache st.cache := by
+theorem enter_own {k : Cpu} (st : State) (hm : st.mode = .exit) (hr : st.ring = .parked)
+    (he : st.exitRun = false) (hv : st.toPublish = .vm) : Own k st (enterAt st) := by
+  have hfi : FillsIf k (!(Tlb.words st.toPublish).vmFlush) st.seen st.cache st.cache := by
     rw [hv]
     rfl
-  have hst : StubRun cpu st.shadow (!(Tlb.words st.toPublish).vmFlush)
-      (Stub.entry (Tlb.words st.toPublish) cpu.asid) st.cache Hw.Cache.empty := by
+  have hst : StubRun k st.shadow (!(Tlb.words st.toPublish).vmFlush)
+      (Stub.entry (Tlb.words st.toPublish) k.asid) st.cache Hw.Cache.empty := by
     rw [hv]
     exact .cons st.shadow.image (Shadow.PoolView.refl _) rfl
       (.nil st.shadow.image (Shadow.PoolView.refl _)
-        (Hw.Fill.refl : Hw.Fill Hw.Cache.empty _ cpu.root cpu.asid Hw.Cache.empty))
+        (Hw.Fill.refl : Hw.Fill Hw.Cache.empty _ k.root k.asid Hw.Cache.empty))
   exact .enter hm hr he hfi hst
 
 /-- The ring vCPU's take and resume, when the published orders ask for nothing. -/
@@ -406,9 +410,9 @@ theorem own24 : Own cpu st23 st24 :=
 
 /-! The same trace on the lane: CPU 0 takes each step, CPU 1 stays as it was made. -/
 
-theorem step_of {L : Smp.State lane.n} {st st' : State} (hv : L.view c0 = st)
-    (ho : Own cpu st st') (hlen : st'.len = L.len) : Smp.Step lane L (L.set c0 st') :=
-  .cpu c0 (by rw [hv]; exact ho) hlen
+theorem step_of {i : Fin lane.n} {L : Smp.State lane.n} {st st' : State} (hv : L.view i = st)
+    (ho : Own (lane.k i) st st') (hlen : st'.len = L.len) : Smp.Step lane L (L.set i st') :=
+  .cpu i (by rw [hv]; exact ho) hlen
 
 def L0 : Smp.State lane.n := Smp.fresh lane len word Hw.Cache.empty (fun _ => old)
 def L1 : Smp.State lane.n := L0.set c0 st1
@@ -551,7 +555,7 @@ the VM before any fill. -/
 example : ((L0.cpu c0).shadow.leafOf va = none ∧ OwesVm (L0.view c0)) ∧
     ∃ pool, Shadow.PoolView (L23.cpu c0).shadow pool ∧
       Hw.Fill Hw.Cache.empty pool cpu.root cpu.asid st24.cache := by
-  refine ⟨(l3_remap_reset lane).1 len word Hw.Cache.empty (fun _ => old) c0 va, ?_⟩
+  refine ⟨(l3_remap_reset lane).1 c0 len word old Hw.Cache.empty [] va, ?_⟩
   have hv : OwesVm (L23.view c0) := by
     rw [show L23.view c0 = st23 from Smp.view_set_self _ _ rfl]
     exact Or.inr (Or.inl vals.2.2.2.2.2.2.2.2)
@@ -561,6 +565,195 @@ example : ((L0.cpu c0).shadow.leafOf va = none ∧ OwesVm (L0.view c0)) ∧
   · exact h2
 
 example : leaf &&& Hw.ADDR = 0x4000 ∧ leaf2 &&& Hw.ADDR = 0x7000 := by decide
+
+/-! A walk in the middle of a fill. From `st19`, where the ring vCPU waits after its second post,
+the host fills 0x60_0000. That needs a leaf table: pool page 3, free since the switch, which still
+holds the leaf words it had before. The fill stores 512 zeros into page 3, runs `alloc`'s `dsb
+ishst`, links page 3 from page 2, and stores two leaves. The CPU walks the pool between the link and
+the leaves, and caches the walk entry to page 3; EL0 then translates 0x60_0000 below that entry. -/
+
+def sFill : State := fillAt st19 va3
+
+/-- The pool after the fill's store that links page 3, before its leaves. -/
+def mid : Shadow.State := (st19.shadow.apply (Shadow.zeroStores 3)).store 2 3 (desc 3)
+
+/-- The walk entry the CPU caches from `mid`. -/
+def entry3 : Hw.WalkEntry := ⟨cpu.asid, 2, Hw.prefixAt va3 2, desc 3 &&& Hw.ADDR⟩
+
+/-- After the walk: `seen` ends at the barrier, so no walk reads page 3 from before its zeros. -/
+def sMid : State :=
+  { sFill with
+    cache := ⟨[entry2], [entry3]⟩
+    seen := [some ((mid.store 3 0 leaf).store 3 1 leaf2), some (mid.store 3 0 leaf), some mid] }
+
+def sAns : State := { sMid.publish with word := Ring.ANSWERED, seen := [some sMid.publish.shadow] }
+def sRun : State := takeAt sAns
+
+/-- What the fill does to the pool, in order: evaluated by compiled code. -/
+theorem actsFill : (Shadow.Op.fill (memOf st19.len st19.mem) 0 va3 .read).acts st19.len
+    st19.shadow = (Shadow.zeroStores 3).map .store ++
+      [.dsb, .store ⟨2, 3, desc 3⟩, .store ⟨3, 0, leaf⟩, .store ⟨3, 1, leaf2⟩] := by
+  native_decide
+
+/-- The values the walks and the steps' conditions read: evaluated by compiled code. -/
+theorem valsMid : st19.shadow.wouldRelevel va3 = false ∧ st19.shadow.load 3 0 = leaf ∧
+    mid.load 3 0 = 0 ∧ Hw.inRange va3 = true ∧
+    Hw.read mid.image va3 0 (cpu.root &&& Hw.ADDR) = some (desc 1) ∧
+    Hw.read mid.image va3 1 (desc 1 &&& Hw.ADDR) = some (desc 2) ∧
+    Hw.read mid.image va3 2 (desc 2 &&& Hw.ADDR) = some (desc 3) ∧
+    Hw.isTable 2 (desc 3) = true ∧ entry3.covers cpu.asid va3 = true ∧
+    (Tlb.words sMid.toPublish).vmFlush = false ∧
+    Stub.entry (Tlb.words sAns.orders) cpu.asid = [] ∧
+    Hw.read sRun.shadow.image va3 3 (desc 3 &&& Hw.ADDR) = some leaf ∧
+    Hw.asPage 3 leaf (Hw.page va3) = leaf := by
+  native_decide
+
+/-- The images the fill leaves, newest first: the two leaves' and the link's, the barrier, and the
+512 of page 3's zeros before it. -/
+theorem seenFill : sFill.seen =
+    [some ((mid.store 3 0 leaf).store 3 1 leaf2), some (mid.store 3 0 leaf)] ++ some mid ::
+      (none :: ((Shadow.actImages st19.shadow ((Shadow.zeroStores 3).map .store)).reverse ++
+        st19.seen)) := by
+  show images st19.shadow ((Shadow.Op.fill (memOf st19.len st19.mem) 0 va3 .read).acts st19.len
+    st19.shadow) ++ st19.seen = _
+  rw [actsFill, images, Img.actImages_append, Shadow.Act.stores_map]
+  simp [Shadow.actImages, mid]
+
+theorem ownFill : Own cpu st19 sFill :=
+  fill_own st19 va3 ⟨rfl, Or.inr (Or.inl rfl)⟩ rfl fun _ => valsMid.1
+
+theorem ownMid : Own cpu sFill sMid := by
+  obtain ⟨-, -, -, hr, h0, h1, h2, ht, -⟩ := valsMid
+  refine .hwFill (Or.inr fun h => by cases h) ?_
+  rw [seenFill]
+  exact .mk (Shadow.PoolView.refl mid) (.table _ va3 0 _ 2 _ (desc 3) .refl hr .root
+    (.down 0 _ (desc 1) 2 _ h0 bits.2.2.1 (.down 1 _ (desc 2) 2 _ h1 bits.2.2.2.1 (.here 2 _)))
+    h2 ht)
+
+theorem ownAns : Own cpu sMid sAns := .answer rfl rfl rfl valsMid.2.2.2.2.2.2.2.2.2.1
+theorem ownRun : Own cpu sAns sRun := take_own sAns rfl rfl valsMid.2.2.2.2.2.2.2.2.2.2.1
+
+def LFill : Smp.State lane.n := L19.set c0 sFill
+def LMid : Smp.State lane.n := LFill.set c0 sMid
+def LAns : Smp.State lane.n := LMid.set c0 sAns
+def LRun : Smp.State lane.n := LAns.set c0 sRun
+
+theorem laneFill : Smp.Reach lane LFill :=
+  .step lane19 (step_of (Smp.view_set_self _ _ rfl) ownFill rfl)
+theorem laneMid : Smp.Reach lane LMid :=
+  .step laneFill (step_of (Smp.view_set_self _ _ rfl) ownMid rfl)
+theorem laneAns : Smp.Reach lane LAns :=
+  .step laneMid (step_of (Smp.view_set_self _ _ rfl) ownAns rfl)
+theorem laneRun : Smp.Reach lane LRun :=
+  .step laneAns (step_of (Smp.view_set_self _ _ rfl) ownRun rfl)
+
+/-- The invariant (`RSys.reach_rgood`) after the walk over the middle image: page 3 held an old leaf
+before the fill and holds zeros in the image the CPU read; no barrier and no older image is left for
+its walks; and the entry it cached links a pool page with the level the walk expects there. -/
+example : st19.shadow.load 3 0 = leaf ∧ mid.load 3 0 = 0 ∧ none ∈ sFill.seen ∧
+    none ∉ sMid.seen ∧ Sys.Placed sMid.shadow entry3 := by
+  obtain ⟨-, hold, hzero, hr, -, -, -, -, hc, hvm, -⟩ := valsMid
+  refine ⟨hold, hzero, by rw [seenFill]; simp, by simp [sMid], ?_⟩
+  have hg := reach_rgood (reach_c0 laneMid (Smp.view_set_self _ _ rfl))
+  refine (hg.walks entry3 (List.mem_singleton_self _) ⟨va3, hr, hc⟩).2.resolve_right fun h => ?_
+  rw [h] at hvm
+  cases hvm
+
+/-- `ring_fill_walks` on that image: it is the pool after one of the prefixes of the fill's stores
+(`actImages_prefix`, `acts_stores`), so a walk over it from the root that ends in a leaf ends in a
+page at the last level that is not global. -/
+example {v : Word} {k' : Nat} {t' d : Word}
+    (hw : Hw.Walks mid.image v 0 st19.shadow.poolIpa k' t')
+    (hr : Hw.read mid.image v k' t' = some d) (hl : Hw.isLeaf k' d = true) :
+    k' = 3 ∧ Hw.global d = false := by
+  have hinv : Shadow.Inv len st19.shadow :=
+    (reach_good (reach_c0 lane19 (Smp.view_set_self _ _ rfl))).inv
+  let op : Shadow.Op := .fill (memOf st19.len st19.mem) 0 va3 .read
+  have hmem : some mid ∈ Shadow.actImages st19.shadow (op.acts len st19.shadow) := by
+    show some mid ∈ Shadow.actImages st19.shadow (op.acts st19.len st19.shadow)
+    rw [show op.acts st19.len st19.shadow = _ from actsFill, Img.actImages_append,
+      Shadow.Act.stores_map]
+    simp [Shadow.actImages, mid]
+  obtain ⟨n, hn⟩ := Shadow.actImages_prefix _ _ _ hmem
+  rw [Shadow.acts_stores] at hn
+  rw [hn] at hw hr
+  obtain ⟨-, -, -, -, h⟩ := (ring_fill_walks hinv (op := op) valsMid.1 n).1 (p := 0)
+    (Or.inl ⟨rfl, rfl⟩) (Nat.zero_le _) (by simp) hw
+  exact ⟨(h d hr hl).1, (h d hr hl).2.1⟩
+
+/-- L3.e below that entry: after the answer and the take, CPU 0's EL0 translates 0x60_0000 by a walk
+that starts at page 3, and gets its shadow's leaf. -/
+example : (LRun.cpu c0).shadow.leafOf (untag va3) = some leaf := by
+  obtain ⟨-, -, -, hr, -, -, -, -, hc, -, -, h3, hp⟩ := valsMid
+  exact l3_no_stale lane laneRun c0 (Or.inr rfl) (Shadow.PoolView.refl _)
+    (Hw.Fetch.walk_eq 3 (desc 3 &&& Hw.ADDR) 3 _ leaf hr
+      (.cached entry3 (List.mem_singleton_self _) hc) (.here 3 _) h3 bits.2.2.2.2.2.1 hp)
+
+/-! CPU 1 runs too. From `L11`, where CPU 0's EL0 runs on its ring vCPU with no leaf for 0x40_1000,
+the kernel maps 0x40_1000, and CPU 1 switches to the tables, fills it, enters by exit and caches its
+leaf in the TLBs both CPUs share. -/
+
+/-- CPU 1's TLB entry for 0x40_1000. -/
+def entry1 : Hw.LeafEntry := ⟨cpu1.asid, Hw.page va2, 3, leaf2⟩
+
+def t0 : State := { L11.view c1 with mem := word1 }
+def t1 : State := switchAt t0
+def t2 : State := fillAt t1 va2
+def t3 : State := enterAt t2
+def t4 : State := { t3 with cache := ⟨[entry1], []⟩ }
+
+/-- The table descriptor `table_desc` builds for page `c` of CPU 1's pool. -/
+def desc1 (c : Nat) : Word := Fence.poolTableDesc cpu1.poolIpa c
+
+/-- What CPU 1's walk reads, and CPU 0's shadow for 0x40_1000: evaluated by compiled code. -/
+theorem vals1 : Hw.read t3.shadow.image va2 0 (cpu1.root &&& Hw.ADDR) = some (desc1 1) ∧
+    Hw.read t3.shadow.image va2 1 (desc1 1 &&& Hw.ADDR) = some (desc1 2) ∧
+    Hw.read t3.shadow.image va2 2 (desc1 2 &&& Hw.ADDR) = some (desc1 3) ∧
+    Hw.read t3.shadow.image va2 3 (desc1 3 &&& Hw.ADDR) = some leaf2 ∧
+    Hw.isTable 0 (desc1 1) = true ∧ Hw.isTable 1 (desc1 2) = true ∧
+    Hw.isTable 2 (desc1 3) = true ∧ entry1.usable cpu1.asid va2 = true ∧
+    st11.shadow.leafOf (untag va2) = none ∧ t2.pending = .vm := by
+  native_decide
+
+theorem ownT4 : Own cpu1 t3 t4 := by
+  obtain ⟨h0, h1, h2, h3, i0, i1, i2, -⟩ := vals1
+  exact .hwFill (Or.inl rfl) (.mk (newer := []) (older := []) (Shadow.PoolView.refl t3.shadow)
+    (.leaf Hw.Cache.empty va2 0 _ 3 _ leaf2 (Hw.page va2) .refl bits.2.1 .root
+      (.down 0 _ (desc1 1) 3 _ h0 i0 (.down 1 _ (desc1 2) 3 _ h1 i1
+        (.down 2 _ (desc1 3) 3 _ h2 i2 (.here 3 _)))) h3 bits.2.2.2.2.2.2.1 rfl))
+
+def B0 : Smp.State lane.n := L11.set c1 t0
+def B1 : Smp.State lane.n := B0.set c1 t1
+def B2 : Smp.State lane.n := B1.set c1 t2
+def B3 : Smp.State lane.n := B2.set c1 t3
+def B4 : Smp.State lane.n := B3.set c1 t4
+
+theorem laneB0 : Smp.Reach lane B0 := .step lane11 (step_of rfl (.kernelWrite word1) rfl)
+theorem laneB1 : Smp.Reach lane B1 :=
+  .step laneB0 (step_of (Smp.view_set_self _ _ rfl) (switch_own t0 ⟨rfl, Or.inl rfl⟩) rfl)
+theorem laneB2 : Smp.Reach lane B2 :=
+  .step laneB1 (step_of (Smp.view_set_self _ _ rfl)
+    (fill_own t1 va2 ⟨rfl, Or.inl rfl⟩ rfl fun h => absurd rfl h) rfl)
+theorem laneB3 : Smp.Reach lane B3 :=
+  .step laneB2 (step_of (Smp.view_set_self _ _ rfl)
+    (enter_own t2 rfl rfl rfl (toPublish_vm (Or.inl vals1.2.2.2.2.2.2.2.2.2))) rfl)
+theorem laneB4 : Smp.Reach lane B4 :=
+  .step laneB3 (step_of (Smp.view_set_self _ _ rfl) ownT4 rfl)
+
+/-- L3.e with both CPUs at EL0, CPU 0 on its ring vCPU and CPU 1 on its exit vCPU, and CPU 1's entry
+for 0x40_1000 in the TLBs they share: CPU 1 translates the address with it, its own shadow's leaf;
+CPU 0, whose shadow has no leaf for the address, translates it with nothing. -/
+example : (B4.cpu c0).ring = .el0 ∧ (B4.cpu c1).exitRun = true ∧ entry1 ∈ B4.cache.leaves ∧
+    (B4.cpu c1).shadow.leafOf (untag va2) = some leaf2 ∧
+    ∀ d, ¬ Hw.Fetch B4.cache (B4.cpu c0).shadow.image cpu.root cpu.asid va2 d := by
+  obtain ⟨-, -, -, -, -, -, -, hu, hnone, -⟩ := vals1
+  refine ⟨rfl, rfl, List.mem_singleton_self _, ?_, fun d hf => ?_⟩
+  · exact l3_no_stale lane laneB4 c1 (Or.inl rfl) (Shadow.PoolView.refl _)
+      (Hw.Fetch.hit_eq entry1 bits.2.1 (List.mem_singleton_self _) hu bits.2.2.2.2.2.2.2.2.1)
+  · have h := l3_no_stale lane laneB4 c0 (Or.inr rfl) (Shadow.PoolView.refl _) hf
+    have h' : st11.shadow.leafOf (untag va2) = some d := h
+    rw [hnone] at h'
+    cases h'
 
 end L3Example
 
