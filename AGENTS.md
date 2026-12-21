@@ -38,7 +38,7 @@ from the GitHub release (Distro images and the default kernel, below).
 ```text
 Cargo.toml            virtual workspace: members, [workspace.package], [workspace.dependencies], profiles
 Cargo.lock  README.md  AGENTS.md  LICENSE  .gitignore
-kernel/               patches/ (GPL-2.0-only): set Q is 0001, set R adds 0002 (wkcpu), 0003 (vDSO) and 0004 (fences kept); build.sh (SET=Q|R), SHA256SUMS (Q), SHA256SUMS.R, README
+kernel/               patches/ (GPL-2.0-only; 0004 GPL-2.0-or-later, see kernel/README.md): set Q is 0001, set R adds 0002 (wkcpu), 0003 (vDSO) and 0004 (fences kept); build.sh (SET=Q|R), SHA256SUMS (Q), SHA256SUMS.R, README
 assets/               the logo: SVG for each GitHub theme, the mark alone, make-logo.py (the pixel grids)
 crates/
   wasmkernel/         the machine and the `wasmkernel` command
@@ -2839,10 +2839,12 @@ cargo +stable clippy --workspace --exclude wasmkernel-guest --all-targets --all-
 cargo +stable build -p wasmkernel-guest --target wasm32-wasip2
 cargo +stable build -p wasmkernel-guest --target wasm32-wasip2 --features wasmcloud-names
 cargo +stable test --release -p wasmkernel-sandbox -p wasmkernel-wit --all-features -- --show-output --test-threads=2
-cargo +stable test --workspace --exclude wasmkernel-guest --all-features -- --show-output --test-threads=4
+cargo +stable test --workspace --exclude wasmkernel-guest --all-features -- --show-output --test-threads=4 --skip a_ring_round_trip_is_under_half_an_exit
+# alone, 3 times, once the 1-minute load average is under 4:
+cargo +stable test -p wasmkernel-lane --test engine -- a_ring_round_trip_is_under_half_an_exit --exact --nocapture
 ```
 
-The last test line runs the `wall_` vector tests of `wasmkernel-lane`
+The second-to-last test line runs the `wall_` vector tests of `wasmkernel-lane`
 (see "Wall proof"). For a change to `proofs/wall/`, or to code its vectors
 cover, also run from `proofs/wall/`: `lake build`, which must print no
 warning, and `lake exe wall-vectors --check`, which must exit 0.

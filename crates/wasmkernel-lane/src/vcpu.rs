@@ -450,8 +450,8 @@ impl Runner {
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
         let pc = exits::untag(u64_at(r::PC));
         let d = self.data;
-        // SAFETY: this CPU's data page, idle while its vCPU is at a stub exit or not made; raw
-        // writes. x0..sp and v0..v31 have one byte image in both (asserted at the top).
+        // SAFETY: this CPU's data page, idle while its vCPU is at a stub exit, unmade, or spins at
+        // a post (the stub reads only the state word until the answer); raw writes, one byte image.
         unsafe {
             let dst = d.cast::<u8>();
             ptr::copy_nonoverlapping(b.as_ptr(), dst.add(OFF_X), XSP_LEN);

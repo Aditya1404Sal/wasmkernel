@@ -237,7 +237,8 @@ core::arch::global_asm!(
     "4:",
     "tlbi aside1is, x2",
     "3:",
-    // The CPU's other vCPU ran last: entries it left on this core go.
+    // The CPU's other vCPU ran last: entries it left on this core go. Only extra: the IS-broadcast
+    // orders above carry correctness.
     "ldr x0, [sp, #{local_flush}]",
     "cbz x0, 12f",
     "mrs x2, ttbr0_el1",
