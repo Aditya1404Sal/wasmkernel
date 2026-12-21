@@ -140,9 +140,9 @@ bundle on any engine. When the lane cannot run, native ends the start with exit 
 "native lane: WHY"; auto runs kwemu instead, with "[host] native lane: off
 (WHY); kwemu runs user code". --lane-check compares the lane's shadow tables
 with the kernel's page tables at every entry (slow; for tests). --lane-rings
-picks how the lane's CPUs reach the kernel: auto (the default) moves a CPU
-with many events to a polled ring, which takes a second host core, and back
-when it computes or waits; off keeps every CPU on exits; on keeps every CPU
+picks how the lane's CPUs reach the kernel: off (the default) keeps every
+CPU on exits; auto moves a CPU with many events to a polled ring, which takes
+a second host core, and back when it computes or waits; on keeps every CPU
 on rings, each holding its second core even while idle (tests,
 measurements). --stats adds a "[host] lane:" line.
 
@@ -1325,7 +1325,7 @@ mod tests {
             Parsed::Run(c) => c.opts.lane_rings,
             _ => panic!("{a:?} was refused"),
         };
-        assert_eq!(rings(&["k", "--cpu-engine", "native"]), RingMode::Auto);
+        assert_eq!(rings(&["k", "--cpu-engine", "native"]), RingMode::Off);
         for (v, m) in [
             ("auto", RingMode::Auto),
             ("off", RingMode::Off),

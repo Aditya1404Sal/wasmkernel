@@ -189,8 +189,8 @@ pub struct Options {
     pub cpu_engine: CpuEngine,
     /// The lane compares its shadow tables with the kernel's at every entry (slow; tests).
     pub lane_check: bool,
-    /// How the lane's CPUs reach the kernel: polled rings for busy CPUs (`Auto`), exits only, or
-    /// rings only.
+    /// How the lane's CPUs reach the kernel: exits only (`Off`, the default), polled rings for
+    /// busy CPUs (`Auto`), or rings only (`On`).
     pub lane_rings: RingMode,
     /// That CPU's next `sched_yield` once every CPU runs panics with "test panic".
     #[cfg(test)]
@@ -261,16 +261,16 @@ impl Default for Options {
     }
 }
 
-/// `Auto`; tests take `WASMKERNEL_TEST_LANE_RINGS` (auto, off or on), so a suite runs in each mode.
+/// `Off`; tests take `WASMKERNEL_TEST_LANE_RINGS` (auto, off or on), so a suite runs in each mode.
 fn lane_rings_default() -> RingMode {
     #[cfg(test)]
     match std::env::var("WASMKERNEL_TEST_LANE_RINGS").as_deref() {
-        Ok("off") => return RingMode::Off,
+        Ok("auto") => return RingMode::Auto,
         Ok("on") => return RingMode::On,
-        Ok("auto") | Err(_) => {}
+        Ok("off") | Err(_) => {}
         Ok(v) => panic!("WASMKERNEL_TEST_LANE_RINGS={v}: auto, off or on"),
     }
-    RingMode::Auto
+    RingMode::Off
 }
 
 /// What all CPUs share: the console, the clock, the exit (first exit wins), the host's log.
@@ -326,7 +326,7 @@ impl Shared {
             restore_refused: AtomicBool::new(false),
             cpu_engine: CpuEngine::Kwemu,
             lane_check: false,
-            lane_rings: RingMode::Auto,
+            lane_rings: RingMode::Off,
             lane: Mutex::new(LaneSlot::Unasked),
             exit: Mutex::new(None),
             log: Mutex::new(log),

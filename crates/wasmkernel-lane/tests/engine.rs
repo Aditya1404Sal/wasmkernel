@@ -67,15 +67,22 @@ fn rig() -> Option<Rig> {
     })
 }
 
-/// The engine tests' ring mode: `WASMKERNEL_TEST_LANE_RINGS` (auto, off or on), else auto, so
-/// the suite runs in each mode.
+/// The engine tests' ring mode: `WASMKERNEL_TEST_LANE_RINGS` (auto, off or on), else exits only
+/// (the default), so the suite runs in each mode.
 fn test_rings() -> RingMode {
     match env::var("WASMKERNEL_TEST_LANE_RINGS").as_deref() {
-        Ok("off") => RingMode::Off,
         Ok("on") => RingMode::On,
-        Ok("auto") | Err(_) => RingMode::Auto,
+        Ok("auto") => RingMode::Auto,
+        Ok("off") | Err(_) => RingMode::Off,
         Ok(v) => panic!("WASMKERNEL_TEST_LANE_RINGS={v}: auto, off or on"),
     }
+}
+
+/// The default is exits only: a CPU takes a ring only when asked.
+#[test]
+fn the_default_ring_mode_is_exits_only() {
+    assert_eq!(RingMode::default(), RingMode::Off);
+    assert_eq!(LaneOptions::default().rings, RingMode::Off);
 }
 
 /// Exit mode whatever the environment says: for tests of exits themselves.

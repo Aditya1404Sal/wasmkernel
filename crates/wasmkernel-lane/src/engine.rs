@@ -31,9 +31,9 @@ const EINVAL: i32 = 22;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RingMode {
     /// Busy CPUs, by the switch rule, up to the cap.
-    #[default]
     Auto,
-    /// Exits only.
+    /// Exits only (the default: rings cost more CPU than they save in time).
+    #[default]
     Off,
     /// Every CPU, whatever the rule and the cap, each ring thread polling between hands instead
     /// of parking: a host core per CPU (tests, measurements).
@@ -65,7 +65,7 @@ impl Default for LaneOptions {
     fn default() -> Self {
         LaneOptions {
             check: false,
-            rings: RingMode::Auto,
+            rings: RingMode::Off,
             pool_bytes: 32 << 20,
             #[cfg(any(test, feature = "test-hooks"))]
             test_host_cpu: None,
