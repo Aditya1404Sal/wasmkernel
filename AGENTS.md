@@ -2883,6 +2883,8 @@ WASMKERNEL_TEST_STRESS_SECS=30 cargo +stable test -p wasmkernel --lib lanetest::
 cargo +stable test -p wasmkernel-lane
 ```
 
+Run both again with `WASMKERNEL_TEST_LANE_RINGS=auto`: unset, they cover exits only, but for the tests that ask for rings.
+
 The Golem tool `integrations/golem-compute` is its own workspace. From its folder:
 
 ```sh
