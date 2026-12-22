@@ -587,7 +587,7 @@ smp.wasm`.
   the bundle from `UNKERNEL_TEST_KERNEL`;
   with a set Q kernel there they print
   `skipped: ... has no lane support`, the one skip the check allows for
-  them, since set Q is the pinned set and has no lane.
+  them, since set Q has no lane (set R, the pinned set, has one).
 
 ## Wall proof (`proofs/wall/`)
 
@@ -2864,7 +2864,8 @@ on main if main has a new commit. A push straight to main is therefore checked t
 night; to check it at once, run `gh workflow run ci --ref main`. `scripts/check-tests.sh NAME THREADS CARGO_TEST_ARGS...` runs one
 test line with the full check's rules for skips and for failed tests; use it on a Mac
 too. The lane's machine tests need an arm64 Mac, so CI does not run them. The kernel
-set and the test files come from the release `test-files-1`.
+set (set R) and the test files come from the release `test-files-2`; set Q, which the
+lane's tests compare set R with, is the kernel folder of the release `test-files-1`.
 
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
 
@@ -2872,7 +2873,7 @@ On macOS, `cargo test` runs through `scripts/macos-sign-run.sh`, which signs tes
 
 The `rust` blocks of `README.md`, `docs/usage.md` and `crates/wasmkernel-sandbox/README.md` are doctests of `wasmkernel-sandbox` (`no_run`), so the test line above compiles them. Change a README's code and the crate's API together.
 
-The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root) and the lane's tests on a kernel set without lane support (`has no lane support`: set Q on macOS; set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL` runs them). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder in set Q's layout), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
+The full check also reads the output of the tests. A real-kernel test that does not find its kernel set prints `skipped: set WASMKERNEL_TEST_SET` and passes, so the check fails on any `skipped:` line except three platform skips (a file name that is not UTF-8 on macOS, Node's `up-mount` snapshot made on macOS, and a file-mode test when the tests run as root) and the lane's tests on a kernel set without lane support (`has no lane support`: set Q on macOS; set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL` runs them). The tests of `wasmkernel-sandbox` and `wasmkernel-wit` read `WASMKERNEL_TEST_SET` (a set folder), `WASMKERNEL_TEST_CPUS` (default 2) and `WASMKERNEL_TEST_CACHE` (the config's `cache_dir`; unset, a temporary folder). A failed test is run again alone 3 times: if all 3 pass it was load-only, otherwise the check fails.
 
 On every host the lane's tests (`lanetest.rs`) that run there need `WASMKERNEL_TEST_SET_Q` (without it `set_r_with_the_lane_off_equals_set_q` prints a skip line). On an arm64 Mac they need set R in `UNKERNEL_TEST_KERNEL` and `UNKERNEL_TEST_SMP_KERNEL`, and two folders, or they print `skipped: set NAME`: `WASMKERNEL_TEST_LANE_GUESTS` (the lane's test guests, built as below) and `WASMKERNEL_TEST_SET_Q` (set Q's folder, which the run of set R with the lane off is compared against). `WASMKERNEL_TEST_STRESS_SECS` shortens `shootdown_stress_for_five_minutes` and `shootdown_stress_while_modes_flip` (300 s) while iterating; the check runs them whole. `a_ring_round_trip_costs_about_half_an_exit` (the lane crate's engine tests) times the ring against an exit in batches of 2,000 trips (a trip is about ten counter ticks), asserts a ring round trip is under 0.55 of an exit (it measures about half: about 435 ns against 1,040 ns, means of 10 runs, ratio 0.42-0.49 in 10 runs alone), and needs a quiet machine: the check skips it in every parallel run and runs it on its own, 3 times, once the 1-minute load average is under 4. `WASMKERNEL_TEST_LANE_RINGS` (`auto`, `off` or `on`; unset means `off`, exits only, the default) sets the lane's ring mode for the machine tests and the lane crate's engine tests that ask for none, so each suite runs in every mode; tests of the switch rule or of rings ask for `auto` or `on` themselves. The crossing tests also need `WASMKERNEL_TEST_NODE` (a node binary) with `UNKERNEL_DIR` (Node's CLI restores a save made on the lane) and `WASMKERNEL_TEST_LANE_SNAPSHOTS` (a folder with Node's `smp1-console.kwsnap` and `smp2-console.kwsnap`: set R's `smp.wasm` on 1 and 2 CPUs, base.cpio's shell with `X=kept`, as Node's console saves of `UNKERNEL_TEST_NODE_SNAPSHOTS`). The sandbox's `a_sandbox_fork_falls_back_while_the_vm_is_held` needs `WASMKERNEL_TEST_SET` to be set R; with set Q it prints `has no lane support`.
 
@@ -2992,7 +2993,8 @@ WebSocket tests talk to). A run per set is the check of a change that touches
 the kernel's contract.
 
 Set Q is upstream's main d972500 with the D7 fix (`kw_ipi_stop`
-yields; version `d972500+d7.1`), the one pinned set (`SET_Q`):
+yields; version `d972500+d7.1`; `SET_Q`, kept for comparison tests; the pinned set is
+set R, `SET_R`):
 `bundle/unkernel.wasm`,
 `initramfs/base.cpio`, `initramfs/base-test.cpio`, `smp.wasm`,
 `alpine.erofs`, `SHA256SUMS` and `SET.md`. The guest-panic tests pass only

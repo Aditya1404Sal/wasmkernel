@@ -427,7 +427,7 @@ mod tests {
         assert_ne!(other.id(), k.id());
     }
 
-    /// A folder in set Q's layout that `KernelSet::from_dir` accepts; its files are empty.
+    /// A set folder's layout, which `KernelSet::from_dir` accepts; its files are empty.
     fn fake_set(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         let sums = format!(

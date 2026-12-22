@@ -27,7 +27,7 @@ With it you can:
 **1. Get the kernel set** (16 MB): the kernel and the Alpine image, from a release of this repository.
 
 ```sh
-gh release download kernels-d972500-d7.1 --repo Aditya1404Sal/wasmkernel \
+gh release download kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1 --repo Aditya1404Sal/wasmkernel \
     --dir kernels --pattern smp.wasm --pattern alpine.erofs --pattern SHA256SUMS
 ```
 
@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## What it costs
 
-Measured on an Apple M5 Pro Mac with the pinned kernel set (`d972500+d7.1`), at 1, 2 and 4 CPUs, on 2026-12-17. Each figure is a median, and a range covers the three CPU counts. To measure your own machine, run `cargo test --release -p wasmkernel-sandbox --test probes numbers -- --exact --ignored --nocapture` with `WASMKERNEL_TEST_SET` set to a kernel set folder and `WASMKERNEL_TEST_CPUS` to the CPU count.
+Measured on an Apple M5 Pro Mac with kernel set Q (`d972500+d7.1`), at 1, 2 and 4 CPUs, on 2026-12-17. Each figure is a median, and a range covers the three CPU counts. To measure your own machine, run `cargo test --release -p wasmkernel-sandbox --test probes numbers -- --exact --ignored --nocapture` with `WASMKERNEL_TEST_SET` set to a kernel set folder and `WASMKERNEL_TEST_CPUS` to the CPU count.
 
 | Once | Median |
 |---|---|

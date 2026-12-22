@@ -34,7 +34,7 @@
 //!
 //! # What it costs
 //!
-//! Measured on an Apple M5 Pro Mac with the pinned kernel set (`d972500+d7.1`), at 1, 2 and 4
+//! Measured on an Apple M5 Pro Mac with kernel set Q (`d972500+d7.1`), at 1, 2 and 4
 //! CPUs, on 2026-12-17. Each figure is a median, and a range covers the three CPU counts. To
 //! measure your own machine, run `cargo test --release -p wasmkernel-sandbox --test probes numbers
 //! -- --exact --ignored --nocapture` with `WASMKERNEL_TEST_SET` set to a kernel set folder and
@@ -71,7 +71,7 @@
 //! # Kernel set
 //!
 //! `Kernels::Set` takes a folder you already have. `Kernels::Download` fetches the pinned set
-//! ([`SET_Q`]) once, checks its SHA-256 and keeps it in the cache folder. With
+//! ([`SET_R`]) once, checks its SHA-256 and keeps it in the cache folder. With
 //! `Download::offline(true)` it never opens a connection.
 //!
 //! # Prepare, egress and state folders
@@ -132,7 +132,7 @@ pub use egress::{Egress, EgressRequest};
 pub use error::{Error, Limit};
 pub use names::check_name;
 pub use running::{Guard, OutputStream, Running};
-pub use wasmkernel::{CpuEngine, Download, KernelSet, PinnedSet, SET_Q, Snapshot};
+pub use wasmkernel::{CpuEngine, Download, KernelSet, PinnedSet, SET_Q, SET_R, Snapshot};
 
 use command::Place;
 use keeper::OwnerAlive;

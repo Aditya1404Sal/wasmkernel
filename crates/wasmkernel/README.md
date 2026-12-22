@@ -14,7 +14,7 @@ target/release/wasmkernel --cpus 4             # Alpine on 4 CPUs; Ctrl-] quits
 
 ## Kernel sets
 
-`KernelSet` names a kernel and an image, each with the SHA-256 it must have. `KernelSet::from_dir` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both. `Download::pinned()` fetches the pinned set `SET_Q` into the cache folder, checks it and keeps it there; `Download::offline(true)` never opens a connection. `SET_Q`'s URL is a release of the wasmkernel repository. While the repository is private that URL answers 404 to a download without a token, and `Download` sends none: fetch the two files by hand (for example `gh release download kernels-d972500-d7.1 --repo Aditya1404Sal/wasmkernel`) and load them with `KernelSet::from_dir`, or use `Download::url` with a copy. See [kernel/README.md](../../kernel/README.md).
+`KernelSet` names a kernel and an image, each with the SHA-256 it must have. `KernelSet::from_dir` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both. `Download::pinned()` fetches the pinned set `SET_R` into the cache folder, checks it and keeps it there; `Download::offline(true)` never opens a connection. `SET_R`'s URL is a release of the wasmkernel repository. While the repository is private that URL answers 404 to a download without a token, and `Download` sends none: fetch the two files by hand (for example `gh release download kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1 --repo Aditya1404Sal/wasmkernel`) and load them with `KernelSet::from_dir`, or use `Download::url` with a copy. See [kernel/README.md](../../kernel/README.md).
 
 ## Dependencies
 

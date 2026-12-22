@@ -115,7 +115,7 @@ pub use fs::{
 pub use hostdir::HostDir;
 pub use images::is_name;
 pub use jit::JitTuning;
-pub use kernelset::{Download, KernelSet, KernelSetError, PinnedFile, PinnedSet, SET_Q};
+pub use kernelset::{Download, KernelSet, KernelSetError, PinnedFile, PinnedSet, SET_Q, SET_R};
 pub use limits::ChannelLimits;
 pub use machine::{CpuEngine, DataArg, DiskArg, Distro, Initrd, Options, Swap, disk_of, run};
 pub use memfs::{ChangeKind, ListenerId, MemChange, MemFs, RmOptions};

@@ -105,8 +105,11 @@ jobs:
     env:
       # One of the test files records its images' paths, so the folder has a fixed place.
       F: /opt/wk-test
-      TEST_FILES: wasmkernel-test-files-1.tar.zst
-      TEST_FILES_SHA256: f674cf142623c3631c84429fe469625584b923b527508dbf420a17c9dfeaa9d4
+      TEST_FILES: wasmkernel-test-files-2.tar.zst
+      TEST_FILES_SHA256: bc525671de9fc8166923fd4490ff4b63a36f3938827ce84f67ca144a02365476
+      # Set Q, which the lane's tests compare set R with: the kernel folder of the first test files.
+      SET_Q_FILES: wasmkernel-test-files-1.tar.zst
+      SET_Q_FILES_SHA256: f674cf142623c3631c84429fe469625584b923b527508dbf420a17c9dfeaa9d4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -t wasm32-wasip2
@@ -118,10 +121,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download test-files-1 -R "$GITHUB_REPOSITORY" -p "$TEST_FILES" -D "$RUNNER_TEMP"
+          gh release download test-files-2 -R "$GITHUB_REPOSITORY" -p "$TEST_FILES" -D "$RUNNER_TEMP"
+          gh release download test-files-1 -R "$GITHUB_REPOSITORY" -p "$SET_Q_FILES" -D "$RUNNER_TEMP"
           echo "$TEST_FILES_SHA256  $RUNNER_TEMP/$TEST_FILES" | sha256sum -c
-          sudo install -d -o "$USER" "$F" "$F/cache"
+          echo "$SET_Q_FILES_SHA256  $RUNNER_TEMP/$SET_Q_FILES" | sha256sum -c
+          sudo install -d -o "$USER" "$F" "$F/cache" "$F/set-q"
           tar --zstd -xf "$RUNNER_TEMP/$TEST_FILES" -C "$F" --no-same-owner
+          tar --zstd -xf "$RUNNER_TEMP/$SET_Q_FILES" -C "$F/set-q" --no-same-owner ./kernel
           K=$F/kernel
           {
             echo "UNKERNEL_TEST_KERNEL=$K/bundle/unkernel.wasm"
@@ -134,7 +140,7 @@ jobs:
             echo "UNKERNEL_DIR=$F/unkernel"
             echo "UNKERNEL_CACHE_DIR=$F/cache/cli"
             echo "WASMKERNEL_TEST_SET=$K"
-            echo "WASMKERNEL_TEST_SET_Q=$K"
+            echo "WASMKERNEL_TEST_SET_Q=$F/set-q/kernel"
             echo "WASMKERNEL_TEST_CACHE=$F/cache/sandbox"
           } >> "$GITHUB_ENV"
           nproc; free -h; df -h .

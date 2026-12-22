@@ -100,8 +100,7 @@ impl KernelSet {
         })
     }
 
-    /// A set folder in set Q's layout: `smp.wasm` and `alpine.erofs`, each listed in its
-    /// `SHA256SUMS`. The files are not hashed here (see `verify`).
+    /// A set folder: `smp.wasm` and `alpine.erofs`, each listed in its `SHA256SUMS`. The files are not hashed here (see `verify`).
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<KernelSet, KernelSetError> {
         let dir = dir.as_ref();
         let sums_file = dir.join("SHA256SUMS");
@@ -116,15 +115,18 @@ impl KernelSet {
                     KernelSetError::Invalid(format!("{} does not list {name}", sums_file.display()))
                 })
         };
-        let (k, i) = (listed(SET_Q.kernel.name)?, listed(SET_Q.image.name)?);
+        let (k, i) = (listed(SET_R.kernel.name)?, listed(SET_R.image.name)?);
         let mut set = KernelSet::new(
-            dir.join(SET_Q.kernel.name),
+            dir.join(SET_R.kernel.name),
             &k,
-            dir.join(SET_Q.image.name),
+            dir.join(SET_R.image.name),
             &i,
         )?;
-        if k == SET_Q.kernel.sha256 && i == SET_Q.image.sha256 {
-            set.version = Some(SET_Q.version);
+        if let Some(pin) = [&SET_R, &SET_Q]
+            .into_iter()
+            .find(|p| k == p.kernel.sha256 && i == p.image.sha256)
+        {
+            set.version = Some(pin.version);
         }
         Ok(set)
     }
@@ -191,7 +193,7 @@ pub struct PinnedSet {
     pub source: &'static str,
 }
 
-/// The pinned set Q (`d972500+d7.1`); a test keeps its values.
+/// Set Q (`d972500+d7.1`), the set before R, kept for comparisons; a test keeps its values.
 pub const SET_Q: PinnedSet = PinnedSet {
     version: "d972500+d7.1",
     kernel: PinnedFile {
@@ -206,6 +208,24 @@ pub const SET_Q: PinnedSet = PinnedSet {
     },
     url: "https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1/",
     source: "https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-d972500-d7.1",
+};
+
+/// The pinned set R (`d972500+d7.1+wkcpu.2+vdso.2+fence.1`): set Q plus the lane's kernel
+/// support, a vDSO and kept fences; a test keeps its values.
+pub const SET_R: PinnedSet = PinnedSet {
+    version: "d972500+d7.1+wkcpu.2+vdso.2+fence.1",
+    kernel: PinnedFile {
+        name: "smp.wasm",
+        size: 12_573_368,
+        sha256: "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c",
+    },
+    image: PinnedFile {
+        name: "alpine.erofs",
+        size: 4_046_848,
+        sha256: "ec3c3a141b4b0be202b526b9217a7bc2c9cedce99a7ee0764b6913629375ab3c",
+    },
+    url: "https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1/",
+    source: "https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1",
 };
 
 const HELP: &str = "or give the files with KernelSet::from_dir";
@@ -233,10 +253,10 @@ impl fmt::Debug for Download {
 }
 
 impl Download {
-    /// `SET_Q` at its URL. A private repository answers 404 to a download without a token and
+    /// `SET_R` at its URL. A private repository answers 404 to a download without a token and
     /// `Download` sends none: fetch the files by hand and use `KernelSet::from_dir`.
     pub fn pinned() -> Download {
-        Download::of(&SET_Q)
+        Download::of(&SET_R)
     }
 
     pub fn of(pin: &'static PinnedSet) -> Download {
@@ -360,9 +380,12 @@ mod tests {
     }
 
     #[test]
-    fn pinned_names_set_q() {
+    fn pinned_names_set_r() {
         let d = format!("{:?}", Download::pinned());
-        assert!(d.contains(r#"version: "d972500+d7.1""#), "{d}");
+        assert!(
+            d.contains(r#"version: "d972500+d7.1+wkcpu.2+vdso.2+fence.1""#),
+            "{d}"
+        );
     }
 
     #[test]
@@ -371,7 +394,7 @@ mod tests {
             .url("http://x/k")
             .cache_dir("/c")
             .offline(true);
-        let want = r#"Download { version: "d972500+d7.1", url: "http://x/k/", cache_dir: Some("/c"), offline: true, .. }"#;
+        let want = r#"Download { version: "d972500+d7.1+wkcpu.2+vdso.2+fence.1", url: "http://x/k/", cache_dir: Some("/c"), offline: true, .. }"#;
         assert_eq!(format!("{d:?}"), want);
     }
 
@@ -468,6 +491,41 @@ mod tests {
         assert_eq!(SET_Q.version, "d972500+d7.1");
     }
 
+    #[test]
+    fn set_r_names_its_release() {
+        assert_eq!(
+            SET_R.url,
+            "https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1/"
+        );
+        assert_eq!(
+            SET_R.source,
+            "https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1"
+        );
+    }
+
+    #[test]
+    fn set_r_equals_kernel_sha256sums_r() {
+        let sums = include_str!("../../../kernel/SHA256SUMS.R");
+        for (f, size) in [(&SET_R.kernel, 12_573_368), (&SET_R.image, 4_046_848)] {
+            assert!(
+                sums.lines()
+                    .any(|l| l == format!("{}  {}", f.sha256, f.name)),
+                "{} is not in kernel/SHA256SUMS.R",
+                f.name
+            );
+            assert_eq!(f.size, size);
+        }
+        assert_eq!(
+            SET_R.kernel.sha256,
+            "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c"
+        );
+        assert_eq!(
+            SET_R.image.sha256,
+            "ec3c3a141b4b0be202b526b9217a7bc2c9cedce99a7ee0764b6913629375ab3c"
+        );
+        assert_eq!(SET_R.version, "d972500+d7.1+wkcpu.2+vdso.2+fence.1");
+    }
+
     fn write_set(dir: &Path, sums: &str) {
         fs::write(dir.join("smp.wasm"), kernel()).unwrap();
         fs::write(dir.join("alpine.erofs"), image()).unwrap();
@@ -484,6 +542,13 @@ mod tests {
         write_set(&dir.0, &q);
         let set = KernelSet::from_dir(&dir.0).unwrap();
         assert_eq!(set.version(), Some("d972500+d7.1"));
+        let r = format!(
+            "{}  smp.wasm\n{}  alpine.erofs\n",
+            SET_R.kernel.sha256, SET_R.image.sha256
+        );
+        write_set(&dir.0, &r);
+        let set = KernelSet::from_dir(&dir.0).unwrap();
+        assert_eq!(set.version(), Some("d972500+d7.1+wkcpu.2+vdso.2+fence.1"));
         let p = "dc80cbf124e081ebce5d874739050a407d0c92cedf3837fa79a8a10539b40942  smp.wasm\n\
                  e0a744178498fb00c1db690867447adc3a0bcdb0e47f83249ed30d9a1472a024  alpine.erofs\n";
         write_set(&dir.0, p);

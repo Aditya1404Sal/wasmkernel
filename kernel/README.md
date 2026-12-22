@@ -56,14 +56,14 @@ ec3c3a141b4b0be202b526b9217a7bc2c9cedce99a7ee0764b6913629375ab3c  alpine.erofs
 
 ## Downloading the set
 
-A program does not have to build the set. `wasmkernel::SET_Q` pins the two files a sandbox needs, by size and SHA-256 (version `d972500+d7.1`):
+A program does not have to build the set. `wasmkernel::SET_R` pins the two files a sandbox needs, by size and SHA-256 (version `d972500+d7.1+wkcpu.2+vdso.2+fence.1`):
 
 | File | Size | SHA-256 |
 |---|---|---|
-| `smp.wasm` | 12,465,696 bytes | `60f39e69e5b2fbb5c63b7f81c67da75d85c9b181c0b02d641dad9100155da9b6` |
-| `alpine.erofs` | 4,046,848 bytes | `a888c1f750960ab1ddeb08fee267fa848eefe505a98682b7c4647180d7895f95` |
+| `smp.wasm` | 12,573,368 bytes | `ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c` |
+| `alpine.erofs` | 4,046,848 bytes | `ec3c3a141b4b0be202b526b9217a7bc2c9cedce99a7ee0764b6913629375ab3c` |
 
-They are set Q's (`d972500+d7.1`); a test keeps them. A sandbox saved on an earlier kernel build does not reopen on Q: `RestoreFailed` names the first check that fails and the saved file is kept. For a save made on an earlier set it is the distro disk (`snapshot: disk wda (<Q>/alpine.erofs) is not the disk of the snapshot (<earlier>/alpine.erofs)`), because each set carries its own `alpine.erofs`; "saved by another kernel build" shows only when the disk is the same and the kernel differs. In Rust:
+They are set R's; a test keeps them. `wasmkernel::SET_Q` (`d972500+d7.1`) stays for comparisons. A sandbox saved on an earlier kernel build does not reopen on R: `RestoreFailed` names the first check that fails and the saved file is kept. For a save made on an earlier set it is the distro disk (`snapshot: disk wda (<R>/alpine.erofs) is not the disk of the snapshot (<earlier>/alpine.erofs)`), because each set carries its own `alpine.erofs`; "saved by another kernel build" shows only when the disk is the same and the kernel differs. In Rust:
 
 ```rust
 use wasmkernel_sandbox::{Config, Download, Kernels};
@@ -74,12 +74,12 @@ let config = Config {
 };
 ```
 
-- **Where it comes from.** `Download::pinned()` fetches from `https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1/`, a release of a private repository, which answers 404 to a download without a token (`Download` sends none), also after the release exists: fetch the two files by hand (for example `gh release download kernels-d972500-d7.1 --repo Aditya1404Sal/wasmkernel`) and load them with `KernelSet::from_dir`, or use `.url(folder)` with a copy. `.url(folder)` names another folder.
-- **The cache folder.** The files are kept in `<cache>/sets/d972500+d7.1`. `.cache_dir(dir)` names the cache. Without it the default is `$XDG_CACHE_HOME/wasmkernel`, else `~/Library/Caches/wasmkernel` on macOS or `~/.cache/wasmkernel`.
+- **Where it comes from.** `Download::pinned()` fetches from `https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1/`, a release of a private repository, which answers 404 to a download without a token (`Download` sends none), also after the release exists: fetch the two files by hand (for example `gh release download kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1 --repo Aditya1404Sal/wasmkernel`) and load them with `KernelSet::from_dir`, or use `.url(folder)` with a copy. `.url(folder)` names another folder.
+- **The cache folder.** The files are kept in `<cache>/sets/d972500+d7.1+wkcpu.2+vdso.2+fence.1`. `.cache_dir(dir)` names the cache. Without it the default is `$XDG_CACHE_HOME/wasmkernel`, else `~/Library/Caches/wasmkernel` on macOS or `~/.cache/wasmkernel`.
 - **Checked.** A file is used only if it is the pinned one. A download is moved into place only after its size and SHA-256 match.
 - **Offline.** `.offline(true)` never opens a connection: a file that is not in the cache is an error.
 - **Without the download.** `KernelSet::from_dir(dir)` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both.
 
 ## The source
 
-The kernel is GPL-2.0-only. Its source, and the source of the packages in the Alpine image, is at https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-d972500-d7.1. A download logs this pointer the first time it fetches a file. The build script and the patch in this folder produce the kernel from unkernel at d972500.
+The kernel is GPL-2.0-only. Its source, and the source of the packages in the Alpine image, is at https://github.com/Aditya1404Sal/wasmkernel/releases/tag/kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1. A download logs this pointer the first time it fetches a file. The build script and the patch in this folder produce the kernel from unkernel at d972500.
