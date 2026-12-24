@@ -96,13 +96,18 @@ jobs:
   test:
     needs: new-commit
     if: ${{ !failure() && !cancelled() && needs.new-commit.outputs.wanted != 'false' }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
+    # x86_64 runs have never passed yet, so a red one does not fail the workflow.
+    continue-on-error: ${{ matrix.runner == 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
         part: [release, core, crates]
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
     env:
+      # The test files hold GPL programs without their sources, so they live in a private repository.
+      TEST_FILES_REPO: Aditya1404Sal/wasmkernel-test-files
       # One of the test files records its images' paths, so the folder has a fixed place.
       F: /opt/wk-test
       TEST_FILES: wasmkernel-test-files-2.tar.zst
@@ -115,14 +120,27 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -t wasm32-wasip2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.part }}
+          key: ${{ matrix.part }}-${{ matrix.runner }}
           cache-on-failure: true
       - name: kernel set and test files
+        id: files
         env:
-          GH_TOKEN: ${{ github.token }}
+          # A read-only token for TEST_FILES_REPO. A pull request from a fork gets no secrets.
+          GH_TOKEN: ${{ secrets.TEST_FILES_TOKEN }}
+          FROM_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
-          gh release download test-files-2 -R "$GITHUB_REPOSITORY" -p "$TEST_FILES" -D "$RUNNER_TEMP"
-          gh release download test-files-1 -R "$GITHUB_REPOSITORY" -p "$SET_Q_FILES" -D "$RUNNER_TEMP"
+          if [ -z "$GH_TOKEN" ]; then
+            if [ "$FROM_FORK" = true ]; then
+              echo "::notice::A pull request from a fork cannot read the test files, so the kernel tests are skipped."
+              echo "have=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::The secret TEST_FILES_TOKEN is not set."
+            exit 1
+          fi
+          echo "have=true" >> "$GITHUB_OUTPUT"
+          gh release download test-files-2 -R "$TEST_FILES_REPO" -p "$TEST_FILES" -D "$RUNNER_TEMP"
+          gh release download test-files-1 -R "$TEST_FILES_REPO" -p "$SET_Q_FILES" -D "$RUNNER_TEMP"
           echo "$TEST_FILES_SHA256  $RUNNER_TEMP/$TEST_FILES" | sha256sum -c
           echo "$SET_Q_FILES_SHA256  $RUNNER_TEMP/$SET_Q_FILES" | sha256sum -c
           sudo install -d -o "$USER" "$F" "$F/cache" "$F/set-q"
@@ -145,27 +163,27 @@ jobs:
           } >> "$GITHUB_ENV"
           nproc; free -h; df -h .
       - name: guest component for the wit tests
-        if: matrix.part != 'core'
+        if: steps.files.outputs.have == 'true' && matrix.part != 'core'
         run: |
           P=crates/wasmkernel-wit/fixtures/agent-p3
           cargo build --manifest-path $P/Cargo.toml --target wasm32-wasip2 --release
           cargo build --manifest-path $P/Cargo.toml --target wasm32-wasip2 --release \
             --features wasmcloud-names --target-dir $P/target/wasmcloud
       - name: sandbox and wit tests, release
-        if: matrix.part == 'release'
+        if: steps.files.outputs.have == 'true' && matrix.part == 'release'
         run: scripts/check-tests.sh release 2 --release -p wasmkernel-sandbox -p wasmkernel-wit --all-features
       - name: kwtest across JIT resets, release
-        if: matrix.part == 'release' && !cancelled()
+        if: steps.files.outputs.have == 'true' && matrix.part == 'release' && !cancelled()
         run: |
           for t in kwtest_passes_across_resets with_jit_reset_off_the_budget_behaves_as_before; do
             scripts/check-tests.sh "$t" 1 --release -p wasmkernel --lib --all-features "resettest::$t"
           done
       - name: core tests
-        if: matrix.part == 'core'
+        if: steps.files.outputs.have == 'true' && matrix.part == 'core'
         timeout-minutes: 60
         run: scripts/check-tests.sh core 2 -p wasmkernel --all-features
       - name: every other crate's tests
-        if: matrix.part == 'crates'
+        if: steps.files.outputs.have == 'true' && matrix.part == 'crates'
         timeout-minutes: 60
         run: >-
           scripts/check-tests.sh crates 2 --workspace --exclude wasmkernel-guest --exclude wasmkernel
@@ -173,6 +191,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: logs-${{ matrix.part }}
+          name: logs-${{ matrix.part }}-${{ matrix.runner }}
           path: target/check-logs
           retention-days: 7
