@@ -131,7 +131,7 @@ unkernel-rs is another Rust host for the same kernel on wasmtime. Its README des
 | [`wasmkernel-sandbox`](crates/wasmkernel-sandbox/README.md) | Named sandboxes: open, run, files, save, fork, limits, egress. No async runtime. |
 | [`wasmkernel-wit`](crates/wasmkernel-wit/README.md) | The `wasmkernel:sandbox@0.1.0` WIT and a host binding that serves it to wasmtime components. |
 | [`wasmkernel-guest`](crates/wasmkernel-guest/README.md) | The same interface as a Rust API for agents built for `wasm32-wasip2`. |
-| [`wasmkernel-server`](crates/wasmkernel-server/README.md) | An HTTP service that runs sandboxes for several accounts: keys, plan caps, lifetimes, idempotent calls and usage files. |
+| [`wasmkernel-server`](crates/wasmkernel-server/README.md) | An HTTP service on a loopback address that runs sandboxes for one owner's accounts: keys, plan caps, lifetimes, idempotent calls and usage files. Not hardened yet for other people's accounts ([SECURITY.md](SECURITY.md)). |
 
 [`integrations/golem-compute`](integrations/golem-compute/README.md) is the Golem tool `compute`: Golem agents create sandboxes on a `wasmkernel-server` and run commands in them. It is its own workspace, and `acceptance/run.sh` in it runs the end-to-end acceptance on a local Golem.
 
@@ -162,7 +162,7 @@ The tests and the CLI need the full set: a bundle, an SMP kernel, initramfs file
 
 See [AGENTS.md](AGENTS.md) for the layout, the rules, the checks and the environment of the real-kernel tests.
 
-On arm64 macOS the native lane runs guest user code on the real CPU; what its memory wall guarantees, and which parts are proven, tested or assumed, is in [docs/wall.md](docs/wall.md).
+On arm64 macOS the native lane, which is experimental and off by default, runs guest user code on the real CPU; what its memory wall guarantees, and which parts are proven, tested or assumed, is in [docs/wall.md](docs/wall.md).
 
 ## Credit
 
@@ -170,7 +170,9 @@ Based on [unkernel](https://github.com/pithings/unkernel). Its Node host was por
 
 ## Status
 
-Private and unreleased. A wasmCloud sandbox plugin runs on these crates.
+Early: version 0.1, not on crates.io yet, so take it from git. The API can still change.
+
+[SECURITY.md](SECURITY.md) says what the sandbox's walls rest on, what is not hardened yet, and how to report a way around them.
 
 ## License
 
