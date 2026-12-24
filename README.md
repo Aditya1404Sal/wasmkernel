@@ -27,11 +27,13 @@ With it you can:
 **1. Get the kernel set** (16 MB): the kernel and the Alpine image, from a release of this repository.
 
 ```sh
-gh release download kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1 --repo Aditya1404Sal/wasmkernel \
-    --dir kernels --pattern smp.wasm --pattern alpine.erofs --pattern SHA256SUMS
+mkdir -p kernels
+for f in smp.wasm alpine.erofs SHA256SUMS; do
+    curl -fL -o kernels/$f https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1/$f
+done
 ```
 
-**2. Add the crate.** While this repository is private, Cargo must fetch it with your git login: set `CARGO_NET_GIT_FETCH_WITH_CLI=true`, or `net.git-fetch-with-cli = true` in `.cargo/config.toml`.
+**2. Add the crate.** It is not on crates.io yet, so take it from git.
 
 ```toml
 [dependencies]
@@ -152,7 +154,7 @@ Offline, at 2 CPUs, a save is about 3.7 MB. Online, the base has `python3` (inst
 
 ## The kernel set
 
-A sandbox needs a kernel and an Alpine image. `KernelSet::from_dir` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both (the release's own `SHA256SUMS` does). `Download::pinned()` fetches the pinned set into a cache and checks it; its URL is a release of this repository. While the repository is private that URL answers 404 to a download without a token, and `Download` sends none: fetch the files as in step 1 of the quick start and load them with `KernelSet::from_dir`, or point `Download::url` at a copy. See [kernel/README.md](kernel/README.md).
+A sandbox needs a kernel and an Alpine image. `KernelSet::from_dir` reads a folder with `smp.wasm`, `alpine.erofs` and a `SHA256SUMS` that lists both (the release's own `SHA256SUMS` does). `Download::pinned()` fetches the pinned set into a cache and checks it; its URL is a release of this repository. To use a copy, fetch the files as in step 1 of the quick start and load them with `KernelSet::from_dir`, or point `Download::url` at the copy. See [kernel/README.md](kernel/README.md).
 
 The tests and the CLI need the full set: a bundle, an SMP kernel, initramfs files and an Alpine image. The tests that read an unkernel checkout (`js/cli.ts`) take its folder from `UNKERNEL_DIR` and fail without it.
 
