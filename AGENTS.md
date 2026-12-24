@@ -86,7 +86,7 @@ The check enforces the first two rows: for `wasmkernel` and `wasmkernel-sandbox`
 `crates/wasmkernel-wit/wit/sandbox.wit` is the source of `wasmkernel:sandbox@0.1.0`. Its copies must not drift:
 
 - `crates/wasmkernel-guest/wit-wasmcloud/sandbox.wit` is the same file with the first line `package wasmcloud:sandbox@0.1.0;`. The test `the_wasmcloud_copy_differs_only_in_the_package_line` in `wasmkernel-wit` fails on any other difference.
-- The wasmCloud checkout keeps its own copies under the wasmcloud name, in `crates/wash-runtime/wit/deps/wasmcloud-sandbox-0.1.0/package.wit`, `crates/wash-runtime/tests/fixtures/p3-wit-deps/wasmcloud-sandbox-0.1.0/package.wit` and `wit/sandbox/wit/{types,sandboxes}.wit`. A change to `sandbox.wit` is made in each of them in the same step.
+- A host that serves the WIT under the wasmcloud name may keep its own copies of it. A change to `sandbox.wit` must reach them in the same step.
 
 `wasmkernel_wit::WIT` holds the text. Its unit test checks the 11 functions of the `sandboxes` interface.
 

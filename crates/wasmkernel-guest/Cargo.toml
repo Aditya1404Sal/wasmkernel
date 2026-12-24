@@ -12,7 +12,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-# Serves the same WIT under the wasmcloud package name, so the agent runs under the wasmCloud plugin.
+# Binds the same WIT under the wasmcloud package name, for a host that serves it under that name.
 # Not additive: one crate that turns it on switches every user of this crate in the build.
 wasmcloud-names = []
 
