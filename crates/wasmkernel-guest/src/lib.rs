@@ -13,7 +13,8 @@ use wit_bindgen::{FutureReader, StreamReader, StreamResult};
 mod bindings {
     wit_bindgen::generate!({
         world: "sandbox",
-        path: "../wasmkernel-wit/wit/sandbox.wit",
+        // a link to wasmkernel-wit's WIT, so that the published crate carries the file
+        path: "wit/sandbox.wit",
         async: true,
     });
 }

@@ -4,12 +4,13 @@
 [package]
 name = "wasmkernel-lane"
 description = "The native lane: run guest user code on the real CPU, with the wasm kernel keeping authority"
+keywords = ["hypervisor", "wasm", "linux", "kernel", "sandbox"]
+categories = ["virtualization", "os"]
 repository.workspace = true
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
 
 [dependencies]
 libc = "0.2.191"

@@ -19,7 +19,8 @@ below). Its CLI takes a subset of
 the flags of `js/cli.ts`, with their names and meanings; `--help` lists
 them, and the differences are below. The library has `Machine`, a running
 machine that Rust code can embed and run programs in (Guest channel,
-below); the crate is `publish = false`. It targets macOS and Linux on arm64
+below). The workspace's crates share one version and go to crates.io together
+(`cargo publish --workspace`). It targets macOS and Linux on arm64
 and x86_64, and needs Rust 1.95 or later (wasmtime's floor).
 
 ```sh

@@ -4,15 +4,16 @@
 [package]
 name = "wasmkernel-server"
 description = "A local HTTP service that runs wasmkernel sandboxes for several accounts"
+keywords = ["sandbox", "http", "linux", "wasm", "server"]
+categories = ["web-programming::http-server", "virtualization"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
 
 [dependencies]
-wasmkernel-sandbox = { path = "../wasmkernel-sandbox" }
+wasmkernel-sandbox = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }

@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "libc",
@@ -1689,15 +1689,24 @@ dependencies = [
  "sha2",
  "tungstenite",
  "ureq",
+ "wasmkernel-lane",
  "wasmtime",
  "webpki-roots",
  "zstd",
 ]
 
 [[package]]
-name = "wasmkernel-sandbox"
-version = "0.1.0"
+name = "wasmkernel-lane"
+version = "0.1.1"
 dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "wasmkernel-sandbox"
+version = "0.1.1"
+dependencies = [
+ "flate2",
  "serde_json",
  "sha2",
  "tracing",
@@ -1706,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkernel-wit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tokio",
  "wasmkernel-sandbox",

@@ -4,17 +4,18 @@
 [package]
 name = "wasmkernel"
 description = "Run unkernel's Linux kernel, compiled to wasm, on wasmtime"
+keywords = ["wasm", "linux", "kernel", "wasmtime", "sandbox"]
+categories = ["wasm", "virtualization", "emulators"]
 repository.workspace = true
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
 
 [dependencies]
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "async", "std", "parallel-compilation", "threads", "gc"] }
 libc = "0.2.191"
-wasmkernel-lane = { path = "../wasmkernel-lane" }
+wasmkernel-lane = { workspace = true }
 sha2 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde_json = "1"
