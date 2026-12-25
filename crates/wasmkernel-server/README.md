@@ -3,6 +3,9 @@
 A local HTTP service that runs wasmkernel sandboxes for several accounts. It listens on the
 loopback address of its config and is meant to be called by a tool (for AI agents), not by browsers.
 
+It is for one owner's own accounts. Do not give its keys to other people yet: [SECURITY.md](../../SECURITY.md)
+lists what is not hardened.
+
 ## Run it
 
 Copy `config.example.toml` and set its two placeholder paths, `state_dir` and the kernel set's

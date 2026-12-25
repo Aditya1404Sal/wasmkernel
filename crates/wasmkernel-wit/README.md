@@ -15,7 +15,7 @@ add_to_linker(&mut linker, Binding::new(|ctx: &mut Ctx| ctx.owner.clone()))?;
 
 `Binding` is built with `Binding::new` and these methods:
 
-- `with_namespace`: the package namespace. The default is `wasmkernel`. The wasmCloud plugin uses `wasmcloud`.
+- `with_namespace`: the package namespace. The default is `wasmkernel`. `wasmcloud` serves the copy that the guest crate's `wasmcloud-names` feature binds.
 - `with_limit_name`: the text of `limit-reached` for each host limit.
 - `with_gone`: the text of `other` once the owner is closed or gone.
 - `with_fork`: true by default. False leaves `fork` out of the linker.

@@ -43,8 +43,8 @@ The [quick start](../../README.md#quick-start) shows how to get the kernel set a
   - DNS: each lookup is asked too, before it leaves the host. `allow_hosts` lets a guest look up only the names it lists; any other name is NXDOMAIN and never reaches the host's resolver. A `Policy` closure gets the lookup as scheme `dns` with port 0, and false is NXDOMAIN; a closure that allows everything lets every lookup reach the host's resolver. (Node's host and the wasmkernel CLI ask nothing for a lookup.)
 - `save_dir`: where `save` writes. Without it, nothing is saved, an idle sandbox is stopped, and each process builds its base again.
 - `cache_dir`: the compiled kernel and downloaded sets. The default is the wasmkernel cache folder.
-- `guest_state_dir`: where the shell state lives in the guest. The default is `/run/wasmkernel-sandbox`. The wasmCloud plugin sets `/run/wasmcloud-sandbox`.
-- `log_prefix`: the first word of the library's log lines. The default is `wasmkernel-sandbox`. The wasmCloud plugin sets `wasmcloud-sandbox`.
+- `guest_state_dir`: where the shell state lives in the guest. The default is `/run/wasmkernel-sandbox`. An embedder can set its own.
+- `log_prefix`: the first word of the library's log lines. The default is `wasmkernel-sandbox`. An embedder can set its own.
 - `limits`: `HostLimits`, the host's caps on sandboxes, saved states, running commands, time, output, file size, guest tasks (`max_tasks`, 512 by default, at least 128 + 16 per CPU) and more. Each time limit, and `prepare_time_limit`, is above zero and at most 365 days.
 - `idle`: after 30 minutes (the default) an idle sandbox is suspended: it is saved and its machine stops. The next call restores it.
 

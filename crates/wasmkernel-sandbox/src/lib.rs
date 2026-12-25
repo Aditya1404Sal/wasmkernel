@@ -84,8 +84,7 @@
 //!   for a name it does not list, and an `Egress::Policy` closure gets scheme "dns".
 //! - `Config::guest_state_dir` is where the shell state lives in the guest. The default is
 //!   `/run/wasmkernel-sandbox`. `Config::log_prefix` is the first word of the library's log lines.
-//!   The default is `wasmkernel-sandbox`. The wasmCloud plugin sets `/run/wasmcloud-sandbox` and
-//!   `wasmcloud-sandbox`.
+//!   The default is `wasmkernel-sandbox`. An embedder can set its own of each.
 //! - `Config::save_dir` is where `save` writes. Without it, nothing is saved, an idle sandbox is
 //!   stopped, and each process builds its base again.
 //!

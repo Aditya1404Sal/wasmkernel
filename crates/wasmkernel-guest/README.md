@@ -16,7 +16,7 @@ sb.save().await?;
 
 ## Features
 
-`wasmcloud-names` binds the same WIT under the package name `wasmcloud:sandbox@0.1.0` (from `wit-wasmcloud/sandbox.wit`), so the agent runs under the wasmCloud sandbox plugin. Without it the package is `wasmkernel:sandbox@0.1.0`.
+`wasmcloud-names` binds the same WIT under the package name `wasmcloud:sandbox@0.1.0` (from `wit-wasmcloud/sandbox.wit`), for a host that serves the WIT under that name. Without it the package is `wasmkernel:sandbox@0.1.0`.
 
 The feature is not additive. Cargo unifies features across a build, so if any crate in a component's dependency graph turns it on, every use of `wasmkernel-guest` in that component imports `wasmcloud:sandbox`, and the component no longer links on a host that serves only `wasmkernel:sandbox`. Turn it on in the component's own crate only.
 

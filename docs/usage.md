@@ -301,4 +301,4 @@ Ctrl-] quits. `--mount DIR:/mnt/work` shows a folder of your computer in the gue
 | `apk`: `Permission denied` | It ran as the normal user. | Use `.root()`, or put it in `prepare`. |
 | `apk`: `no such package` | The package is in `community`. | Run `/etc/kw-apk-enable` first, as root. |
 | The first start takes seconds | It compiles the kernel and builds the base. | Normal, once. Set `save_dir`, and call `prepare` at the start. |
-| The kernel set download answers 404 | This repository is private. | Fetch it with `gh`, as in the quick start. |
+| The kernel set download fails | The machine cannot reach GitHub, for example behind a proxy. | Fetch the files by hand, as in the quick start, and use `KernelSet::from_dir`. |

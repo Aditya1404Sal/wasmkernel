@@ -86,7 +86,7 @@ The check enforces the first two rows: for `wasmkernel` and `wasmkernel-sandbox`
 `crates/wasmkernel-wit/wit/sandbox.wit` is the source of `wasmkernel:sandbox@0.1.0`. Its copies must not drift:
 
 - `crates/wasmkernel-guest/wit-wasmcloud/sandbox.wit` is the same file with the first line `package wasmcloud:sandbox@0.1.0;`. The test `the_wasmcloud_copy_differs_only_in_the_package_line` in `wasmkernel-wit` fails on any other difference.
-- The wasmCloud checkout keeps its own copies under the wasmcloud name, in `crates/wash-runtime/wit/deps/wasmcloud-sandbox-0.1.0/package.wit`, `crates/wash-runtime/tests/fixtures/p3-wit-deps/wasmcloud-sandbox-0.1.0/package.wit` and `wit/sandbox/wit/{types,sandboxes}.wit`. A change to `sandbox.wit` is made in each of them in the same step.
+- A host that serves the WIT under the wasmcloud name may keep its own copies of it. A change to `sandbox.wit` must reach them in the same step.
 
 `wasmkernel_wit::WIT` holds the text. Its unit test checks the 11 functions of the `sandboxes` interface.
 
@@ -2820,7 +2820,6 @@ file and not restored, so snapshots from Node still restore here).
 - Tailscale (`--tailscale*`) on the network.
 - The 64-bit-memory kernel (`vmlinux`).
 - Windows.
-- A run on x86_64: CI is set up for it (`rust.yml`) but has not run yet.
 - JIT speed: no compile cache for JIT modules, no background compiles.
 - Measured snapshot and reset speed (the numbers wait for the end of the
   program).
@@ -2864,8 +2863,13 @@ on main if main has a new commit. A push straight to main is therefore checked t
 night; to check it at once, run `gh workflow run ci --ref main`. `scripts/check-tests.sh NAME THREADS CARGO_TEST_ARGS...` runs one
 test line with the full check's rules for skips and for failed tests; use it on a Mac
 too. The lane's machine tests need an arm64 Mac, so CI does not run them. The kernel
-set (set R) and the test files come from the release `test-files-2`; set Q, which the
-lane's tests compare set R with, is the kernel folder of the release `test-files-1`.
+set (set R) and the test files come from the release `test-files-2` of the private
+repository `Aditya1404Sal/wasmkernel-test-files` (its images hold GPL programs without
+their sources); set Q, which the lane's tests compare set R with, is the kernel folder of
+its release `test-files-1`. CI reads them with the read-only token in the secret
+`TEST_FILES_TOKEN`; a pull request from a fork gets no secrets, so its kernel tests are
+skipped with a notice. The test lines run on arm64 and on x86_64 Linux, and both must
+pass.
 
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
 
