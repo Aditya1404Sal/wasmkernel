@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Requirements
 
 - Rust 1.95 or later (wasmtime 48's floor). The first build of your project compiles wasmtime and Cranelift: about 1 min 15 s on an Apple M5 Pro.
-- macOS or Linux. Tested on arm64: an Apple M5 Pro Mac and an arm64 Linux VM. x86_64 is a target too, but it is not tested.
+- macOS or Linux, on arm64 or x86_64. Tested on an Apple M5 Pro Mac and an arm64 Linux VM, and in CI on arm64 and x86_64 Linux. x86_64 macOS is not tested.
 - Disk:
   - the compiled kernel, 24 MB, in the cache folder (`Config::cache_dir`; by default `~/Library/Caches/wasmkernel` on macOS and `~/.cache/wasmkernel` on Linux). Each kernel build adds one file, and old files stay. You can delete the folder at any time: the next start compiles again.
   - the base, in `save_dir`: 3.4 to 3.8 MB with an empty `prepare`, about 30 MB with Python, git, curl and jq. A base is built once for each kernel set, CPU count, memory size, task limit, state folder and `prepare`.

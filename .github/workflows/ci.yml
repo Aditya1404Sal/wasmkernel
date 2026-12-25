@@ -98,8 +98,6 @@ jobs:
     if: ${{ !failure() && !cancelled() && needs.new-commit.outputs.wanted != 'false' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
-    # x86_64 runs have never passed yet, so a red one does not fail the workflow.
-    continue-on-error: ${{ matrix.runner == 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:

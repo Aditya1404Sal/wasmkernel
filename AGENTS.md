@@ -2820,7 +2820,6 @@ file and not restored, so snapshots from Node still restore here).
 - Tailscale (`--tailscale*`) on the network.
 - The 64-bit-memory kernel (`vmlinux`).
 - Windows.
-- A passing run on x86_64: CI runs the tests there too, but they have not passed yet.
 - JIT speed: no compile cache for JIT modules, no background compiles.
 - Measured snapshot and reset speed (the numbers wait for the end of the
   program).
@@ -2869,8 +2868,8 @@ repository `Aditya1404Sal/wasmkernel-test-files` (its images hold GPL programs w
 their sources); set Q, which the lane's tests compare set R with, is the kernel folder of
 its release `test-files-1`. CI reads them with the read-only token in the secret
 `TEST_FILES_TOKEN`; a pull request from a fork gets no secrets, so its kernel tests are
-skipped with a notice. The test lines run on arm64 and on x86_64 Linux; a red x86_64 run
-does not fail the workflow until x86_64 has passed once.
+skipped with a notice. The test lines run on arm64 and on x86_64 Linux, and both must
+pass.
 
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
 
