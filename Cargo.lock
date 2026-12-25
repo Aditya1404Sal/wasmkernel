@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "libc",
@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkernel-guest"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures",
  "wit-bindgen 0.60.0",
@@ -1982,7 +1982,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkernel-lane"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "wasmkernel-lane",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkernel-sandbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "serde_json",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkernel-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
@@ -2017,7 +2017,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkernel-wit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tokio",
  "wasmkernel-sandbox",

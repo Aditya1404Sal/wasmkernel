@@ -7,16 +7,20 @@ members = ["crates/wasmkernel", "crates/wasmkernel-sandbox", "crates/wasmkernel-
 default-members = ["crates/wasmkernel", "crates/wasmkernel-sandbox", "crates/wasmkernel-wit", "crates/wasmkernel-lane", "crates/wasmkernel-server"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # wasmtime 48.0.10 and Cranelift need 1.95.
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/Aditya1404Sal/wasmkernel"
-publish = false
 
 [workspace.dependencies]
 wasmtime = { version = "=48.0.10", default-features = false }
+# The workspace's own crates. crates.io needs a version next to each path; the crates are
+# published together, so each pins the others exactly.
+wasmkernel = { path = "crates/wasmkernel", version = "=0.1.1" }
+wasmkernel-lane = { path = "crates/wasmkernel-lane", version = "=0.1.1" }
+wasmkernel-sandbox = { path = "crates/wasmkernel-sandbox", version = "=0.1.1" }
 
 [profile.release]
 lto = "fat"

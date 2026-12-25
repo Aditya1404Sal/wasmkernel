@@ -4,15 +4,16 @@
 [package]
 name = "wasmkernel-wit"
 description = "The wasmkernel:sandbox WIT and its host binding for wasmtime components"
+keywords = ["wit", "wasm", "component-model", "sandbox", "wasmtime"]
+categories = ["wasm", "virtualization", "api-bindings"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
 
 [dependencies]
-wasmkernel-sandbox = { path = "../wasmkernel-sandbox" }
+wasmkernel-sandbox = { workspace = true }
 wasmtime = { workspace = true, features = ["component-model", "component-model-async"] }
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 

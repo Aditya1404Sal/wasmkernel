@@ -4,12 +4,13 @@
 [package]
 name = "wasmkernel-guest"
 description = "The wasmkernel:sandbox WIT as an async Rust API for agents built as wasm32-wasip2 components"
+keywords = ["wit", "wasm", "wasip2", "sandbox", "agent"]
+categories = ["wasm", "api-bindings"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
 
 [features]
 # Binds the same WIT under the wasmcloud package name, for a host that serves it under that name.
