@@ -33,11 +33,11 @@ for f in smp.wasm alpine.erofs SHA256SUMS; do
 done
 ```
 
-**2. Add the crate.** It is not on crates.io yet, so take it from git.
+**2. Add the crate** from crates.io (or run `cargo add wasmkernel-sandbox`).
 
 ```toml
 [dependencies]
-wasmkernel-sandbox = { git = "https://github.com/Aditya1404Sal/wasmkernel" }
+wasmkernel-sandbox = "0.1"
 ```
 
 **3. Write `src/main.rs`.**
@@ -170,7 +170,7 @@ Based on [unkernel](https://github.com/pithings/unkernel). Its Node host was por
 
 ## Status
 
-Early: version 0.1, not on crates.io yet, so take it from git. The API can still change.
+Early: version 0.1, on crates.io. The API can still change.
 
 [SECURITY.md](SECURITY.md) says what the sandbox's walls rest on, what is not hardened yet, and how to report a way around them.
 
