@@ -96,6 +96,7 @@ fn front_page(sb: &Sandbox) -> Result<String, Box<dyn std::error::Error>> {
 - `Error::ConnectTimedOut` means the connect did not finish within its timeout, for example to a server that accepts no more connections. kwtty caps a guest connect at about 10 s, so a longer timeout still fails at about 10 s.
 - While a stream is open, the sandbox is not suspended or stopped for being idle, and each read and write counts as a use.
 - A server started this way keeps running through `save`, a restore in a later process and an idle suspend. The first connect after them reaches it.
+- `save` and `fork` do not wait for open streams, and such a stream runs on in the sandbox it came from. In the restored sandbox, and in the fork's new one, the guest's end of that connection is closed, so a server that takes one connection at a time takes the next one.
 
 ## Async embedders
 
