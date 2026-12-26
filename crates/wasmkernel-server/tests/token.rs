@@ -24,7 +24,7 @@ use wasmkernel_server::b64;
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::{AuthConfig, JwksSource, Network, ServerConfig, TokensConfig};
 use wasmkernel_server::http;
-use wasmkernel_server::idempotency::{self, Begin, Store};
+use wasmkernel_server::idempotency::{self, Answer, Begin, Store};
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey};
 use wasmkernel_server::registry::{Entry, LOCAL_HOST, Registry};
 use wasmkernel_server::service::Service;
@@ -903,4 +903,51 @@ async fn a_sandbox_that_cannot_go_is_named_and_stays() {
         );
     }
     assert_eq!(list(&t.app, &t.token("x")).await.names(), ["stuck"]);
+}
+
+#[tokio::test]
+async fn an_unusable_registry_refuses_the_delete_and_keeps_the_environment() {
+    let (dir, cfg, signer) = setup(true);
+    fs::write(cfg.state_dir.join("registry.json"), b"{ not json").unwrap();
+    let t = serve(dir, cfg, signer);
+    // x has a stored host list and a stored answer.
+    let with_hosts = |hosts: &[&str]| {
+        t.signer.token(&TokenSpec {
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            ..spec("x")
+        })
+    };
+    assert_eq!(
+        list(&t.app, &with_hosts(&["a.example"])).await.status,
+        StatusCode::OK
+    );
+    let Begin::Run(g) = t.svc.idempotency().begin("test-a:x", "k", "h").await else {
+        panic!("the key must run");
+    };
+    let answer = Answer {
+        status: 201,
+        content_type: None,
+        body: b"made".to_vec(),
+    };
+    g.finish(&answer).await;
+
+    let admin = admin_token(&t, "test-a");
+    let r = delete_environment(&t.app, "/v1/admin/environments/x", Some(&admin)).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(r.error(), ("internal".into(), "internal error".into()));
+    // Nothing of x was forgotten, and no mark was left: x's next token stores its list.
+    let stored = |hosts: &[&str]| {
+        Some((
+            Network::Mirrors,
+            hosts.iter().map(|h| h.to_string()).collect(),
+        ))
+    };
+    assert_eq!(t.svc.hosts().get("test-a:x"), stored(&["a.example"]));
+    let kept = t.svc.idempotency().begin("test-a:x", "k", "h").await;
+    assert!(matches!(kept, Begin::Replay(a) if a.body == b"made"));
+    assert_eq!(
+        list(&t.app, &with_hosts(&["b.example"])).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(t.svc.hosts().get("test-a:x"), stored(&["b.example"]));
 }

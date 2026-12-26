@@ -462,12 +462,16 @@ impl Registry {
     }
 
     /// Marks the environment as being deleted, so its reserves and commits answer `Busy`; also
-    /// one marked by an earlier call. `Busy` while another delete call of it runs.
+    /// one marked by an earlier call. `Busy` while another delete call of it runs. An unusable
+    /// file refuses, as its entries were never read.
     pub fn mark_environment(
         &self,
         account: &str,
         environment: &str,
     ) -> Result<EnvironmentMark<'_>, ServiceError> {
+        if !self.writable {
+            return Err(self.unusable());
+        }
         let now = self.clock.now();
         let mut state = lock(&self.state);
         match state.mark(account, environment, now) {
@@ -1052,6 +1056,13 @@ mod tests {
             reg.reserve("a", D, "x"),
             Err(ServiceError::Internal(_))
         ));
+        // Nor is an environment deleted, which would look done with its entries unread.
+        let marked = reg.mark_environment("a", "x").err();
+        assert!(
+            matches!(marked, Some(ServiceError::Internal(_))),
+            "{marked:?}"
+        );
+        assert!(!reg.closed("a", "x"));
         assert_eq!(fs::read(&path).unwrap(), b"{ not json");
         let again = Registry::load(&path);
         assert!(again.reserve("a", D, "x").is_err());
