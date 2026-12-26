@@ -34,6 +34,10 @@ pub struct Entry {
     /// Where the sandbox runs.
     #[serde(default = "local_host")]
     pub host: String,
+    /// The plan id of the caller that made it, for the checks no caller is in; empty in older
+    /// files: the plan of its account in the config.
+    #[serde(default)]
+    pub plan: String,
     pub name: String,
     pub profile: ProfileKey,
     pub kept: bool,
@@ -700,6 +704,7 @@ mod tests {
             account: account.into(),
             environment: environment.into(),
             host: LOCAL_HOST.into(),
+            plan: String::new(),
             name: name.into(),
             profile: ProfileKey {
                 template: "minimal".into(),
@@ -979,8 +984,12 @@ mod tests {
         let (id, got) = reg.get("acct", D, "k").unwrap();
         assert_eq!(got, kept);
         assert_eq!(
-            (got.environment.as_str(), got.host.as_str()),
-            ("default", "local")
+            (
+                got.environment.as_str(),
+                got.host.as_str(),
+                got.plan.as_str()
+            ),
+            ("default", "local", "")
         );
         // A load writes nothing; the next change writes version 2.
         assert_eq!(fs::read_to_string(&path).unwrap(), v1);

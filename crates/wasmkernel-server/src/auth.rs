@@ -1,22 +1,90 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Bearer keys: the caller a request's key stands for.
+//! The caller a request's `Authorization: Bearer` stands for: a key of `[[accounts]]` (key
+//! mode, environment `default`) or a signed token (token mode). A key is tried first; a
+//! deployment turns the keys off.
+
+use std::fmt;
+use std::time::SystemTime;
 
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 
 use crate::caller::Caller;
-use crate::config::ServerConfig;
+use crate::config::{ConfigError, ServerConfig};
+use crate::token::{TokenError, TokenVerifier};
 
-/// The caller of `Authorization: Bearer <key>`: its account in environment `default`. None
-/// without a header, with another scheme or with a key no account has.
-pub fn authenticate(cfg: &ServerConfig, headers: &HeaderMap) -> Option<Caller> {
-    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, key) = value.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
+/// Checks credentials by the config's `[auth]`.
+pub struct Auth {
+    tokens: Option<TokenVerifier>,
+}
+
+/// Why a request has no caller: each is 401 `unauthorized` with its `Display` text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Key mode alone: no key, or one no account has.
+    Key,
+    /// Token mode: no bearer value.
+    NoToken,
+    Token(TokenError),
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key => f.write_str("missing or unknown key: send Authorization: Bearer <key>"),
+            Self::NoToken => f.write_str("missing token: send Authorization: Bearer <token>"),
+            Self::Token(e) => e.fmt(f),
+        }
     }
-    let account = cfg.account_by_key(key.trim())?;
-    Some(Caller::from_account(account, cfg))
+}
+
+/// The value of `Authorization: Bearer <value>`; None without one or with another scheme.
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, value) = value.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(value.trim())
+}
+
+impl Auth {
+    /// With `[auth.tokens]`, loads its JWKS: one that cannot be loaded fails the start.
+    pub fn new(cfg: &ServerConfig) -> Result<Auth, ConfigError> {
+        let tokens = cfg
+            .auth
+            .tokens
+            .as_ref()
+            .map(TokenVerifier::new)
+            .transpose()?;
+        Ok(Auth { tokens })
+    }
+
+    /// The verifier of token mode, for the admin routes and the tests.
+    pub fn tokens(&self) -> Option<&TokenVerifier> {
+        self.tokens.as_ref()
+    }
+
+    /// The caller of a sandbox call with `bearer`, checked at `now`. A reload of the JWKS for
+    /// a new `kid` can block it for the fetch's timeout.
+    pub fn caller(
+        &self,
+        cfg: &ServerConfig,
+        bearer: Option<&str>,
+        now: SystemTime,
+    ) -> Result<Caller, Refused> {
+        if cfg.auth.keys
+            && let Some(account) = bearer.and_then(|key| cfg.account_by_key(key))
+        {
+            return Ok(Caller::from_account(account, cfg));
+        }
+        let Some(tokens) = &self.tokens else {
+            return Err(Refused::Key);
+        };
+        let token = bearer.ok_or(Refused::NoToken)?;
+        tokens
+            .sandbox_caller(token, now, cfg)
+            .map_err(Refused::Token)
+    }
 }

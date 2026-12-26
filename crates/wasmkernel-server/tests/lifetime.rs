@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde_json::Value;
 use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{Clock, ManualClock};
-use wasmkernel_server::config::ServerConfig;
+use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
 use wasmkernel_server::lifetime;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
@@ -581,6 +581,7 @@ fn a_version_1_registry_loads_into_default() {
         let e = e.as_object_mut().unwrap();
         assert_eq!(e.remove("environment"), Some("default".into()));
         assert_eq!(e.remove("host"), Some("local".into()));
+        assert_eq!(e.remove("plan"), Some("dev".into()));
     }
     let v1 = serde_json::to_vec_pretty(&file).unwrap();
     fs::write(&path, &v1).unwrap();
@@ -608,4 +609,35 @@ fn a_version_1_registry_loads_into_default() {
         entries,
         [("k", "default", "local"), ("n", "default", "local")]
     );
+}
+
+#[test]
+fn a_token_callers_temporary_sandbox_goes_at_its_plans_age() {
+    let Some(mut l) = life() else { return };
+    l.cfg.plans.get_mut("dev").unwrap().max_age_secs = 120;
+    let svc = l.start();
+    // A token's account: no [[accounts]] table names it.
+    let c = Caller {
+        account: "golem-acct".into(),
+        environment: "x".into(),
+        plan: "dev".into(),
+        network: Network::Mirrors,
+        hosts: Vec::new(),
+    };
+    let t = svc.create(&c, named("t")).unwrap();
+    assert_eq!(
+        t.expires_at,
+        Some(UNIX_EPOCH + Duration::from_secs(T0 + 120))
+    );
+    assert_eq!(l.registry()[0]["plan"], "dev");
+
+    l.advance(119);
+    svc.run(&c, "t", cmd("true")).unwrap();
+    lifetime::sweep(&svc);
+    assert_eq!(svc.show(&c, "t").unwrap().name, "t");
+    // Used a second ago, it still goes at the plan's age, not after its idle time.
+    l.advance(2);
+    lifetime::sweep(&svc);
+    not_found(svc.show(&c, "t"));
+    assert!(l.registry().is_empty());
 }

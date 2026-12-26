@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The server's config file: listen address, kernel sets, plans and accounts.
+//! The server's config file: listen address, kernel sets, plans, accounts and how callers
+//! authenticate.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::caller::check_id;
 
 /// Template name to the text that prepares the sandbox (empty for none).
 pub type Templates = BTreeMap<String, String>;
@@ -20,12 +23,31 @@ pub enum ConfigError {
     Parse(String),
     ListenNotLoopback(String),
     EmptyAccountId,
+    /// An id `check_id` refuses: one with `:` would read as another environment's owner key.
+    BadAccountId(String),
     DuplicateAccountId(String),
-    DuplicateKeyHash { first: String, second: String },
-    UnknownPlan { account: String, plan: String },
-    BadKeyHash { account: String },
+    DuplicateKeyHash {
+        first: String,
+        second: String,
+    },
+    UnknownPlan {
+        account: String,
+        plan: String,
+    },
+    BadKeyHash {
+        account: String,
+    },
     UnknownKernelSet(String),
-    UnknownTemplate { plan: String, template: String },
+    UnknownTemplate {
+        plan: String,
+        template: String,
+    },
+    /// Keys off and no token mode.
+    NoAuth,
+    /// A bad `[auth.tokens]` field.
+    Tokens(String),
+    /// The JWKS could not be loaded at start.
+    Jwks(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -39,6 +61,9 @@ impl fmt::Display for ConfigError {
                  plain HTTP with bearer keys"
             ),
             Self::EmptyAccountId => write!(f, "account id \"\" is empty"),
+            Self::BadAccountId(id) => {
+                write!(f, "account id \"{id}\" is not 1 to 64 of A-Z a-z 0-9 _ -")
+            }
             Self::DuplicateAccountId(id) => write!(f, "account id \"{id}\" appears twice"),
             Self::DuplicateKeyHash { first, second } => {
                 write!(f, "accounts {first} and {second} have the same key_sha256")
@@ -53,13 +78,19 @@ impl fmt::Display for ConfigError {
             Self::UnknownTemplate { plan, template } => {
                 write!(f, "plan {plan} names the unknown template {template}")
             }
+            Self::NoAuth => write!(
+                f,
+                "auth.keys = false needs [auth.tokens]: no call could pass"
+            ),
+            Self::Tokens(why) => write!(f, "auth.tokens: {why}"),
+            Self::Jwks(why) => write!(f, "cannot load the jwks: {why}"),
         }
     }
 }
 
 impl std::error::Error for ConfigError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
     Mirrors,
@@ -106,6 +137,141 @@ pub struct Account {
     pub hosts: Vec<String>,
 }
 
+/// How callers authenticate: Bearer keys of `[[accounts]]`, signed tokens, or both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthConfig {
+    /// A deployment turns the keys off.
+    pub keys: bool,
+    /// None: no token mode.
+    pub tokens: Option<TokensConfig>,
+}
+
+impl Default for AuthConfig {
+    fn default() -> AuthConfig {
+        AuthConfig {
+            keys: true,
+            tokens: None,
+        }
+    }
+}
+
+/// The `[auth.tokens]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokensConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub jwks: JwksSource,
+    /// The `sub` of the admin calls of Golem's own services.
+    pub admin_subject: String,
+}
+
+/// Where the JWKS is: read at start, and again when a token names a key it does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JwksSource {
+    File(PathBuf),
+    /// Also fetched every 5 minutes.
+    Url(String),
+}
+
+impl fmt::Display for JwksSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(p) => write!(f, "{}", p.display()),
+            Self::Url(u) => f.write_str(u),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAuth {
+    #[serde(default = "keys_on")]
+    keys: bool,
+    tokens: Option<RawTokens>,
+}
+
+fn keys_on() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTokens {
+    issuer: String,
+    audience: String,
+    jwks_file: Option<PathBuf>,
+    jwks_url: Option<String>,
+    #[serde(default = "registry_subject")]
+    admin_subject: String,
+}
+
+fn registry_subject() -> String {
+    "service:registry".to_string()
+}
+
+impl RawAuth {
+    fn check(self) -> Result<AuthConfig, ConfigError> {
+        let tokens = self.tokens.map(RawTokens::check).transpose()?;
+        if !self.keys && tokens.is_none() {
+            return Err(ConfigError::NoAuth);
+        }
+        Ok(AuthConfig {
+            keys: self.keys,
+            tokens,
+        })
+    }
+}
+
+impl RawTokens {
+    fn check(self) -> Result<TokensConfig, ConfigError> {
+        let bad = |why: &str| Err(ConfigError::Tokens(why.to_string()));
+        if self.issuer.is_empty() {
+            return bad("issuer is empty");
+        }
+        if self.audience.is_empty() {
+            return bad("audience is empty");
+        }
+        // Disjoint from the agents' `agent:<id>`, so no agent token is an admin token.
+        if self.admin_subject.is_empty() || self.admin_subject.starts_with("agent:") {
+            return bad("admin_subject must not start with agent:");
+        }
+        let jwks = match (self.jwks_file, self.jwks_url) {
+            (Some(file), None) => JwksSource::File(file),
+            (None, Some(url)) if https_or_loopback(&url) => JwksSource::Url(url),
+            (None, Some(_)) => {
+                return bad("jwks_url must be https://, or http:// to a loopback ip");
+            }
+            _ => return bad("give exactly one of jwks_file and jwks_url"),
+        };
+        Ok(TokensConfig {
+            issuer: self.issuer,
+            audience: self.audience,
+            jwks,
+            admin_subject: self.admin_subject,
+        })
+    }
+}
+
+/// Keys fetched over plain HTTP from another host could be anyone's.
+fn https_or_loopback(url: &str) -> bool {
+    if url
+        .strip_prefix("https://")
+        .is_some_and(|rest| !rest.is_empty())
+    {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split_once(']').map(|(ip, _)| ip),
+        None => Some(authority.split(':').next().unwrap_or_default()),
+    };
+    host.and_then(|h| h.parse::<IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback())
+}
+
 #[derive(Debug, Deserialize)]
 struct Raw {
     listen: String,
@@ -117,6 +283,7 @@ struct Raw {
     plans: BTreeMap<String, Plan>,
     #[serde(default)]
     accounts: Vec<RawAccount>,
+    auth: Option<RawAuth>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +296,7 @@ pub struct ServerConfig {
     pub templates: Templates,
     pub plans: BTreeMap<String, Plan>,
     pub accounts: Vec<Account>,
+    pub auth: AuthConfig,
 }
 
 fn decode_hex32(s: &str) -> Option<[u8; 32]> {
@@ -190,6 +358,9 @@ impl ServerConfig {
             if a.id.is_empty() {
                 return Err(ConfigError::EmptyAccountId);
             }
+            if check_id("account", &a.id).is_err() {
+                return Err(ConfigError::BadAccountId(a.id));
+            }
             if accounts.iter().any(|b: &Account| b.id == a.id) {
                 return Err(ConfigError::DuplicateAccountId(a.id));
             }
@@ -216,6 +387,7 @@ impl ServerConfig {
                 hosts: a.hosts,
             });
         }
+        let auth = raw.auth.map_or(Ok(AuthConfig::default()), RawAuth::check)?;
         Ok(ServerConfig {
             listen: raw.listen,
             state_dir: raw.state_dir,
@@ -225,6 +397,7 @@ impl ServerConfig {
             templates: raw.templates,
             plans: raw.plans,
             accounts,
+            auth,
         })
     }
 
@@ -271,6 +444,142 @@ mod tests {
         assert_eq!(cfg.accounts.len(), 2);
         assert_eq!(cfg.accounts[0].hosts, ["example.org"]);
         assert!(cfg.accounts[1].hosts.is_empty());
+        assert!(cfg.auth.keys);
+        assert_eq!(cfg.auth.tokens, None);
+    }
+
+    /// The example with its `[auth]` table replaced by `auth`.
+    fn with_auth(auth: &str) -> Result<ServerConfig, ConfigError> {
+        let example = include_str!("../config.example.toml");
+        let at = example.find("[auth]").unwrap();
+        let end = example[at..].find("[[accounts]]").unwrap() + at;
+        ServerConfig::parse(&format!("{}{auth}\n{}", &example[..at], &example[end..]))
+    }
+
+    const TOKENS: &str = "[auth.tokens]\nissuer = \"golem-local\"\naudience = \"compute\"\n";
+
+    #[test]
+    fn an_account_id_that_is_not_an_id_is_refused_by_name() {
+        let example = include_str!("../config.example.toml");
+        let over = "a".repeat(65);
+        for bad in ["a:b", "test b", "a/b", over.as_str()] {
+            let text = example.replace("id = \"test-b\"", &format!("id = \"{bad}\""));
+            let err = ServerConfig::parse(&text).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::BadAccountId(id) if id == bad),
+                "{bad}: {err:?}"
+            );
+        }
+        let text = example.replace("id = \"test-b\"", "id = \"a:b\"");
+        assert_eq!(
+            ServerConfig::parse(&text).unwrap_err().to_string(),
+            "account id \"a:b\" is not 1 to 64 of A-Z a-z 0-9 _ -"
+        );
+    }
+
+    #[test]
+    fn no_auth_table_is_key_mode() {
+        let example = include_str!("../config.example.toml");
+        let at = example.find("[auth]").unwrap();
+        let end = example[at..].find("[[accounts]]").unwrap() + at;
+        let text = format!("{}{}", &example[..at], &example[end..]);
+        let cfg = ServerConfig::parse(&text).unwrap();
+        assert!(cfg.auth.keys);
+        assert_eq!(cfg.auth.tokens, None);
+    }
+
+    #[test]
+    fn token_mode_takes_exactly_one_jwks_source() {
+        let cfg = with_auth(&format!(
+            "[auth]\nkeys = false\n{TOKENS}jwks_file = \"/k/jwks.json\"\n"
+        ))
+        .unwrap();
+        assert!(!cfg.auth.keys);
+        let t = cfg.auth.tokens.unwrap();
+        assert_eq!(
+            (t.issuer.as_str(), t.audience.as_str()),
+            ("golem-local", "compute")
+        );
+        assert_eq!(t.jwks, JwksSource::File("/k/jwks.json".into()));
+        // The spec's subject of Golem's own services when none is given.
+        assert_eq!(t.admin_subject, "service:registry");
+
+        let url = "https://golem.example/.well-known/jwks.json";
+        let cfg = with_auth(&format!(
+            "[auth]\n{TOKENS}jwks_url = \"{url}\"\nadmin_subject = \"service:x\"\n"
+        ))
+        .unwrap();
+        assert!(cfg.auth.keys);
+        let t = cfg.auth.tokens.unwrap();
+        assert_eq!(t.jwks, JwksSource::Url(url.into()));
+        assert_eq!(t.admin_subject, "service:x");
+
+        for sources in ["", "jwks_file = \"/a\"\njwks_url = \"https://b/\"\n"] {
+            let err = with_auth(&format!("[auth]\n{TOKENS}{sources}")).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "auth.tokens: give exactly one of jwks_file and jwks_url",
+                "{sources:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_off_without_tokens_is_refused() {
+        let err = with_auth("[auth]\nkeys = false\n").unwrap_err();
+        assert!(matches!(err, ConfigError::NoAuth), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "auth.keys = false needs [auth.tokens]: no call could pass"
+        );
+    }
+
+    #[test]
+    fn a_misspelt_auth_field_is_refused() {
+        // `key = false` must not leave the keys on unnoticed.
+        for auth in [
+            "[auth]\nkey = false\n".to_string(),
+            format!("[auth]\n{TOKENS}jwks_file = \"/a\"\nissuer2 = \"x\"\n"),
+        ] {
+            let err = with_auth(&auth).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Parse(e) if e.contains("unknown field")),
+                "{auth}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_fields_are_checked() {
+        let plain = "auth.tokens: jwks_url must be https://, or http:// to a loopback ip";
+        let cases = [
+            ("jwks_url = \"http://golem.example/jwks.json\"\n", plain),
+            ("jwks_url = \"http://localhost/jwks.json\"\n", plain),
+            ("jwks_url = \"http://u@127.0.0.1/jwks.json\"\n", plain),
+            ("jwks_url = \"ftp://golem.example/jwks.json\"\n", plain),
+            (
+                "jwks_file = \"/a\"\nadmin_subject = \"agent:x\"\n",
+                "auth.tokens: admin_subject must not start with agent:",
+            ),
+        ];
+        for (fields, text) in cases {
+            let err = with_auth(&format!("[auth]\n{TOKENS}{fields}")).unwrap_err();
+            assert_eq!(err.to_string(), text, "{fields}");
+        }
+        let empty =
+            "[auth]\n[auth.tokens]\nissuer = \"\"\naudience = \"compute\"\njwks_file = \"/a\"\n";
+        assert_eq!(
+            with_auth(empty).unwrap_err().to_string(),
+            "auth.tokens: issuer is empty"
+        );
+        for loopback in ["http://127.0.0.1:9000/jwks.json", "http://[::1]/jwks.json"] {
+            let fields = format!("jwks_url = \"{loopback}\"\n");
+            let cfg = with_auth(&format!("[auth]\n{TOKENS}{fields}")).unwrap();
+            assert_eq!(
+                cfg.auth.tokens.unwrap().jwks,
+                JwksSource::Url(loopback.into())
+            );
+        }
     }
 
     #[test]

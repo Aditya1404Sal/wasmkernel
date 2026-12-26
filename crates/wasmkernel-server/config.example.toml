@@ -37,6 +37,15 @@ max_kept_bytes = 10737418240
 network = "mirrors"                               # or "open"
 templates = ["minimal", "python", "node", "full"]
 
+[auth]
+keys = true                                       # the accounts' Bearer keys; a deployment sets false
+# Token mode: Golem signs a short EdDSA token per call, checked against its JWKS.
+# [auth.tokens]
+# issuer = "golem-local"
+# audience = "compute"
+# jwks_file = "/path/to/jwks.json"                # or jwks_url = "https://..."; exactly one
+# admin_subject = "service:registry"
+
 [[accounts]]
 id = "test-a"
 key_sha256 = "eb400d2e8b477a0bd03cdfdf5d89b3a7f56dabd09b4b98cf721525574bc35733"

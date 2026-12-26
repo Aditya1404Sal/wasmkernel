@@ -353,6 +353,7 @@ impl Service {
             account: caller.account.clone(),
             environment: caller.environment.clone(),
             host: LOCAL_HOST.to_string(),
+            plan: caller.plan.clone(),
             name: name.clone(),
             profile: key.clone(),
             kept: granted.keep,
@@ -399,7 +400,7 @@ impl Service {
         if kept_bytes.is_some() {
             self.record(Event::Keep, &entry, None, kept_bytes);
         }
-        Ok(self.view(entry, StateView::Running, plan))
+        Ok(self.view(entry, StateView::Running))
     }
 
     /// Runs one command to its end or its time limit.
@@ -521,6 +522,7 @@ impl Service {
             account: caller.account.clone(),
             environment: caller.environment.clone(),
             host: found.entry.host.clone(),
+            plan: caller.plan.clone(),
             name: child,
             profile: found.entry.profile.clone(),
             kept: false,
@@ -530,7 +532,7 @@ impl Service {
         };
         self.commit(&mut reservation, &entry)?;
         self.record(Event::Create, &entry, None, None);
-        Ok(self.view(entry, StateView::Running, plan))
+        Ok(self.view(entry, StateView::Running))
     }
 
     /// Saves the sandbox and marks it kept; the bytes its saved state takes on the host. Over
@@ -579,7 +581,6 @@ impl Service {
 
     /// The sandboxes of the caller's environment by name.
     pub fn list(&self, caller: &Caller) -> Result<Vec<SandboxView>, ServiceError> {
-        let plan = self.plan(caller)?;
         let entries = self
             .registry
             .of_environment(&caller.account, &caller.environment);
@@ -587,18 +588,17 @@ impl Service {
         Ok(entries
             .into_iter()
             .zip(states)
-            .map(|(entry, state)| self.view(entry, state, plan))
+            .map(|(entry, state)| self.view(entry, state))
             .collect())
     }
 
     pub fn show(&self, caller: &Caller, name: &str) -> Result<SandboxView, ServiceError> {
-        let plan = self.plan(caller)?;
         let (_, entry) = self
             .registry
             .get(&caller.account, &caller.environment, name)
             .ok_or_else(|| not_found(name))?;
         let state = self.states(std::slice::from_ref(&entry))[0];
-        Ok(self.view(entry, state, plan))
+        Ok(self.view(entry, state))
     }
 
     /// The account's plan and what its sandboxes in all its environments take, from the
@@ -632,7 +632,7 @@ impl Service {
             if entry.kept {
                 continue;
             }
-            let max_age = self.max_age(&entry.account);
+            let max_age = self.max_age(&entry);
             let expired = |e: &Entry| expires_at(e, max_age).is_some_and(|at| at <= now);
             if let Some(entry) = self.registry.begin_expire(
                 &entry.account,
@@ -671,10 +671,16 @@ impl Service {
             .record(self.clock.now(), event, entry, took, kept);
     }
 
-    /// The age limit of the account's plan; none for an account no longer in the config.
-    fn max_age(&self, account: &str) -> Option<Duration> {
-        let account = self.cfg.accounts.iter().find(|a| a.id == account)?;
-        let plan = self.cfg.plan_of(account)?;
+    /// The age limit of the entry's plan; none for a plan, or an older entry's account, no
+    /// longer in the config.
+    fn max_age(&self, entry: &Entry) -> Option<Duration> {
+        let plan = match entry.plan.as_str() {
+            "" => {
+                let account = self.cfg.accounts.iter().find(|a| a.id == entry.account)?;
+                self.cfg.plan_of(account)?
+            }
+            id => self.cfg.plans.get(id)?,
+        };
         Some(Duration::from_secs(plan.max_age_secs))
     }
 
@@ -1071,8 +1077,9 @@ impl Service {
             .collect()
     }
 
-    fn view(&self, entry: Entry, state: StateView, plan: &Plan) -> SandboxView {
-        let expires_at = expires_at(&entry, Some(Duration::from_secs(plan.max_age_secs)));
+    /// The expiry shown is the one `expire` keeps: by the entry's plan.
+    fn view(&self, entry: Entry, state: StateView) -> SandboxView {
+        let expires_at = expires_at(&entry, self.max_age(&entry));
         SandboxView {
             idle_minutes: u32::try_from(entry.idle.as_secs() / 60).unwrap_or(u32::MAX),
             template: entry.profile.template,
@@ -1362,6 +1369,7 @@ mod tests {
                 account: a.account.clone(),
                 environment: a.environment.clone(),
                 host: LOCAL_HOST.into(),
+                plan: a.plan.clone(),
                 name: name.into(),
                 profile: ProfileKey::new(&granted, &cfg.kernel_set),
                 kept,
@@ -1481,13 +1489,13 @@ mod tests {
 
     #[test]
     fn expiry_is_the_idle_time_after_the_last_use_within_the_age() {
-        let (svc, cfg) = service("expiry");
-        let plan = cfg.plan_of(&cfg.accounts[0]).unwrap();
+        let (svc, _) = service("expiry");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let mut entry = Entry {
             account: "test-a".into(),
             environment: "default".into(),
             host: LOCAL_HOST.into(),
+            plan: String::new(),
             name: "x".into(),
             profile: ProfileKey {
                 template: "minimal".into(),
@@ -1502,15 +1510,28 @@ mod tests {
             last_used: t0,
             idle: Duration::from_secs(1800),
         };
-        let v = svc.view(entry.clone(), StateView::Running, plan);
+        let v = svc.view(entry.clone(), StateView::Running);
         assert_eq!(v.expires_at, Some(t0 + Duration::from_secs(1800)));
         assert_eq!(v.idle_minutes, 30);
-        // Used late in its life: the age (86400 s) comes first.
+        // Used late in its life: the age (86400 s) of its account's plan comes first.
         entry.last_used = t0 + Duration::from_secs(86_000);
-        let v = svc.view(entry.clone(), StateView::Running, plan);
-        assert_eq!(v.expires_at, Some(t0 + Duration::from_secs(86_400)));
+        let age = Some(t0 + Duration::from_secs(86_400));
+        assert_eq!(svc.view(entry.clone(), StateView::Running).expires_at, age);
+        // A token's account is in no [[accounts]] table: its entry's plan gives the age.
+        let token = Entry {
+            account: "golem-acct".into(),
+            plan: "dev".into(),
+            ..entry.clone()
+        };
+        assert_eq!(svc.view(token.clone(), StateView::Running).expires_at, age);
+        let unknown = Entry {
+            plan: "gone".into(),
+            ..token
+        };
+        let idle = Some(t0 + Duration::from_secs(86_000 + 1800));
+        assert_eq!(svc.view(unknown, StateView::Running).expires_at, idle);
         entry.kept = true;
-        assert_eq!(svc.view(entry, StateView::Running, plan).expires_at, None);
+        assert_eq!(svc.view(entry, StateView::Running).expires_at, None);
     }
 
     #[test]

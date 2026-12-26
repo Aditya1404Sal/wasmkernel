@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The HTTP API under `/v1`: JSON in and out, a bearer key per account, and an `Idempotency-Key`
-//! on any call that changes state. Every `Service` call blocks, so each runs in
-//! `spawn_blocking`.
+//! The HTTP API under `/v1`: JSON in and out, a bearer key per account or a signed token per
+//! call, and an `Idempotency-Key` on any call that changes state. Every `Service` call blocks, so
+//! each runs in `spawn_blocking`, and so does a token check, which can reload the JWKS.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -25,7 +25,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use wasmkernel_sandbox::{Exit, StateView};
 
-use crate::auth;
+use crate::auth::{self, Auth};
 use crate::b64;
 use crate::caller::Caller;
 use crate::config::Network;
@@ -42,6 +42,7 @@ const BODY_LIMIT: usize = MAX_FILE_BYTES / 3 * 4 + (1 << 20);
 #[derive(Clone)]
 struct App {
     service: Arc<Service>,
+    auth: Arc<Auth>,
     store: Arc<Store>,
     detached: Arc<Detached>,
 }
@@ -90,8 +91,8 @@ impl Drop for Running {
     }
 }
 
-pub fn router(service: Arc<Service>) -> Router {
-    app(service).0
+pub fn router(service: Arc<Service>, auth: Arc<Auth>) -> Router {
+    app(service, auth).0
 }
 
 /// Serves the API on `listener` until `stop` completes. Then it takes no new request, lets the
@@ -100,9 +101,10 @@ pub fn router(service: Arc<Service>) -> Router {
 pub async fn serve(
     listener: TcpListener,
     service: Arc<Service>,
+    auth: Arc<Auth>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let (router, detached) = app(service);
+    let (router, detached) = app(service, auth);
     let served = axum::serve(listener, router)
         .with_graceful_shutdown(stop)
         .await;
@@ -110,11 +112,12 @@ pub async fn serve(
     served
 }
 
-fn app(service: Arc<Service>) -> (Router, Arc<Detached>) {
+fn app(service: Arc<Service>, auth: Arc<Auth>) -> (Router, Arc<Detached>) {
     let store = Store::new(&service.config().state_dir);
     let detached = Arc::new(Detached::default());
     let app = App {
         service,
+        auth,
         store,
         detached: detached.clone(),
     };
@@ -195,16 +198,30 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
-/// The key check, the idempotency check and the body limit, before any handler. The handlers
-/// find the `Caller` in the request's extensions; its owner key scopes the idempotency keys.
+/// The key or token check, the idempotency check and the body limit, before any handler. A
+/// token is checked here, at the start, and never again: a long `run` is not cut when it expires.
+/// The handlers find the `Caller` in the request's extensions; its owner key scopes the
+/// idempotency keys.
 async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
-    let Some(caller) = auth::authenticate(app.service.config(), req.headers()) else {
-        return ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or unknown key: send Authorization: Bearer <key>",
-        )
-        .into_response();
+    let bearer = auth::bearer(req.headers()).map(str::to_string);
+    let (auth, cfg) = (app.auth.clone(), app.service.config().clone());
+    let checked = tokio::task::spawn_blocking(move || {
+        auth.caller(&cfg, bearer.as_deref(), SystemTime::now())
+    });
+    let caller = match checked.await {
+        Ok(Ok(caller)) => caller,
+        Ok(Err(refused)) => {
+            return ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                refused.to_string(),
+            )
+            .into_response();
+        }
+        Err(e) => {
+            return ApiError::from(ServiceError::Internal(format!("auth failed: {e}")))
+                .into_response();
+        }
     };
     let (mut parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {

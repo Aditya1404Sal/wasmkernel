@@ -17,6 +17,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use wasmkernel_server::auth::Auth;
 use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::ServerConfig;
@@ -77,11 +78,16 @@ fn config(dir: &Path) -> ServerConfig {
     cfg
 }
 
+/// Key mode: the example has no `[auth.tokens]`.
+fn auth(cfg: &ServerConfig) -> Arc<Auth> {
+    Arc::new(Auth::new(cfg).unwrap())
+}
+
 fn api() -> Api {
     let dir = TempDir::new();
     let cfg = config(&dir.0);
     let svc = Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock)));
-    let app = http::router(svc.clone());
+    let app = http::router(svc.clone(), auth(&cfg));
     Api { app, svc, cfg, dir }
 }
 
@@ -311,7 +317,8 @@ async fn the_stored_answer_outlives_the_router_and_is_dropped_after_a_day() {
         "{stem}"
     );
 
-    let app2 = http::router(Arc::new(Service::new(t.cfg.clone(), Arc::new(SystemClock))));
+    let svc2 = Arc::new(Service::new(t.cfg.clone(), Arc::new(SystemClock)));
+    let app2 = http::router(svc2, auth(&t.cfg));
     let again = send(&app2, req()).await;
     assert_eq!((again.status, &again.body), (first.status, &first.body));
 
@@ -617,7 +624,7 @@ async fn a_keyed_request_in_flight_at_shutdown_keeps_its_answer() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(http::serve(listener, svc.clone(), async move {
+    let server = tokio::spawn(http::serve(listener, svc.clone(), auth(&cfg), async move {
         let _ = stopped.await;
     }));
     let body = br#"{"script":"echo x >> /root/n; sleep 2"}"#;

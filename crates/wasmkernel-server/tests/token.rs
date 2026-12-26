@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+
+//! Token mode through the HTTP API (`tower::ServiceExt::oneshot`, no socket): a router whose
+//! `[auth.tokens]` reads a `jwks_file` of the test signer in a temporary folder. Only the tests
+//! that start a sandbox need the real kernel.
+
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use wasmkernel_server::auth::Auth;
+use wasmkernel_server::b64;
+use wasmkernel_server::clock::SystemClock;
+use wasmkernel_server::config::{AuthConfig, JwksSource, ServerConfig, TokensConfig};
+use wasmkernel_server::http;
+use wasmkernel_server::profiles::{CpuEngine, ProfileKey};
+use wasmkernel_server::registry::{Entry, LOCAL_HOST, Registry};
+use wasmkernel_server::service::Service;
+use wasmkernel_server::testsigner::{Signer, TokenSpec};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("wks-token-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        TempDir(d)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Api {
+    app: Router,
+    auth: Arc<Auth>,
+    signer: Signer,
+    dir: TempDir,
+}
+
+impl Api {
+    fn jwks_file(&self) -> PathBuf {
+        self.dir.0.join("signer").join("jwks.json")
+    }
+
+    /// A token of the signer for test-a in `environment`.
+    fn token(&self, environment: &str) -> String {
+        self.signer.token(&spec(environment))
+    }
+}
+
+/// The example config with a temporary `state_dir`, the test kernel when set, and token mode on
+/// the signer's `jwks.json` in `<dir>/signer`.
+fn config(dir: &Path, keys: bool) -> ServerConfig {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+    let mut cfg = ServerConfig::load(&example).unwrap();
+    cfg.state_dir = dir.to_path_buf();
+    if let Some(set) = std::env::var_os("WASMKERNEL_TEST_SET") {
+        cfg.kernel_sets
+            .insert(cfg.kernel_set.clone(), PathBuf::from(set));
+    }
+    cfg.auth = AuthConfig {
+        keys,
+        tokens: Some(TokensConfig {
+            issuer: "golem-local".into(),
+            audience: "compute".into(),
+            jwks: JwksSource::File(dir.join("signer").join("jwks.json")),
+            admin_subject: "service:registry".into(),
+        }),
+    };
+    cfg
+}
+
+/// A folder with a new signer's files, and its config.
+fn setup(keys: bool) -> (TempDir, ServerConfig, Signer) {
+    let dir = TempDir::new();
+    let signer = Signer::generate();
+    signer.save(&dir.0.join("signer")).unwrap();
+    let cfg = config(&dir.0, keys);
+    (dir, cfg, signer)
+}
+
+fn serve(dir: TempDir, cfg: ServerConfig, signer: Signer) -> Api {
+    let auth = Arc::new(Auth::new(&cfg).unwrap());
+    let svc = Arc::new(Service::new(cfg, Arc::new(SystemClock)));
+    let app = http::router(svc, auth.clone());
+    Api {
+        app,
+        auth,
+        signer,
+        dir,
+    }
+}
+
+fn api(keys: bool) -> Api {
+    let (dir, cfg, signer) = setup(keys);
+    serve(dir, cfg, signer)
+}
+
+/// An API for a test that starts sandboxes; None after the skip line without a kernel.
+fn kernel_api() -> Option<Api> {
+    if std::env::var_os("WASMKERNEL_TEST_SET").is_none() {
+        eprintln!("skipped: set WASMKERNEL_TEST_SET");
+        return None;
+    }
+    Some(api(true))
+}
+
+/// A good token's claims for test-a in `environment`.
+fn spec(environment: &str) -> TokenSpec {
+    TokenSpec {
+        account: "test-a".into(),
+        environment: environment.into(),
+        ..Default::default()
+    }
+}
+
+/// The token's claims with `iat` and `exp` set.
+fn timed(environment: &str, iat: u64, exp: u64) -> TokenSpec {
+    TokenSpec {
+        iat,
+        exp,
+        ..spec(environment)
+    }
+}
+
+/// Unix seconds now, taken in the first half of a second: the server's clock reads the same
+/// second for the next half second, so a 1 s margin of a test cannot be crossed.
+fn second_start() -> u64 {
+    loop {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        if now.subsec_millis() < 500 {
+            return now.as_secs();
+        }
+        std::thread::sleep(Duration::from_millis(u64::from(1010 - now.subsec_millis())));
+    }
+}
+
+struct Reply {
+    status: StatusCode,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("not json ({e}): {:?}", String::from_utf8_lossy(&self.body)))
+    }
+
+    fn error(&self) -> (String, String) {
+        let v = self.json();
+        let field = |k: &str| v["error"][k].as_str().unwrap().to_string();
+        (field("kind"), field("message"))
+    }
+
+    fn names(&self) -> Vec<String> {
+        let v = self.json();
+        let all = v["sandboxes"].as_array().unwrap();
+        all.iter()
+            .map(|s| s["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    idem: Option<&str>,
+    body: Option<Value>,
+) -> Reply {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(b) = bearer {
+        req = req.header("authorization", format!("Bearer {b}"));
+    }
+    if let Some(i) = idem {
+        req = req.header("idempotency-key", i);
+    }
+    let body = body.map_or_else(Vec::new, |v| serde_json::to_vec(&v).unwrap());
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    Reply { status, body }
+}
+
+async fn list(app: &Router, token: &str) -> Reply {
+    send(app, "GET", "/v1/sandboxes", Some(token), None, None).await
+}
+
+/// The token with one byte of its signature changed.
+fn bad_signature(token: &str) -> String {
+    let (signed, sig) = token.rsplit_once('.').unwrap();
+    let mut sig = b64::decode_url(sig).unwrap();
+    sig[10] ^= 1;
+    format!("{signed}.{}", b64::encode_url(&sig))
+}
+
+/// A registry entry as a create would make it.
+fn entry(account: &str, environment: &str, name: &str) -> Entry {
+    let at = SystemTime::now();
+    Entry {
+        account: account.into(),
+        environment: environment.into(),
+        host: LOCAL_HOST.into(),
+        plan: "dev".into(),
+        name: name.into(),
+        profile: ProfileKey {
+            template: "minimal".into(),
+            cpus: 2,
+            memory_mib: 512,
+            disk_mib: 1024,
+            kernel_set: "d972500+d7.1".into(),
+            cpu_engine: CpuEngine::Default,
+        },
+        kept: false,
+        created_at: at,
+        last_used: at,
+        idle: Duration::from_secs(1800),
+    }
+}
+
+#[tokio::test]
+async fn a_good_token_is_accepted_and_lists_its_environment() {
+    let (dir, cfg, signer) = setup(true);
+    // test-a has one sandbox in x and one in y; list needs no kernel.
+    {
+        let reg = Registry::load(cfg.state_dir.join("registry.json"));
+        for (env, name) in [("x", "in-x"), ("y", "in-y")] {
+            let mut r = reg.reserve("test-a", env, name).unwrap();
+            r.commit(entry("test-a", env, name)).unwrap();
+        }
+    }
+    let t = serve(dir, cfg, signer);
+    for (env, names) in [("x", vec!["in-x"]), ("y", vec!["in-y"]), ("z", vec![])] {
+        let r = list(&t.app, &t.token(env)).await;
+        assert_eq!(r.status, StatusCode::OK, "{env}: {:?}", r.json());
+        assert_eq!(r.names(), names, "{env}");
+    }
+    // Another account's token sees none of test-a's.
+    let b = t.signer.token(&TokenSpec {
+        account: "test-b".into(),
+        ..spec("x")
+    });
+    assert_eq!(list(&t.app, &b).await.names(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn each_bad_token_is_401_with_its_reason() {
+    let t = api(true);
+    let now = second_start();
+    let unpublished = Signer::generate();
+    let tok = |s: TokenSpec| t.signer.token(&s);
+    let cases = [
+        (
+            "wrong aud",
+            tok(TokenSpec {
+                aud: "storage".into(),
+                ..spec("x")
+            }),
+            "the token's audience is not the one configured",
+        ),
+        (
+            "wrong iss",
+            tok(TokenSpec {
+                iss: "golem-other".into(),
+                ..spec("x")
+            }),
+            "the token's issuer is not the one configured",
+        ),
+        (
+            "61 s past exp",
+            tok(timed("x", now - 361, now - 61)),
+            "the token expired",
+        ),
+        (
+            "bad signature",
+            bad_signature(&t.token("x")),
+            "the token's signature does not verify",
+        ),
+        (
+            "unknown kid",
+            tok(TokenSpec {
+                kid: Some("0123456789abcdef".into()),
+                ..spec("x")
+            }),
+            "the token's key id is not in the jwks",
+        ),
+        (
+            "a key the jwks does not have",
+            unpublished.token(&spec("x")),
+            "the token's key id is not in the jwks",
+        ),
+        (
+            "tool bash",
+            tok(TokenSpec {
+                tool: Some("bash".into()),
+                ..spec("x")
+            }),
+            "the token's tool is not compute",
+        ),
+        (
+            "unknown plan",
+            tok(TokenSpec {
+                plan: Some("gold".into()),
+                ..spec("x")
+            }),
+            "the token's plan is not in the config",
+        ),
+        (
+            "alg none",
+            tok(TokenSpec {
+                alg: Some("none".into()),
+                ..spec("x")
+            }),
+            "the token's algorithm is not EdDSA",
+        ),
+        (
+            "alg HS256",
+            tok(TokenSpec {
+                alg: Some("HS256".into()),
+                ..spec("x")
+            }),
+            "the token's algorithm is not EdDSA",
+        ),
+        (
+            "the registry's admin token",
+            tok(TokenSpec {
+                sub: "service:registry".into(),
+                ..spec("x")
+            }),
+            "the token's subject may not make this call",
+        ),
+        (
+            "an environment with a colon",
+            tok(spec("x:y")),
+            "the token is malformed: its environment is not 1 to 64 of A-Z a-z 0-9 _ -",
+        ),
+    ];
+    for (what, token, reason) in cases {
+        let r = list(&t.app, &token).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(r.error(), ("unauthorized".into(), reason.into()), "{what}");
+    }
+    // The same router takes a good token.
+    assert_eq!(list(&t.app, &t.token("x")).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn skew_is_60_s_both_ways() {
+    let t = api(true);
+    let now = second_start();
+    for (what, iat, exp, status) in [
+        ("59 s past exp", now - 359, now - 59, StatusCode::OK),
+        ("iat 59 s ahead", now + 59, now + 359, StatusCode::OK),
+        (
+            "iat 61 s ahead",
+            now + 61,
+            now + 361,
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let r = list(&t.app, &t.signer.token(&timed("x", iat, exp))).await;
+        assert_eq!(r.status, status, "{what}: {:?}", r.json());
+    }
+    let r = list(&t.app, &t.signer.token(&timed("x", now + 61, now + 361))).await;
+    assert_eq!(r.error().1, "the token is not valid yet");
+}
+
+#[tokio::test]
+async fn a_token_living_over_5_minutes_is_refused() {
+    let t = api(true);
+    let now = second_start();
+    for (iat, exp) in [
+        (now, now + 301),
+        (now - 100, now + 201),
+        (now, now + 86_400),
+    ] {
+        let r = list(&t.app, &t.signer.token(&timed("x", iat, exp))).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{iat} {exp}");
+        assert_eq!(r.error().1, "the token lives over 300 s");
+    }
+    let r = list(&t.app, &t.signer.token(&timed("x", now, now + 300))).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_new_kid_is_loaded_by_one_reload() {
+    let t = api(true);
+    let tokens = t.auth.tokens().unwrap();
+    let next = Signer::generate();
+    assert_ne!(next.kid(), t.signer.kid());
+    assert_eq!(list(&t.app, &t.token("x")).await.status, StatusCode::OK);
+    assert_eq!(tokens.reloads(), 0);
+
+    // Golem publishes its next key beside the current one, then signs with it.
+    let both = json!({"keys": [t.signer.jwk(), next.jwk()]});
+    fs::write(t.jwks_file(), both.to_string()).unwrap();
+    let r = list(&t.app, &next.token(&spec("x"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(tokens.reloads(), 1);
+
+    // A kid that is in no jwks: 401, and a burst of them within 30 s reloads no more.
+    let unknown = t.signer.token(&TokenSpec {
+        kid: Some("fedcba9876543210".into()),
+        ..spec("x")
+    });
+    let started = Instant::now();
+    for _ in 0..11 {
+        let r = list(&t.app, &unknown).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(r.error().1, "the token's key id is not in the jwks");
+    }
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(tokens.reloads(), 1);
+    // Both published keys still pass, with no reload.
+    assert_eq!(list(&t.app, &t.token("x")).await.status, StatusCode::OK);
+    assert_eq!(
+        list(&t.app, &next.token(&spec("x"))).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(tokens.reloads(), 1);
+}
+
+#[tokio::test]
+async fn keys_off_refuses_bearer_keys() {
+    let t = api(false);
+    let r = list(&t.app, "test-a-key").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.error().0, "unauthorized");
+    let r = send(&t.app, "GET", "/v1/sandboxes", None, None, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.error().1,
+        "missing token: send Authorization: Bearer <token>"
+    );
+    assert_eq!(list(&t.app, &t.token("x")).await.status, StatusCode::OK);
+
+    // With keys on, a key passes beside the tokens.
+    let t = api(true);
+    assert_eq!(list(&t.app, "test-a-key").await.status, StatusCode::OK);
+    assert_eq!(list(&t.app, &t.token("x")).await.status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_token_is_checked_only_at_the_start() {
+    let Some(t) = kernel_api() else { return };
+    let made = send(
+        &t.app,
+        "POST",
+        "/v1/sandboxes",
+        Some(&t.token("x")),
+        None,
+        Some(json!({"name": "s"})),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+
+    // Its exp + 60 s passes 2 s into the run.
+    let now = second_start();
+    let late = t.signer.token(&timed("x", now - 358, now - 58));
+    let script = json!({"script": "sleep 4"});
+    let r = send(
+        &t.app,
+        "POST",
+        "/v1/sandboxes/s/run",
+        Some(&late),
+        None,
+        Some(script),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json()["exit"], json!({"kind": "status", "code": 0}));
+    assert!(r.json()["duration_ms"].as_u64().unwrap() >= 4000);
+    // The next request with it is refused.
+    let r = send(&t.app, "GET", "/v1/sandboxes/s", Some(&late), None, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.error().1, "the token expired");
+    send(
+        &t.app,
+        "DELETE",
+        "/v1/sandboxes/s",
+        Some(&t.token("x")),
+        None,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn another_environments_sandbox_is_404() {
+    let Some(t) = kernel_api() else { return };
+    let (x, y) = (t.token("x"), t.token("y"));
+    let name = Some(json!({"name": "s"}));
+    let r = send(&t.app, "POST", "/v1/sandboxes", Some(&x), None, name).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+
+    let script = Some(json!({"script": "true"}));
+    for (method, path, body) in [
+        ("GET", "/v1/sandboxes/s", None),
+        ("POST", "/v1/sandboxes/s/run", script),
+        ("DELETE", "/v1/sandboxes/s", None),
+    ] {
+        let r = send(&t.app, method, path, Some(&y), None, body).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(r.error().0, "not-found");
+    }
+    assert_eq!(list(&t.app, &y).await.names(), Vec::<String>::new());
+    let r = send(&t.app, "GET", "/v1/sandboxes/s", Some(&x), None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = send(&t.app, "DELETE", "/v1/sandboxes/s", Some(&x), None, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn an_idempotency_key_of_one_environment_is_not_replayed_in_another() {
+    let Some(t) = kernel_api() else { return };
+    let (x, y) = (t.token("x"), t.token("y"));
+    let create = |token: &str| {
+        let (app, token) = (t.app.clone(), token.to_string());
+        async move {
+            let r = send(
+                &app,
+                "POST",
+                "/v1/sandboxes",
+                Some(&token),
+                Some("same"),
+                None,
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+            r.json()["name"].as_str().unwrap().to_string()
+        }
+    };
+    let in_x = create(&x).await;
+    // x's own retry is its first answer.
+    assert_eq!(create(&x).await, in_x);
+    // y's request with the same key and body runs: a sandbox of its own.
+    let in_y = create(&y).await;
+    assert_ne!(in_y, in_x);
+    assert_eq!(list(&t.app, &x).await.names(), std::slice::from_ref(&in_x));
+    assert_eq!(list(&t.app, &y).await.names(), std::slice::from_ref(&in_y));
+    for (token, name) in [(&x, &in_x), (&y, &in_y)] {
+        let path = format!("/v1/sandboxes/{name}");
+        send(&t.app, "DELETE", &path, Some(token), None, None).await;
+    }
+}
