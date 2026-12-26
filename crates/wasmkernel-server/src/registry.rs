@@ -10,12 +10,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::caller::{self, DEFAULT_ENVIRONMENT};
+use crate::clock::{Clock, SystemClock};
 use crate::profiles::ProfileKey;
 use crate::service::ServiceError;
 
@@ -25,8 +26,12 @@ const VERSION: u32 = 2;
 const OLDEST_VERSION: u32 = 1;
 /// The host of every sandbox while one process runs them all.
 pub const LOCAL_HOST: &str = "local";
-/// What a create or fork answers while its environment is being deleted.
-const ENVIRONMENT_DELETED: &str = "the environment is being deleted";
+/// What a create or fork answers while its environment is being deleted, and after.
+const ENVIRONMENT_DELETING: &str = "the environment is being deleted";
+const ENVIRONMENT_DELETED: &str = "the environment was deleted";
+/// How long a deleted environment takes no sandbox: past the life of every token issued before
+/// its delete (300 s and 60 s of skew).
+pub const CLOSED_FOR: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -94,8 +99,36 @@ struct State {
     next_id: u64,
     /// Counts the changes the file must show.
     changes: u64,
-    /// The (account, environment) pairs being deleted: no name in them is reserved or committed.
-    closing: Vec<(String, String)>,
+    /// The environments marked by a delete: no name in them is reserved or committed.
+    closing: Vec<Closed>,
+}
+
+/// An environment's delete mark.
+struct Closed {
+    account: String,
+    environment: String,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    /// A delete call runs.
+    Running,
+    /// The last call left sandboxes; a later one takes the mark again.
+    Unfinished,
+    /// The delete finished then; the mark goes `CLOSED_FOR` later.
+    Finished(SystemTime),
+}
+
+impl Closed {
+    fn of(&self, account: &str, environment: &str) -> bool {
+        self.account == account && self.environment == environment
+    }
+
+    fn over(&self, now: SystemTime) -> bool {
+        let done = |at: SystemTime| now.duration_since(at).is_ok_and(|d| d >= CLOSED_FOR);
+        matches!(self.stage, Stage::Finished(at) if done(at))
+    }
 }
 
 impl State {
@@ -103,16 +136,25 @@ impl State {
         self.changes += 1;
     }
 
-    /// Busy while the environment is being deleted.
-    fn open(&self, account: &str, environment: &str) -> Result<(), ServiceError> {
-        match self
-            .closing
-            .iter()
-            .any(|(a, e)| a == account && e == environment)
-        {
-            true => Err(ServiceError::Busy(ENVIRONMENT_DELETED.into())),
-            false => Ok(()),
-        }
+    /// The environment's mark at `now`; the marks that are over go.
+    fn mark(&mut self, account: &str, environment: &str, now: SystemTime) -> Option<&mut Closed> {
+        self.closing.retain(|c| !c.over(now));
+        self.closing.iter_mut().find(|c| c.of(account, environment))
+    }
+
+    /// `Busy` while the environment is marked.
+    fn open(
+        &mut self,
+        account: &str,
+        environment: &str,
+        now: SystemTime,
+    ) -> Result<(), ServiceError> {
+        let why = match self.mark(account, environment, now).map(|c| c.stage) {
+            None => return Ok(()),
+            Some(Stage::Finished(_)) => ENVIRONMENT_DELETED,
+            Some(Stage::Running | Stage::Unfinished) => ENVIRONMENT_DELETING,
+        };
+        Err(ServiceError::Busy(why.into()))
     }
 
     /// The items of the account's environment by name, also those reserved or being deleted.
@@ -145,6 +187,8 @@ pub struct Registry {
     writable: bool,
     /// Told when a delete ends (its entry goes, or the delete is cancelled).
     deleted: Condvar,
+    /// The time of the environments' marks.
+    clock: Arc<dyn Clock>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -177,18 +221,37 @@ impl Drop for InUse<'_> {
     }
 }
 
-/// An environment delete's mark (`mark_environment`); its drop lifts it.
+/// A delete call's hold on its environment's mark (`mark_environment`). Dropped unfinished, the
+/// mark stays until a later call finishes.
 pub struct EnvironmentMark<'a> {
     registry: &'a Registry,
     account: String,
     environment: String,
+    finished: bool,
+}
+
+impl EnvironmentMark<'_> {
+    /// The delete finished: the environment takes no sandbox for `CLOSED_FOR` from now.
+    pub fn finish(mut self) {
+        self.finished = true;
+    }
 }
 
 impl Drop for EnvironmentMark<'_> {
     fn drop(&mut self) {
+        let stage = match self.finished {
+            true => Stage::Finished(self.registry.clock.now()),
+            false => Stage::Unfinished,
+        };
         let mut state = lock(&self.registry.state);
-        let me = (&self.account, &self.environment);
-        state.closing.retain(|(a, e)| (a, e) != me);
+        let (account, environment) = (&self.account, &self.environment);
+        if let Some(c) = state
+            .closing
+            .iter_mut()
+            .find(|c| c.of(account, environment))
+        {
+            c.stage = stage;
+        }
     }
 }
 
@@ -217,8 +280,9 @@ impl Reservation<'_> {
         );
         let k = key(&self.account, &self.environment, &self.name);
         {
+            let now = self.registry.clock.now();
             let mut state = lock(&self.registry.state);
-            state.open(&self.account, &self.environment)?;
+            state.open(&self.account, &self.environment, now)?;
             let Some(item) = state.items.get_mut(&k).filter(|i| i.id == self.id) else {
                 return Err(ServiceError::Internal("a reservation was lost".into()));
             };
@@ -260,6 +324,11 @@ impl Registry {
     /// fails closed: it stays as it is, a copy goes to `<path>.bad-<unix seconds>`, no sandbox is
     /// found and none can be made until an operator fixes it.
     pub fn load(path: impl Into<PathBuf>) -> Registry {
+        Registry::load_with_clock(path, Arc::new(SystemClock))
+    }
+
+    /// `load`, the environments' marks timed by `clock`.
+    pub fn load_with_clock(path: impl Into<PathBuf>, clock: Arc<dyn Clock>) -> Registry {
         let path = path.into();
         let (entries, writable) = match read(&path) {
             Ok(entries) => (entries, true),
@@ -302,12 +371,20 @@ impl Registry {
             written: Mutex::new(0),
             writable,
             deleted: Condvar::new(),
+            clock,
         }
     }
 
+    /// Whether the environment is marked: being deleted, left unfinished, or deleted less than
+    /// `CLOSED_FOR` ago.
+    pub fn closed(&self, account: &str, environment: &str) -> bool {
+        let now = self.clock.now();
+        lock(&self.state).mark(account, environment, now).is_some()
+    }
+
     /// Holds `name` in the account's environment, or `NameTaken` when any entry, reservation or
-    /// delete has it, `Busy` while the environment is being deleted. An unusable file refuses at
-    /// once, before anything starts.
+    /// delete has it, `Busy` while the environment is marked (`closed`). An unusable file refuses
+    /// at once, before anything starts.
     pub fn reserve(
         &self,
         account: &str,
@@ -317,8 +394,9 @@ impl Registry {
         if !self.writable {
             return Err(self.unusable());
         }
+        let now = self.clock.now();
         let mut state = lock(&self.state);
-        state.open(account, environment)?;
+        state.open(account, environment, now)?;
         if state.items.contains_key(&key(account, environment, name)) {
             return Err(ServiceError::NameTaken(format!("the name {name} is taken")));
         }
@@ -383,22 +461,31 @@ impl Registry {
         }
     }
 
-    /// Marks the environment as being deleted until the returned value drops: its reserves and
-    /// commits answer `Busy`, also while another delete of it runs.
+    /// Marks the environment as being deleted, so its reserves and commits answer `Busy`; also
+    /// one marked by an earlier call. `Busy` while another delete call of it runs.
     pub fn mark_environment(
         &self,
         account: &str,
         environment: &str,
     ) -> Result<EnvironmentMark<'_>, ServiceError> {
+        let now = self.clock.now();
         let mut state = lock(&self.state);
-        state.open(account, environment)?;
-        state
-            .closing
-            .push((account.to_string(), environment.to_string()));
+        match state.mark(account, environment, now) {
+            Some(c) if matches!(c.stage, Stage::Running) => {
+                return Err(ServiceError::Busy(ENVIRONMENT_DELETING.into()));
+            }
+            Some(c) => c.stage = Stage::Running,
+            None => state.closing.push(Closed {
+                account: account.to_string(),
+                environment: environment.to_string(),
+                stage: Stage::Running,
+            }),
+        }
         Ok(EnvironmentMark {
             registry: self,
             account: account.to_string(),
             environment: environment.to_string(),
+            finished: false,
         })
     }
 
@@ -758,6 +845,7 @@ mod secs {
 mod tests {
     use super::*;
     use crate::caller::DEFAULT_ENVIRONMENT;
+    use crate::clock::ManualClock;
     use crate::profiles::CpuEngine;
 
     const D: &str = DEFAULT_ENVIRONMENT;
@@ -1071,11 +1159,42 @@ mod tests {
         // Another environment, and another account's x, take names.
         drop(reg.reserve("a", "y", "n").unwrap());
         drop(reg.reserve("b", "x", "n").unwrap());
-        // The mark goes with the delete.
+        // An unfinished delete keeps the mark; a later delete call takes it again.
         drop(mark);
-        let mut r = reg.reserve("a", "x", "late").unwrap();
-        r.commit(entry_in("a", "x", "late")).unwrap();
-        drop(reg.mark_environment("a", "x").unwrap());
+        assert_eq!(reg.reserve("a", "x", "late").err(), busy);
+        assert!(reg.closed("a", "x"));
+        reg.mark_environment("a", "x").unwrap().finish();
+        assert!(reg.reserve("a", "x", "late").is_err());
+    }
+
+    #[test]
+    fn a_deleted_environment_stays_closed_for_ten_minutes() {
+        let t = Tmp::new("env-closed");
+        let clock = Arc::new(ManualClock::default());
+        let reg = Registry::load_with_clock(t.0.join("registry.json"), clock.clone());
+        let deleted = Some(ServiceError::Busy("the environment was deleted".into()));
+        let deleting = Some(ServiceError::Busy(
+            "the environment is being deleted".into(),
+        ));
+        assert_eq!(CLOSED_FOR, Duration::from_secs(600));
+        let mut early = reg.reserve("a", "x", "early").unwrap();
+        reg.mark_environment("a", "x").unwrap().finish();
+        // A create that reserved before the delete cannot commit after it either.
+        assert_eq!(early.commit(entry_in("a", "x", "early")).err(), deleted);
+        drop(early);
+        assert_eq!(reg.reserve("a", "x", "n").err(), deleted);
+        assert!(reg.closed("a", "x") && !reg.closed("a", "y"));
+        // A second delete within the window marks it again and starts the window anew.
+        clock.advance(CLOSED_FOR / 2);
+        let again = reg.mark_environment("a", "x").unwrap();
+        assert_eq!(reg.reserve("a", "x", "n").err(), deleting);
+        again.finish();
+        clock.advance(CLOSED_FOR - Duration::from_secs(1));
+        assert_eq!(reg.reserve("a", "x", "n").err(), deleted);
+        clock.advance(Duration::from_secs(1));
+        assert!(!reg.closed("a", "x"));
+        let mut r = reg.reserve("a", "x", "n").unwrap();
+        r.commit(entry_in("a", "x", "n")).unwrap();
     }
 
     #[test]

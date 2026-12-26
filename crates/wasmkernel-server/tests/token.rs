@@ -772,8 +772,7 @@ async fn the_admin_route_takes_the_registry_token() {
     let r = delete_environment(&t.app, x, Some(&admin_token(&t, "test-a"))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
     assert_eq!(r.json(), json!({"deleted": 2}));
-    // x's hosts and its idempotency answers go with it (checked before a call of x's stores its
-    // hosts again); y's hosts stay.
+    // x's hosts and its idempotency answers go with it; y's hosts stay.
     assert_eq!(t.svc.hosts().get("test-a:x"), None);
     assert!(t.svc.hosts().get("test-a:y").is_some());
     assert_eq!(
@@ -812,7 +811,7 @@ async fn a_second_delete_returns_0() {
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
         assert_eq!(r.json(), json!({"deleted": deleted}));
     }
-    // The environment takes sandboxes again.
+    // Then x takes no sandbox, and its calls store no host list.
     let name = Some(json!({"name": "s"}));
     let r = send(
         &t.app,
@@ -823,7 +822,12 @@ async fn a_second_delete_returns_0() {
         name,
     )
     .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.json());
+    assert_eq!(
+        r.error(),
+        ("busy".into(), "the environment was deleted".into())
+    );
+    assert_eq!(t.svc.hosts().get("test-a:x"), None);
 }
 
 #[tokio::test]
@@ -877,11 +881,26 @@ async fn a_sandbox_that_cannot_go_is_named_and_stays() {
     let t = serve(dir, cfg, signer);
     let admin = admin_token(&t, "test-a");
     let named = "the environment's sandboxes stuck were not deleted (0 were); call again";
-    // The second call is the same: the first lifted its mark although it failed.
+    // Each call fails the same way, and in between x stays closed.
     for _ in 0..2 {
         let r = delete_environment(&t.app, "/v1/admin/environments/x", Some(&admin)).await;
         assert_eq!(r.status, StatusCode::CONFLICT);
         assert_eq!(r.error(), ("busy".into(), named.into()));
+        let name = Some(json!({"name": "n"}));
+        let r = send(
+            &t.app,
+            "POST",
+            "/v1/sandboxes",
+            Some(&t.token("x")),
+            None,
+            name,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.json());
+        assert_eq!(
+            r.error(),
+            ("busy".into(), "the environment is being deleted".into())
+        );
     }
     assert_eq!(list(&t.app, &t.token("x")).await.names(), ["stuck"]);
 }

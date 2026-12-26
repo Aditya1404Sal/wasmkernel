@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use wasmkernel_sandbox::{Cmd, Exit, Limits, Opened};
 use wasmkernel_server::caller::Caller;
-use wasmkernel_server::clock::{ManualClock, SystemClock};
+use wasmkernel_server::clock::{Clock, ManualClock, SystemClock};
 use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
 use wasmkernel_server::hosts::HostLists;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
+use wasmkernel_server::registry::CLOSED_FOR;
 use wasmkernel_server::service::{RunRequest, RunResult, Service, ServiceError};
 use wasmkernel_server::settings::Requested;
 
@@ -75,6 +76,11 @@ fn setup() -> Option<Setup> {
 
 /// `setup`, with `change` made to the config before the service starts.
 fn setup_with(change: impl FnOnce(&mut ServerConfig)) -> Option<Setup> {
+    setup_on(Arc::new(SystemClock), change)
+}
+
+/// `setup_with`, the service on `clock`.
+fn setup_on(clock: Arc<dyn Clock>, change: impl FnOnce(&mut ServerConfig)) -> Option<Setup> {
     let Some(set) = std::env::var_os("WASMKERNEL_TEST_SET") else {
         eprintln!("skipped: set WASMKERNEL_TEST_SET");
         return None;
@@ -93,7 +99,7 @@ fn setup_with(change: impl FnOnce(&mut ServerConfig)) -> Option<Setup> {
     open.plan = "wide".into();
     cfg.accounts.push(open);
     change(&mut cfg);
-    let svc = Service::new(cfg.clone(), Arc::new(SystemClock));
+    let svc = Service::new(cfg.clone(), clock);
     Some(Setup { svc, cfg, dir })
 }
 
@@ -631,7 +637,10 @@ fn saved_files(owner_dir: &Path) -> Vec<String> {
 
 #[test]
 fn deleting_an_environment_removes_kept_and_temporary_sandboxes_and_files() {
-    let Some(t) = setup() else { return };
+    let clock = Arc::new(ManualClock::default());
+    let Some(t) = setup_on(clock.clone(), |_| {}) else {
+        return;
+    };
     let (x, z) = (t.caller("test-a", "x"), t.caller("test-a", "z"));
     t.svc.create(&x, named("t")).unwrap();
     t.svc.create(&x, named("k")).unwrap();
@@ -677,12 +686,23 @@ fn deleting_an_environment_removes_kept_and_temporary_sandboxes_and_files() {
     let x_of = |n: &str| ("\"x\"".to_string(), format!("\"{n}\""));
     assert_eq!(deleted, [x_of("k"), x_of("t")]);
 
-    // z's sandbox runs on; a second delete finds none, and x takes a new sandbox again.
+    // z's sandbox runs on. For ten minutes x takes no sandbox and stores no host list, and a
+    // second delete finds none.
     assert_eq!(t.run(&z, "s", "echo on").stdout, b"on\n");
+    let closed = ServiceError::Busy("the environment was deleted".into());
+    assert_eq!(t.svc.create(&x, named("k")).unwrap_err(), closed);
+    t.svc.update_hosts(&x).unwrap();
+    assert_eq!(t.svc.hosts().get(&x.owner_key()), None);
     assert_eq!(t.svc.delete_environment("test-a", "x"), Ok(0));
+    clock.advance(CLOSED_FOR - Duration::from_secs(1));
+    assert_eq!(t.svc.create(&x, named("k")).unwrap_err(), closed);
+    // Then the id works again, and its new sandbox starts empty.
+    clock.advance(Duration::from_secs(1));
     assert_eq!(t.svc.create(&x, named("k")).unwrap().name, "k");
     let e = t.svc.read_file(&x, "k", "/root/f").unwrap_err();
     assert!(matches!(e, ServiceError::File(_)), "{e:?}");
+    t.svc.update_hosts(&x).unwrap();
+    assert!(t.svc.hosts().get(&x.owner_key()).is_some());
 }
 
 #[test]

@@ -251,7 +251,8 @@ impl Service {
         let cfg = cfg.into();
         let refusals = Refusals::new();
         let hosts = HostLists::load(&cfg.state_dir);
-        let registry = Registry::load(cfg.state_dir.join("registry.json"));
+        let registry =
+            Registry::load_with_clock(cfg.state_dir.join("registry.json"), clock.clone());
         let profiles = Profiles::new(cfg.clone(), refusals.clone(), hosts.clone(), clock.clone());
         let usage = Recorder::new(&cfg.state_dir);
         let idempotency = Store::new(&cfg.state_dir);
@@ -337,9 +338,20 @@ impl Service {
     }
 
     /// Stores the caller's hosts and network for its environment, as its plan allows; the gate
-    /// calls it for every call, so the egress follows each environment's latest token.
+    /// calls it for every call, so the egress follows each environment's latest token. A deleted
+    /// environment's late tokens store none while it is closed.
     pub fn update_hosts(&self, caller: &Caller) -> Result<Updated, ServiceError> {
-        Ok(self.hosts.update(caller, self.plan(caller)?))
+        let plan = self.plan(caller)?;
+        let closed = || self.registry.closed(&caller.account, &caller.environment);
+        if closed() {
+            return Ok(Updated::default());
+        }
+        let updated = self.hosts.update(caller, plan);
+        // A delete that began meanwhile may have forgotten the list before this write.
+        if updated.changed && closed() {
+            self.hosts.forget(&caller.owner_key());
+        }
+        Ok(updated)
     }
 
     fn plan(&self, caller: &Caller) -> Result<&Plan, ServiceError> {
@@ -604,8 +616,9 @@ impl Service {
     }
 
     /// Deletes every sandbox of the environment, kept ones too, as `delete` does, then its hosts
-    /// and idempotency answers; how many went. A create or fork in it meanwhile is `Busy`, and so
-    /// is the call when a sandbox is left at the end, named: a later call deletes the rest.
+    /// and idempotency answers; how many went. A create or fork in it is `Busy` meanwhile and for
+    /// `CLOSED_FOR` after. A sandbox left at the end is named in a `Busy`, and the environment
+    /// stays closed until a later call deletes the rest.
     pub fn delete_environment(
         &self,
         account: &str,
@@ -613,7 +626,7 @@ impl Service {
     ) -> Result<u32, ServiceError> {
         check_id("account", account)?;
         check_id("environment", environment)?;
-        let _mark = self.registry.mark_environment(account, environment)?;
+        let mark = self.registry.mark_environment(account, environment)?;
         let (mut deleted, mut failed) = (0, Vec::new());
         for entry in self.registry.of_environment(account, environment) {
             match self.remove(account, environment, &entry.name, None) {
@@ -645,6 +658,7 @@ impl Service {
         let owner_key = caller::owner_key(account, environment);
         self.hosts.forget(&owner_key);
         self.idempotency.forget_scope(&owner_key);
+        mark.finish();
         Ok(deleted)
     }
 
