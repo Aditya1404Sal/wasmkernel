@@ -17,12 +17,14 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use wasmkernel_server::auth::Auth;
 use wasmkernel_server::b64;
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::{AuthConfig, JwksSource, Network, ServerConfig, TokensConfig};
 use wasmkernel_server::http;
+use wasmkernel_server::idempotency::{self, Begin, Store};
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey};
 use wasmkernel_server::registry::{Entry, LOCAL_HOST, Registry};
 use wasmkernel_server::service::Service;
@@ -85,6 +87,7 @@ fn config(dir: &Path, keys: bool) -> ServerConfig {
             jwks: JwksSource::File(dir.join("signer").join("jwks.json")),
             admin_subject: "service:registry".into(),
         }),
+        admin_key_sha256: None,
     };
     cfg
 }
@@ -668,4 +671,217 @@ async fn create_shows_the_cut() {
         (&r.json()["hosts"], &r.json()["hosts_cut"]),
         (&json!([]), &json!([]))
     );
+}
+
+/// A token of the registry (`service:registry`) for `account`.
+fn admin_token(t: &Api, account: &str) -> String {
+    t.signer.token(&TokenSpec {
+        sub: "service:registry".into(),
+        account: account.into(),
+        environment: String::new(),
+        tool: None,
+        plan: None,
+        ..Default::default()
+    })
+}
+
+async fn delete_environment(app: &Router, path: &str, bearer: Option<&str>) -> Reply {
+    send(app, "DELETE", path, bearer, None, None).await
+}
+
+#[tokio::test]
+async fn the_admin_route_refuses_an_agent_token() {
+    let t = api(true);
+    let path = "/v1/admin/environments/x";
+    let cases = [
+        (
+            Some(t.token("x")),
+            "the token's subject may not make this call",
+        ),
+        (
+            Some("test-a-key".to_string()),
+            "the token is malformed: it is not three parts",
+        ),
+        (None, "missing token: send Authorization: Bearer <token>"),
+        (
+            Some(bad_signature(&admin_token(&t, "test-a"))),
+            "the token's signature does not verify",
+        ),
+    ];
+    for (bearer, reason) in cases {
+        let r = delete_environment(&t.app, path, bearer.as_deref()).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{reason}");
+        assert_eq!(r.error(), ("unauthorized".into(), reason.into()));
+    }
+    // An admin token's account is an id like any other.
+    let odd = admin_token(&t, "a:b");
+    let r = delete_environment(&t.app, path, Some(&odd)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.error().1,
+        "the token is malformed: its account is not 1 to 64 of A-Z a-z 0-9 _ -"
+    );
+    // And an admin token makes no sandbox call.
+    let r = list(&t.app, &admin_token(&t, "test-a")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.error().1, "the token's subject may not make this call");
+}
+
+#[tokio::test]
+async fn the_admin_route_checks_the_environment_id() {
+    let t = api(true);
+    let admin = admin_token(&t, "test-a");
+    let cases = [
+        ("default", "environment default is reserved for key mode"),
+        (
+            "a.b",
+            "bad environment \"a.b\": use 1 to 64 of A-Z a-z 0-9 _ -",
+        ),
+    ];
+    for (id, message) in cases {
+        let path = format!("/v1/admin/environments/{id}");
+        let r = delete_environment(&t.app, &path, Some(&admin)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{id}");
+        assert_eq!(r.error(), ("bad-name".into(), message.into()), "{id}");
+    }
+    // An environment with no sandbox has none to delete.
+    let r = delete_environment(&t.app, "/v1/admin/environments/empty", Some(&admin)).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json(), json!({"deleted": 0}));
+}
+
+#[tokio::test]
+async fn the_admin_route_takes_the_registry_token() {
+    let Some(t) = kernel_api() else { return };
+    let b_x = t.signer.token(&TokenSpec {
+        account: "test-b".into(),
+        ..spec("x")
+    });
+    // test-a: two in x, one created with a key; one in y. test-b: one in its own x.
+    for (token, name, idem) in [
+        (t.token("x"), "s", Some("k1")),
+        (t.token("x"), "k", None),
+        (t.token("y"), "s", None),
+        (b_x.clone(), "s", None),
+    ] {
+        let body = Some(json!({"name": name, "keep": name == "k"}));
+        let r = send(&t.app, "POST", "/v1/sandboxes", Some(&token), idem, body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    }
+    let x = "/v1/admin/environments/x";
+    let r = delete_environment(&t.app, x, Some(&admin_token(&t, "test-a"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json(), json!({"deleted": 2}));
+    // x's hosts and its idempotency answers go with it (checked before a call of x's stores its
+    // hosts again); y's hosts stay.
+    assert_eq!(t.svc.hosts().get("test-a:x"), None);
+    assert!(t.svc.hosts().get("test-a:y").is_some());
+    assert_eq!(
+        list(&t.app, &t.token("x")).await.names(),
+        Vec::<String>::new()
+    );
+    assert_eq!(list(&t.app, &t.token("y")).await.names(), ["s"]);
+    assert_eq!(list(&t.app, &b_x).await.names(), ["s"]);
+    let body = serde_json::to_vec(&json!({"name": "s", "keep": false})).unwrap();
+    let hash = idempotency::request_hash("POST", "/v1/sandboxes", &body);
+    let store = Store::new(&t.dir.0);
+    assert!(matches!(
+        store.begin("test-a:x", "k1", &hash).await,
+        Begin::Run(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_second_delete_returns_0() {
+    let Some(t) = kernel_api() else { return };
+    let name = Some(json!({"name": "s"}));
+    let r = send(
+        &t.app,
+        "POST",
+        "/v1/sandboxes",
+        Some(&t.token("x")),
+        None,
+        name,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let admin = admin_token(&t, "test-a");
+    let x = "/v1/admin/environments/x";
+    for deleted in [1, 0] {
+        let r = delete_environment(&t.app, x, Some(&admin)).await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+        assert_eq!(r.json(), json!({"deleted": deleted}));
+    }
+    // The environment takes sandboxes again.
+    let name = Some(json!({"name": "s"}));
+    let r = send(
+        &t.app,
+        "POST",
+        "/v1/sandboxes",
+        Some(&t.token("x")),
+        None,
+        name,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+}
+
+#[tokio::test]
+async fn key_mode_deletes_with_the_admin_key_and_an_account() {
+    let admin_key = "test-admin-key";
+    let with_key = |keys: bool| {
+        let (dir, mut cfg, signer) = setup(keys);
+        cfg.auth.admin_key_sha256 = Some(Sha256::digest(admin_key.as_bytes()).into());
+        serve(dir, cfg, signer)
+    };
+    let t = with_key(true);
+    let at = |q: &str| format!("/v1/admin/environments/default{q}");
+    let r = delete_environment(&t.app, &at("?account=test-a"), Some(admin_key)).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json(), json!({"deleted": 0}));
+    let r = delete_environment(&t.app, &at(""), Some(admin_key)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        r.error(),
+        ("out-of-range".into(), "the query needs account=<id>".into())
+    );
+    let r = delete_environment(&t.app, &at("?account=a.b"), Some(admin_key)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.error().0, "bad-name");
+    // An account's key is no admin key, nor is the admin key an account's.
+    let r = delete_environment(&t.app, &at("?account=test-a"), Some("test-a-key")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        list(&t.app, admin_key).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // Without an admin key, or with the keys off, key mode has no admin route.
+    for t in [api(true), with_key(false)] {
+        let r = delete_environment(&t.app, &at("?account=test-a"), Some(admin_key)).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(r.error().0, "unauthorized");
+    }
+}
+
+#[tokio::test]
+async fn a_sandbox_that_cannot_go_is_named_and_stays() {
+    let (dir, cfg, signer) = setup(true);
+    // An entry whose kernel set the config lacks: its profile cannot open, so it cannot end.
+    {
+        let reg = Registry::load(cfg.state_dir.join("registry.json"));
+        let mut stuck = entry("test-a", "x", "stuck");
+        stuck.profile.kernel_set = "gone".into();
+        let mut r = reg.reserve("test-a", "x", "stuck").unwrap();
+        r.commit(stuck).unwrap();
+    }
+    let t = serve(dir, cfg, signer);
+    let admin = admin_token(&t, "test-a");
+    let named = "the environment's sandboxes stuck were not deleted (0 were); call again";
+    // The second call is the same: the first lifted its mark although it failed.
+    for _ in 0..2 {
+        let r = delete_environment(&t.app, "/v1/admin/environments/x", Some(&admin)).await;
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(r.error(), ("busy".into(), named.into()));
+    }
+    assert_eq!(list(&t.app, &t.token("x")).await.names(), ["stuck"]);
 }

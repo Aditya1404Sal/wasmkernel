@@ -25,6 +25,8 @@ const VERSION: u32 = 2;
 const OLDEST_VERSION: u32 = 1;
 /// The host of every sandbox while one process runs them all.
 pub const LOCAL_HOST: &str = "local";
+/// What a create or fork answers while its environment is being deleted.
+const ENVIRONMENT_DELETED: &str = "the environment is being deleted";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -92,11 +94,37 @@ struct State {
     next_id: u64,
     /// Counts the changes the file must show.
     changes: u64,
+    /// The (account, environment) pairs being deleted: no name in them is reserved or committed.
+    closing: Vec<(String, String)>,
 }
 
 impl State {
     fn changed(&mut self) {
         self.changes += 1;
+    }
+
+    /// Busy while the environment is being deleted.
+    fn open(&self, account: &str, environment: &str) -> Result<(), ServiceError> {
+        match self
+            .closing
+            .iter()
+            .any(|(a, e)| a == account && e == environment)
+        {
+            true => Err(ServiceError::Busy(ENVIRONMENT_DELETED.into())),
+            false => Ok(()),
+        }
+    }
+
+    /// The items of the account's environment by name, also those reserved or being deleted.
+    fn in_environment<'s>(
+        &'s self,
+        account: &'s str,
+        environment: &'s str,
+    ) -> impl Iterator<Item = (&'s str, &'s Item)> + 's {
+        self.items
+            .range(key(account, environment, "")..)
+            .take_while(move |((a, e, _), _)| a == account && e == environment)
+            .map(|((_, _, name), item)| (name.as_str(), item))
     }
 
     fn ready(&self, account: &str, environment: &str, name: &str) -> Option<&Item> {
@@ -149,6 +177,21 @@ impl Drop for InUse<'_> {
     }
 }
 
+/// An environment delete's mark (`mark_environment`); its drop lifts it.
+pub struct EnvironmentMark<'a> {
+    registry: &'a Registry,
+    account: String,
+    environment: String,
+}
+
+impl Drop for EnvironmentMark<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.registry.state);
+        let me = (&self.account, &self.environment);
+        state.closing.retain(|(a, e)| (a, e) != me);
+    }
+}
+
 /// A name held for a create or fork until `commit`; its drop frees an uncommitted name.
 pub struct Reservation<'a> {
     registry: &'a Registry,
@@ -164,8 +207,9 @@ impl Reservation<'_> {
         &self.name
     }
 
-    /// Makes the reserved name `entry` and writes the file. A failed write leaves it reserved,
-    /// so the caller can clean up before the name is free again.
+    /// Makes the reserved name `entry` and writes the file. A failed write, or `Busy` while the
+    /// environment is being deleted, leaves it reserved, so the caller can clean up before the
+    /// name is free again.
     pub fn commit(&mut self, entry: Entry) -> Result<u64, ServiceError> {
         debug_assert_eq!(
             (&entry.account, &entry.environment, &entry.name),
@@ -174,6 +218,7 @@ impl Reservation<'_> {
         let k = key(&self.account, &self.environment, &self.name);
         {
             let mut state = lock(&self.registry.state);
+            state.open(&self.account, &self.environment)?;
             let Some(item) = state.items.get_mut(&k).filter(|i| i.id == self.id) else {
                 return Err(ServiceError::Internal("a reservation was lost".into()));
             };
@@ -252,6 +297,7 @@ impl Registry {
                 items,
                 next_id,
                 changes: 0,
+                closing: Vec::new(),
             }),
             written: Mutex::new(0),
             writable,
@@ -260,7 +306,8 @@ impl Registry {
     }
 
     /// Holds `name` in the account's environment, or `NameTaken` when any entry, reservation or
-    /// delete has it. An unusable file refuses at once, before anything starts.
+    /// delete has it, `Busy` while the environment is being deleted. An unusable file refuses at
+    /// once, before anything starts.
     pub fn reserve(
         &self,
         account: &str,
@@ -271,6 +318,7 @@ impl Registry {
             return Err(self.unusable());
         }
         let mut state = lock(&self.state);
+        state.open(account, environment)?;
         if state.items.contains_key(&key(account, environment, name)) {
             return Err(ServiceError::NameTaken(format!("the name {name} is taken")));
         }
@@ -335,6 +383,47 @@ impl Registry {
         }
     }
 
+    /// Marks the environment as being deleted until the returned value drops: its reserves and
+    /// commits answer `Busy`, also while another delete of it runs.
+    pub fn mark_environment(
+        &self,
+        account: &str,
+        environment: &str,
+    ) -> Result<EnvironmentMark<'_>, ServiceError> {
+        let mut state = lock(&self.state);
+        state.open(account, environment)?;
+        state
+            .closing
+            .push((account.to_string(), environment.to_string()));
+        Ok(EnvironmentMark {
+            registry: self,
+            account: account.to_string(),
+            environment: environment.to_string(),
+        })
+    }
+
+    /// The names of the environment's entries, also those being deleted, once none is being
+    /// deleted or `wait` has passed.
+    pub fn left_in(&self, account: &str, environment: &str, wait: Duration) -> Vec<String> {
+        let deadline = Instant::now() + wait;
+        let mut state = lock(&self.state);
+        loop {
+            let entries: Vec<(&str, bool)> = state
+                .in_environment(account, environment)
+                .filter(|(_, i)| i.entry.is_some())
+                .map(|(name, i)| (name, i.deleting))
+                .collect();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !entries.iter().any(|(_, deleting)| *deleting) {
+                return entries.into_iter().map(|(n, _)| n.to_string()).collect();
+            }
+            state = self
+                .deleted
+                .wait_timeout(state, left)
+                .map_or_else(|e| e.into_inner().0, |(s, _)| s);
+        }
+    }
+
     /// The entry and its id; none while it is reserved or being deleted.
     pub fn get(&self, account: &str, environment: &str, name: &str) -> Option<(u64, Entry)> {
         let state = lock(&self.state);
@@ -387,12 +476,8 @@ impl Registry {
 
     /// The entries of the account's environment by name.
     pub fn of_environment(&self, account: &str, environment: &str) -> Vec<Entry> {
-        let state = lock(&self.state);
-        let from = key(account, environment, "");
-        state
-            .items
-            .range(from..)
-            .take_while(|((a, e, _), _)| a == account && e == environment)
+        lock(&self.state)
+            .in_environment(account, environment)
             .filter(|(_, i)| !i.deleting)
             .filter_map(|(_, i)| i.entry.clone())
             .collect()
@@ -966,6 +1051,65 @@ mod tests {
         reg.remove("a", "x", "same", ids[0]).unwrap();
         assert!(reg.get("a", "x", "same").is_none());
         assert_eq!(reg.get("a", "y", "same").unwrap().0, ids[1]);
+    }
+
+    #[test]
+    fn an_environment_being_deleted_takes_no_new_name() {
+        let t = Tmp::new("env-mark");
+        let reg = Registry::load(t.0.join("registry.json"));
+        let busy = Some(ServiceError::Busy(
+            "the environment is being deleted".into(),
+        ));
+        // A create that reserved before the mark cannot commit under it.
+        let mut early = reg.reserve("a", "x", "early").unwrap();
+        let mark = reg.mark_environment("a", "x").unwrap();
+        assert_eq!(reg.reserve("a", "x", "late").err(), busy);
+        assert_eq!(early.commit(entry_in("a", "x", "early")).err(), busy);
+        assert_eq!(reg.mark_environment("a", "x").err(), busy);
+        drop(early);
+        assert!(reg.of_environment("a", "x").is_empty());
+        // Another environment, and another account's x, take names.
+        drop(reg.reserve("a", "y", "n").unwrap());
+        drop(reg.reserve("b", "x", "n").unwrap());
+        // The mark goes with the delete.
+        drop(mark);
+        let mut r = reg.reserve("a", "x", "late").unwrap();
+        r.commit(entry_in("a", "x", "late")).unwrap();
+        drop(reg.mark_environment("a", "x").unwrap());
+    }
+
+    #[test]
+    fn left_in_waits_for_the_deletes_in_the_environment() {
+        let t = Tmp::new("left-in");
+        let reg = Registry::load(t.0.join("registry.json"));
+        let mut ids = Vec::new();
+        for (env, name) in [("x", "p"), ("x", "q"), ("y", "r")] {
+            let mut r = reg.reserve("a", env, name).unwrap();
+            ids.push(r.commit(entry_in("a", env, name)).unwrap());
+        }
+        // A reservation is no entry.
+        let _held = reg.reserve("a", "x", "held").unwrap();
+        reg.begin_delete("a", "x", "q", Some(ids[1])).unwrap();
+        let short = Duration::from_millis(50);
+        assert_eq!(reg.left_in("a", "x", short), ["p", "q"]);
+        let wait = Duration::from_secs(5);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                reg.remove("a", "x", "q", ids[1]).unwrap();
+            });
+            assert_eq!(reg.left_in("a", "x", wait), ["p"]);
+        });
+        // A cancelled delete leaves its entry.
+        reg.begin_delete("a", "x", "p", Some(ids[0])).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                reg.cancel_delete("a", "x", "p", ids[0]);
+            });
+            assert_eq!(reg.left_in("a", "x", wait), ["p"]);
+        });
+        assert_eq!(reg.left_in("a", "z", short), Vec::<String>::new());
     }
 
     #[test]

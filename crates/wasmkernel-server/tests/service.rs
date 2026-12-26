@@ -614,3 +614,109 @@ fn a_listed_host_is_allowed_only_in_its_environment() {
     t.svc.create(&a, named("net")).unwrap();
     assert!(!refused(&a).is_empty());
 }
+
+/// The files of the owner folder that are part of a saved state: all but the owner's labels
+/// (`_workload.json`), since no sandbox name starts with `_`.
+fn saved_files(owner_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(owner_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = entries
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|f| !f.starts_with('_'))
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn deleting_an_environment_removes_kept_and_temporary_sandboxes_and_files() {
+    let Some(t) = setup() else { return };
+    let (x, z) = (t.caller("test-a", "x"), t.caller("test-a", "z"));
+    t.svc.create(&x, named("t")).unwrap();
+    t.svc.create(&x, named("k")).unwrap();
+    let n = t.svc.write_file(&x, "k", "/root/f", b"kept\n".to_vec());
+    assert_eq!(n.unwrap(), 5);
+    assert!(t.svc.keep(&x, "k").unwrap() > 0);
+    t.svc.create(&z, named("s")).unwrap();
+    for c in [&x, &z] {
+        t.svc.update_hosts(c).unwrap();
+    }
+    // Both of x's sandboxes are in the profile a default create uses.
+    let key = ProfileKey {
+        template: "minimal".into(),
+        cpus: 2,
+        memory_mib: 512,
+        disk_mib: 1024,
+        kernel_set: t.cfg.kernel_set.clone(),
+        cpu_engine: CpuEngine::Default,
+    };
+    let save_dir = t.svc.profiles().save_dir(&key);
+    let owner_dir = wasmkernel_sandbox::testing::owner_dir(&save_dir, &x.owner_key());
+    let before = saved_files(&owner_dir);
+    assert!(before.contains(&"k.kwsnap.zst".to_string()), "{before:?}");
+
+    assert_eq!(t.svc.delete_environment("test-a", "x"), Ok(2));
+    assert!(t.svc.list(&x).unwrap().is_empty());
+    assert_eq!(saved_files(&owner_dir), Vec::<String>::new());
+    let e = t.svc.show(&x, "k").unwrap_err();
+    assert!(matches!(e, ServiceError::NotFound(_)), "{e:?}");
+    assert_eq!(t.svc.hosts().get(&x.owner_key()), None);
+    assert!(t.svc.hosts().get(&z.owner_key()).is_some());
+    // Each went through the delete path: one usage line each.
+    let mut deleted = Vec::new();
+    for file in fs::read_dir(t.dir.0.join("usage")).unwrap() {
+        for line in fs::read_to_string(file.unwrap().path()).unwrap().lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if v["event"] == "delete" {
+                deleted.push((v["environment"].to_string(), v["name"].to_string()));
+            }
+        }
+    }
+    deleted.sort();
+    let x_of = |n: &str| ("\"x\"".to_string(), format!("\"{n}\""));
+    assert_eq!(deleted, [x_of("k"), x_of("t")]);
+
+    // z's sandbox runs on; a second delete finds none, and x takes a new sandbox again.
+    assert_eq!(t.run(&z, "s", "echo on").stdout, b"on\n");
+    assert_eq!(t.svc.delete_environment("test-a", "x"), Ok(0));
+    assert_eq!(t.svc.create(&x, named("k")).unwrap().name, "k");
+    let e = t.svc.read_file(&x, "k", "/root/f").unwrap_err();
+    assert!(matches!(e, ServiceError::File(_)), "{e:?}");
+}
+
+#[test]
+fn deleting_an_environment_ends_a_run_in_flight() {
+    let Some(t) = setup() else { return };
+    let x = t.caller("test-a", "x");
+    t.svc.create(&x, named("busy")).unwrap();
+    let (deleted, ran, took) = thread::scope(|s| {
+        let running = s.spawn(|| {
+            let started = Instant::now();
+            let out = t.svc.run(&x, "busy", cmd("touch /root/started; sleep 60"));
+            (out, started.elapsed())
+        });
+        let end = Instant::now() + Duration::from_secs(30);
+        while t.svc.read_file(&x, "busy", "/root/started").is_err() {
+            assert!(Instant::now() < end, "the run did not start");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let deleted = t.svc.delete_environment("test-a", "x");
+        let (ran, took) = running.join().unwrap();
+        (deleted, ran, took)
+    });
+    // As a delete of the sandbox: its machine stops, and the run ends with it.
+    assert_eq!(deleted, Ok(1));
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    assert!(matches!(ran, Err(ServiceError::NotFound(_))), "{ran:?}");
+    assert!(t.svc.list(&x).unwrap().is_empty());
+}
+
+#[test]
+fn an_environment_id_that_is_not_an_id_is_refused() {
+    let Some(t) = setup() else { return };
+    for (account, environment) in [("test-a", "a:b"), ("a:b", "x"), ("test-a", "")] {
+        let e = t.svc.delete_environment(account, environment).unwrap_err();
+        assert!(matches!(e, ServiceError::BadName(_)), "{e:?}");
+    }
+}

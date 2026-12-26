@@ -49,6 +49,8 @@ pub enum ConfigError {
     Tokens(String),
     /// The JWKS could not be loaded at start.
     Jwks(String),
+    /// A bad `[auth] admin_key_sha256`.
+    AdminKey(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -85,6 +87,7 @@ impl fmt::Display for ConfigError {
             ),
             Self::Tokens(why) => write!(f, "auth.tokens: {why}"),
             Self::Jwks(why) => write!(f, "cannot load the jwks: {why}"),
+            Self::AdminKey(why) => write!(f, "auth.admin_key_sha256: {why}"),
         }
     }
 }
@@ -152,6 +155,8 @@ pub struct AuthConfig {
     pub keys: bool,
     /// None: no token mode.
     pub tokens: Option<TokensConfig>,
+    /// Key mode's admin key (its SHA-256), for the admin routes; None: key mode has none.
+    pub admin_key_sha256: Option<[u8; 32]>,
 }
 
 impl Default for AuthConfig {
@@ -159,6 +164,7 @@ impl Default for AuthConfig {
         AuthConfig {
             keys: true,
             tokens: None,
+            admin_key_sha256: None,
         }
     }
 }
@@ -196,6 +202,7 @@ struct RawAuth {
     #[serde(default = "keys_on")]
     keys: bool,
     tokens: Option<RawTokens>,
+    admin_key_sha256: Option<String>,
 }
 
 fn keys_on() -> bool {
@@ -218,15 +225,36 @@ fn registry_subject() -> String {
 }
 
 impl RawAuth {
-    fn check(self) -> Result<AuthConfig, ConfigError> {
+    fn check(self, accounts: &[Account]) -> Result<AuthConfig, ConfigError> {
         let tokens = self.tokens.map(RawTokens::check).transpose()?;
         if !self.keys && tokens.is_none() {
             return Err(ConfigError::NoAuth);
         }
+        let admin_key_sha256 = match &self.admin_key_sha256 {
+            None => None,
+            Some(hex) => Some(admin_key(hex, self.keys, accounts)?),
+        };
         Ok(AuthConfig {
             keys: self.keys,
             tokens,
+            admin_key_sha256,
         })
+    }
+}
+
+/// The admin key's hash: a key mode key that no account has, so no account key opens the admin
+/// routes.
+fn admin_key(hex: &str, keys: bool, accounts: &[Account]) -> Result<[u8; 32], ConfigError> {
+    let bad = |why: String| Err(ConfigError::AdminKey(why));
+    let Some(hash) = decode_hex32(hex) else {
+        return bad("must be 64 hex digits".into());
+    };
+    if !keys {
+        return bad("needs auth.keys = true".into());
+    }
+    match accounts.iter().find(|a| a.key_sha256 == hash) {
+        Some(a) => bad(format!("is the key of account {}", a.id)),
+        None => Ok(hash),
     }
 }
 
@@ -399,7 +427,9 @@ impl ServerConfig {
                 hosts: a.hosts,
             });
         }
-        let auth = raw.auth.map_or(Ok(AuthConfig::default()), RawAuth::check)?;
+        let auth = raw
+            .auth
+            .map_or(Ok(AuthConfig::default()), |a| a.check(&accounts))?;
         Ok(ServerConfig {
             listen: raw.listen,
             state_dir: raw.state_dir,
@@ -423,6 +453,16 @@ impl ServerConfig {
             }
         }
         found
+    }
+
+    /// Whether `key` is key mode's admin key, compared as `account_by_key` does; never with the
+    /// keys off.
+    pub fn is_admin_key(&self, key: &str) -> bool {
+        let Some(hash) = self.auth.admin_key_sha256.filter(|_| self.auth.keys) else {
+            return false;
+        };
+        let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        ct_eq(&digest, &hash)
     }
 
     pub fn plan_of(&self, account: &Account) -> Option<&Plan> {
@@ -613,6 +653,43 @@ mod tests {
                 cfg.auth.tokens.unwrap().jwks,
                 JwksSource::Url(loopback.into())
             );
+        }
+    }
+
+    #[test]
+    fn the_admin_key_is_a_hash_no_account_has() {
+        let digest: [u8; 32] = Sha256::digest(b"admin-key").into();
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let cfg = with_auth(&format!("[auth]\nadmin_key_sha256 = \"{hex}\"\n")).unwrap();
+        assert_eq!(cfg.auth.admin_key_sha256, Some(digest));
+        assert!(cfg.is_admin_key("admin-key"));
+        for not in ["test-a-key", "admin-key ", ""] {
+            assert!(!cfg.is_admin_key(not), "{not:?}");
+        }
+        // None given: no admin key.
+        assert!(!example().is_admin_key("admin-key"));
+        assert_eq!(example().auth.admin_key_sha256, None);
+
+        let test_a = "eb400d2e8b477a0bd03cdfdf5d89b3a7f56dabd09b4b98cf721525574bc35733";
+        let cases = [
+            (
+                format!("[auth]\nadmin_key_sha256 = \"{hex}0\"\n"),
+                "auth.admin_key_sha256: must be 64 hex digits",
+            ),
+            (
+                format!("[auth]\nadmin_key_sha256 = \"{}\"\n", test_a.to_uppercase()),
+                "auth.admin_key_sha256: is the key of account test-a",
+            ),
+            (
+                format!(
+                    "[auth]\nkeys = false\nadmin_key_sha256 = \"{hex}\"\n{TOKENS}jwks_file = \"/a\"\n"
+                ),
+                "auth.admin_key_sha256: needs auth.keys = true",
+            ),
+        ];
+        for (auth, text) in cases {
+            let err = with_auth(&auth).unwrap_err();
+            assert_eq!(err.to_string(), text, "{auth}");
         }
     }
 

@@ -3,7 +3,7 @@
 
 //! The caller a request's `Authorization: Bearer` stands for: a key of `[[accounts]]` (key
 //! mode, environment `default`) or a signed token (token mode). A key is tried first; a
-//! deployment turns the keys off.
+//! deployment turns the keys off. An admin call needs the admin key or an admin token.
 
 use std::fmt;
 use std::time::SystemTime;
@@ -38,6 +38,15 @@ impl fmt::Display for Refused {
             Self::Token(e) => e.fmt(f),
         }
     }
+}
+
+/// Who an admin call is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admin {
+    /// Key mode's admin key: the call names the account.
+    Key,
+    /// A token of Golem's own services, for the account of its claim.
+    Token { account: String },
 }
 
 /// The value of `Authorization: Bearer <value>`; None without one or with another scheme.
@@ -86,5 +95,26 @@ impl Auth {
         tokens
             .sandbox_caller(token, now, cfg)
             .map_err(Refused::Token)
+    }
+
+    /// The caller of an admin call with `bearer`, checked at `now`: the admin key of key mode,
+    /// else a token whose `sub` is the admin subject. No account key or agent token passes.
+    pub fn admin(
+        &self,
+        cfg: &ServerConfig,
+        bearer: Option<&str>,
+        now: SystemTime,
+    ) -> Result<Admin, Refused> {
+        if bearer.is_some_and(|key| cfg.is_admin_key(key)) {
+            return Ok(Admin::Key);
+        }
+        let Some(tokens) = &self.tokens else {
+            return Err(Refused::Key);
+        };
+        let token = bearer.ok_or(Refused::NoToken)?;
+        let claims = tokens.verify_admin(token, now).map_err(Refused::Token)?;
+        Ok(Admin::Token {
+            account: claims.account,
+        })
     }
 }

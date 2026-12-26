@@ -3,7 +3,8 @@
 
 //! The HTTP API under `/v1`: JSON in and out, a bearer key per account or a signed token per
 //! call, and an `Idempotency-Key` on any call that changes state. Every `Service` call blocks, so
-//! each runs in `spawn_blocking`, and so does a token check, which can reload the JWKS.
+//! each runs in `spawn_blocking`, and so does a token check, which can reload the JWKS. The admin
+//! routes under `/v1/admin` are outside the gate and check their own caller.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -13,10 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{self, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -25,9 +26,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use wasmkernel_sandbox::{Exit, StateView};
 
-use crate::auth::{self, Auth};
+use crate::auth::{self, Admin, Auth};
 use crate::b64;
-use crate::caller::Caller;
+use crate::caller::{Caller, DEFAULT_ENVIRONMENT};
 use crate::config::Network;
 use crate::hosts::Updated;
 use crate::idempotency::{self, Answer, Begin, Store};
@@ -114,7 +115,7 @@ pub async fn serve(
 }
 
 fn app(service: Arc<Service>, auth: Arc<Auth>) -> (Router, Arc<Detached>) {
-    let store = Store::new(&service.config().state_dir);
+    let store = service.idempotency().clone();
     let detached = Arc::new(Detached::default());
     let app = App {
         service,
@@ -132,9 +133,13 @@ fn app(service: Arc<Service>, auth: Arc<Auth>) -> (Router, Arc<Detached>) {
         .route("/v1/account", get(account))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not-found", "no such route") })
         .layer(middleware::from_fn_with_state(app.clone(), gate))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(app);
-    (router, detached)
+        .layer(DefaultBodyLimit::max(BODY_LIMIT));
+    // Added after the gate's layer, so the gate, which takes sandbox callers only, is not on it.
+    let admin = Router::new().route(
+        "/v1/admin/environments/{id}",
+        routing::delete(delete_environment),
+    );
+    (router.merge(admin).with_state(app), detached)
 }
 
 struct ApiError {
@@ -161,6 +166,16 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = json!({"error": {"kind": self.kind, "message": self.message}});
         (self.status, Json(body)).into_response()
+    }
+}
+
+impl From<auth::Refused> for ApiError {
+    fn from(refused: auth::Refused) -> ApiError {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            refused.to_string(),
+        )
     }
 }
 
@@ -214,14 +229,7 @@ async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
     let (caller, updated) = match checked.await {
         Ok(Ok((caller, Ok(updated)))) => (caller, updated),
         Ok(Ok((_, Err(e)))) => return ApiError::from(e).into_response(),
-        Ok(Err(refused)) => {
-            return ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                refused.to_string(),
-            )
-            .into_response();
-        }
+        Ok(Err(refused)) => return ApiError::from(refused).into_response(),
         Err(e) => {
             return ApiError::from(ServiceError::Internal(format!("auth failed: {e}")))
                 .into_response();
@@ -560,6 +568,38 @@ async fn keep(
 ) -> Reply {
     let saved = blocking(move || app.service.keep(&caller, &name)).await?;
     json_reply(StatusCode::OK, json!({"kept": true, "saved_bytes": saved}))
+}
+
+/// Deletes the environment `id` of the admin caller's account: the token's claim, or in key mode
+/// the query's `account`. Key mode's `default` is no token environment.
+async fn delete_environment(
+    State(app): State<App>,
+    Path(environment): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Reply {
+    let bearer = auth::bearer(&headers).map(str::to_string);
+    let (auth, service) = (app.auth.clone(), app.service.clone());
+    let admin = tokio::task::spawn_blocking(move || {
+        auth.admin(service.config(), bearer.as_deref(), SystemTime::now())
+    })
+    .await
+    .map_err(|e| ServiceError::Internal(format!("auth failed: {e}")))??;
+    let account = match admin {
+        Admin::Key => q
+            .get("account")
+            .cloned()
+            .ok_or_else(|| ApiError::bad("the query needs account=<id>"))?,
+        Admin::Token { .. } if environment == DEFAULT_ENVIRONMENT => {
+            return Err(ServiceError::BadName(format!(
+                "environment {DEFAULT_ENVIRONMENT} is reserved for key mode"
+            ))
+            .into());
+        }
+        Admin::Token { account } => account,
+    };
+    let deleted = blocking(move || app.service.delete_environment(&account, &environment)).await?;
+    json_reply(StatusCode::OK, json!({"deleted": deleted}))
 }
 
 async fn account(State(app): State<App>, Extension(caller): Extension<Caller>) -> Reply {

@@ -310,10 +310,12 @@ async fn the_stored_answer_outlives_the_router_and_is_dropped_after_a_day() {
         .unwrap()
         .unwrap()
         .path();
-    // The file name is a SHA-256 hex: the key names no path.
+    // The file name is the scope's tag and a SHA-256 hex: the key names no path.
     let stem = name.file_name().unwrap().to_str().unwrap().to_string();
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    let (tag, key) = stem.split_once('-').unwrap();
     assert!(
-        stem.len() >= 64 && stem[..64].bytes().all(|b| b.is_ascii_hexdigit()),
+        tag.len() == 32 && hex(tag) && key.len() == 64 && hex(key),
         "{stem}"
     );
 

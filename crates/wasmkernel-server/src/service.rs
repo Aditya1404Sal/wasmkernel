@@ -19,11 +19,12 @@ use wasmkernel_sandbox::{
     Who,
 };
 
-use crate::caller::Caller;
+use crate::caller::{self, Caller, check_id};
 use crate::clock::Clock;
 use crate::config::{Plan, ServerConfig};
 use crate::egress::Refusals;
 use crate::hosts::{HostLists, Updated};
+use crate::idempotency::Store;
 use crate::names;
 use crate::profiles::{ProfileKey, Profiles, Using};
 use crate::registry::{Entry, InUse, LOCAL_HOST, Registry, Reservation};
@@ -192,6 +193,7 @@ pub struct Service {
     registry: Registry,
     profiles: Profiles,
     usage: Recorder,
+    idempotency: Arc<Store>,
     /// Creates, forks and keeps past their cap checks whose entries do not show them yet.
     admitted: Mutex<Vec<Admitted>>,
     next_admitted: AtomicU64,
@@ -252,6 +254,7 @@ impl Service {
         let registry = Registry::load(cfg.state_dir.join("registry.json"));
         let profiles = Profiles::new(cfg.clone(), refusals.clone(), hosts.clone(), clock.clone());
         let usage = Recorder::new(&cfg.state_dir);
+        let idempotency = Store::new(&cfg.state_dir);
         Service {
             cfg,
             clock,
@@ -260,6 +263,7 @@ impl Service {
             registry,
             profiles,
             usage,
+            idempotency,
             admitted: Mutex::new(Vec::new()),
             next_admitted: AtomicU64::new(0),
             sizes: Mutex::new(HashMap::new()),
@@ -325,6 +329,11 @@ impl Service {
     /// Each environment's stored hosts and network, which the egress policy reads.
     pub fn hosts(&self) -> &HostLists {
         &self.hosts
+    }
+
+    /// The answers kept per `Idempotency-Key`, which the HTTP API's gate uses.
+    pub fn idempotency(&self) -> &Arc<Store> {
+        &self.idempotency
     }
 
     /// Stores the caller's hosts and network for its environment, as its plan allows; the gate
@@ -592,6 +601,51 @@ impl Service {
         self.remove(&caller.account, &caller.environment, name, None)?
             .then_some(())
             .ok_or_else(|| not_found(name))
+    }
+
+    /// Deletes every sandbox of the environment, kept ones too, as `delete` does, then its hosts
+    /// and idempotency answers; how many went. A create or fork in it meanwhile is `Busy`, and so
+    /// is the call when a sandbox is left at the end, named: a later call deletes the rest.
+    pub fn delete_environment(
+        &self,
+        account: &str,
+        environment: &str,
+    ) -> Result<u32, ServiceError> {
+        check_id("account", account)?;
+        check_id("environment", environment)?;
+        let _mark = self.registry.mark_environment(account, environment)?;
+        let (mut deleted, mut failed) = (0, Vec::new());
+        for entry in self.registry.of_environment(account, environment) {
+            match self.remove(account, environment, &entry.name, None) {
+                Ok(true) => deleted += 1,
+                // Another delete has it: `left_in` waits for its end.
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!(
+                        "wasmkernel-server: warning: the sandbox {} of account {account} \
+                         environment {environment} was not deleted: {e:?}",
+                        entry.name
+                    );
+                    failed.push(entry.name);
+                }
+            }
+        }
+        let mut left = self.registry.left_in(account, environment, DELETE_WAIT);
+        for name in failed {
+            if !left.contains(&name) {
+                left.push(name);
+            }
+        }
+        if !left.is_empty() {
+            return Err(ServiceError::Busy(format!(
+                "the environment's sandboxes {} were not deleted ({deleted} were); call again",
+                left.join(", ")
+            )));
+        }
+        let owner_key = caller::owner_key(account, environment);
+        self.hosts.forget(&owner_key);
+        self.idempotency.forget_scope(&owner_key);
+        Ok(deleted)
     }
 
     /// The sandboxes of the caller's environment by name.

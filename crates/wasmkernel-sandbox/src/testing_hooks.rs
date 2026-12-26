@@ -17,6 +17,11 @@ pub fn allocated_bytes(path: &Path) -> io::Result<u64> {
     disk::allocated_bytes(path)
 }
 
+/// The folder of the saved states of the owner `save_key` under `save_dir`.
+pub fn owner_dir(save_dir: &Path, save_key: &str) -> PathBuf {
+    store::Paths::new(save_dir).owner_dir(&store::okey(save_key))
+}
+
 /// The data disk that the saved state of the sandbox `name` of the owner `save_key` under
 /// `save_dir` restores with, found as a restore finds it; None without one.
 pub fn saved_disk(save_dir: &Path, save_key: &str, name: &str) -> Option<PathBuf> {

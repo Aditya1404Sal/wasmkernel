@@ -264,11 +264,15 @@ impl TokenVerifier {
         })
     }
 
-    /// The claims of a token of Golem's own services: `sub` is the configured admin subject.
+    /// The claims of a token of Golem's own services: `sub` is the configured admin subject, and
+    /// `account` an id `check_id` takes.
     pub fn verify_admin(&self, token: &str, now: SystemTime) -> Result<Claims, TokenError> {
         let c = self.verify(token, now)?;
         if c.sub != self.admin_subject {
             return Err(TokenError::WrongSubject);
+        }
+        if check_id("account", &c.account).is_err() {
+            return Err(TokenError::Malformed(ACCOUNT_RULE));
         }
         Ok(c)
     }
@@ -749,6 +753,19 @@ mod tests {
             v.verify_admin(&expired, at(NOW + 361)),
             Err(TokenError::Expired)
         );
+        // Its account names an owner key: an id, like a sandbox call's.
+        for bad in ["", "a:b", "a.b"] {
+            let odd = s.token(&TokenSpec {
+                sub: "service:registry".into(),
+                account: bad.into(),
+                ..spec()
+            });
+            assert_eq!(
+                v.verify_admin(&odd, at(NOW)),
+                Err(TokenError::Malformed(ACCOUNT_RULE)),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
