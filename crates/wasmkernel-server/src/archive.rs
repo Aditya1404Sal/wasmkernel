@@ -31,6 +31,8 @@ pub const ARCHIVE_TAR_LIMIT: u64 = ARCHIVE_CAP_BYTES + (64 << 20);
 pub const USER_HOME: &str = "/home/user";
 /// The pack command's exit when its path is neither a folder nor a file.
 pub const MISSING: u8 = 66;
+/// Where a push's parts wait: on the sandbox's disk, as /tmp is a tmpfs of half its RAM.
+const PARTS_ROOT: &str = "/var/tmp";
 /// The stderr an archive command keeps.
 const STDERR_KEEP: usize = 64 << 10;
 /// How much of a name an error shows.
@@ -367,8 +369,12 @@ pub fn pack_script(target: &str) -> String {
     )
 }
 
+/// Makes the parts folder, readable by `user`, and `PARTS_ROOT` when the image has none.
 fn mkdir_script(dir: &str) -> String {
-    format!("exec mkdir -m 0755 -- {}", quote(dir))
+    format!(
+        "trap - EXIT\nmkdir -p {PARTS_ROOT} && exec mkdir -m 0755 -- {}",
+        quote(dir)
+    )
 }
 
 fn rm_script(dir: &str) -> String {
@@ -392,8 +398,8 @@ pub fn failure(stderr: &[u8], exit: Exit) -> String {
 
 /// Unpacks a normalized `tar` at `target`, as `user` or, with `as_root`, as root: the output of
 /// the first command that failed, else the unpack's, which runs under `limit`. The tar goes in
-/// parts of at most the library's file cap, written as root to a fresh folder in `/tmp`, which
-/// root removes whatever the result.
+/// parts of at most the library's file cap, written as root to a fresh folder in `PARTS_ROOT`,
+/// which root removes whatever the result.
 pub fn unpack(
     sandbox: &Sandbox,
     tar: &[u8],
@@ -401,7 +407,7 @@ pub fn unpack(
     as_root: bool,
     limit: Duration,
 ) -> Result<Output, LibError> {
-    let dir = format!("/tmp/.kw-archive-{}", names::random_hex(8));
+    let dir = format!("{PARTS_ROOT}/.kw-archive-{}", names::random_hex(8));
     let unpacked = unpack_parts(sandbox, &dir, tar, target, as_root, limit);
     // An unpack as `user` cannot remove root's folder, and one killed at its limit runs no trap.
     let removed = sandbox.run(Cmd::new(rm_script(&dir)).root().fresh(), Limits::default());
@@ -885,13 +891,13 @@ mod tests {
         assert_eq!(quote("it's"), r"'it'\''s'");
         assert_eq!(quote(""), "''");
         let parts = [
-            "/tmp/.kw-archive-00/part-0000".to_string(),
-            "/tmp/.kw-archive-00/part-0001".to_string(),
+            "/var/tmp/.kw-archive-00/part-0000".to_string(),
+            "/var/tmp/.kw-archive-00/part-0001".to_string(),
         ];
         let unpack = unpack_script(&parts, "/home/user/it's");
         let want = "trap - EXIT\n\
             mkdir -p -- '/home/user/it'\\''s' && \
-            cat -- '/tmp/.kw-archive-00/part-0000' '/tmp/.kw-archive-00/part-0001' | \
+            cat -- '/var/tmp/.kw-archive-00/part-0000' '/var/tmp/.kw-archive-00/part-0001' | \
             tar -x -o -f - -C '/home/user/it'\\''s'";
         assert_eq!(unpack, want);
         let pack = pack_script("/home/user/a'b/-f/");
@@ -902,6 +908,10 @@ mod tests {
             exit 66";
         assert_eq!(pack, want);
         assert!(pack_script("/x").contains("-C '/' -- 'x'"));
+        let mkdir = mkdir_script("/var/tmp/.kw-archive-00");
+        let want =
+            "trap - EXIT\nmkdir -p /var/tmp && exec mkdir -m 0755 -- '/var/tmp/.kw-archive-00'";
+        assert_eq!(mkdir, want);
     }
 
     #[test]

@@ -1082,7 +1082,7 @@ async fn a_dotdot_archive_is_400_bad_archive_and_writes_nothing() {
     let left = run_ok(
         &t.app,
         "dots",
-        "ls -a /home/user; ls -a /home | grep -c evil; find /tmp -name '.kw-archive-*' | wc -l",
+        "ls -a /home/user; ls -a /home | grep -c evil; find /tmp /var/tmp -name '.kw-archive-*' | wc -l",
     )
     .await;
     assert_eq!(left, ".\n..\nREADME\n0\n0\n");

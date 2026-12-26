@@ -921,7 +921,7 @@ fn push_writes_as_user_unless_as_root() {
         "{e:?}"
     );
     let script = "cd /home/user && stat -c '%U %a %n' mine mine/d mine/d/f rooted/d rooted/d/f \
-        /root/theirs/d/f && find /tmp -name '.kw-archive-*' | wc -l";
+        /root/theirs/d/f && find /tmp /var/tmp -name '.kw-archive-*' | wc -l";
     let out = t.run(&a, "own", script);
     assert_eq!(out.exit, Exit::Status(0), "{out:?}");
     let want = "user 755 mine\nuser 755 mine/d\nuser 644 mine/d/f\nroot 755 rooted/d\n\
@@ -1006,7 +1006,7 @@ fn archive_commands_past_the_plans_time_limit_time_out_and_leave_no_parts() {
         "{:?}",
         started.elapsed()
     );
-    let left = "find /tmp -name '.kw-archive-*' | wc -l; pgrep -x sleep | wc -l";
+    let left = "find /tmp /var/tmp -name '.kw-archive-*' | wc -l; pgrep -x sleep | wc -l";
     assert_eq!(
         String::from_utf8_lossy(&t.run(&a, "slow", left).stdout),
         "0\n0\n"
@@ -1065,4 +1065,33 @@ fn archives_leave_the_shell_state_as_it_was() {
         let kept = if as_root { "/tmp\nr\n" } else { "/tmp\nu\n" };
         assert_eq!(String::from_utf8_lossy(&out.stdout), kept, "{who}");
     }
+}
+
+#[test]
+fn a_push_bigger_than_tmp_free_space_lands() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("full")).unwrap();
+    // /tmp is a tmpfs of half the guest's RAM: fill it to 16 MiB short of full.
+    let fill = "avail=$(df -k /tmp | awk 'NR==2 {print $4}') && \
+        head -c $(( (avail - 16384) * 1024 )) /dev/zero > /tmp/fill && \
+        df -k /tmp | awk 'NR==2 {print $4}'";
+    let out = t.run(&a, "full", fill);
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    let left_kib: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    assert!(left_kib < 32 << 10, "{left_kib} KiB left in /tmp");
+    // 32 MiB: two parts, more than /tmp has left.
+    let data: Vec<u8> = (0..32u32 << 20).map(|i| (i % 251) as u8).collect();
+    let tar = tar_of(&[("f".into(), data.clone())]);
+    let pushed = t.svc.put_archive(&a, "full", "big", tar, false);
+    assert_eq!(pushed, Ok((1, 32 << 20)));
+    let check = "sha256sum /home/user/big/f; find /tmp /var/tmp -name '.kw-archive-*' | wc -l";
+    let out = t.run(&a, "full", check);
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    let hex: String = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let want = format!("{hex}  /home/user/big/f\n0\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
 }
