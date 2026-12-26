@@ -40,7 +40,8 @@ templates = ["minimal", "python", "node", "full"]
 
 [auth]
 keys = true                                       # the accounts' Bearer keys; a deployment sets false
-# A key-mode admin key (its SHA-256 as hex, a key no account has) may delete environments:
+# A key-mode admin key (its SHA-256 as hex, a key no account has; needs keys = true) may delete
+# environments:
 # admin_key_sha256 = "<64 hex digits>"
 # Token mode: Golem signs a short EdDSA token per call, checked against its JWKS.
 # [auth.tokens]

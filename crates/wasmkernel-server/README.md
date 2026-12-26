@@ -86,11 +86,12 @@ plan's network is `open` and the token's claim is `open`; otherwise `mirrors`.
 
 ## Calling it
 
-Every call carries `Authorization: Bearer <key or token>` (see Auth modes below). A call that changes state (POST, PUT, DELETE)
-should carry an `Idempotency-Key`: the service keeps the answer to each key for 24 hours, a repeat
-of the same request gets that answer and never runs twice, a repeat of a request still running
-waits for it, and the same key on another request is `422 idempotency-key-reused`. Without the
-header a call just runs. `500` and `503` answers are not kept, so a retry can fix them.
+Every call carries `Authorization: Bearer <key or token>` (see Auth modes above). A call that
+changes state (POST, PUT, DELETE) should carry an `Idempotency-Key`: the service keeps the answer
+to each key for 24 hours, a repeat of the same request gets that answer and never runs twice, a
+repeat of a request still running waits for it, and the same key on another request is `422
+idempotency-key-reused`. Without the header a call just runs. `500` and `503` answers are not
+kept, so a retry can fix them.
 
 Create a sandbox, then run a command in it:
 
@@ -125,9 +126,10 @@ curl -sS -X POST http://127.0.0.1:7878/v1/sandboxes/demo/run \
 | `DELETE /v1/sandboxes/{name}` | | 204 |
 | `GET /v1/account` | | `{id, plan: {caps}, use: {live, kept, kept_bytes, cpus, memory_mib, disk_mib}}` |
 
-A create answers the sandbox with `hosts` and `hosts_cut` added. A sandbox is `{name, template, cpus, memory_mib, disk_mib, idle_minutes, keep, state, created_at,
-expires_at}`. Times are Unix seconds; `expires_at` is `null` for a kept sandbox. `exit.kind` is
-`status`, `signal`, `timed_out` or `interrupted`; `code` is the status or signal number, else `null`.
+A create answers the sandbox with `hosts` and `hosts_cut` added. A sandbox is `{name, template,
+cpus, memory_mib, disk_mib, idle_minutes, keep, state, created_at, expires_at}`. Times are Unix
+seconds; `expires_at` is `null` for a kept sandbox. `exit.kind` is `status`, `signal`, `timed_out`
+or `interrupted`; `code` is the status or signal number, else `null`.
 
 Errors are `{"error": {"kind", "message"}}`:
 
@@ -203,9 +205,10 @@ take the live sandboxes over the server's `max_cpus`, `max_memory_mib` or `max_d
 (bytes on disk), is `429 quota`, with the numbers in the message.
 
 Usage goes to `<state_dir>/usage/YYYY-MM-DD.jsonl` (the UTC day), one JSON line per event:
-`{"at", "event", "account", "environment", "host", "name", "cpus", "memory_mib", "disk_mib", "duration_ms"?,
-"kept_bytes"?}`, `at` in Unix seconds; `environment` is `default` in key mode and `host` is `local`, where the sandbox runs. The events are `create`, `delete`, `keep`, `run` (with its
-duration) and a `sample` of each live sandbox every minute (with a kept one's bytes).
+`{"at", "event", "account", "environment", "host", "name", "cpus", "memory_mib", "disk_mib",
+"duration_ms"?, "kept_bytes"?}`, `at` in Unix seconds; `environment` is `default` in key mode and
+`host` is `local`, where the sandbox runs. The events are `create`, `delete`, `keep`, `run` (with
+its duration) and a `sample` of each live sandbox every minute (with a kept one's bytes).
 
 A `registry.json` that does not parse is left as it is, with a copy beside it
 (`registry.json.bad-<unix seconds>`): until it is fixed, the service finds no sandbox and makes
