@@ -7,6 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,8 @@ pub(crate) struct Slot {
     jobs: Mutex<Jobs>,
     /// The last call or command end; the idle sweep counts from it.
     last_use: Mutex<Instant>,
+    /// Open `SandboxStream`s; the idle sweep passes over the sandbox while there is one.
+    streams: AtomicUsize,
     /// The parent of a sandbox a fork made, for its sidecar.
     forked_from: OnceLock<String>,
     /// The data disk the machine runs on; every use reads it here, never rebuilds it. A restart
@@ -94,6 +97,7 @@ impl Slot {
             ring: Arc::new(Ring::default()),
             jobs: Mutex::new(Jobs::default()),
             last_use: Mutex::new(Instant::now()),
+            streams: AtomicUsize::new(0),
             forked_from: OnceLock::new(),
             disk: Mutex::new(None),
         })
@@ -213,10 +217,32 @@ impl Slot {
         *lock(&self.last_use) = Instant::now();
     }
 
-    /// Unused for `idle` or longer at `now`, with no command in its table.
+    /// A new stream of the running machine, counted under the state lock as `admit` counts a
+    /// command. None while an op holds it or it does not run: look it up again.
+    pub(crate) fn open_stream(&self) -> Option<Machine> {
+        let state = self.lock();
+        let Phase::Running(machine) = &state.phase else {
+            return None;
+        };
+        if state.op.is_some() {
+            return None;
+        }
+        self.streams.fetch_add(1, Ordering::SeqCst);
+        Some(machine.clone())
+    }
+
+    /// A stream's end is a use.
+    pub(crate) fn close_stream(&self) {
+        self.streams.fetch_sub(1, Ordering::SeqCst);
+        self.touch();
+    }
+
+    /// Unused for `idle` or longer at `now`, with no command in its table and no open stream.
     pub(crate) fn idle_at(&self, now: Instant, idle: Duration) -> bool {
         let last = *lock(&self.last_use);
-        now.saturating_duration_since(last) >= idle && lock(&self.jobs).running.is_empty()
+        now.saturating_duration_since(last) >= idle
+            && lock(&self.jobs).running.is_empty()
+            && self.streams.load(Ordering::SeqCst) == 0
     }
 }
 

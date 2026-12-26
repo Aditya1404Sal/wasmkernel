@@ -114,6 +114,7 @@ mod save;
 mod shell;
 mod slot;
 mod store;
+mod stream;
 #[cfg(test)]
 mod testing;
 /// The unit tests have their own `testing` above.
@@ -124,6 +125,7 @@ pub mod testing;
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use command::{Cmd, Exit, Limits, Output, Stream, Who};
 pub use config::{Config, HostLimits, Idle, IdleAction, Kernels, MapShare, Stats};
@@ -131,6 +133,7 @@ pub use egress::{Egress, EgressRequest};
 pub use error::{Error, Limit};
 pub use names::check_name;
 pub use running::{Guard, OutputStream, Running};
+pub use stream::SandboxStream;
 pub use wasmkernel::{CpuEngine, Download, KernelSet, PinnedSet, SET_Q, SET_R, Snapshot};
 
 use command::Place;
@@ -391,6 +394,12 @@ impl Sandbox {
     /// default time limit.
     pub fn read_file(&self, path: &str, who: Who) -> Result<Vec<u8>, Error> {
         self.call(|at| command::read_file(&at, path, who))
+    }
+
+    /// A stream to TCP `port` on the guest's 127.0.0.1; no host port is opened. `ConnectRefused`
+    /// when nothing listens there, `ConnectTimedOut` when the connect does not finish in `timeout`.
+    pub fn connect(&self, port: u16, timeout: Duration) -> Result<SandboxStream, Error> {
+        self.call(|at| stream::connect(&at, port, timeout))
     }
 
     /// Saves now (zstd, caches dropped; the machine runs on): the size on disk. `Busy` while a
