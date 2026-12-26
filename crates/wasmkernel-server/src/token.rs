@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::b64;
-use crate::caller::{Caller, check_id};
+use crate::caller::{Caller, DEFAULT_ENVIRONMENT, check_id};
 use crate::config::{ConfigError, Network, ServerConfig, TokensConfig};
 use crate::jwks::Jwks;
 
@@ -61,6 +61,8 @@ pub enum TokenError {
     WrongTool,
     UnknownPlan,
     WrongSubject,
+    /// Key mode's environment: its owner key is the account id alone.
+    ReservedEnvironment,
 }
 
 impl fmt::Display for TokenError {
@@ -78,6 +80,10 @@ impl fmt::Display for TokenError {
             Self::WrongTool => write!(f, "the token's tool is not {COMPUTE_TOOL}"),
             Self::UnknownPlan => f.write_str("the token's plan is not in the config"),
             Self::WrongSubject => f.write_str("the token's subject may not make this call"),
+            Self::ReservedEnvironment => write!(
+                f,
+                "the token's environment {DEFAULT_ENVIRONMENT} is reserved for key mode"
+            ),
         }
     }
 }
@@ -244,6 +250,10 @@ impl TokenVerifier {
         }
         if check_id("environment", &c.environment).is_err() {
             return Err(TokenError::Malformed(ENVIRONMENT_RULE));
+        }
+        // Key mode's: its owner key is the account id alone, a key-mode account's sandboxes.
+        if c.environment == DEFAULT_ENVIRONMENT {
+            return Err(TokenError::ReservedEnvironment);
         }
         Ok(Caller {
             account: c.account,
@@ -701,6 +711,23 @@ mod tests {
     }
 
     #[test]
+    fn the_default_environment_is_key_modes_alone() {
+        let (v, s, _t) = verifier("default");
+        let cfg = example();
+        let caller = |environment: &str| {
+            let spec = TokenSpec {
+                environment: environment.into(),
+                ..spec()
+            };
+            v.sandbox_caller(&s.token(&spec), at(NOW), &cfg)
+        };
+        // Its owner key is the account id alone: a key-mode account's sandboxes.
+        assert_eq!(caller("default"), Err(TokenError::ReservedEnvironment));
+        assert_eq!(caller("Default").unwrap().owner_key(), "test-a:Default");
+        assert_eq!(caller("x").unwrap().owner_key(), "test-a:x");
+    }
+
+    #[test]
     fn only_the_admin_subject_is_an_admin() {
         let (v, s, _t) = verifier("admin");
         let admin = s.token(&TokenSpec {
@@ -762,6 +789,10 @@ mod tests {
             (
                 TokenError::WrongSubject,
                 "the token's subject may not make this call",
+            ),
+            (
+                TokenError::ReservedEnvironment,
+                "the token's environment default is reserved for key mode",
             ),
         ];
         for (e, text) in texts {

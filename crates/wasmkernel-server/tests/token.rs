@@ -358,6 +358,11 @@ async fn each_bad_token_is_401_with_its_reason() {
             "the token's subject may not make this call",
         ),
         (
+            "environment default",
+            tok(spec("default")),
+            "the token's environment default is reserved for key mode",
+        ),
+        (
             "an environment with a colon",
             tok(spec("x:y")),
             "the token is malformed: its environment is not 1 to 64 of A-Z a-z 0-9 _ -",

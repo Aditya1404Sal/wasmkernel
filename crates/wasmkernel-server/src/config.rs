@@ -9,6 +9,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use axum::http::Uri;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -239,7 +240,9 @@ impl RawTokens {
             (Some(file), None) => JwksSource::File(file),
             (None, Some(url)) if https_or_loopback(&url) => JwksSource::Url(url),
             (None, Some(_)) => {
-                return bad("jwks_url must be https://, or http:// to a loopback ip");
+                return bad(
+                    "jwks_url must be https:// or http:// to a loopback ip, with no user info",
+                );
             }
             _ => return bad("give exactly one of jwks_file and jwks_url"),
         };
@@ -252,24 +255,26 @@ impl RawTokens {
     }
 }
 
-/// Keys fetched over plain HTTP from another host could be anyone's.
+/// Keys fetched over plain HTTP from another host could be anyone's. Judged on the URI as the
+/// HTTP client parses it; with no user info, no `@` can put another host behind a loopback one.
 fn https_or_loopback(url: &str) -> bool {
-    if url
-        .strip_prefix("https://")
-        .is_some_and(|rest| !rest.is_empty())
-    {
-        return true;
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
+    let Ok(uri) = url.parse::<Uri>() else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split_once(']').map(|(ip, _)| ip),
-        None => Some(authority.split(':').next().unwrap_or_default()),
+    let Some(authority) = uri.authority().filter(|a| !a.as_str().contains('@')) else {
+        return false;
     };
-    host.and_then(|h| h.parse::<IpAddr>().ok())
-        .is_some_and(|ip| ip.is_loopback())
+    let host = authority.host();
+    match uri.scheme_str() {
+        Some("https") => !host.is_empty(),
+        Some("http") => {
+            let ip = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+            ip.unwrap_or(host)
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -551,12 +556,28 @@ mod tests {
 
     #[test]
     fn token_fields_are_checked() {
-        let plain = "auth.tokens: jwks_url must be https://, or http:// to a loopback ip";
+        let plain = "auth.tokens: jwks_url must be https:// or http:// to a loopback ip, with no \
+                     user info";
         let cases = [
             ("jwks_url = \"http://golem.example/jwks.json\"\n", plain),
             ("jwks_url = \"http://localhost/jwks.json\"\n", plain),
             ("jwks_url = \"http://u@127.0.0.1/jwks.json\"\n", plain),
             ("jwks_url = \"ftp://golem.example/jwks.json\"\n", plain),
+            // A client connects to the host after the last `@`: evil.example here.
+            (
+                "jwks_url = \"http://127.0.0.1:80@evil.example/jwks.json\"\n",
+                plain,
+            ),
+            ("jwks_url = \"http://[::1]@evil.example/\"\n", plain),
+            (
+                "jwks_url = \"https://user@golem.example/jwks.json\"\n",
+                plain,
+            ),
+            (
+                "jwks_url = \"https://u:p@golem.example/jwks.json\"\n",
+                plain,
+            ),
+            ("jwks_url = \"not a url\"\n", plain),
             (
                 "jwks_file = \"/a\"\nadmin_subject = \"agent:x\"\n",
                 "auth.tokens: admin_subject must not start with agent:",
@@ -572,7 +593,11 @@ mod tests {
             with_auth(empty).unwrap_err().to_string(),
             "auth.tokens: issuer is empty"
         );
-        for loopback in ["http://127.0.0.1:9000/jwks.json", "http://[::1]/jwks.json"] {
+        for loopback in [
+            "http://127.0.0.1:9000/jwks.json",
+            "http://[::1]/jwks.json",
+            "https://golem.example:8443/jwks.json?v=1",
+        ] {
             let fields = format!("jwks_url = \"{loopback}\"\n");
             let cfg = with_auth(&format!("[auth]\n{TOKENS}{fields}")).unwrap();
             assert_eq!(
