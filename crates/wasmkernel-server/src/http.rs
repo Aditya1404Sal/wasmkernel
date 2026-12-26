@@ -612,7 +612,12 @@ async fn call_http(
         }
         (None, None) => Vec::new(),
     };
-    let default = HttpCall::default();
+    let mut default = HttpCall::default();
+    // Unasked, the timeout is cut to the plan's limit; only an asked one over it is refused.
+    if let Some(plan) = app.service.config().plans.get(&caller.plan) {
+        let limit = Duration::from_secs(plan.max_time_limit_secs);
+        default.timeout = default.timeout.min(limit);
+    }
     let call = HttpCall {
         port: b.port.unwrap_or(default.port),
         method: b.method.unwrap_or(default.method),

@@ -84,8 +84,14 @@ fn auth(cfg: &ServerConfig) -> Arc<Auth> {
 }
 
 fn api() -> Api {
+    api_with(|_| {})
+}
+
+/// `api`, with `change` made to the config before the service starts.
+fn api_with(change: impl FnOnce(&mut ServerConfig)) -> Api {
     let dir = TempDir::new();
-    let cfg = config(&dir.0);
+    let mut cfg = config(&dir.0);
+    change(&mut cfg);
     let svc = Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock)));
     let app = http::router(svc.clone(), auth(&cfg));
     Api { app, svc, cfg, dir }
@@ -885,4 +891,27 @@ async fn an_http_call_is_checked_before_the_sandbox_is_looked_up() {
         (r.status, r.error_kind()),
         (StatusCode::NOT_FOUND, "not-found".into())
     );
+}
+
+#[tokio::test]
+async fn the_default_http_timeout_is_capped_at_the_plans_limit() {
+    let t = api_with(|cfg| cfg.plans.get_mut("dev").unwrap().max_time_limit_secs = 5);
+    let http = |v: Value| call("POST", "/v1/sandboxes/ghost/http").json(v);
+    // No timeout asked: 30 s cut to the plan's 5 s, so the call gets to the lookup.
+    for body in [
+        json!({"path": "/"}),
+        json!({"path": "/", "timeout_ms": 5000}),
+    ] {
+        let r = send(&t.app, http(body.clone())).await;
+        let got = (r.status, r.error_kind());
+        assert_eq!(got, (StatusCode::NOT_FOUND, "not-found".into()), "{body}");
+    }
+    // An asked timeout over the plan's limit is still refused.
+    let r = send(&t.app, http(json!({"path": "/", "timeout_ms": 5001}))).await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::BAD_REQUEST, "over-cap".into())
+    );
+    let message = r.json()["error"]["message"].as_str().unwrap().to_string();
+    assert_eq!(message, "timeout_ms 5001 is over the plan's cap of 5000");
 }
