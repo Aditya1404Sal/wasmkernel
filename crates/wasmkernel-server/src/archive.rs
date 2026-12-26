@@ -5,7 +5,7 @@
 //! pulled one, and the guest commands that unpack and pack them. Neither tar is trusted: a pushed
 //! one is the caller's, a pulled one the guest's.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read};
@@ -37,6 +37,8 @@ const PARTS_ROOT: &str = "/var/tmp";
 const STDERR_KEEP: usize = 64 << 10;
 /// How much of a name an error shows.
 const SHOWN: usize = 256;
+/// The most links one walk follows: Linux's bound before `ELOOP`.
+const MAX_HOPS: usize = 40;
 
 /// Why a pushed archive is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,12 +108,15 @@ pub struct Packed {
 /// Checks a pushed tar and writes it anew for the guest: regular files 0644, folders 0755 and
 /// symlinks, owned by 0:0, their mtimes kept; the root folder's own entry and pax global headers
 /// are left out. Refused: an absolute name, a `..` part, a symlink whose target leaves the root
-/// (by path rules from its folder), an entry at or under a path an earlier entry made a symlink,
-/// any other kind of entry, and an archive past a cap.
+/// (by path rules from its folder, through the archive's own links, once all are read), an entry
+/// at or under a path an earlier entry made a symlink, any other kind of entry, and an archive
+/// past a cap.
 pub fn normalize(tar: &[u8]) -> Result<Normalized, ArchiveError> {
     let mut archive = Archive::new(tar);
     let mut out = Builder::new(Vec::with_capacity(tar.len()));
     let mut symlinks: HashSet<Vec<u8>> = HashSet::new();
+    // Each symlink's path, target and name as shown, for the walk once all are read.
+    let mut links: Vec<(Vec<u8>, Vec<u8>, String)> = Vec::new();
     let (mut entries, mut files, mut bytes) = (0u32, 0u32, 0u64);
     for entry in archive.entries().map_err(malformed)? {
         let mut entry = entry.map_err(malformed)?;
@@ -167,14 +172,11 @@ pub fn normalize(tar: &[u8]) -> Result<Normalized, ArchiveError> {
                         "the symlink {shown} has no target or a NUL byte in it"
                     )));
                 }
-                if !stays_inside(&parts, &target) {
-                    let out = format!("{shown} -> {}", self::shown(&target));
-                    return Err(ArchiveError::Escapes(out));
-                }
                 let mut header = header(EntryType::Symlink, 0o777, mtime, 0);
                 let to = Path::new(OsStr::from_bytes(&target));
                 out.append_link(&mut header, at, to).map_err(malformed)?;
-                symlinks.insert(path);
+                symlinks.insert(path.clone());
+                links.push((path, target, shown));
             }
             _ => {
                 let size = entry.size();
@@ -198,8 +200,107 @@ pub fn normalize(tar: &[u8]) -> Result<Normalized, ArchiveError> {
             }
         }
     }
+    // A later entry can make an earlier link's target pass through it, so links are walked last.
+    let tree = Links::new(&links);
+    let mut walked = vec![Walked::No; links.len()];
+    for (i, (_, target, shown)) in links.iter().enumerate() {
+        if tree.walk(i, &mut walked, 0).is_none() {
+            let out = format!("{shown} -> {}", self::shown(target));
+            return Err(ArchiveError::Escapes(out));
+        }
+    }
     let tar = out.into_inner().map_err(malformed)?;
     Ok(Normalized { tar, files, bytes })
+}
+
+/// Where a walk is: a node of `Links`, and how many names below it, which no link is under.
+type At = (usize, usize);
+
+#[derive(Clone, Copy)]
+enum Walked {
+    No,
+    Now,
+    /// Where the link's target leads, and the links it followed on the way.
+    To(At, usize),
+}
+
+/// The archive's symlinks as a tree of their paths: a name the tree does not have holds no link,
+/// so the walk counts it, and a target is walked once, in steps of one lookup each.
+struct Links<'a> {
+    /// Each node's parent; node 0 is the root.
+    parent: Vec<usize>,
+    child: HashMap<(usize, &'a [u8]), usize>,
+    /// The link at a node, by its index.
+    link: HashMap<usize, usize>,
+    /// Each link's folder and target.
+    from: Vec<(usize, &'a [u8])>,
+}
+
+impl<'a> Links<'a> {
+    fn new(links: &'a [(Vec<u8>, Vec<u8>, String)]) -> Links<'a> {
+        let mut tree = Links {
+            parent: vec![0],
+            child: HashMap::new(),
+            link: HashMap::new(),
+            from: Vec::new(),
+        };
+        for (i, (path, target, _)) in links.iter().enumerate() {
+            let (mut folder, mut node) = (0, 0);
+            for name in path.split(|&b| b == b'/') {
+                folder = node;
+                let next = tree.parent.len();
+                node = *tree.child.entry((node, name)).or_insert(next);
+                if node == next {
+                    tree.parent.push(folder);
+                }
+            }
+            tree.link.insert(node, i);
+            tree.from.push((folder, target.as_slice()));
+        }
+        tree
+    }
+
+    /// Where link `i` leads by path rules from its folder, following the archive's links met on
+    /// the way, and how many it followed; None when a step leaves the root, on a cycle, or past
+    /// `MAX_HOPS` links (`depth` of them, nested, are being followed already).
+    fn walk(&self, i: usize, walked: &mut [Walked], depth: usize) -> Option<(At, usize)> {
+        match walked[i] {
+            Walked::To(at, hops) => return Some((at, hops)),
+            Walked::Now => return None,
+            Walked::No if depth > MAX_HOPS => return None,
+            Walked::No => walked[i] = Walked::Now,
+        }
+        let (folder, target) = self.from[i];
+        if target.first() == Some(&b'/') {
+            return None;
+        }
+        let (mut at, mut hops) = ((folder, 0), 0);
+        for name in target.split(|&b| b == b'/') {
+            match name {
+                b"" | b"." => {}
+                b".." if at.1 > 0 => at.1 -= 1,
+                b".." if at.0 == 0 => return None,
+                b".." => at = (self.parent[at.0], 0),
+                _ if at.1 > 0 => at.1 += 1,
+                name => match self.child.get(&(at.0, name)) {
+                    None => at.1 = 1,
+                    Some(&node) => match self.link.get(&node) {
+                        None => at.0 = node,
+                        Some(&j) => {
+                            let (to, more) = self.walk(j, walked, depth + 1)?;
+                            hops += 1 + more;
+                            if hops > MAX_HOPS {
+                                return None;
+                            }
+                            at = to;
+                        }
+                    },
+                },
+            }
+        }
+        walked[i] = Walked::To(at, hops);
+        Some((at, hops))
+    }
 }
 
 /// Counts a pulled tar's entries and the bytes of its regular files, within the caps.
@@ -262,23 +363,6 @@ fn at_or_under(symlinks: &HashSet<Vec<u8>>, path: &[u8]) -> bool {
             .iter()
             .enumerate()
             .any(|(at, &b)| b == b'/' && symlinks.contains(&path[..at]))
-}
-
-/// True when `target`, read from the folder of the link at `link`, stays in the root.
-fn stays_inside(link: &[&[u8]], target: &[u8]) -> bool {
-    if target.first() == Some(&b'/') {
-        return false;
-    }
-    let mut at = link.len().saturating_sub(1);
-    for part in target.split(|&b| b == b'/') {
-        match part {
-            b"" | b"." => {}
-            b".." if at == 0 => return false,
-            b".." => at -= 1,
-            _ => at += 1,
-        }
-    }
-    true
 }
 
 fn kind_name(kind: EntryType) -> String {
@@ -650,6 +734,72 @@ mod tests {
         ];
         assert_eq!(links, want);
         assert_eq!((n.files, n.bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_symlink_is_followed_through_the_archives_own_links() {
+        let chain = |n: usize| -> Vec<Vec<u8>> {
+            let mut links: Vec<_> = (0..n)
+                .map(|i| symlink(&format!("c{i}"), &format!("c{}", i + 1)))
+                .collect();
+            links.push(symlink(&format!("c{n}"), "x"));
+            links
+        };
+        let mut wrong = Vec::new();
+        for (case, entries, refused) in [
+            (
+                "through a link to the root",
+                vec![symlink("s", "."), symlink("t", "s/..")],
+                "t -> s/..",
+            ),
+            (
+                "its link later",
+                vec![symlink("t", "s/.."), symlink("s", ".")],
+                "t -> s/..",
+            ),
+            (
+                "up through a deep link",
+                vec![
+                    dir("a"),
+                    dir("a/b"),
+                    symlink("a/b/s", "../.."),
+                    symlink("t", "a/b/s/../../.."),
+                ],
+                "t -> a/b/s/../../..",
+            ),
+            (
+                "a cycle",
+                vec![symlink("a", "b"), symlink("b", "a")],
+                "a -> b",
+            ),
+            ("itself", vec![symlink("l", "l")], "l -> l"),
+            ("41 links in a row", chain(41), "c0 -> c1"),
+        ] {
+            let got = normalize(&tar_of(&entries)).map(|n| n.files);
+            if got != Err(ArchiveError::Escapes(refused.into())) {
+                wrong.push(format!("{case}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // pnpm's layout: links that pass through links inside the archive are kept.
+        let pnpm = tar_of(&[
+            file("node_modules/.pnpm/foo@1/node_modules/foo/bin/x", b"x"),
+            symlink(
+                "node_modules/.pnpm/foo@1/node_modules/bar",
+                "../../bar@2/node_modules/bar",
+            ),
+            symlink("node_modules/foo", ".pnpm/foo@1/node_modules/foo"),
+            symlink("node_modules/.bin/x", "../foo/bin/x"),
+            symlink("node_modules/.bin/up", "../foo/../../node_modules"),
+        ]);
+        assert_eq!(normalize(&pnpm).map(|n| n.files), Ok(1));
+        assert_eq!(normalize(&tar_of(&chain(40))).map(|n| n.files), Ok(0));
+        let inside = tar_of(&[
+            symlink("s", "."),
+            symlink("t", "s/x"),
+            symlink("u", "t/../s"),
+        ]);
+        assert_eq!(normalize(&inside).map(|n| n.files), Ok(0));
     }
 
     #[test]
