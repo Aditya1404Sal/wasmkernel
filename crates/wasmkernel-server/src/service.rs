@@ -19,6 +19,7 @@ use wasmkernel_sandbox::{
     Who,
 };
 
+use crate::archive::{self, ARCHIVE_TAR_LIMIT, ArchiveError};
 use crate::caller::{self, Caller, check_id};
 use crate::clock::Clock;
 use crate::config::{Plan, ServerConfig};
@@ -63,8 +64,12 @@ pub enum ServiceError {
     NothingListens(String),
     /// An `http` call's deadline came before the program's answer.
     TimedOut(String),
-    /// The program's answer is not HTTP the service reads.
+    /// The program's answer is not HTTP the service reads, or a pulled tar is not a tar.
     BadResponse(String),
+    /// An archive past a cap: its text names the cap.
+    OverLimit(String),
+    /// A pushed archive the service refuses.
+    BadArchive(String),
     /// Anything else. The text is for the log and can name host paths: `Display` shows none of it.
     Internal(String),
 }
@@ -82,13 +87,26 @@ impl fmt::Display for ServiceError {
             | Self::File(t)
             | Self::NothingListens(t)
             | Self::TimedOut(t)
-            | Self::BadResponse(t) => f.write_str(t),
+            | Self::BadResponse(t)
+            | Self::OverLimit(t)
+            | Self::BadArchive(t) => f.write_str(t),
             Self::Internal(_) => f.write_str("internal error"),
         }
     }
 }
 
 impl std::error::Error for ServiceError {}
+
+impl From<ArchiveError> for ServiceError {
+    fn from(e: ArchiveError) -> ServiceError {
+        match e {
+            ArchiveError::OverEntries | ArchiveError::OverBytes => {
+                ServiceError::OverLimit(e.to_string())
+            }
+            _ => ServiceError::BadArchive(e.to_string()),
+        }
+    }
+}
 
 impl From<SettingsError> for ServiceError {
     fn from(e: SettingsError) -> ServiceError {
@@ -364,6 +382,13 @@ impl Service {
         Ok(updated)
     }
 
+    /// An archive command's time limit: the plan's longest.
+    fn archive_limit(&self, caller: &Caller) -> Result<Duration, ServiceError> {
+        let plan = self.plan(caller)?;
+        let ms = plan.max_time_limit_secs.saturating_mul(1000);
+        Ok(settings::time_limit(Some(ms), plan)?)
+    }
+
     fn plan(&self, caller: &Caller) -> Result<&Plan, ServiceError> {
         self.cfg.plans.get(&caller.plan).ok_or_else(|| {
             ServiceError::Internal(format!(
@@ -527,6 +552,85 @@ impl Service {
         let bytes = done.map_err(|e| self.failed(&found, e))?;
         self.used(&found);
         Ok(bytes)
+    }
+
+    /// Unpacks `tar` at `path` (relative: from `user`'s home), as `user` or, with `as_root`, as
+    /// root: the regular files and their bytes. The archive is checked and rewritten first
+    /// (`archive::normalize`), so a bad one writes nothing; the unpack runs under the plan's
+    /// longest time limit.
+    pub fn put_archive(
+        &self,
+        caller: &Caller,
+        name: &str,
+        path: &str,
+        tar: Vec<u8>,
+        as_root: bool,
+    ) -> Result<(u32, u64), ServiceError> {
+        let target = archive::guest_path(path).map_err(ServiceError::BadName)?;
+        let limit = self.archive_limit(caller)?;
+        let normalized = archive::normalize(&tar)?;
+        // Gone before the parts are written: at most two whole copies at once.
+        drop(tar);
+        let found = self.find(caller, name)?;
+        let unpacked = archive::unpack(&found.sandbox, &normalized.tar, &target, as_root, limit);
+        let out = unpacked.map_err(|e| self.failed(&found, e))?;
+        self.used(&found);
+        match out.exit {
+            Exit::Status(0) => Ok((normalized.files, normalized.bytes)),
+            Exit::TimedOut => Err(ServiceError::TimedOut(format!(
+                "unpacking the archive at {path} in sandbox {name} took over the plan's {} s",
+                limit.as_secs()
+            ))),
+            exit => Err(ServiceError::File(archive::failure(&out.stderr, exit))),
+        }
+    }
+
+    /// A tar of `path` (relative: from `user`'s home), read as root: a folder's contents, or one
+    /// file; and its count of entries. The guest's tar is untrusted: it is counted, and read no
+    /// further than `ARCHIVE_TAR_LIMIT`.
+    pub fn get_archive(
+        &self,
+        caller: &Caller,
+        name: &str,
+        path: &str,
+    ) -> Result<(Vec<u8>, u32), ServiceError> {
+        let target = archive::guest_path(path).map_err(ServiceError::BadName)?;
+        let limit = self.archive_limit(caller)?;
+        let found = self.find(caller, name)?;
+        let packed = archive::pack(&found.sandbox, &target, limit);
+        let packed = packed.map_err(|e| self.failed(&found, e))?;
+        self.used(&found);
+        if packed.over {
+            return Err(ServiceError::OverLimit(format!(
+                "the archive of {path} has over {ARCHIVE_TAR_LIMIT} bytes of tar, the cap"
+            )));
+        }
+        match packed.exit {
+            Exit::Status(0) => {}
+            Exit::Status(archive::MISSING) => {
+                return Err(ServiceError::NotFound(format!(
+                    "no file or folder {path} in sandbox {name}"
+                )));
+            }
+            Exit::TimedOut => {
+                return Err(ServiceError::TimedOut(format!(
+                    "packing {path} in sandbox {name} took over the plan's {} s",
+                    limit.as_secs()
+                )));
+            }
+            exit => return Err(ServiceError::File(archive::failure(&packed.stderr, exit))),
+        }
+        let bad = |why: String| {
+            ServiceError::BadResponse(format!("sandbox {name} gave a bad tar of {path}: {why}"))
+        };
+        if let Some(why) = packed.broke {
+            return Err(bad(why));
+        }
+        let contents = archive::contents(&packed.tar).map_err(|e| match e {
+            ArchiveError::OverEntries | ArchiveError::OverBytes => e.into(),
+            e => bad(e.to_string()),
+        })?;
+        Ok((packed.tar, contents.entries))
     }
 
     /// One HTTP exchange with the program on `call.port` in the sandbox, over a stream into the

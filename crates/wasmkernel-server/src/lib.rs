@@ -3,6 +3,7 @@
 
 //! The wasmkernel sandbox service as a library, so the binary and the integration tests share it.
 
+pub mod archive;
 pub mod auth;
 pub mod b64;
 pub mod caller;

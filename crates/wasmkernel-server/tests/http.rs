@@ -13,17 +13,18 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use wasmkernel_server::archive::ARCHIVE_TAR_LIMIT;
 use wasmkernel_server::auth::Auth;
 use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::ServerConfig;
 use wasmkernel_server::http;
 use wasmkernel_server::idempotency::{self, Answer, Begin, Store};
-use wasmkernel_server::service::Service;
+use wasmkernel_server::service::{MAX_FILE_BYTES, Service};
 use wasmkernel_server::settings::Requested;
 
 struct TempDir(PathBuf);
@@ -109,6 +110,7 @@ fn kernel_api() -> Option<Api> {
 struct Reply {
     status: StatusCode,
     content_type: Option<String>,
+    headers: HeaderMap,
     body: Vec<u8>,
 }
 
@@ -178,6 +180,7 @@ async fn send(app: &Router, c: Call<'_>) -> Reply {
         .headers()
         .get("content-type")
         .map(|v| v.to_str().unwrap().to_string());
+    let headers = resp.headers().clone();
     let body = resp
         .into_body()
         .collect()
@@ -188,6 +191,7 @@ async fn send(app: &Router, c: Call<'_>) -> Reply {
     Reply {
         status,
         content_type,
+        headers,
         body,
     }
 }
@@ -914,4 +918,229 @@ async fn the_default_http_timeout_is_capped_at_the_plans_limit() {
     );
     let message = r.json()["error"]["message"].as_str().unwrap().to_string();
     assert_eq!(message, "timeout_ms 5001 is over the plan's cap of 5000");
+}
+
+/// One raw tar entry, its name copied in as it is (the tar crate refuses `..`).
+fn raw_entry(name: &str, kind: tar::EntryType, data: &[u8], link: &str) -> Vec<u8> {
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(kind);
+    h.set_mode(0o644);
+    h.set_size(data.len() as u64);
+    let old = h.as_old_mut();
+    old.name[..name.len()].copy_from_slice(name.as_bytes());
+    old.linkname[..link.len()].copy_from_slice(link.as_bytes());
+    h.set_cksum();
+    let mut out = h.as_bytes().to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().next_multiple_of(512), 0);
+    out
+}
+
+/// The entries and the end of the archive.
+fn tar_of(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = entries.concat();
+    out.extend_from_slice(&[0; 1024]);
+    out
+}
+
+fn tar_file(name: &str, data: &[u8]) -> Vec<u8> {
+    raw_entry(name, tar::EntryType::Regular, data, "")
+}
+
+#[tokio::test]
+async fn an_archive_over_the_cap_names_the_cap() {
+    let t = api();
+    // Checked before the sandbox is looked up: `ghost` does not exist.
+    let put = |body: Vec<u8>| call("PUT", "/v1/sandboxes/ghost/archive?path=x").raw(body);
+    let many: Vec<_> = (0..20_001)
+        .map(|i| tar_file(&format!("f{i}"), b""))
+        .collect();
+    let mut big = tar::Header::new_gnu();
+    big.set_path("big").unwrap();
+    big.set_size((256 << 20) + 1);
+    big.set_cksum();
+    for (case, body, message) in [
+        (
+            "entries",
+            tar_of(&many),
+            "the archive has over 20000 entries, the cap",
+        ),
+        (
+            "bytes",
+            big.as_bytes().to_vec(),
+            "the archive has over 268435456 bytes, the cap",
+        ),
+    ] {
+        let r = send(&t.app, put(body)).await;
+        assert_eq!(
+            (r.status, r.error_kind()),
+            (StatusCode::BAD_REQUEST, "over-cap".into()),
+            "{case}"
+        );
+        assert_eq!(r.json()["error"]["message"], message, "{case}");
+    }
+    let r = send(&t.app, put(tar_of(&many[..20_000]))).await;
+    assert_eq!(
+        r.status,
+        StatusCode::NOT_FOUND,
+        "20000 entries are within the cap"
+    );
+}
+
+#[tokio::test]
+async fn only_the_archive_route_takes_a_body_over_the_body_limit() {
+    let t = api();
+    // The gate's limit for every other route: a file at the library's cap as base64, and room.
+    let body_limit = MAX_FILE_BYTES / 3 * 4 + (1 << 20);
+    let archive_limit = usize::try_from(ARCHIVE_TAR_LIMIT).unwrap();
+    // Zeros: an empty tar, and pages that are never touched until read.
+    let r = send(
+        &t.app,
+        call("PUT", "/v1/sandboxes/ghost/files?path=f").raw(vec![0; body_limit + 1]),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::PAYLOAD_TOO_LARGE, "over-cap".into())
+    );
+    let message = format!("the request body is over the limit of {body_limit} bytes");
+    assert_eq!(r.json()["error"]["message"], message.as_str());
+    let archive = || call("PUT", "/v1/sandboxes/ghost/archive?path=x");
+    let r = send(&t.app, archive().raw(vec![0; body_limit + 1])).await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::NOT_FOUND, "not-found".into())
+    );
+    let r = send(&t.app, archive().raw(vec![0; archive_limit + 1])).await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::PAYLOAD_TOO_LARGE, "over-cap".into())
+    );
+    let message = format!("the request body is over the limit of {archive_limit} bytes");
+    assert_eq!(r.json()["error"]["message"], message.as_str());
+}
+
+#[tokio::test]
+async fn an_archive_path_must_name_something() {
+    let t = api();
+    for (method, target, kind) in [
+        ("PUT", "/v1/sandboxes/ghost/archive", "bad-name"),
+        ("PUT", "/v1/sandboxes/ghost/archive?path=", "bad-name"),
+        ("GET", "/v1/sandboxes/ghost/archive?path=a%00b", "bad-name"),
+        ("GET", "/v1/sandboxes/ghost/archive", "bad-name"),
+        (
+            "PUT",
+            "/v1/sandboxes/ghost/archive?path=x&as_root=yes",
+            "out-of-range",
+        ),
+    ] {
+        let r = send(&t.app, call(method, target).raw(tar_of(&[]))).await;
+        let got = (r.status, r.error_kind());
+        assert_eq!(
+            got,
+            (StatusCode::BAD_REQUEST, kind.into()),
+            "{method} {target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_dotdot_archive_is_400_bad_archive_and_writes_nothing() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "dots"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let link = raw_entry("l", tar::EntryType::Symlink, b"", "../../etc");
+    for (case, tar, named) in [
+        (
+            "../",
+            tar_of(&[tar_file("ok.txt", b"ok"), tar_file("../evil.txt", b"evil")]),
+            "../evil.txt",
+        ),
+        (
+            "a symlink out",
+            tar_of(&[tar_file("ok.txt", b"ok"), link]),
+            "l -> ../../etc",
+        ),
+    ] {
+        let r = send(
+            &t.app,
+            call("PUT", "/v1/sandboxes/dots/archive?path=t").raw(tar),
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.error_kind()),
+            (StatusCode::BAD_REQUEST, "bad-archive".into()),
+            "{case}"
+        );
+        let message = r.json()["error"]["message"].as_str().unwrap().to_string();
+        assert!(message.contains(named), "{case}: {message}");
+    }
+    let left = run_ok(
+        &t.app,
+        "dots",
+        "ls -a /home/user; ls -a /home | grep -c evil; find /tmp -name '.kw-archive-*' | wc -l",
+    )
+    .await;
+    assert_eq!(left, ".\n..\nREADME\n0\n0\n");
+}
+
+#[tokio::test]
+async fn an_archive_round_trips_over_http() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "arc"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    // A folder of mode 0700 in the archive: pushed, it is 0755 whatever the archive says.
+    let mut folder = tar::Header::new_gnu();
+    folder.set_entry_type(tar::EntryType::Directory);
+    folder.set_path("e").unwrap();
+    folder.set_mode(0o700);
+    folder.set_size(0);
+    folder.set_mtime(0);
+    folder.set_cksum();
+    let tar = tar_of(&[
+        tar_file("a", b"12"),
+        tar_file("b/c", b"345"),
+        folder.as_bytes().to_vec(),
+        raw_entry("l", tar::EntryType::Symlink, b"", "a"),
+    ]);
+    let r = send(
+        &t.app,
+        call("PUT", "/v1/sandboxes/arc/archive?path=t")
+            .idem("push-1")
+            .raw(tar),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json(), json!({"files": 2, "bytes": 5}));
+    let made = run_ok(
+        &t.app,
+        "arc",
+        "cd /home/user/t && stat -c '%a %U %n' e a b/c && readlink l",
+    )
+    .await;
+    assert_eq!(made, "755 user e\n644 user a\n644 user b/c\na\n");
+    let r = send(&t.app, call("GET", "/v1/sandboxes/arc/archive?path=t")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.content_type.as_deref(), Some("application/x-tar"));
+    // `./`, `./a`, `./b/`, `./b/c`, `./e/` and `./l`.
+    assert_eq!(
+        r.headers.get("x-entries").map(|v| v.to_str().unwrap()),
+        Some("6")
+    );
+    let mut archive = tar::Archive::new(r.body.as_slice());
+    let mut names: Vec<String> = archive
+        .entries()
+        .unwrap()
+        .map(|e| String::from_utf8(e.unwrap().path_bytes().into_owned()).unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["./", "./a", "./b/", "./b/c", "./e/", "./l"]);
 }

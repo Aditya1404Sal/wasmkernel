@@ -3,7 +3,9 @@
 
 //! The service's sandbox operations on the real kernel: each test has its own `state_dir`.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,7 +13,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use wasmkernel_sandbox::{Cmd, Exit, Limits, Opened};
+use wasmkernel_server::archive::ARCHIVE_TAR_LIMIT;
 use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{Clock, ManualClock, SystemClock};
 use wasmkernel_server::config::{Network, ServerConfig};
@@ -827,4 +831,238 @@ fn a_program_that_never_answers_or_never_reads_ends_by_the_timeout() {
     }
     // The sandbox still answers.
     assert_eq!(t.run(&a, "mute", "echo up").stdout, b"up\n");
+}
+
+/// A tar of `(name, data)` files.
+fn tar_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for (name, data) in files {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o644);
+        h.set_size(data.len() as u64);
+        b.append_data(&mut h, name, data.as_slice()).unwrap();
+    }
+    b.into_inner().unwrap()
+}
+
+/// The regular files of a tar by name, without a leading `./`.
+fn files_of(tar: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut archive = tar::Archive::new(tar);
+    let mut files = BTreeMap::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            continue;
+        }
+        let name = String::from_utf8(entry.path_bytes().into_owned()).unwrap();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        files.insert(name.trim_start_matches("./").to_string(), data);
+    }
+    files
+}
+
+#[test]
+fn push_build_pull_round_trip() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("build")).unwrap();
+    let mut files: Vec<(String, Vec<u8>)> = (0..500)
+        .map(|i| {
+            (
+                format!("src/f{i:03}.txt"),
+                format!("source {i}\n").into_bytes(),
+            )
+        })
+        .collect();
+    let build = "mkdir -p out\nfor f in src/*; do { cat \"$f\"; printf %s -built; } > \"out/${f#src/}\"; done\n";
+    files.push(("build.sh".into(), build.into()));
+    let bytes = files.iter().map(|(_, data)| data.len() as u64).sum();
+    let pushed = t
+        .svc
+        .put_archive(&a, "build", "proj", tar_of(&files), false);
+    assert_eq!(pushed, Ok((501, bytes)));
+    // `run` is root's unless asked, and root's home is /root: the build runs as `user`.
+    let build = RunRequest {
+        as_user: true,
+        ..cmd("cd proj && sh build.sh")
+    };
+    let out = t.svc.run(&a, "build", build).unwrap();
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    let (tar, entries) = t.svc.get_archive(&a, "build", "proj/out").unwrap();
+    assert_eq!(entries, 501, "the folder and its 500 files");
+    let got = files_of(&tar);
+    assert_eq!(got.len(), 500);
+    for i in 0..500 {
+        let want = format!("source {i}\n-built");
+        let name = format!("f{i:03}.txt");
+        assert_eq!(
+            got.get(&name).map(Vec::as_slice),
+            Some(want.as_bytes()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn push_writes_as_user_unless_as_root() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("own")).unwrap();
+    let tar = tar_of(&[("d/f".into(), b"x".to_vec())]);
+    let push = |path: &str, as_root| t.svc.put_archive(&a, "own", path, tar.clone(), as_root);
+    assert_eq!(push("mine", false), Ok((1, 1)));
+    // A relative path is from `user`'s home as root too.
+    assert_eq!(push("rooted", true), Ok((1, 1)));
+    assert_eq!(push("/root/theirs", true), Ok((1, 1)));
+    let e = push("/root/not-yours", false).unwrap_err();
+    assert!(
+        matches!(&e, ServiceError::File(why) if why.contains("Permission denied")),
+        "{e:?}"
+    );
+    let script = "cd /home/user && stat -c '%U %a %n' mine mine/d mine/d/f rooted/d rooted/d/f \
+        /root/theirs/d/f && find /tmp -name '.kw-archive-*' | wc -l";
+    let out = t.run(&a, "own", script);
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    let want = "user 755 mine\nuser 755 mine/d\nuser 644 mine/d/f\nroot 755 rooted/d\n\
+        root 644 rooted/d/f\nroot 644 /root/theirs/d/f\n0\n";
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+}
+
+#[test]
+fn pull_of_a_file_and_of_a_missing_path() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("pull")).unwrap();
+    let out = t.run(
+        &a,
+        "pull",
+        "mkdir -p /home/user/notes && printf one > /home/user/notes/one.txt",
+    );
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    let (tar, entries) = t.svc.get_archive(&a, "pull", "notes/one.txt").unwrap();
+    assert_eq!(entries, 1);
+    let want = BTreeMap::from([("one.txt".to_string(), b"one".to_vec())]);
+    assert_eq!(files_of(&tar), want);
+    let e = t.svc.get_archive(&a, "pull", "notes/none").unwrap_err();
+    let missing = "no file or folder notes/none in sandbox pull";
+    assert_eq!(e, ServiceError::NotFound(missing.into()));
+    let e = t.svc.get_archive(&a, "pull", "notes/one.txt/").unwrap_err();
+    assert!(matches!(e, ServiceError::NotFound(_)), "{e:?}");
+}
+
+#[test]
+fn a_64_mib_pull_is_not_cut_by_the_output_cap() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("big")).unwrap();
+    let out = t.run(
+        &a,
+        "big",
+        "head -c 67108864 /dev/urandom > /root/big && sha256sum /root/big",
+    );
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let sum = text.split_whitespace().next().unwrap().to_string();
+    let (tar, entries) = t.svc.get_archive(&a, "big", "/root/big").unwrap();
+    assert_eq!(entries, 1);
+    let files = files_of(&tar);
+    let big = &files["big"];
+    assert_eq!(big.len(), 64 << 20);
+    let hex: String = Sha256::digest(big)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(hex, sum);
+}
+
+#[test]
+fn archive_commands_past_the_plans_time_limit_time_out_and_leave_no_parts() {
+    let Some(t) = setup_with(|cfg| cfg.plans.get_mut("dev").unwrap().max_time_limit_secs = 1)
+    else {
+        return;
+    };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("slow")).unwrap();
+    // A `tar` that never ends: each archive command runs into the plan's limit of 1 s.
+    let stuck = "rm /bin/tar && printf '#!/bin/sh\\nexec sleep 30\\n' > /bin/tar && \
+        chmod 755 /bin/tar && mkdir /home/user/d";
+    let out = t.run(&a, "slow", stuck);
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    let started = Instant::now();
+    let tar = tar_of(&[("f".into(), b"x".to_vec())]);
+    let e = t.svc.put_archive(&a, "slow", "d", tar, false).unwrap_err();
+    let timed_out = "unpacking the archive at d in sandbox slow took over the plan's 1 s";
+    assert_eq!(e, ServiceError::TimedOut(timed_out.into()));
+    let e = t
+        .svc
+        .get_archive(&a, "slow", "d")
+        .map(|(tar, n)| (tar.len(), n))
+        .unwrap_err();
+    let timed_out = "packing d in sandbox slow took over the plan's 1 s";
+    assert_eq!(e, ServiceError::TimedOut(timed_out.into()));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    let left = "find /tmp -name '.kw-archive-*' | wc -l; pgrep -x sleep | wc -l";
+    assert_eq!(
+        String::from_utf8_lossy(&t.run(&a, "slow", left).stdout),
+        "0\n0\n"
+    );
+}
+
+#[test]
+fn a_pull_past_the_tar_limit_is_over_cap_and_is_not_read_to_its_end() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("huge")).unwrap();
+    // Sparse: 1 GiB of tar to write, of which the service reads the limit and one byte.
+    assert_eq!(
+        t.run(&a, "huge", "truncate -s 1G /root/z").exit,
+        Exit::Status(0)
+    );
+    let e = t
+        .svc
+        .get_archive(&a, "huge", "/root/z")
+        .map(|(tar, n)| (tar.len(), n))
+        .unwrap_err();
+    let over = format!("the archive of /root/z has over {ARCHIVE_TAR_LIMIT} bytes of tar, the cap");
+    assert_eq!(e, ServiceError::OverLimit(over));
+    // The tar was killed: the sandbox takes the next command at once.
+    assert_eq!(t.run(&a, "huge", "pgrep -x tar | wc -l").stdout, b"0\n");
+}
+
+#[test]
+fn archives_leave_the_shell_state_as_it_was() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("state")).unwrap();
+    let as_user = |script: &str| RunRequest {
+        as_user: true,
+        ..cmd(script)
+    };
+    for (who, setup, as_root) in [
+        ("user", as_user("cd /tmp && export KEPT=u"), false),
+        ("root", cmd("cd /tmp && export KEPT=r"), true),
+    ] {
+        assert_eq!(
+            t.svc.run(&a, "state", setup).unwrap().exit,
+            Exit::Status(0),
+            "{who}"
+        );
+        let tar = tar_of(&[("f".into(), b"x".to_vec())]);
+        assert_eq!(
+            t.svc.put_archive(&a, "state", "d", tar, as_root),
+            Ok((1, 1)),
+            "{who}"
+        );
+        assert!(t.svc.get_archive(&a, "state", "d").is_ok(), "{who}");
+        let check = "pwd; echo $KEPT";
+        let request = if as_root { cmd(check) } else { as_user(check) };
+        let out = t.svc.run(&a, "state", request).unwrap();
+        let kept = if as_root { "/tmp\nr\n" } else { "/tmp\nu\n" };
+        assert_eq!(String::from_utf8_lossy(&out.stdout), kept, "{who}");
+    }
 }

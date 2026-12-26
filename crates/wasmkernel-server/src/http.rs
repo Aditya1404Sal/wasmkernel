@@ -26,6 +26,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use wasmkernel_sandbox::{Exit, StateView};
 
+use crate::archive::ARCHIVE_TAR_LIMIT;
 use crate::auth::{self, Admin, Auth};
 use crate::b64;
 use crate::caller::{Caller, DEFAULT_ENVIRONMENT};
@@ -41,6 +42,8 @@ use crate::settings::Requested;
 /// A request body: a file or stdin at the library's cap, as base64 when it is stdin, and room for
 /// the rest of a run's JSON. axum's own default of 2 MB is too small for either.
 const BODY_LIMIT: usize = MAX_FILE_BYTES / 3 * 4 + (1 << 20);
+/// The body of the archive route: a raw tar at the archive caps.
+const ARCHIVE_BODY_LIMIT: usize = ARCHIVE_TAR_LIMIT as usize;
 
 #[derive(Clone)]
 struct App {
@@ -132,6 +135,12 @@ fn app(service: Arc<Service>, auth: Arc<Auth>) -> (Router, Arc<Detached>) {
         .route("/v1/sandboxes/{name}/fork", post(fork))
         .route("/v1/sandboxes/{name}/keep", post(keep))
         .route("/v1/sandboxes/{name}/http", post(call_http))
+        .route(
+            "/v1/sandboxes/{name}/archive",
+            get(get_archive)
+                .put(put_archive)
+                .layer(DefaultBodyLimit::max(ARCHIVE_BODY_LIMIT)),
+        )
         .route("/v1/account", get(account))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not-found", "no such route") })
         .layer(middleware::from_fn_with_state(app.clone(), gate))
@@ -198,6 +207,8 @@ impl From<ServiceError> for ApiError {
             E::NothingListens(_) => (StatusCode::BAD_GATEWAY, "nothing-listens"),
             E::TimedOut(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
             E::BadResponse(_) => (StatusCode::BAD_GATEWAY, "bad-response"),
+            E::OverLimit(_) => (StatusCode::BAD_REQUEST, "over-cap"),
+            E::BadArchive(_) => (StatusCode::BAD_REQUEST, "bad-archive"),
             E::Internal(detail) => {
                 // The detail can name host paths: it goes to the log, never to the client.
                 eprintln!("wasmkernel-server: internal error: {detail}");
@@ -206,6 +217,19 @@ impl From<ServiceError> for ApiError {
         };
         // `Display` of `Internal` is already generic.
         ApiError::new(status, kind, e.to_string())
+    }
+}
+
+/// The most bytes the gate reads of a request's body: the archive route's own limit for a push,
+/// else `BODY_LIMIT`.
+fn body_limit(method: &Method, path: &str) -> usize {
+    let archive = path
+        .strip_prefix("/v1/sandboxes/")
+        .and_then(|rest| rest.strip_suffix("/archive"))
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'));
+    match archive && *method == Method::PUT {
+        true => ARCHIVE_BODY_LIMIT,
+        false => BODY_LIMIT,
     }
 }
 
@@ -240,12 +264,13 @@ async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
                 .into_response();
         }
     };
+    let limit = body_limit(req.method(), req.uri().path());
     let (mut parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
+    let Ok(bytes) = to_bytes(body, limit).await else {
         return ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "over-cap",
-            format!("the request body is over the limit of {BODY_LIMIT} bytes"),
+            format!("the request body is over the limit of {limit} bytes"),
         )
         .into_response();
     };
@@ -561,6 +586,39 @@ async fn read_file(
     Ok(([(CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }
 
+/// Unpacks the raw tar body at `path`; as root with `as_root=true`.
+async fn put_archive(
+    State(app): State<App>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Reply {
+    let path = q.get("path").cloned().unwrap_or_default();
+    let as_root = match q.get("as_root").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(ApiError::bad("as_root must be true or false")),
+    };
+    let tar = Vec::from(body);
+    let (files, bytes) =
+        blocking(move || app.service.put_archive(&caller, &name, &path, tar, as_root)).await?;
+    json_reply(StatusCode::OK, json!({"files": files, "bytes": bytes}))
+}
+
+/// A tar of `path`, with its count of entries in `X-Entries`.
+async fn get_archive(
+    State(app): State<App>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Reply {
+    let path = q.get("path").cloned().unwrap_or_default();
+    let (tar, entries) = blocking(move || app.service.get_archive(&caller, &name, &path)).await?;
+    let entries = [("x-entries", entries.to_string())];
+    Ok(([(CONTENT_TYPE, "application/x-tar")], entries, tar).into_response())
+}
+
 #[derive(Deserialize)]
 struct ForkBody {
     new_name: Option<String>,
@@ -712,6 +770,8 @@ mod tests {
             (ServiceError::NothingListens(s("x")), 502, "nothing-listens"),
             (ServiceError::TimedOut(s("x")), 504, "timeout"),
             (ServiceError::BadResponse(s("x")), 502, "bad-response"),
+            (ServiceError::OverLimit(s("x")), 400, "over-cap"),
+            (ServiceError::BadArchive(s("x")), 400, "bad-archive"),
         ];
         for (e, status, kind) in cases {
             let a = ApiError::from(e);
@@ -744,6 +804,27 @@ mod tests {
     #[test]
     fn the_body_limit_carries_a_file_at_the_cap_as_base64() {
         assert!(BODY_LIMIT > MAX_FILE_BYTES.div_ceil(3) * 4);
+    }
+
+    #[test]
+    fn the_archive_route_has_its_own_body_limit() {
+        let archive = usize::try_from(crate::archive::ARCHIVE_TAR_LIMIT).unwrap();
+        for (method, path, want) in [
+            (Method::PUT, "/v1/sandboxes/a/archive", archive),
+            (Method::PUT, "/v1/sandboxes/a.b-c/archive", archive),
+            (Method::GET, "/v1/sandboxes/a/archive", BODY_LIMIT),
+            (Method::PUT, "/v1/sandboxes/a/files", BODY_LIMIT),
+            (Method::PUT, "/v1/sandboxes//archive", BODY_LIMIT),
+            (Method::PUT, "/v1/sandboxes/a/b/archive", BODY_LIMIT),
+            (Method::PUT, "/v1/sandboxes/a/archive/", BODY_LIMIT),
+            (Method::POST, "/v1/sandboxes/a/archive", BODY_LIMIT),
+        ] {
+            assert_eq!(body_limit(&method, path), want, "{method} {path}");
+        }
+        // An archive at the caps fits: each entry's header and padding, and the end.
+        let entries = u64::from(crate::archive::ARCHIVE_CAP_ENTRIES);
+        let most = crate::archive::ARCHIVE_CAP_BYTES + entries * 1024 + 1024;
+        assert!(crate::archive::ARCHIVE_TAR_LIMIT > most);
     }
 
     #[test]

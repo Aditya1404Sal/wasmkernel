@@ -12,7 +12,12 @@ use crate::service::ServiceError;
 
 /// `sb-` and 8 random lowercase hex digits.
 pub fn generate() -> String {
-    let mut bytes = [0u8; 4];
+    format!("sb-{}", random_hex(4))
+}
+
+/// `n` (at most 32) random bytes as lowercase hex.
+pub fn random_hex(n: usize) -> String {
+    let mut bytes = vec![0u8; n];
     if getrandom::fill(&mut bytes).is_err() {
         // No random source: a counter and the time still give names that seldom clash, and a
         // clash is retried by the caller.
@@ -25,10 +30,12 @@ pub fn generate() -> String {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         );
-        bytes.copy_from_slice(&Sha256::digest(seed.as_bytes())[..4]);
+        let digest = Sha256::digest(seed.as_bytes());
+        for (b, d) in bytes.iter_mut().zip(digest.iter()) {
+            *b = *d;
+        }
     }
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!("sb-{hex}")
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The library's rule: 1 to 63 of `a-z 0-9 . _ -`, the first a letter or a digit.
