@@ -17,10 +17,11 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::ServerConfig;
 use wasmkernel_server::http;
-use wasmkernel_server::idempotency::{self, Begin, Store};
+use wasmkernel_server::idempotency::{self, Answer, Begin, Store};
 use wasmkernel_server::service::Service;
 use wasmkernel_server::settings::Requested;
 
@@ -45,8 +46,20 @@ impl Drop for TempDir {
 
 struct Api {
     app: Router,
+    /// The service behind `app`, for calls key mode cannot make.
+    svc: Arc<Service>,
     cfg: ServerConfig,
     dir: TempDir,
+}
+
+impl Api {
+    /// test-a's caller in `environment`.
+    fn caller(&self, environment: &str) -> Caller {
+        Caller {
+            environment: environment.into(),
+            ..Caller::from_account(&self.cfg.accounts[0], &self.cfg)
+        }
+    }
 }
 
 const KEY_A: &str = "test-a-key";
@@ -67,8 +80,9 @@ fn config(dir: &Path) -> ServerConfig {
 fn api() -> Api {
     let dir = TempDir::new();
     let cfg = config(&dir.0);
-    let app = http::router(Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock))));
-    Api { app, cfg, dir }
+    let svc = Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock)));
+    let app = http::router(svc.clone());
+    Api { app, svc, cfg, dir }
 }
 
 /// An API for a test that starts sandboxes; None after the skip line without a kernel.
@@ -588,7 +602,7 @@ async fn a_keyed_request_in_flight_at_shutdown_keeps_its_answer() {
     let dir = TempDir::new();
     let cfg = config(&dir.0);
     let svc = Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock)));
-    let (s, a) = (svc.clone(), cfg.accounts[0].clone());
+    let (s, a) = (svc.clone(), Caller::from_account(&cfg.accounts[0], &cfg));
     let made = tokio::task::spawn_blocking(move || {
         s.create(
             &a,
@@ -641,4 +655,94 @@ async fn a_keyed_request_in_flight_at_shutdown_keeps_its_answer() {
     assert_eq!(answer.status, 200, "{text}");
     let v: Value = serde_json::from_slice(&answer.body).unwrap();
     assert_eq!(v["exit"], json!({"kind": "status", "code": 0}), "{text}");
+}
+
+#[tokio::test]
+async fn idempotency_keys_are_per_environment() {
+    let Some(t) = kernel_api() else { return };
+    let body = br#"{}"#;
+    let hash = idempotency::request_hash("POST", "/v1/sandboxes", body);
+    // Key mode: the gate keeps the answer under the scope of `default`, the account id.
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes")
+            .idem("same")
+            .raw(body.to_vec()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let store = Store::new(&t.cfg.state_dir);
+    let Begin::Replay(kept) = store.begin("test-a", "same", &hash).await else {
+        panic!("the gate kept no answer under test-a");
+    };
+    assert_eq!(kept.body, r.body);
+    let mut names = vec![r.json()["name"].as_str().unwrap().to_string()];
+
+    // x and y, which key mode cannot name: the gate's steps, with the same key and request.
+    for env in ["x", "y"] {
+        let c = t.caller(env);
+        let Begin::Run(first) = store.begin(&c.owner_key(), "same", &hash).await else {
+            panic!("the key in {env} must run its own request");
+        };
+        let svc = t.svc.clone();
+        let made = tokio::task::spawn_blocking(move || svc.create(&c, Requested::default()));
+        let name = made.await.unwrap().unwrap().name;
+        let answer = Answer {
+            status: 201,
+            content_type: None,
+            body: name.clone().into_bytes(),
+        };
+        first.finish(&answer).await;
+        names.push(name);
+    }
+    for (env, name) in ["x", "y"].into_iter().zip(&names[1..]) {
+        let Begin::Replay(a) = store.begin(&t.caller(env).owner_key(), "same", &hash).await else {
+            panic!("no answer in {env}");
+        };
+        assert_eq!(a.body, name.as_bytes(), "{env}");
+    }
+    // Three sandboxes, one in each environment.
+    for (env, name) in ["default", "x", "y"].into_iter().zip(&names) {
+        let listed: Vec<String> = t
+            .svc
+            .list(&t.caller(env))
+            .unwrap()
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(listed, std::slice::from_ref(name), "{env}");
+    }
+    assert!(names[0] != names[1] && names[1] != names[2] && names[0] != names[2]);
+}
+
+#[tokio::test]
+async fn usage_lines_name_the_environment_and_host() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "u"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let (svc, x) = (t.svc.clone(), t.caller("x"));
+    let asked = Requested {
+        name: Some("u".into()),
+        ..Default::default()
+    };
+    let made = tokio::task::spawn_blocking(move || svc.create(&x, asked));
+    made.await.unwrap().unwrap();
+
+    let mut lines = Vec::new();
+    for file in fs::read_dir(t.dir.0.join("usage")).unwrap() {
+        let text = fs::read_to_string(file.unwrap().path()).unwrap();
+        lines.extend(text.lines().map(str::to_string));
+    }
+    // Right after the account, in this order.
+    for env in ["default", "x"] {
+        let fields = format!(
+            r#","event":"create","account":"test-a","environment":"{env}","host":"local","name":"u","#
+        );
+        let n = lines.iter().filter(|l| l.contains(&fields)).count();
+        assert_eq!(n, 1, "{env}: {lines:#?}");
+    }
 }

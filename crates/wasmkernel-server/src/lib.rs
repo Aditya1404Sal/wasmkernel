@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod b64;
+pub mod caller;
 pub mod clock;
 pub mod config;
 pub mod egress;

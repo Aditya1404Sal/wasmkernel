@@ -2,7 +2,7 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! Profiles: one library `Sandboxes` per set of sandbox settings, made on first use, with one
-//! owner per account in it.
+//! owner per (account, environment) in it, found by its owner key.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,6 +17,7 @@ use wasmkernel_sandbox::{
     Sandboxes,
 };
 
+use crate::caller;
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::egress::{self, Refusals};
@@ -87,18 +88,22 @@ struct Profile {
 }
 
 impl Profile {
-    fn owner(&self, account: &str) -> Result<Owner, LibError> {
-        if let Some(owner) = lock(&self.owners).get(account) {
+    fn owner(&self, owner_key: &str) -> Result<Owner, LibError> {
+        if let Some(owner) = lock(&self.owners).get(owner_key) {
             return Ok(owner.clone());
         }
+        let (account, environment) = caller::split_owner_key(owner_key);
         let made = self.sandboxes.owner(OwnerSpec {
-            save_key: account.to_string(),
-            labels: vec![("account".into(), account.into())],
+            save_key: owner_key.to_string(),
+            labels: vec![
+                ("account".into(), account.into()),
+                ("environment".into(), environment.into()),
+            ],
         })?;
         // Another call may have made one meanwhile: the first stays, and the drop of this one
         // closes it (it holds no sandbox).
         let mut owners = lock(&self.owners);
-        Ok(owners.entry(account.to_string()).or_insert(made).clone())
+        Ok(owners.entry(owner_key.to_string()).or_insert(made).clone())
     }
 }
 
@@ -111,7 +116,7 @@ impl Drop for Held {
     }
 }
 
-/// An account's owner in a profile, held open for one call.
+/// An owner in a profile, held open for one call.
 pub struct Using {
     owner: Owner,
     _held: Held,
@@ -196,36 +201,36 @@ impl Profiles {
             .join("saves")
     }
 
-    /// The account's owner in the profile `key`, the profile made on first use. After
-    /// `shutdown`, `ServerFull`.
-    pub fn owner(&self, key: &ProfileKey, account: &str) -> Result<Owner, ServiceError> {
-        self.using(key, account).map(|using| using.owner)
+    /// The owner of `owner_key` (`Caller::owner_key`) in the profile `key`, the profile made on
+    /// first use. After `shutdown`, `ServerFull`.
+    pub fn owner(&self, key: &ProfileKey, owner_key: &str) -> Result<Owner, ServiceError> {
+        self.using(key, owner_key).map(|using| using.owner)
     }
 
     /// `owner`, with the profile held open until the returned value drops.
-    pub fn using(&self, key: &ProfileKey, account: &str) -> Result<Using, ServiceError> {
+    pub fn using(&self, key: &ProfileKey, owner_key: &str) -> Result<Using, ServiceError> {
         // A profile closed between its lookup and the owner's making is made again.
         for _ in 0..3 {
             let held = self.open(key)?;
-            match held.0.owner(account) {
+            match held.0.owner(owner_key) {
                 Ok(owner) => return Ok(Using { owner, _held: held }),
                 Err(LibError::OwnerClosed) => continue,
-                Err(e) => return Err(ServiceError::Internal(format!("owner {account}: {e}"))),
+                Err(e) => return Err(ServiceError::Internal(format!("owner {owner_key}: {e}"))),
             }
         }
         Err(ServiceError::Internal(format!(
-            "profile {} kept closing under owner {account}",
+            "profile {} kept closing under owner {owner_key}",
             key.id()
         )))
     }
 
-    /// The account's owner when the profile is open and has one; it opens nothing.
-    pub fn peek(&self, key: &ProfileKey, account: &str) -> Option<Owner> {
+    /// The owner of `owner_key` when the profile is open and has one; it opens nothing.
+    pub fn peek(&self, key: &ProfileKey, owner_key: &str) -> Option<Owner> {
         let profile = match self.lock().get(key) {
             Some(Place::Open { profile, .. }) => profile.clone(),
             _ => return None,
         };
-        lock(&profile.owners).get(account).cloned()
+        lock(&profile.owners).get(owner_key).cloned()
     }
 
     /// The profile `key`, made on first use, held for the caller.

@@ -102,8 +102,9 @@ fn is_mirror(host: &str) -> bool {
 /// The whole rule. A connection needs port 80 or 443. A DNS lookup (scheme "dns", port 0) is
 /// decided by the host alone, by the same rule as a connection: on a `mirrors` plan it reaches
 /// the host's resolver only for the mirrors and the account's hosts, so no other name carries
-/// data out; on an `open` plan every name is looked up. The owner is the account id; the empty
-/// owner (`prepare`) and an owner that matches no account get the mirrors only.
+/// data out; on an `open` plan every name is looked up. The owner is the owner key: one without
+/// `:` (environment `default`) is the account id. The empty owner (`prepare`), an owner key of
+/// another environment and one that matches no account get the mirrors only.
 pub fn allows(cfg: &ServerConfig, scheme: &str, host: &str, port: u16, owner: &str) -> bool {
     if scheme != "dns" && port != 80 && port != 443 {
         return false;
@@ -111,7 +112,7 @@ pub fn allows(cfg: &ServerConfig, scheme: &str, host: &str, port: u16, owner: &s
     if is_mirror(host) {
         return true;
     }
-    if owner.is_empty() {
+    if owner.is_empty() || owner.contains(':') {
         return false;
     }
     let Some(account) = cfg.accounts.iter().find(|a| a.id == owner) else {
@@ -212,6 +213,10 @@ mod tests {
         assert!(!allows(&cfg, "https", "example.org", 443, ""));
         assert!(!allows(&cfg, "https", "example.org", 443, "nobody"));
         assert!(allows(&cfg, "https", "pypi.org", 443, "nobody"));
+        // The owner key of another environment does not name the account's hosts or plan.
+        assert!(!allows(&cfg, "https", "example.org", 443, "test-a:x"));
+        assert!(!allows(&cfg, "https", "anything.test", 443, "test-open:x"));
+        assert!(allows(&cfg, "https", "pypi.org", 443, "test-a:x"));
     }
 
     #[test]

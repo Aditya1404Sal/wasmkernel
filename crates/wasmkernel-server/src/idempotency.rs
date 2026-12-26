@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Answers kept per (account, `Idempotency-Key`), so a call a client repeats (a retry, or a
-//! replay after the client crashed) gets the first answer and never runs twice.
+//! Answers kept per (scope, `Idempotency-Key`), so a call a client repeats (a retry, or a replay
+//! after the client crashed) gets the first answer and never runs twice. The scope is the
+//! caller's owner key: one per (account, environment), the account id alone in `default`.
 //!
 //! One file per entry under `<state_dir>/idempotency/`, named by the SHA-256 hex of
-//! `account id + "\n" + key` (a key never names a path). The file is JSON:
+//! `scope + "\n" + key` (a key never names a path). The file is JSON:
 //! `{"request_sha256", "status", "content_type", "body_b64", "stored_at"}`, written to a
 //! temporary file, synced and renamed. An entry older than 24 hours is dropped when read, and a
 //! sweep of the folder runs when a new answer is stored. A key whose first request is still
@@ -104,8 +105,8 @@ impl Store {
         })
     }
 
-    fn id(account: &str, key: &str) -> String {
-        hex(&Sha256::digest(format!("{account}\n{key}").as_bytes()))
+    fn id(scope: &str, key: &str) -> String {
+        hex(&Sha256::digest(format!("{scope}\n{key}").as_bytes()))
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -161,8 +162,8 @@ impl Store {
     /// What the key stands for now. A key in flight waits for the first request to end, then
     /// looks again: a stored answer replays, and an unstored end (a 500, or a request that was
     /// dropped) lets this request run.
-    pub async fn begin(self: &Arc<Self>, account: &str, key: &str, hash: &str) -> Begin {
-        let id = Self::id(account, key);
+    pub async fn begin(self: &Arc<Self>, scope: &str, key: &str, hash: &str) -> Begin {
+        let id = Self::id(scope, key);
         loop {
             match self.look(&id, hash) {
                 Look::Done(b) => return b,

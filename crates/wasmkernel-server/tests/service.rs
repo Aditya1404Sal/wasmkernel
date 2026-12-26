@@ -12,8 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wasmkernel_sandbox::{Cmd, Exit, Limits, Opened};
+use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{ManualClock, SystemClock};
-use wasmkernel_server::config::{Account, Network, ServerConfig};
+use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
 use wasmkernel_server::service::{RunRequest, RunResult, Service, ServiceError};
@@ -46,23 +47,33 @@ struct Setup {
 }
 
 impl Setup {
-    fn account(&self, id: &str) -> Account {
-        self.cfg
-            .accounts
-            .iter()
-            .find(|a| a.id == id)
-            .unwrap()
-            .clone()
+    /// The key-mode caller of the account: its `default` environment.
+    fn account(&self, id: &str) -> Caller {
+        let a = self.cfg.accounts.iter().find(|a| a.id == id).unwrap();
+        Caller::from_account(a, &self.cfg)
     }
 
-    fn run(&self, account: &Account, name: &str, script: &str) -> RunResult {
-        self.svc.run(account, name, cmd(script)).unwrap()
+    /// The account's caller in `environment`.
+    fn caller(&self, id: &str, environment: &str) -> Caller {
+        Caller {
+            environment: environment.into(),
+            ..self.account(id)
+        }
+    }
+
+    fn run(&self, caller: &Caller, name: &str, script: &str) -> RunResult {
+        self.svc.run(caller, name, cmd(script)).unwrap()
     }
 }
 
 /// The example config with the test's kernel set and `state_dir`, plus `test-open` on an `open`
 /// plan; None after the skip line when `WASMKERNEL_TEST_SET` is not set.
 fn setup() -> Option<Setup> {
+    setup_with(|_| {})
+}
+
+/// `setup`, with `change` made to the config before the service starts.
+fn setup_with(change: impl FnOnce(&mut ServerConfig)) -> Option<Setup> {
     let Some(set) = std::env::var_os("WASMKERNEL_TEST_SET") else {
         eprintln!("skipped: set WASMKERNEL_TEST_SET");
         return None;
@@ -80,6 +91,7 @@ fn setup() -> Option<Setup> {
     open.id = "test-open".into();
     open.plan = "wide".into();
     cfg.accounts.push(open);
+    change(&mut cfg);
     let svc = Service::new(cfg.clone(), Arc::new(SystemClock));
     Some(Setup { svc, cfg, dir })
 }
@@ -454,4 +466,94 @@ fn a_fork_of_a_busy_parent_is_busy_even_onto_the_name_a() {
         e
     });
     assert!(matches!(e, ServiceError::Busy(_)), "{e:?}");
+}
+
+#[test]
+fn the_same_name_in_two_environments_is_two_sandboxes() {
+    let Some(t) = setup() else { return };
+    let (x, y) = (t.caller("test-a", "x"), t.caller("test-a", "y"));
+    for (c, mark) in [(&x, "x"), (&y, "y")] {
+        assert_eq!(t.svc.create(c, named("same")).unwrap().name, "same");
+        let n = t
+            .svc
+            .write_file(c, "same", "/root/env", mark.as_bytes().to_vec());
+        assert_eq!(n.unwrap(), 1);
+    }
+    assert_eq!(t.svc.read_file(&x, "same", "/root/env").unwrap(), b"x");
+    assert_eq!(t.svc.read_file(&y, "same", "/root/env").unwrap(), b"y");
+    // A refusal is listed in the run of its own environment only.
+    let out = t.run(&x, "same", "wget -q -T 5 -O- http://example.com || true");
+    assert!(
+        out.blocked.iter().any(|(host, _)| host == "example.com"),
+        "{:?}",
+        out.blocked
+    );
+    assert!(t.run(&y, "same", "true").blocked.is_empty());
+    // A delete in x leaves y's.
+    t.svc.delete(&x, "same").unwrap();
+    assert!(matches!(
+        t.svc.show(&x, "same"),
+        Err(ServiceError::NotFound(_))
+    ));
+    assert_eq!(t.svc.read_file(&y, "same", "/root/env").unwrap(), b"y");
+}
+
+#[test]
+fn another_environment_gets_404() {
+    let Some(t) = setup() else { return };
+    let (x, y) = (t.caller("test-a", "x"), t.caller("test-a", "y"));
+    t.svc.create(&x, named("mine")).unwrap();
+    let not_found = |r: Result<(), ServiceError>| {
+        assert!(matches!(r, Err(ServiceError::NotFound(_))), "{r:?}");
+    };
+    not_found(t.svc.show(&y, "mine").map(drop));
+    not_found(t.svc.run(&y, "mine", cmd("true")).map(drop));
+    not_found(t.svc.delete(&y, "mine"));
+    // Nor does key mode's `default` see it.
+    let a = t.account("test-a");
+    not_found(t.svc.show(&a, "mine").map(drop));
+    assert!(t.svc.list(&y).unwrap().is_empty());
+    // x's sandbox is untouched.
+    assert_eq!(t.run(&x, "mine", "echo up").stdout, b"up\n");
+}
+
+#[test]
+fn caps_count_across_environments() {
+    let Some(t) = setup_with(|cfg| cfg.plans.get_mut("dev").unwrap().max_live = 2) else {
+        return;
+    };
+    let (x, y) = (t.caller("test-a", "x"), t.caller("test-a", "y"));
+    t.svc.create(&x, named("one")).unwrap();
+    t.svc.create(&y, named("two")).unwrap();
+    let live = "the account would have 3 live sandboxes, over the plan's cap of 2";
+    for c in [&x, &y, &t.account("test-a")] {
+        let e = t.svc.create(c, named("three")).unwrap_err();
+        assert_eq!(e, ServiceError::Quota(live.into()), "{}", c.environment);
+    }
+    // Another account has caps of its own.
+    t.svc
+        .create(&t.caller("test-b", "x"), named("one"))
+        .unwrap();
+}
+
+#[test]
+fn list_shows_one_environment() {
+    let Some(t) = setup() else { return };
+    let (x, y) = (t.caller("test-a", "x"), t.caller("test-a", "y"));
+    t.svc.create(&x, named("a")).unwrap();
+    t.svc.create(&y, named("c")).unwrap();
+    t.svc.create(&y, named("b")).unwrap();
+    let names = |c: &Caller| -> Vec<String> {
+        t.svc.list(c).unwrap().into_iter().map(|v| v.name).collect()
+    };
+    assert_eq!(names(&x), ["a"]);
+    assert_eq!(names(&y), ["b", "c"]);
+    assert!(names(&t.account("test-a")).is_empty());
+    // The account's view counts every environment.
+    let view = t.svc.account_view(&x).unwrap();
+    assert_eq!((view.id.as_str(), view.usage.live), ("test-a", 3));
+    assert_eq!(
+        t.svc.account_view(&t.account("test-a")).unwrap().usage,
+        view.usage
+    );
 }

@@ -27,7 +27,8 @@ use wasmkernel_sandbox::{Exit, StateView};
 
 use crate::auth;
 use crate::b64;
-use crate::config::{Account, Network};
+use crate::caller::Caller;
+use crate::config::Network;
 use crate::idempotency::{self, Answer, Begin, Store};
 use crate::service::{
     AccountView, MAX_FILE_BYTES, RunRequest, RunResult, SandboxView, Service, ServiceError,
@@ -194,9 +195,10 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
-/// The key check, the idempotency check and the body limit, before any handler.
+/// The key check, the idempotency check and the body limit, before any handler. The handlers
+/// find the `Caller` in the request's extensions; its owner key scopes the idempotency keys.
 async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
-    let Some(account) = auth::authenticate(app.service.config(), req.headers()).cloned() else {
+    let Some(caller) = auth::authenticate(app.service.config(), req.headers()) else {
         return ApiError::new(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -232,7 +234,7 @@ async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
                 .path_and_query()
                 .map_or(parts.uri.path(), |p| p.as_str());
             let hash = idempotency::request_hash(parts.method.as_str(), target, &bytes);
-            match app.store.begin(&account.id, &key, &hash).await {
+            match app.store.begin(&caller.owner_key(), &key, &hash).await {
                 Begin::Replay(a) => return replay(a),
                 Begin::Reused => {
                     return ApiError::new(
@@ -246,7 +248,7 @@ async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
             }
         }
     };
-    parts.extensions.insert(account);
+    parts.extensions.insert(caller);
     let req = Request::from_parts(parts, Body::from(bytes));
     let Some(guard) = guard else {
         return next.run(req).await;
@@ -392,7 +394,7 @@ struct CreateBody {
 
 async fn create(
     State(app): State<App>,
-    Extension(account): Extension<Account>,
+    Extension(caller): Extension<Caller>,
     body: Bytes,
 ) -> Reply {
     let b: CreateBody = parse(&body)?;
@@ -405,31 +407,31 @@ async fn create(
         idle_minutes: b.idle_minutes,
         keep: b.keep.unwrap_or(false),
     };
-    let view = blocking(move || app.service.create(&account, req)).await?;
+    let view = blocking(move || app.service.create(&caller, req)).await?;
     json_reply(StatusCode::CREATED, sandbox_json(&view))
 }
 
-async fn list(State(app): State<App>, Extension(account): Extension<Account>) -> Reply {
-    let views = blocking(move || app.service.list(&account)).await?;
+async fn list(State(app): State<App>, Extension(caller): Extension<Caller>) -> Reply {
+    let views = blocking(move || app.service.list(&caller)).await?;
     let all: Vec<Value> = views.iter().map(sandbox_json).collect();
     json_reply(StatusCode::OK, json!({"sandboxes": all}))
 }
 
 async fn show(
     State(app): State<App>,
-    Extension(account): Extension<Account>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Reply {
-    let view = blocking(move || app.service.show(&account, &name)).await?;
+    let view = blocking(move || app.service.show(&caller, &name)).await?;
     json_reply(StatusCode::OK, sandbox_json(&view))
 }
 
 async fn delete(
     State(app): State<App>,
-    Extension(account): Extension<Account>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Reply {
-    blocking(move || app.service.delete(&account, &name)).await?;
+    blocking(move || app.service.delete(&caller, &name)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -445,7 +447,7 @@ struct RunBody {
 
 async fn run(
     State(app): State<App>,
-    Extension(account): Extension<Account>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
     body: Bytes,
 ) -> Reply {
@@ -462,7 +464,7 @@ async fn run(
         timeout: b.timeout_ms,
         as_user: b.as_user.unwrap_or(false),
     };
-    let out = blocking(move || app.service.run(&account, &name, req)).await?;
+    let out = blocking(move || app.service.run(&caller, &name, req)).await?;
     json_reply(StatusCode::OK, run_json(&out))
 }
 
@@ -475,28 +477,24 @@ fn file_path(q: &HashMap<String, String>) -> Result<String, ApiError> {
 
 async fn write_file(
     State(app): State<App>,
-    Extension(account): Extension<Account>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Reply {
     let path = file_path(&q)?;
-    let n = blocking(move || {
-        app.service
-            .write_file(&account, &name, &path, body.to_vec())
-    })
-    .await?;
+    let n = blocking(move || app.service.write_file(&caller, &name, &path, body.to_vec())).await?;
     json_reply(StatusCode::OK, json!({"bytes": n}))
 }
 
 async fn read_file(
     State(app): State<App>,
-    Extension(account): Extension<Account>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Reply {
     let path = file_path(&q)?;
-    let bytes = blocking(move || app.service.read_file(&account, &name, &path)).await?;
+    let bytes = blocking(move || app.service.read_file(&caller, &name, &path)).await?;
     Ok(([(CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }
 
@@ -507,26 +505,26 @@ struct ForkBody {
 
 async fn fork(
     State(app): State<App>,
-    Extension(account): Extension<Account>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
     body: Bytes,
 ) -> Reply {
     let b: ForkBody = parse(&body)?;
-    let view = blocking(move || app.service.fork(&account, &name, b.new_name)).await?;
+    let view = blocking(move || app.service.fork(&caller, &name, b.new_name)).await?;
     json_reply(StatusCode::CREATED, sandbox_json(&view))
 }
 
 async fn keep(
     State(app): State<App>,
-    Extension(account): Extension<Account>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Reply {
-    let saved = blocking(move || app.service.keep(&account, &name)).await?;
+    let saved = blocking(move || app.service.keep(&caller, &name)).await?;
     json_reply(StatusCode::OK, json!({"kept": true, "saved_bytes": saved}))
 }
 
-async fn account(State(app): State<App>, Extension(account): Extension<Account>) -> Reply {
-    let view = blocking(move || app.service.account_view(&account)).await?;
+async fn account(State(app): State<App>, Extension(caller): Extension<Caller>) -> Reply {
+    let view = blocking(move || app.service.account_view(&caller)).await?;
     json_reply(StatusCode::OK, account_json(&view))
 }
 

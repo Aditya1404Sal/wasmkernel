@@ -14,8 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::Value;
+use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{Clock, ManualClock};
-use wasmkernel_server::config::{Account, ServerConfig};
+use wasmkernel_server::config::ServerConfig;
 use wasmkernel_server::egress::Refusals;
 use wasmkernel_server::lifetime;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
@@ -57,9 +58,10 @@ impl Life {
         Service::start(self.cfg.clone(), self.clock.clone())
     }
 
-    fn account(&self, id: &str) -> Account {
+    /// The key-mode caller of the account: its `default` environment.
+    fn account(&self, id: &str) -> Caller {
         let found = self.cfg.accounts.iter().find(|a| a.id == id);
-        found.unwrap().clone()
+        Caller::from_account(found.unwrap(), &self.cfg)
     }
 
     fn state_dir(&self) -> &Path {
@@ -83,9 +85,15 @@ impl Life {
     }
 
     fn registry(&self) -> Vec<Value> {
+        self.registry_file()["sandboxes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn registry_file(&self) -> Value {
         let text = fs::read_to_string(self.state_dir().join("registry.json")).unwrap();
-        let file: Value = serde_json::from_str(&text).unwrap();
-        file["sandboxes"].as_array().unwrap().clone()
+        serde_json::from_str(&text).unwrap()
     }
 }
 
@@ -435,7 +443,7 @@ fn over_the_server_cpus_is_server_full() {
     let e = svc.fork(&a, "a", Some("a3".into())).unwrap_err();
     assert_eq!(e, ServiceError::ServerFull(full.into()));
     // Nothing was started for the refused ones.
-    let names = |acct: &Account| -> Vec<String> {
+    let names = |acct: &Caller| -> Vec<String> {
         svc.list(acct)
             .unwrap()
             .into_iter()
@@ -498,7 +506,9 @@ fn usage_lines_are_written_for_create_run_and_delete() {
     // The fields in the documented order.
     let first = text.lines().next().unwrap();
     assert!(
-        first.starts_with(r#"{"at":1766000000,"event":"create","account":"test-a","name":"s","#),
+        first.starts_with(
+            r#"{"at":1766000000,"event":"create","account":"test-a","environment":"default","host":"local","name":"s","#
+        ),
         "{first}"
     );
 }
@@ -545,4 +555,57 @@ fn a_temporary_that_powers_itself_off_is_not_found_and_its_entry_goes() {
     not_found(svc.show(&a, "t"));
     assert!(svc.list(&a).unwrap().is_empty());
     assert!(l.registry().iter().all(|e| e["name"] != "t"));
+}
+
+#[test]
+fn a_version_1_registry_loads_into_default() {
+    let Some(l) = life() else { return };
+    let a = l.account("test-a");
+    let svc = l.start();
+    svc.create(&a, named("k")).unwrap();
+    let n = svc.write_file(&a, "k", "/root/f", b"from 0.1\n".to_vec());
+    assert_eq!(n.unwrap(), 9);
+    svc.keep(&a, "k").unwrap();
+    // The saved state is where 0.1.x put it: the owner key of `default` is the account id.
+    let save_dir = svc.profiles().save_dir(&l.default_key());
+    let saved = wasmkernel_sandbox::testing::saved_disk(&save_dir, "test-a", "k");
+    assert!(saved.is_some(), "no saved state of test-a's k");
+    drop(svc);
+
+    // The file as 0.1.x wrote it: version 1, no environment, no host.
+    let path = l.state_dir().join("registry.json");
+    let mut file = l.registry_file();
+    assert_eq!(file["version"], 2);
+    file["version"] = 1.into();
+    for e in file["sandboxes"].as_array_mut().unwrap() {
+        let e = e.as_object_mut().unwrap();
+        assert_eq!(e.remove("environment"), Some("default".into()));
+        assert_eq!(e.remove("host"), Some("local".into()));
+    }
+    let v1 = serde_json::to_vec_pretty(&file).unwrap();
+    fs::write(&path, &v1).unwrap();
+
+    let svc = l.start();
+    let list = svc.list(&a).unwrap();
+    let shown: Vec<(&str, bool)> = list.iter().map(|v| (v.name.as_str(), v.keep)).collect();
+    assert_eq!(shown, [("k", true)]);
+    assert_eq!(svc.read_file(&a, "k", "/root/f").unwrap(), b"from 0.1\n");
+    // Nothing changed yet, so the file is as it was; the next change writes version 2.
+    assert_eq!(fs::read(&path).unwrap(), v1);
+    svc.create(&a, named("n")).unwrap();
+    let file = l.registry_file();
+    assert_eq!(file["version"], 2);
+    let entries: Vec<(&str, &str, &str)> = file["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let field = |k: &str| e[k].as_str().unwrap();
+            (field("name"), field("environment"), field("host"))
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [("k", "default", "local"), ("n", "default", "local")]
+    );
 }
