@@ -23,6 +23,7 @@ use crate::caller::{self, Caller, check_id};
 use crate::clock::Clock;
 use crate::config::{Plan, ServerConfig};
 use crate::egress::Refusals;
+use crate::guest_http::{self, Bounded, GuestHttpError, HTTP_BODY_CAP, HttpAnswer, HttpCall};
 use crate::hosts::{HostLists, Updated};
 use crate::idempotency::Store;
 use crate::names;
@@ -58,6 +59,12 @@ pub enum ServiceError {
     ServerFull(String),
     /// The guest could not read or write a file: its own message.
     File(String),
+    /// An `http` call's port has no listener in the guest.
+    NothingListens(String),
+    /// An `http` call's deadline came before the program's answer.
+    TimedOut(String),
+    /// The program's answer is not HTTP the service reads.
+    BadResponse(String),
     /// Anything else. The text is for the log and can name host paths: `Display` shows none of it.
     Internal(String),
 }
@@ -72,7 +79,10 @@ impl fmt::Display for ServiceError {
             | Self::Busy(t)
             | Self::Quota(t)
             | Self::ServerFull(t)
-            | Self::File(t) => f.write_str(t),
+            | Self::File(t)
+            | Self::NothingListens(t)
+            | Self::TimedOut(t)
+            | Self::BadResponse(t) => f.write_str(t),
             Self::Internal(_) => f.write_str("internal error"),
         }
     }
@@ -517,6 +527,70 @@ impl Service {
         let bytes = done.map_err(|e| self.failed(&found, e))?;
         self.used(&found);
         Ok(bytes)
+    }
+
+    /// One HTTP exchange with the program on `call.port` in the sandbox, over a stream into the
+    /// guest (no host port is opened). `call.timeout` bounds the connect and the exchange
+    /// together. Each call is a use of the sandbox.
+    pub fn http(
+        &self,
+        caller: &Caller,
+        name: &str,
+        call: HttpCall,
+    ) -> Result<HttpAnswer, ServiceError> {
+        let asked = u64::try_from(call.timeout.as_millis()).unwrap_or(u64::MAX);
+        settings::time_limit(Some(asked), self.plan(caller)?)?;
+        if call.port == 0 {
+            let max = u64::from(u16::MAX);
+            let (setting, asked, min) = ("port", 0, 1);
+            return Err(SettingsError::OutOfRange {
+                setting,
+                asked,
+                min,
+                max,
+            }
+            .into());
+        }
+        guest_http::check(&call).map_err(ServiceError::BadName)?;
+        let (port, deadline) = (call.port, Instant::now() + call.timeout);
+        let (found, connected) = self.on_sandbox(caller, name, |sb| {
+            match deadline.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => sb.connect(port, left),
+                _ => Err(LibError::ConnectTimedOut(port, call.timeout)),
+            }
+        })?;
+        let mut stream = match connected {
+            Ok(stream) => stream,
+            Err(LibError::ConnectRefused(_)) => {
+                self.used(&found);
+                return Err(ServiceError::NothingListens(format!(
+                    "nothing listens on port {port} in sandbox {name}"
+                )));
+            }
+            Err(LibError::ConnectTimedOut(_, after)) => {
+                self.used(&found);
+                return Err(ServiceError::TimedOut(format!(
+                    "connecting to port {port} in sandbox {name} timed out after {} ms",
+                    after.as_millis()
+                )));
+            }
+            Err(e) => return Err(self.failed(&found, e)),
+        };
+        let bounded = &mut Bounded::new(&mut stream, deadline);
+        let answer = guest_http::exchange(bounded, &call, deadline, HTTP_BODY_CAP);
+        // Closed before the call returns, so a later keep or fork never saves it open.
+        drop(stream);
+        self.used(&found);
+        answer.map_err(|e| match e {
+            GuestHttpError::BadCall(why) => ServiceError::BadName(why),
+            GuestHttpError::TimedOut => ServiceError::TimedOut(format!(
+                "the program on port {port} in sandbox {name} did not answer within {} ms",
+                call.timeout.as_millis()
+            )),
+            GuestHttpError::BadResponse(why) => ServiceError::BadResponse(format!(
+                "bad answer from the program on port {port} in sandbox {name}: {why}"
+            )),
+        })
     }
 
     /// A new temporary sandbox in the same profile, branched from `name` now.

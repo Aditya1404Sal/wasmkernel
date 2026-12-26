@@ -92,6 +92,11 @@ impl SandboxStream {
     pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.stream.set_read_timeout(d)
     }
+
+    /// A write that waits longer than `d` for room fails with `TimedOut`; None waits without end.
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        self.stream.set_write_timeout(d)
+    }
 }
 
 impl Read for SandboxStream {

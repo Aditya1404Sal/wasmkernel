@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
@@ -30,6 +30,7 @@ use crate::auth::{self, Admin, Auth};
 use crate::b64;
 use crate::caller::{Caller, DEFAULT_ENVIRONMENT};
 use crate::config::Network;
+use crate::guest_http::{HttpAnswer, HttpCall};
 use crate::hosts::Updated;
 use crate::idempotency::{self, Answer, Begin, Store};
 use crate::service::{
@@ -130,6 +131,7 @@ fn app(service: Arc<Service>, auth: Arc<Auth>) -> (Router, Arc<Detached>) {
         .route("/v1/sandboxes/{name}/files", get(read_file).put(write_file))
         .route("/v1/sandboxes/{name}/fork", post(fork))
         .route("/v1/sandboxes/{name}/keep", post(keep))
+        .route("/v1/sandboxes/{name}/http", post(call_http))
         .route("/v1/account", get(account))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not-found", "no such route") })
         .layer(middleware::from_fn_with_state(app.clone(), gate))
@@ -193,6 +195,9 @@ impl From<ServiceError> for ApiError {
             E::Busy(_) => (StatusCode::CONFLICT, "busy"),
             E::Quota(_) => (StatusCode::TOO_MANY_REQUESTS, "quota"),
             E::ServerFull(_) => (StatusCode::SERVICE_UNAVAILABLE, "server-full"),
+            E::NothingListens(_) => (StatusCode::BAD_GATEWAY, "nothing-listens"),
+            E::TimedOut(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+            E::BadResponse(_) => (StatusCode::BAD_GATEWAY, "bad-response"),
             E::Internal(detail) => {
                 // The detail can name host paths: it goes to the log, never to the client.
                 eprintln!("wasmkernel-server: internal error: {detail}");
@@ -375,6 +380,17 @@ fn run_json(r: &RunResult) -> Value {
         "duration_ms": u64::try_from(r.duration.as_millis()).unwrap_or(u64::MAX),
         "blocked": r.blocked.iter().map(|(host, port)| json!({"host": host, "port": port})).collect::<Vec<_>>(),
     })
+}
+
+/// The body as text when it is UTF-8, else as base64.
+fn answer_json(a: &HttpAnswer) -> Value {
+    let headers: Vec<Value> = a.headers.iter().map(|(k, v)| json!([k, v])).collect();
+    let mut v = json!({"status": a.status, "headers": headers, "truncated": a.truncated});
+    match std::str::from_utf8(&a.body) {
+        Ok(text) => v["body"] = json!(text),
+        Err(_) => v["body_b64"] = json!(b64::encode(&a.body)),
+    }
+    v
 }
 
 fn account_json(v: &AccountView) -> Value {
@@ -570,6 +586,45 @@ async fn keep(
     json_reply(StatusCode::OK, json!({"kept": true, "saved_bytes": saved}))
 }
 
+#[derive(Deserialize)]
+struct HttpBody {
+    port: Option<u16>,
+    method: Option<String>,
+    path: String,
+    headers: Option<Vec<(String, String)>>,
+    body: Option<String>,
+    body_b64: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+async fn call_http(
+    State(app): State<App>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Reply {
+    let b: HttpBody = parse(&body)?;
+    let body = match (b.body, b.body_b64) {
+        (Some(_), Some(_)) => return Err(ApiError::bad("give body or body_b64, not both")),
+        (Some(text), None) => text.into_bytes(),
+        (None, Some(text)) => {
+            b64::decode(&text).ok_or_else(|| ApiError::bad("body_b64 is not base64"))?
+        }
+        (None, None) => Vec::new(),
+    };
+    let default = HttpCall::default();
+    let call = HttpCall {
+        port: b.port.unwrap_or(default.port),
+        method: b.method.unwrap_or(default.method),
+        path: b.path,
+        headers: b.headers.unwrap_or_default(),
+        body,
+        timeout: b.timeout_ms.map_or(default.timeout, Duration::from_millis),
+    };
+    let answer = blocking(move || app.service.http(&caller, &name, call)).await?;
+    json_reply(StatusCode::OK, answer_json(&answer))
+}
+
 /// Deletes the environment `id` of the admin caller's account: the token's claim, or in key mode
 /// the query's `account`. Key mode's `default` is no token environment.
 async fn delete_environment(
@@ -649,11 +704,36 @@ mod tests {
             (ServiceError::Busy(s("x")), 409, "busy"),
             (ServiceError::Quota(s("x")), 429, "quota"),
             (ServiceError::ServerFull(s("x")), 503, "server-full"),
+            (ServiceError::NothingListens(s("x")), 502, "nothing-listens"),
+            (ServiceError::TimedOut(s("x")), 504, "timeout"),
+            (ServiceError::BadResponse(s("x")), 502, "bad-response"),
         ];
         for (e, status, kind) in cases {
             let a = ApiError::from(e);
             assert_eq!((a.status.as_u16(), a.kind), (status, kind));
         }
+    }
+
+    #[test]
+    fn an_answer_body_is_text_when_it_is_utf8_else_base64() {
+        let mut a = HttpAnswer {
+            status: 200,
+            headers: vec![("A".into(), "b".into())],
+            body: "h\u{e9}".into(),
+            truncated: false,
+        };
+        let v = answer_json(&a);
+        let want =
+            json!({"status": 200, "headers": [["A", "b"]], "body": "h\u{e9}", "truncated": false});
+        assert_eq!(v, want);
+        a.body = vec![0xff, 0];
+        a.truncated = true;
+        let v = answer_json(&a);
+        assert_eq!(
+            (&v["body_b64"], &v["truncated"]),
+            (&json!("/wA="), &json!(true))
+        );
+        assert!(v.get("body").is_none(), "{v}");
     }
 
     #[test]

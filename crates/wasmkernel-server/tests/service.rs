@@ -16,6 +16,7 @@ use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{Clock, ManualClock, SystemClock};
 use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
+use wasmkernel_server::guest_http::{HttpAnswer, HttpCall};
 use wasmkernel_server::hosts::HostLists;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
 use wasmkernel_server::registry::CLOSED_FOR;
@@ -538,6 +539,7 @@ fn another_environment_gets_404() {
     not_found(t.svc.show(&y, "mine").map(drop));
     not_found(t.svc.run(&y, "mine", cmd("true")).map(drop));
     not_found(t.svc.delete(&y, "mine"));
+    not_found(t.svc.http(&y, "mine", HttpCall::default()).map(drop));
     // Nor does key mode's `default` see it.
     let a = t.account("test-a");
     not_found(t.svc.show(&a, "mine").map(drop));
@@ -739,4 +741,90 @@ fn an_environment_id_that_is_not_an_id_is_refused() {
         let e = t.svc.delete_environment(account, environment).unwrap_err();
         assert!(matches!(e, ServiceError::BadName(_)), "{e:?}");
     }
+}
+
+/// S2's offline HTTP server, from BusyBox alone, detached so it outlives the run that starts it.
+const WEB: &str = r#"setsid nc -lk -p 8080 -e sh -c 'while read -r l && [ -n "${l%?}" ]; do :; done; printf "HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n"' >/dev/null 2>&1 < /dev/null &"#;
+
+/// `http`, again every 200 ms while nothing listens on the port yet, for up to 10 s.
+fn http_once_listening(
+    svc: &Service,
+    caller: &Caller,
+    name: &str,
+    call: &HttpCall,
+) -> Result<HttpAnswer, ServiceError> {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match svc.http(caller, name, call.clone()) {
+            Err(ServiceError::NothingListens(_)) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            other => return other,
+        }
+    }
+}
+
+#[test]
+fn a_detached_server_answers_and_survives_keep_and_restart() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("web")).unwrap();
+    let out = t.run(&a, "web", WEB);
+    assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+    let get = HttpCall::default();
+    let ok = http_once_listening(&t.svc, &a, "web", &get).unwrap();
+    let want = HttpAnswer {
+        status: 200,
+        headers: vec![("Content-Length".into(), "3".into())],
+        body: b"ok\n".to_vec(),
+        truncated: false,
+    };
+    assert_eq!(ok, want);
+    t.svc.keep(&a, "web").unwrap();
+
+    let Setup {
+        svc,
+        cfg,
+        dir: _dir,
+    } = t;
+    drop(svc);
+    let svc = Service::start(cfg, Arc::new(SystemClock));
+    assert_eq!(http_once_listening(&svc, &a, "web", &get).unwrap(), want);
+    let other_port = HttpCall { port: 8081, ..get };
+    let e = svc.http(&a, "web", other_port).unwrap_err();
+    let refused = "nothing listens on port 8081 in sandbox web";
+    assert_eq!(e, ServiceError::NothingListens(refused.into()));
+    assert_eq!(e.to_string(), refused);
+}
+
+#[test]
+fn a_program_that_never_answers_or_never_reads_ends_by_the_timeout() {
+    let Some(t) = setup() else { return };
+    let a = t.account("test-a");
+    t.svc.create(&a, named("mute")).unwrap();
+    // Each connection gets a `sleep`, which reads nothing and writes nothing.
+    let mute = "setsid nc -lk -p 8082 -e sleep 3600 >/dev/null 2>&1 < /dev/null &";
+    assert_eq!(t.run(&a, "mute", mute).exit, Exit::Status(0));
+    let timeout = Duration::from_secs(2);
+    let get = HttpCall {
+        port: 8082,
+        timeout,
+        ..HttpCall::default()
+    };
+    // A body far past what the pipes and the guest's socket buffers hold.
+    let put = HttpCall {
+        method: "PUT".into(),
+        body: vec![b'b'; 8 << 20],
+        ..get.clone()
+    };
+    for (case, call) in [("no answer", get), ("never reads", put)] {
+        let started = Instant::now();
+        let e = http_once_listening(&t.svc, &a, "mute", &call).unwrap_err();
+        let took = started.elapsed();
+        let timed_out = "the program on port 8082 in sandbox mute did not answer within 2000 ms";
+        assert_eq!(e, ServiceError::TimedOut(timed_out.into()), "{case}");
+        assert!(took < timeout + Duration::from_secs(8), "{case}: {took:?}");
+    }
+    // The sandbox still answers.
+    assert_eq!(t.run(&a, "mute", "echo up").stdout, b"up\n");
 }

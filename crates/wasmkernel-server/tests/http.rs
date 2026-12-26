@@ -758,3 +758,131 @@ async fn usage_lines_name_the_environment_and_host() {
         assert_eq!(n, 1, "{env}: {lines:#?}");
     }
 }
+
+/// S2's offline HTTP server, which first adds a line to /root/hits for each request.
+const HITS: &str = r#"setsid nc -lk -p 8080 -e sh -c 'echo hit >> /root/hits; while read -r l && [ -n "${l%?}" ]; do :; done; printf "HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n"' >/dev/null 2>&1 < /dev/null &"#;
+
+/// The stdout of `script` run in `name`, which must exit 0.
+async fn run_ok(app: &Router, name: &str, script: &str) -> String {
+    let r = send(
+        app,
+        call("POST", &format!("/v1/sandboxes/{name}/run")).json(json!({"script": script})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let v = r.json();
+    assert_eq!(v["exit"], json!({"kind": "status", "code": 0}), "{v}");
+    String::from_utf8(unb64(v["stdout_b64"].as_str().unwrap())).unwrap()
+}
+
+#[tokio::test]
+async fn a_keyed_post_reaches_the_program_once() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "web"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    run_ok(&t.app, "web", HITS).await;
+    // Wait for the port: 502 nothing-listens until the server listens, for up to 10 s.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let r = send(
+            &t.app,
+            call("POST", "/v1/sandboxes/web/http").json(json!({"path": "/"})),
+        )
+        .await;
+        if r.status == StatusCode::OK {
+            break;
+        }
+        assert_eq!(r.error_kind(), "nothing-listens", "{:?}", r.json());
+        assert!(
+            std::time::Instant::now() < until,
+            "nothing listens after 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The wait's own requests are not counted.
+    run_ok(&t.app, "web", "rm -f /root/hits").await;
+
+    let post = || {
+        call("POST", "/v1/sandboxes/web/http")
+            .idem("hit-1")
+            .json(json!({"method": "POST", "path": "/hit"}))
+    };
+    let first = send(&t.app, post()).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json());
+    let want = json!({
+        "status": 200,
+        "headers": [["Content-Length", "3"]],
+        "body": "ok\n",
+        "truncated": false,
+    });
+    assert_eq!(first.json(), want);
+    let again = send(&t.app, post()).await;
+    assert_eq!((again.status, &again.body), (first.status, &first.body));
+    assert_eq!(
+        run_ok(&t.app, "web", "wc -l < /root/hits").await.trim(),
+        "1"
+    );
+}
+
+#[tokio::test]
+async fn an_http_call_is_checked_before_the_sandbox_is_looked_up() {
+    let t = api();
+    let http = |v: Value| call("POST", "/v1/sandboxes/ghost/http").json(v);
+    for (case, body, kind) in [
+        (
+            "both bodies",
+            json!({"path": "/", "body": "a", "body_b64": "YQ=="}),
+            "out-of-range",
+        ),
+        (
+            "bad base64",
+            json!({"path": "/", "body_b64": "!!"}),
+            "out-of-range",
+        ),
+        ("no path", json!({}), "out-of-range"),
+        ("port 0", json!({"path": "/", "port": 0}), "out-of-range"),
+        (
+            "port over 65535",
+            json!({"path": "/", "port": 65536}),
+            "out-of-range",
+        ),
+        (
+            "timeout over the plan",
+            json!({"path": "/", "timeout_ms": 1_800_001}),
+            "out-of-range",
+        ),
+        ("a relative path", json!({"path": "x"}), "bad-name"),
+        (
+            "a lower-case method",
+            json!({"path": "/", "method": "get"}),
+            "bad-name",
+        ),
+        (
+            "Host",
+            json!({"path": "/", "headers": [["Host", "evil"]]}),
+            "bad-name",
+        ),
+        (
+            "CR LF in a value",
+            json!({"path": "/", "headers": [["X-A", "1\r\nX-Injected: 2"]]}),
+            "bad-name",
+        ),
+    ] {
+        let r = send(&t.app, http(body)).await;
+        assert_eq!(
+            (r.status, r.error_kind()),
+            (StatusCode::BAD_REQUEST, kind.into()),
+            "{case}: {:?}",
+            r.json()
+        );
+    }
+    let r = send(&t.app, http(json!({"path": "/"}))).await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::NOT_FOUND, "not-found".into())
+    );
+}
