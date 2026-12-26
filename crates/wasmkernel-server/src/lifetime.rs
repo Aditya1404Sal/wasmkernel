@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::machines::Machines;
 use crate::service::Service;
 use crate::usage;
 
@@ -37,6 +38,15 @@ impl Ticks {
         let sweeping = svc.clone();
         ticks.every("sweep", SWEEP_EVERY, move || sweep(&sweeping))?;
         ticks.every("usage", SAMPLE_EVERY, move || usage::sample(&svc))?;
+        Ok(ticks)
+    }
+
+    /// The ticks of a `sandboxes` process: its idle profiles shut down.
+    pub fn closing_idle(machines: Arc<dyn Machines>) -> std::io::Result<Ticks> {
+        let mut ticks = Ticks::none();
+        ticks.every("sweep", SWEEP_EVERY, move || {
+            machines.close_idle(PROFILE_IDLE)
+        })?;
         Ok(ticks)
     }
 

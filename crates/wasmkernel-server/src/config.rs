@@ -2,7 +2,9 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The server's config file: listen address, kernel sets, plans, accounts and how callers
-//! authenticate.
+//! authenticate, and for two processes the router's sandbox hosts and the internal secret. Each
+//! mode has its listen rule: loopback only in one process, any address with TLS for the router,
+//! any address with the secret for the sandboxes.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -16,11 +18,32 @@ use sha2::{Digest, Sha256};
 /// Template name to the text that prepares the sandbox (empty for none).
 pub type Templates = BTreeMap<String, String>;
 
+/// The process a config is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The API and the sandboxes, in one process.
+    OneProcess,
+    /// The API; the sandboxes run on the hosts of `[router.sandboxes]`.
+    Router,
+    /// The sandboxes, for a router: the internal API on `[sandboxes] listen`.
+    Sandboxes,
+}
+
 #[derive(Debug)]
 pub enum ConfigError {
     Read(PathBuf, std::io::Error),
     Parse(String),
     ListenNotLoopback(String),
+    /// A listen that is not an ip:port.
+    BadListen(String),
+    /// Router mode on an address that is not loopback, without TLS.
+    ListenNeedsTls(String),
+    /// A missing or bad `[router]` field.
+    Router(String),
+    /// A missing or bad `[sandboxes]` field.
+    Sandboxes(String),
+    /// The internal secret's file; the text never holds the secret.
+    Secret(PathBuf, String),
     EmptyAccountId,
     /// An id with `:`, which would read as another environment's owner key.
     BadAccountId(String),
@@ -61,6 +84,15 @@ impl fmt::Display for ConfigError {
                 "listen {listen} is not a loopback ip:port (127.0.0.0/8 or [::1]): the API is \
                  plain HTTP with bearer keys"
             ),
+            Self::BadListen(listen) => write!(f, "listen {listen} is not an ip:port"),
+            Self::ListenNeedsTls(listen) => write!(
+                f,
+                "listen {listen} is not loopback: router mode serves other hosts over HTTPS \
+                 only, so set [router] tls_cert and tls_key"
+            ),
+            Self::Router(why) => write!(f, "[router]: {why}"),
+            Self::Sandboxes(why) => write!(f, "[sandboxes]: {why}"),
+            Self::Secret(p, why) => write!(f, "the internal secret {}: {why}", p.display()),
             Self::EmptyAccountId => write!(f, "account id \"\" is empty"),
             Self::BadAccountId(id) => write!(
                 f,
@@ -314,8 +346,94 @@ fn https_or_loopback(url: &str) -> bool {
 }
 
 #[derive(Debug, Deserialize)]
-struct Raw {
+#[serde(deny_unknown_fields)]
+struct RawRouter {
+    internal_secret_file: PathBuf,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    #[serde(default)]
+    sandboxes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSandboxes {
     listen: String,
+    internal_secret_file: PathBuf,
+}
+
+/// The `[router]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterConfig {
+    pub internal_secret_file: PathBuf,
+    /// The PEM certificate chain and private key of HTTPS.
+    pub tls: Option<(PathBuf, PathBuf)>,
+    /// The sandbox hosts by name, each the base URL of a `sandboxes` process.
+    pub sandboxes: BTreeMap<String, String>,
+}
+
+/// The `[sandboxes]` table; its `listen` is the config's `listen` in sandboxes mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxesConfig {
+    pub internal_secret_file: PathBuf,
+}
+
+impl RawRouter {
+    fn check(self) -> Result<RouterConfig, ConfigError> {
+        let bad = |why: String| Err(ConfigError::Router(why));
+        let tls = match (self.tls_cert, self.tls_key) {
+            (Some(cert), Some(key)) => Some((cert, key)),
+            (None, None) => None,
+            _ => return bad("set both tls_cert and tls_key, or neither".into()),
+        };
+        if self.sandboxes.is_empty() {
+            return bad("[router.sandboxes] names no sandbox host".into());
+        }
+        for (name, url) in &self.sandboxes {
+            if name.is_empty() {
+                return bad("a sandbox host has an empty name".into());
+            }
+            if !is_base_url(url) {
+                return bad(format!(
+                    "the sandbox host {name} has the URL {url:?}: use http:// or https://, a \
+                     host and a port, with no user info and no path"
+                ));
+            }
+        }
+        Ok(RouterConfig {
+            internal_secret_file: self.internal_secret_file,
+            tls,
+            sandboxes: self.sandboxes,
+        })
+    }
+}
+
+/// `http://host:port` or `https://host:port`, with no user info, path or query.
+fn is_base_url(url: &str) -> bool {
+    let Ok(uri) = url.parse::<Uri>() else {
+        return false;
+    };
+    let plain = uri.path_and_query().is_none_or(|p| p.as_str() == "/");
+    let authority = uri
+        .authority()
+        .is_some_and(|a| !a.as_str().contains('@') && !a.host().is_empty());
+    matches!(uri.scheme_str(), Some("http" | "https")) && authority && plain
+}
+
+/// The secret in `path`, without the whitespace around it; an empty one is refused.
+pub fn read_secret(path: &Path) -> Result<String, ConfigError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::Secret(path.into(), format!("cannot be read: {e}")))?;
+    let secret = text.trim();
+    if secret.is_empty() {
+        return Err(ConfigError::Secret(path.into(), "is empty".into()));
+    }
+    Ok(secret.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct Raw {
+    listen: Option<String>,
     state_dir: PathBuf,
     kernel_set: String,
     kernel_sets: BTreeMap<String, PathBuf>,
@@ -325,10 +443,13 @@ struct Raw {
     #[serde(default)]
     accounts: Vec<RawAccount>,
     auth: Option<RawAuth>,
+    router: Option<RawRouter>,
+    sandboxes: Option<RawSandboxes>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// The address this process serves on: in sandboxes mode `[sandboxes] listen`.
     pub listen: String,
     pub state_dir: PathBuf,
     pub kernel_set: String,
@@ -338,6 +459,8 @@ pub struct ServerConfig {
     pub plans: BTreeMap<String, Plan>,
     pub accounts: Vec<Account>,
     pub auth: AuthConfig,
+    pub router: Option<RouterConfig>,
+    pub sandboxes: Option<SandboxesConfig>,
 }
 
 fn decode_hex32(s: &str) -> Option<[u8; 32]> {
@@ -355,7 +478,7 @@ fn decode_hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Compares two digests in time that does not depend on where they differ.
-fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
         diff |= a[i] ^ b[i];
@@ -363,22 +486,80 @@ fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+/// The address `mode` serves on, by its rule.
+fn listen_of(
+    mode: Mode,
+    listen: Option<String>,
+    router: Option<&RouterConfig>,
+    sandboxes: Option<&RawSandboxes>,
+) -> Result<String, ConfigError> {
+    let loopback = |l: &str| l.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback());
+    match mode {
+        // Plain HTTP with bearer keys.
+        Mode::OneProcess => {
+            let listen =
+                listen.ok_or_else(|| ConfigError::Parse("missing field `listen`".into()))?;
+            match loopback(&listen) {
+                true => Ok(listen),
+                false => Err(ConfigError::ListenNotLoopback(listen)),
+            }
+        }
+        Mode::Router => {
+            let listen =
+                listen.ok_or_else(|| ConfigError::Parse("missing field `listen`".into()))?;
+            let router = router.ok_or_else(|| {
+                ConfigError::Router(
+                    "router mode needs the table, with internal_secret_file and \
+                     [router.sandboxes]"
+                        .into(),
+                )
+            })?;
+            if listen.parse::<SocketAddr>().is_err() {
+                return Err(ConfigError::BadListen(listen));
+            }
+            match loopback(&listen) || router.tls.is_some() {
+                true => Ok(listen),
+                false => Err(ConfigError::ListenNeedsTls(listen)),
+            }
+        }
+        // Any address: each call needs the internal secret.
+        Mode::Sandboxes => {
+            let sandboxes = sandboxes.ok_or_else(|| {
+                ConfigError::Sandboxes(
+                    "sandboxes mode needs the table, with listen and internal_secret_file".into(),
+                )
+            })?;
+            match sandboxes.listen.parse::<SocketAddr>() {
+                Ok(_) => Ok(sandboxes.listen.clone()),
+                Err(_) => Err(ConfigError::BadListen(sandboxes.listen.clone())),
+            }
+        }
+    }
+}
+
 impl ServerConfig {
+    /// The config of one process with the API and the sandboxes.
     pub fn load(path: &Path) -> Result<ServerConfig, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.into(), e))?;
-        Self::parse(&text)
+        Self::load_for(path, Mode::OneProcess)
     }
 
+    pub fn load_for(path: &Path, mode: Mode) -> Result<ServerConfig, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.into(), e))?;
+        Self::parse_for(&text, mode)
+    }
+
+    /// `parse_for` one process.
     pub fn parse(text: &str) -> Result<ServerConfig, ConfigError> {
+        Self::parse_for(text, Mode::OneProcess)
+    }
+
+    pub fn parse_for(text: &str, mode: Mode) -> Result<ServerConfig, ConfigError> {
         let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
-        // v1 serves plain HTTP with bearer keys: on loopback only.
-        if !raw
-            .listen
-            .parse::<SocketAddr>()
-            .is_ok_and(|a| a.ip().is_loopback())
-        {
-            return Err(ConfigError::ListenNotLoopback(raw.listen));
-        }
+        let router = raw.router.map(RawRouter::check).transpose()?;
+        let listen = listen_of(mode, raw.listen, router.as_ref(), raw.sandboxes.as_ref())?;
+        let sandboxes = raw.sandboxes.map(|s| SandboxesConfig {
+            internal_secret_file: s.internal_secret_file,
+        });
         if !raw.kernel_sets.contains_key(&raw.kernel_set) {
             return Err(ConfigError::UnknownKernelSet(raw.kernel_set));
         }
@@ -433,7 +614,7 @@ impl ServerConfig {
             .auth
             .map_or(Ok(AuthConfig::default()), |a| a.check(&accounts))?;
         Ok(ServerConfig {
-            listen: raw.listen,
+            listen,
             state_dir: raw.state_dir,
             kernel_set: raw.kernel_set,
             kernel_sets: raw.kernel_sets,
@@ -442,7 +623,23 @@ impl ServerConfig {
             plans: raw.plans,
             accounts,
             auth,
+            router,
+            sandboxes,
         })
+    }
+
+    /// A start-up warning when the accounts' Bearer keys work beside the tokens, as the
+    /// example's public keys would.
+    pub fn keys_beside_tokens(&self) -> Option<String> {
+        if !self.auth.keys || self.auth.tokens.is_none() || self.accounts.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "wasmkernel-server: warning: auth.keys is on beside [auth.tokens], so the Bearer keys \
+             of the {} [[accounts]] work beside the tokens; the keys of config.example.toml are \
+             public. A deployment sets auth.keys = false",
+            self.accounts.len()
+        ))
     }
 
     /// The account whose key hashes to the stored digest; every account is compared.
@@ -754,6 +951,160 @@ mod tests {
             matches!(err, ConfigError::DuplicateKeyHash { .. }),
             "{err:?}"
         );
+    }
+
+    const ROUTER: &str = "[router]\ninternal_secret_file = \"/run/s\"\n\
+                          [router.sandboxes]\n\"sandboxes-0\" = \"http://sandboxes-0.sandboxes:7879\"\n";
+    const SANDBOXES: &str =
+        "[sandboxes]\nlisten = \"0.0.0.0:7879\"\ninternal_secret_file = \"/run/s\"\n";
+
+    /// The example with its listen set to `listen` and `tables` added, read for `mode`.
+    fn for_mode(mode: Mode, listen: &str, tables: &str) -> Result<ServerConfig, ConfigError> {
+        let example = include_str!("../config.example.toml")
+            .replace("\"127.0.0.1:7878\"", &format!("\"{listen}\""));
+        ServerConfig::parse_for(&format!("{example}\n{tables}"), mode)
+    }
+
+    #[test]
+    fn router_mode_takes_any_address_only_with_tls() {
+        let cfg = for_mode(Mode::Router, "127.0.0.1:7878", ROUTER).unwrap();
+        let router = cfg.router.unwrap();
+        assert_eq!(router.internal_secret_file, Path::new("/run/s"));
+        assert_eq!(router.tls, None);
+        let url = "http://sandboxes-0.sandboxes:7879";
+        assert_eq!(
+            router.sandboxes,
+            BTreeMap::from([("sandboxes-0".into(), url.into())])
+        );
+
+        let err = for_mode(Mode::Router, "0.0.0.0:7878", ROUTER).unwrap_err();
+        assert!(matches!(&err, ConfigError::ListenNeedsTls(l) if l == "0.0.0.0:7878"));
+        assert_eq!(
+            err.to_string(),
+            "listen 0.0.0.0:7878 is not loopback: router mode serves other hosts over HTTPS only, \
+             so set [router] tls_cert and tls_key"
+        );
+        let tls = ROUTER.replace(
+            "[router.sandboxes]",
+            "tls_cert = \"/t/tls.crt\"\ntls_key = \"/t/tls.key\"\n[router.sandboxes]",
+        );
+        let cfg = for_mode(Mode::Router, "0.0.0.0:7878", &tls).unwrap();
+        assert_eq!(cfg.listen, "0.0.0.0:7878");
+        let pair = (PathBuf::from("/t/tls.crt"), PathBuf::from("/t/tls.key"));
+        assert_eq!(cfg.router.unwrap().tls, Some(pair));
+        let err = for_mode(Mode::Router, "localhost:7878", &tls).unwrap_err();
+        assert!(matches!(err, ConfigError::BadListen(_)), "{err:?}");
+        // One process keeps its rule, whatever the tables say.
+        let err = for_mode(Mode::OneProcess, "0.0.0.0:7878", &tls).unwrap_err();
+        assert!(matches!(err, ConfigError::ListenNotLoopback(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_bad_router_table_is_refused_by_name() {
+        let half = ROUTER.replace(
+            "[router.sandboxes]",
+            "tls_cert = \"/t/c\"\n[router.sandboxes]",
+        );
+        let none = "[router]\ninternal_secret_file = \"/run/s\"\n";
+        let cases = [
+            (
+                "",
+                "[router]: router mode needs the table, with internal_secret_file and [router.sandboxes]",
+            ),
+            (
+                half.as_str(),
+                "[router]: set both tls_cert and tls_key, or neither",
+            ),
+            (none, "[router]: [router.sandboxes] names no sandbox host"),
+        ];
+        for (tables, text) in cases {
+            let err = for_mode(Mode::Router, "127.0.0.1:7878", tables).unwrap_err();
+            assert_eq!(err.to_string(), text, "{tables}");
+        }
+        for url in [
+            "ftp://h:1",
+            "http://u@h:1",
+            "http://h:1/path",
+            "http://h:1?q",
+            "h:1",
+            "",
+        ] {
+            let tables = ROUTER.replace("http://sandboxes-0.sandboxes:7879", url);
+            let err = for_mode(Mode::Router, "127.0.0.1:7878", &tables).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Router(t) if t.contains("sandboxes-0")),
+                "{url}: {err:?}"
+            );
+        }
+        let typo = ROUTER.replace("internal_secret_file", "internal_secret");
+        let err = for_mode(Mode::Router, "127.0.0.1:7878", &typo).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Parse(e) if e.contains("unknown field")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn sandboxes_mode_serves_its_own_listen_on_any_address() {
+        let example = include_str!("../config.example.toml");
+        // The top-level listen is not read in this mode.
+        let text = example.replace("listen = \"127.0.0.1:7878\"\n", "");
+        let cfg =
+            ServerConfig::parse_for(&format!("{text}\n{SANDBOXES}"), Mode::Sandboxes).unwrap();
+        assert_eq!(cfg.listen, "0.0.0.0:7879");
+        let secret = cfg.sandboxes.unwrap().internal_secret_file;
+        assert_eq!(secret, Path::new("/run/s"));
+        let err = ServerConfig::parse_for(&text, Mode::Sandboxes).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "[sandboxes]: sandboxes mode needs the table, with listen and internal_secret_file"
+        );
+        let err = ServerConfig::parse_for(&text, Mode::OneProcess).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Parse(e) if e.contains("listen")),
+            "{err:?}"
+        );
+        let bad = SANDBOXES.replace("0.0.0.0:7879", "anywhere");
+        let err = ServerConfig::parse_for(&format!("{text}\n{bad}"), Mode::Sandboxes).unwrap_err();
+        assert!(matches!(err, ConfigError::BadListen(_)), "{err:?}");
+        let no_secret = "[sandboxes]\nlisten = \"0.0.0.0:7879\"\n";
+        let err =
+            ServerConfig::parse_for(&format!("{text}\n{no_secret}"), Mode::Sandboxes).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Parse(e) if e.contains("internal_secret_file")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn the_secret_file_is_read_without_its_whitespace_and_never_shown() {
+        let dir = std::env::temp_dir().join(format!("wks-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("secret");
+        std::fs::write(&file, "s3cret-value\n").unwrap();
+        assert_eq!(read_secret(&file).unwrap(), "s3cret-value");
+        std::fs::write(&file, " \n").unwrap();
+        let err = read_secret(&file).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("the internal secret {}: is empty", file.display())
+        );
+        let err = read_secret(&dir.join("none")).unwrap_err();
+        assert!(err.to_string().contains("cannot be read"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_beside_tokens_give_a_start_up_warning() {
+        let tokens = format!("[auth]\n{TOKENS}jwks_file = \"/k/jwks.json\"\n");
+        let warning = with_auth(&tokens).unwrap().keys_beside_tokens().unwrap();
+        assert!(warning.contains("the 2 [[accounts]]"), "{warning}");
+        assert!(warning.contains("public"), "{warning}");
+        // Keys alone, or tokens alone: no warning.
+        assert_eq!(example().keys_beside_tokens(), None);
+        let off = format!("[auth]\nkeys = false\n{TOKENS}jwks_file = \"/k/jwks.json\"\n");
+        assert_eq!(with_auth(&off).unwrap().keys_beside_tokens(), None);
     }
 
     #[test]

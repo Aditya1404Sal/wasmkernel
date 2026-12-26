@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -52,22 +53,37 @@ impl Drop for TempDir {
 type During = Box<dyn FnOnce() + Send>;
 
 /// Machines that run nothing: each call is recorded as `<method> <name or owner key>`, and a
-/// method answers the error set for it, else a plain success.
+/// method answers the error set for it, else a plain success. With `new_boot` set, the fake is a
+/// new process: it refuses each call unrun with `NewBoot` but the four that pass before a sync,
+/// until `synced`.
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<String>>,
+    /// The calls that ran: all but the refused ones.
+    executed: Mutex<Vec<String>>,
+    new_boot: AtomicBool,
     answers: Mutex<HashMap<&'static str, ServiceError>>,
     during: Mutex<HashMap<&'static str, During>>,
     kept_bytes: Mutex<Option<Result<u64, ServiceError>>>,
     /// `set_egress` calls still to fail.
     egress_failures: AtomicUsize,
-    /// Each `set_egress` call: owner key, then `<network> <hosts>`.
-    egress: Mutex<Vec<(String, String)>>,
+    /// Each `set_egress` call: host, owner key, then `<network> <hosts>`.
+    egress: Mutex<Vec<(String, String, String)>>,
+    /// Besides `fake-0`, the first.
+    more_hosts: Vec<String>,
 }
 
 impl Fake {
     fn new() -> Arc<Fake> {
         Arc::new(Fake::default())
+    }
+
+    /// A fake whose hosts are `fake-0` and `more`.
+    fn with_hosts(more: &[&str]) -> Arc<Fake> {
+        Arc::new(Fake {
+            more_hosts: more.iter().map(|h| h.to_string()).collect(),
+            ..Fake::default()
+        })
     }
 
     /// `method` answers `e` from now on.
@@ -80,29 +96,59 @@ impl Fake {
         self.during.lock().unwrap().insert(method, Box::new(f));
     }
 
+    /// `method` answers as it would again.
+    fn clear(&self, method: &'static str) {
+        self.answers.lock().unwrap().remove(method);
+    }
+
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
 
+    /// How often `call` was sent.
     fn count(&self, call: &str) -> usize {
         self.calls().iter().filter(|c| *c == call).count()
+    }
+
+    /// How often `call` ran.
+    fn ran(&self, call: &str) -> usize {
+        let executed = self.executed.lock().unwrap();
+        executed.iter().filter(|c| *c == call).count()
     }
 
     /// Each list sent for `owner_key`, as `<network> <hosts>`, in order.
     fn egress_of(&self, owner_key: &str) -> Vec<String> {
         let sent = self.egress.lock().unwrap();
         sent.iter()
-            .filter(|(k, _)| k == owner_key)
-            .map(|(_, list)| list.clone())
+            .filter(|(_, k, _)| k == owner_key)
+            .map(|(_, _, list)| list.clone())
+            .collect()
+    }
+
+    /// Each host a list of `owner_key` was sent to, in order.
+    fn egress_hosts_of(&self, owner_key: &str) -> Vec<String> {
+        let sent = self.egress.lock().unwrap();
+        sent.iter()
+            .filter(|(_, k, _)| k == owner_key)
+            .map(|(host, _, _)| host.clone())
             .collect()
     }
 
     fn call(&self, method: &'static str, name: &str) -> Result<(), ServiceError> {
-        self.calls.lock().unwrap().push(format!("{method} {name}"));
+        let call = format!("{method} {name}");
+        self.calls.lock().unwrap().push(call.clone());
+        let passes = ["boot_id", "set_egress", "end", "synced"].contains(&method);
+        if !passes && self.new_boot.load(Ordering::SeqCst) {
+            return Err(ServiceError::NewBoot("fake-0".into()));
+        }
         let during = self.during.lock().unwrap().remove(method);
         if let Some(f) = during {
             f();
         }
+        if method == "synced" {
+            self.new_boot.store(false, Ordering::SeqCst);
+        }
+        self.executed.lock().unwrap().push(call);
         match self.answers.lock().unwrap().get(method) {
             Some(e) => Err(e.clone()),
             None => Ok(()),
@@ -118,6 +164,11 @@ impl Machines for Fake {
 
     fn new_host(&self) -> String {
         "fake-0".into()
+    }
+
+    fn hosts(&self) -> Vec<String> {
+        let more = self.more_hosts.iter().cloned();
+        ["fake-0".to_string()].into_iter().chain(more).collect()
     }
 
     fn synced(&self, host: &str) -> Result<(), ServiceError> {
@@ -192,7 +243,7 @@ impl Machines for Fake {
         name: &str,
         _: bool,
         _: &str,
-        _: Vec<u8>,
+        _: &[u8],
         _: bool,
         _: Duration,
     ) -> Result<(u32, u64), ServiceError> {
@@ -225,11 +276,12 @@ impl Machines for Fake {
 
     fn set_egress(
         &self,
-        _: &str,
+        host: &str,
         owner_key: &str,
         network: Network,
         hosts: &[String],
     ) -> Result<(), ServiceError> {
+        self.call("set_egress", owner_key)?;
         let network = match network {
             Network::Mirrors => "mirrors",
             Network::Open => "open",
@@ -238,7 +290,8 @@ impl Machines for Fake {
             .into_iter()
             .chain(hosts.iter().cloned());
         let list = list.collect::<Vec<_>>().join(" ");
-        self.egress.lock().unwrap().push((owner_key.into(), list));
+        let sent = (host.into(), owner_key.into(), list);
+        self.egress.lock().unwrap().push(sent);
         let failed = self
             .egress_failures
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -425,11 +478,18 @@ fn a_run_is_never_sent_twice() {
         ..Default::default()
     };
     assert_eq!(
-        svc.run(&a, "k", req).unwrap_err(),
+        svc.run(&a, "k", req.clone()).unwrap_err(),
         ServiceError::Busy(ended.into())
     );
     assert_eq!(fake.count("run k"), 1);
     assert!(svc.show(&a, "k").unwrap().keep);
+
+    // A new process refuses the run unrun; after the sync the run is sent once more, and runs once.
+    fake.clear("run");
+    fake.new_boot.store(true, Ordering::SeqCst);
+    svc.run(&a, "k", req).unwrap();
+    assert_eq!((fake.count("run k"), fake.ran("run k")), (3, 2));
+    assert_eq!(fake.count("synced fake-0"), 1);
 }
 
 #[test]
@@ -482,4 +542,145 @@ fn a_sandbox_deleted_during_a_call_is_ended_and_answers_404() {
     assert_eq!((fake.count("end w"), fake.count("end p")), (2, 2));
     assert_eq!(fake.count("end kid"), 1);
     assert!(svc.list(&a).unwrap().is_empty());
+}
+
+#[test]
+fn a_new_boot_syncs_the_host_once_then_sends_the_call_again() {
+    let dir = TempDir::new();
+    let cfg = config(&dir.0);
+    let fake = Fake::new();
+    let svc = Arc::new(service(&cfg, &fake));
+    let a = test_a(&cfg);
+    svc.update_hosts(&token(&["a.example"])).unwrap();
+    svc.create(&a, named("t")).unwrap();
+    svc.create(&a, kept("k")).unwrap();
+    let before = fake.calls().len();
+
+    fake.new_boot.store(true, Ordering::SeqCst);
+    svc.read_file(&a, "k", "/root/f").unwrap();
+    // The sync ends the host's temporary sandboxes, sends every list in force, then `synced`;
+    // only then is the refused call sent again.
+    let calls = fake.calls()[before..].to_vec();
+    let want = [
+        "read_file k",
+        "end t",
+        "set_egress golem-acct:x",
+        "set_egress test-a",
+        "set_egress test-b",
+        "synced fake-0",
+        "read_file k",
+    ];
+    let mut sorted = calls.clone();
+    sorted[2..5].sort();
+    assert_eq!(sorted, want, "{calls:?}");
+    assert_eq!(fake.ran("read_file k"), 1);
+    assert_eq!(
+        svc.show(&a, "t").unwrap_err(),
+        ServiceError::NotFound("no sandbox t".into())
+    );
+    assert!(svc.show(&a, "k").unwrap().keep);
+
+    // A temporary whose own call meets the new process ends with it: 404, never sent again.
+    svc.create(&a, named("u")).unwrap();
+    fake.new_boot.store(true, Ordering::SeqCst);
+    let e = svc.read_file(&a, "u", "/root/f").unwrap_err();
+    assert_eq!(e, ServiceError::NotFound("sandbox u has ended".into()));
+    assert_eq!((fake.count("read_file u"), fake.ran("read_file u")), (1, 0));
+    assert_eq!(fake.count("end u"), 1);
+
+    // Two calls refused at once: one sync.
+    fake.new_boot.store(true, Ordering::SeqCst);
+    fake.during("synced", || thread::sleep(Duration::from_millis(300)));
+    let barrier = Arc::new(Barrier::new(2));
+    let both: Vec<_> = (0..2)
+        .map(|_| {
+            let (svc, a, barrier) = (svc.clone(), a.clone(), barrier.clone());
+            thread::spawn(move || {
+                barrier.wait();
+                svc.read_file(&a, "k", "/root/f")
+            })
+        })
+        .collect();
+    for h in both {
+        h.join().unwrap().unwrap();
+    }
+    assert_eq!(fake.count("synced fake-0"), 3);
+}
+
+#[test]
+fn a_start_that_keeps_temporaries_ends_none() {
+    let dir = TempDir::new();
+    let cfg = config(&dir.0);
+    let svc = service(&cfg, &Fake::new());
+    let a = test_a(&cfg);
+    svc.create(&a, named("t")).unwrap();
+    svc.create(&a, kept("k")).unwrap();
+    drop(svc);
+
+    let start = |drop_temporaries| {
+        let fake = Fake::new();
+        let clock = Arc::new(ManualClock::default());
+        let svc = Service::start_with(cfg.clone(), clock, fake.clone(), drop_temporaries);
+        (svc, fake)
+    };
+    let (svc, fake) = start(false);
+    assert!(!svc.show(&a, "t").unwrap().keep);
+    assert_eq!(fake.count("end t"), 0);
+    drop(svc);
+    let (svc, fake) = start(true);
+    let gone = ServiceError::NotFound("no sandbox t".into());
+    assert_eq!(svc.show(&a, "t").unwrap_err(), gone);
+    assert_eq!(fake.count("end t"), 1);
+    assert!(svc.show(&a, "k").unwrap().keep);
+}
+
+#[test]
+fn each_list_goes_to_every_host() {
+    let dir = TempDir::new();
+    let cfg = config(&dir.0);
+    let fake = Fake::with_hosts(&["fake-1"]);
+    let svc = service(&cfg, &fake);
+    let both = ["fake-0", "fake-1"];
+    // At start, key mode's TOML lists; then each changed list.
+    assert_eq!(fake.egress_hosts_of("test-a"), both);
+    svc.update_hosts(&token(&["a.example"])).unwrap();
+    assert_eq!(fake.egress_hosts_of("golem-acct:x"), both);
+    // One host that fails makes the call busy; the next call sends the list to both again.
+    fake.egress_failures.store(1, Ordering::SeqCst);
+    let e = svc.update_hosts(&token(&["b.example"])).unwrap_err();
+    assert!(matches!(e, ServiceError::Busy(_)), "{e:?}");
+    svc.update_hosts(&token(&["b.example"])).unwrap();
+    assert_eq!(
+        fake.egress_hosts_of("golem-acct:x"),
+        [both, both, both].concat()
+    );
+    assert_eq!(
+        fake.egress_of("golem-acct:x")[4..],
+        ["mirrors b.example", "mirrors b.example"]
+    );
+}
+
+#[test]
+fn a_slow_send_of_one_environment_holds_up_no_other() {
+    let dir = TempDir::new();
+    let cfg = config(&dir.0);
+    let fake = Fake::new();
+    let svc = Arc::new(service(&cfg, &fake));
+    let b = Caller::from_account(&cfg.accounts[1], &cfg);
+    svc.update_hosts(&b).unwrap();
+    fake.during("set_egress", || thread::sleep(Duration::from_secs(2)));
+    let slow = {
+        let svc = svc.clone();
+        thread::spawn(move || svc.update_hosts(&token(&["a.example"])))
+    };
+    thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    svc.update_hosts(&b).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    slow.join().unwrap().unwrap();
+    assert_eq!(fake.egress_of("golem-acct:x"), ["mirrors a.example"]);
 }

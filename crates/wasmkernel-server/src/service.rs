@@ -5,7 +5,7 @@
 //! name. The registry maps a name to its place (host, profile, owner key), and the machines
 //! (`Machines`) run the sandbox there. Caps count the whole account. Calls block.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -202,14 +202,26 @@ pub struct Service {
     machines: Arc<dyn Machines>,
     /// The machines when they are this process's.
     local: Option<Arc<LocalMachines>>,
-    /// Owner keys whose last `set_egress` failed. Held while a list is sent, so each send has
-    /// the latest list.
+    /// Owner keys whose last `set_egress` failed.
     unsent: Mutex<HashSet<String>>,
+    /// A lock per owner key, held while its list is sent, so each send has the latest list; no
+    /// key waits for another key's send.
+    sending: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Each host's syncs, by host.
+    syncs: Mutex<HashMap<String, Arc<HostSync>>>,
     usage: Recorder,
     idempotency: Arc<Store>,
     /// Creates, forks and keeps past their cap checks whose entries do not show them yet.
     admitted: Mutex<Vec<Admitted>>,
     next_admitted: AtomicU64,
+}
+
+/// The syncs of one host, each after a new process there refused a call (`NewBoot`): one at a
+/// time, and the count of those done.
+#[derive(Default)]
+struct HostSync {
+    running: Mutex<()>,
+    done: AtomicU64,
 }
 
 /// A new sandbox (`key`) or a new kept one (`keep`) that the caps count before its entry does.
@@ -243,6 +255,16 @@ struct Found<'a> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A second `NewBoot` for the same call: its host started again meanwhile.
+fn restarted(e: ServiceError) -> ServiceError {
+    match e {
+        ServiceError::NewBoot(host) => ServiceError::Busy(format!(
+            "the sandbox host {host} started again during the call; call again"
+        )),
+        e => e,
+    }
 }
 
 fn place(entry: &Entry) -> Place {
@@ -311,12 +333,14 @@ impl Service {
             machines,
             local,
             unsent: Mutex::new(HashSet::new()),
+            sending: Mutex::new(HashMap::new()),
+            syncs: Mutex::new(HashMap::new()),
             usage,
             idempotency,
             admitted: Mutex::new(Vec::new()),
             next_admitted: AtomicU64::new(0),
         };
-        svc.replay_hosts();
+        svc.replay_hosts(&svc.machines.hosts(), " at start");
         svc
     }
 
@@ -406,49 +430,118 @@ impl Service {
         Ok(updated)
     }
 
-    /// Sends the stored list of `owner_key` to the machines when it `changed` or its last send
+    /// Sends the stored list of `owner_key` to every host when it `changed` or its last send
     /// failed; a failed send is `Busy`, and the next call sends it again.
     fn send_hosts(&self, owner_key: &str, changed: bool) -> Result<(), ServiceError> {
-        let mut unsent = lock(&self.unsent);
-        if !changed && !unsent.contains(owner_key) {
+        let sending = self.sending_lock(owner_key);
+        let _sending = lock(&sending);
+        if !changed && !lock(&self.unsent).contains(owner_key) {
             return Ok(());
         }
         let Some((network, hosts)) = self.hosts.get(owner_key) else {
-            unsent.remove(owner_key);
+            lock(&self.unsent).remove(owner_key);
             return Ok(());
         };
-        let host = self.machines.new_host();
-        match self.machines.set_egress(&host, owner_key, network, &hosts) {
-            Ok(()) => {
-                unsent.remove(owner_key);
-                Ok(())
-            }
-            Err(e) => {
+        let mut sent = true;
+        for host in self.machines.hosts() {
+            if let Err(e) = self.machines.set_egress(&host, owner_key, network, &hosts) {
                 eprintln!(
                     "wasmkernel-server: warning: the hosts of {owner_key} were not sent to \
                      {host}: {e:?}"
                 );
-                unsent.insert(owner_key.to_string());
-                Err(ServiceError::Busy(
-                    "the environment's hosts were not put in force; call again".into(),
-                ))
+                sent = false;
+            }
+        }
+        if sent {
+            lock(&self.unsent).remove(owner_key);
+            return Ok(());
+        }
+        lock(&self.unsent).insert(owner_key.to_string());
+        Err(ServiceError::Busy(
+            "the environment's hosts were not put in force; call again".into(),
+        ))
+    }
+
+    /// Sends each list in force to `hosts`; one that fails is sent on its owner's next call.
+    fn replay_hosts(&self, hosts: &[String], when: &str) {
+        for (owner_key, network, list) in self.hosts.in_force(&self.cfg) {
+            let sending = self.sending_lock(&owner_key);
+            let _sending = lock(&sending);
+            // A list stored since `in_force` is the newer one.
+            let (network, list) = self.hosts.get(&owner_key).unwrap_or((network, list));
+            for host in hosts {
+                if let Err(e) = self.machines.set_egress(host, &owner_key, network, &list) {
+                    eprintln!(
+                        "wasmkernel-server: warning: the hosts of {owner_key} were not sent to \
+                         {host}{when}: {e:?}"
+                    );
+                    lock(&self.unsent).insert(owner_key.clone());
+                }
             }
         }
     }
 
-    /// Sends each list in force to the machines; one that fails is sent on its owner's next call.
-    fn replay_hosts(&self) {
-        let host = self.machines.new_host();
-        let mut unsent = lock(&self.unsent);
-        for (owner_key, network, hosts) in self.hosts.in_force(&self.cfg) {
-            if let Err(e) = self.machines.set_egress(&host, &owner_key, network, &hosts) {
+    fn sending_lock(&self, owner_key: &str) -> Arc<Mutex<()>> {
+        let mut locks = lock(&self.sending);
+        if let Some(held) = locks.get(owner_key) {
+            return held.clone();
+        }
+        locks.entry(owner_key.to_string()).or_default().clone()
+    }
+
+    fn host_sync(&self, host: &str) -> Arc<HostSync> {
+        lock(&self.syncs)
+            .entry(host.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// `call` on `host`. A new process there refuses every call unrun (`NewBoot`) until the
+    /// service syncs it: the host is synced, and the call is sent once more.
+    fn on_host<T>(
+        &self,
+        host: &str,
+        mut call: impl FnMut() -> Result<T, ServiceError>,
+    ) -> Result<T, ServiceError> {
+        let seen = self.host_sync(host).done.load(Ordering::SeqCst);
+        match call() {
+            Err(ServiceError::NewBoot(_)) => {
+                self.sync(host, seen)?;
+                call().map_err(restarted)
+            }
+            done => done,
+        }
+    }
+
+    /// Syncs a new process on `host`, unless a sync was done there since `seen`: the host's
+    /// temporary sandboxes go with their files, as at a start, every list in force is sent, and
+    /// then `synced`. One at a time per host; other hosts' calls never wait for it.
+    fn sync(&self, host: &str, seen: u64) -> Result<(), ServiceError> {
+        let gate = self.host_sync(host);
+        let _running = lock(&gate.running);
+        if gate.done.load(Ordering::SeqCst) != seen {
+            return Ok(());
+        }
+        eprintln!(
+            "wasmkernel-server: the sandbox host {host} is a new process: its temporary \
+             sandboxes go, and every list of hosts is sent to it"
+        );
+        for (id, entry) in self.registry.ready() {
+            if entry.kept || entry.host != host {
+                continue;
+            }
+            if let Err(e) = self.remove(&entry.account, &entry.environment, &entry.name, Some(id)) {
                 eprintln!(
-                    "wasmkernel-server: warning: the hosts of {owner_key} were not sent to \
-                     {host} at start: {e:?}"
+                    "wasmkernel-server: warning: the temporary sandbox {} of account {} \
+                     environment {} was not removed from the new process on {host}: {e:?}",
+                    entry.name, entry.account, entry.environment
                 );
-                unsent.insert(owner_key);
             }
         }
+        self.replay_hosts(&[host.to_string()], " after its restart");
+        self.machines.synced(host)?;
+        gate.done.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     /// An archive command's time limit: the plan's longest.
@@ -490,7 +583,7 @@ impl Service {
             owner_key: caller.owner_key(),
             plan: caller.plan.clone(),
         };
-        let started = self.machines.start(&at, &name);
+        let started = self.on_host(&at.host, || self.machines.start(&at, &name));
         // Taken after the start: a base build is no idle time.
         let now = self.clock.now();
         let started = started.map_err(|e| unless_ended(e, &name))?;
@@ -524,7 +617,7 @@ impl Service {
         let mut kept_bytes = None;
         if granted.keep {
             // Not kept until its entry is: a machine that ended is not restored.
-            if let Err(e) = self.machines.save(&at, &name, false) {
+            if let Err(e) = self.on_host(&at.host, || self.machines.save(&at, &name, false)) {
                 self.discard(&at, &name);
                 return Err(unless_ended(e, &name));
             }
@@ -562,8 +655,9 @@ impl Service {
                 "bad env name {key:?}: use [A-Za-z_][A-Za-z0-9_]*"
             )));
         }
+        // A copy for the one resend to a new process, which refused the first send unrun.
         let (found, out) = self.on_sandbox(caller, name, |at, kept| {
-            self.machines.run(at, name, kept, req, limit)
+            self.machines.run(at, name, kept, req.clone(), limit)
         })?;
         let mut out = out?;
         self.used(&found);
@@ -626,7 +720,7 @@ impl Service {
         // Gone before the parts are written: at most two whole copies at once.
         drop(tar);
         let (found, done) = self.on_sandbox(caller, name, |at, kept| {
-            let tar = normalized.tar;
+            let tar = &normalized.tar;
             self.machines
                 .put_archive(at, name, kept, path, tar, as_root, limit)
         })?;
@@ -694,7 +788,7 @@ impl Service {
         }
         guest_http::check(&call).map_err(ServiceError::BadName)?;
         let (found, answer) = self.on_sandbox(caller, name, |at, kept| {
-            self.machines.http(at, name, kept, call)
+            self.machines.http(at, name, kept, call.clone())
         })?;
         // The connect was tried: no listener, a timeout or a bad answer is a use too.
         if matches!(
@@ -1126,11 +1220,21 @@ impl Service {
         &self,
         caller: &Caller,
         name: &str,
-        call: impl FnOnce(&Place, bool) -> Result<T, ServiceError>,
+        mut call: impl FnMut(&Place, bool) -> Result<T, ServiceError>,
     ) -> Result<(Found<'_>, Result<T, ServiceError>), ServiceError> {
         let (account, environment) = (&caller.account, &caller.environment);
         let found = self.find(caller, name)?;
-        let done = call(&found.place, found.entry.kept);
+        let host = &found.place.host;
+        let seen = self.host_sync(host).done.load(Ordering::SeqCst);
+        let mut done = call(&found.place, found.entry.kept);
+        if matches!(done, Err(ServiceError::NewBoot(_))) {
+            self.sync(host, seen)?;
+            // A temporary sandbox ended with its host's process.
+            if !self.registry.current(account, environment, name, found.id) {
+                return Err(ServiceError::NotFound(format!("sandbox {name} has ended")));
+            }
+            done = call(&found.place, found.entry.kept).map_err(restarted);
+        }
         if !self.registry.current(account, environment, name, found.id) {
             // What a restore started goes, under a hold on the name, so no create of the name
             // can take this machine meanwhile. A create that holds the name already closes a
@@ -1139,13 +1243,18 @@ impl Service {
                 self.registry
                     .reserve_after_delete(account, environment, name, DELETE_WAIT)
             {
-                let _ = self.machines.end(&found.place, name);
+                self.discard(&found.place, name);
             }
             return Err(not_found(name));
         }
         let done = done.map_err(|e| {
-            if matches!(e, ServiceError::Ended(_)) {
-                let _ = self.remove(account, environment, name, Some(found.id));
+            if matches!(e, ServiceError::Ended(_))
+                && let Err(gone) = self.remove(account, environment, name, Some(found.id))
+            {
+                eprintln!(
+                    "wasmkernel-server: warning: the ended sandbox {name} of account {account} \
+                     environment {environment} was not removed: {gone:?}"
+                );
             }
             unless_ended(e, name)
         });
@@ -1187,9 +1296,17 @@ impl Service {
         self.registry.remove(account, environment, name, id)
     }
 
-    /// Removes what a create or fork started before its entry was committed.
+    /// Ends what has no entry: what a create or fork started before its entry was committed, or
+    /// what a call restored for an entry deleted meanwhile. A failure is logged.
     fn discard(&self, at: &Place, name: &str) {
-        let _ = self.machines.end(at, name);
+        if let Err(e) = self.machines.end(at, name) {
+            let (account, environment) = caller::split_owner_key(&at.owner_key);
+            eprintln!(
+                "wasmkernel-server: warning: the sandbox {name} of account {account} environment \
+                 {environment} with no entry was not ended on {}: {e:?}",
+                at.host
+            );
+        }
     }
 
     /// The state of each entry as the machines have it, one call per place, without opening a
@@ -1264,7 +1381,8 @@ impl Service {
     /// What the saved state of `entry` takes on the host, as the machines measure it. A kept
     /// sandbox always has a saved state, so a failed measurement is an error, never 0.
     fn kept_bytes(&self, entry: &Entry) -> Result<u64, ServiceError> {
-        self.machines.kept_bytes(&place(entry), &entry.name)
+        let at = place(entry);
+        self.on_host(&at.host, || self.machines.kept_bytes(&at, &entry.name))
     }
 }
 

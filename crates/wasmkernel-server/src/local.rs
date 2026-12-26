@@ -128,6 +128,11 @@ impl LocalMachines {
         &self.profiles
     }
 
+    /// The lists the service sent with `set_egress`, which every profile's policy reads.
+    pub fn egress_table(&self) -> &EgressTable {
+        &self.table
+    }
+
     /// Runs `f` with the owner of `owner_key` in profile `key`, the profile held open meanwhile;
     /// again with a new owner when the profile was shut down under the first.
     fn with_owner<T>(
@@ -212,6 +217,10 @@ impl Machines for LocalMachines {
 
     fn new_host(&self) -> String {
         LOCAL_HOST.to_string()
+    }
+
+    fn hosts(&self) -> Vec<String> {
+        vec![LOCAL_HOST.to_string()]
     }
 
     fn synced(&self, _host: &str) -> Result<(), ServiceError> {
@@ -361,14 +370,14 @@ impl Machines for LocalMachines {
         name: &str,
         kept: bool,
         path: &str,
-        tar: Vec<u8>,
+        tar: &[u8],
         as_root: bool,
         limit: Duration,
     ) -> Result<(u32, u64), ServiceError> {
         let target = archive::guest_path(path).map_err(ServiceError::BadName)?;
-        let counted = archive::files(&tar)?;
+        let counted = archive::files(tar)?;
         let (sandbox, _profile) = self.find(at, name, kept)?;
-        let unpacked = archive::unpack(&sandbox, &tar, &target, as_root, limit);
+        let unpacked = archive::unpack(&sandbox, tar, &target, as_root, limit);
         let out = unpacked.map_err(|e| failed(kept, name, e))?;
         match out.exit {
             Exit::Status(0) => Ok(counted),
@@ -441,12 +450,24 @@ impl Machines for LocalMachines {
         Ok(())
     }
 
-    /// As the library has them, without opening a profile: one that is not open rests on disk.
+    /// As the library has them, without opening a profile: one that is not open rests on disk,
+    /// and so does each of an owner whose list fails (logged).
     fn states(&self, at: &Place, names: &[String]) -> Vec<StateView> {
         let infos = self
             .profiles
             .peek(&at.profile, &at.owner_key)
-            .and_then(|owner| owner.list().ok());
+            .and_then(|owner| match owner.list() {
+                Ok(infos) => Some(infos),
+                Err(e) => {
+                    let (account, environment) = caller::split_owner_key(&at.owner_key);
+                    eprintln!(
+                        "wasmkernel-server: warning: the sandboxes of account {account} \
+                         environment {environment} in profile {} were not listed: {e}",
+                        at.profile.id()
+                    );
+                    None
+                }
+            });
         names
             .iter()
             .map(|name| match &infos {

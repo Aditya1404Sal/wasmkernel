@@ -44,6 +44,9 @@ pub trait Machines: Send + Sync {
     /// The host a create goes to.
     fn new_host(&self) -> String;
 
+    /// Every host; each is sent every owner's egress.
+    fn hosts(&self) -> Vec<String>;
+
     /// Tells a new process on `host` that the service has synced it.
     fn synced(&self, host: &str) -> Result<(), ServiceError>;
 
@@ -99,7 +102,7 @@ pub trait Machines: Send + Sync {
         name: &str,
         kept: bool,
         path: &str,
-        tar: Vec<u8>,
+        tar: &[u8],
         as_root: bool,
         limit: Duration,
     ) -> Result<(u32, u64), ServiceError>;

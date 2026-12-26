@@ -1,35 +1,85 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! The wasmkernel sandbox service: the HTTP API on the configured address. SIGINT or SIGTERM
-//! stops it cleanly: no new request, the open ones end and store their answers, the kept
-//! sandboxes are saved, then the process ends. `test-signer` makes keys and tokens for token
-//! mode in Golem's place, for local tests.
+//! The wasmkernel sandbox service. With no mode, one process serves the HTTP API on the
+//! configured address and runs the sandboxes. `router` serves the API and sends every sandbox
+//! call to the `sandboxes` processes of `[router.sandboxes]`; `sandboxes` serves them the
+//! internal API. SIGINT or SIGTERM stops a process cleanly: no new request, the open ones end
+//! and store their answers, then the process saves its running kept sandboxes (a router has none
+//! of its own) and ends. `test-signer` makes keys and tokens for token mode in Golem's place, for
+//! local tests.
 
 use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use axum::serve::Listener;
+use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use wasmkernel_server::auth::Auth;
 use wasmkernel_server::clock::SystemClock;
-use wasmkernel_server::config::{Network, ServerConfig};
+use wasmkernel_server::config::{self, Mode, Network, ServerConfig};
 use wasmkernel_server::http;
+use wasmkernel_server::internal::{self, InternalApi};
 use wasmkernel_server::lifetime::Ticks;
+use wasmkernel_server::local::LocalMachines;
+use wasmkernel_server::machines::Machines;
+use wasmkernel_server::remote::RemoteMachines;
 use wasmkernel_server::service::Service;
 use wasmkernel_server::testsigner::{JWKS_FILE, KEY_FILE, Signer, TokenSpec};
+use wasmkernel_server::tls::TlsListener;
 
-const USAGE: &str = "usage: wasmkernel-server --config PATH
+const USAGE: &str = "usage: wasmkernel-server [router | sandboxes] --config PATH
        wasmkernel-server test-signer init --dir D
        wasmkernel-server test-signer token --dir D --account A --environment E [--plan P] \
-[--hosts h1,h2] [--network mirrors|open] [--ttl-secs N] [--aud X] [--iss X] [--tool X] [--sub X]";
+[--hosts h1,h2] [--network mirrors|open] [--ttl-secs N] [--aud X] [--iss X] [--tool X] [--sub X]
+       wasmkernel-server --help | --version
+
+With no mode, one process serves the API and runs the sandboxes. router serves the API and sends
+each sandbox call to the hosts of [router.sandboxes]; sandboxes runs the sandboxes for a router,
+on [sandboxes] listen.";
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Serve(Mode, PathBuf),
+    TestSigner(Vec<String>),
+    Help,
+    Version,
+}
+
+fn version() -> String {
+    format!("wasmkernel-server {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn command(args: &[String]) -> Result<Command, CliError> {
+    let (mode, rest) = match args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
+        Some(("test-signer", rest)) => return Ok(Command::TestSigner(rest.to_vec())),
+        Some(("--help" | "-h", [])) => return Ok(Command::Help),
+        Some(("--version", [])) => return Ok(Command::Version),
+        Some(("router", rest)) => (Mode::Router, rest),
+        Some(("sandboxes", rest)) => (Mode::Sandboxes, rest),
+        _ => (Mode::OneProcess, args),
+    };
+    let f = flags(rest, &["config"])?;
+    Ok(Command::Serve(mode, PathBuf::from(need(&f, "config")?)))
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(("test-signer", rest)) = args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
-        return match test_signer(rest) {
+    match command(&args) {
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Version) => {
+            println!("{}", version());
+            ExitCode::SUCCESS
+        }
+        Ok(Command::TestSigner(rest)) => match test_signer(&rest) {
             Ok(out) => {
                 println!("{out}");
                 ExitCode::SUCCESS
@@ -42,66 +92,84 @@ async fn main() -> ExitCode {
                 eprintln!("{e}");
                 ExitCode::FAILURE
             }
-        };
-    }
-    let mut args = args.into_iter();
-    let mut path: Option<PathBuf> = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--config" => path = args.next().map(PathBuf::from),
-            other => {
-                eprintln!("unknown argument {other}");
-                return ExitCode::from(2);
+        },
+        Ok(Command::Serve(mode, path)) => match serve(mode, &path).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
             }
+        },
+        Err(CliError::Usage(e) | CliError::Failed(e)) => {
+            eprintln!("{e}\n{USAGE}");
+            ExitCode::from(2)
         }
     }
-    let Some(path) = path else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    let cfg = match ServerConfig::load(&path) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let auth = match Auth::new(&cfg) {
-        Ok(auth) => Arc::new(auth),
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let listener = match tokio::net::TcpListener::bind(&cfg.listen).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("cannot listen on {}: {e}", cfg.listen);
-            return ExitCode::FAILURE;
-        }
-    };
-    let ready = format!(
+}
+
+async fn bind(listen: &str) -> Result<TcpListener, String> {
+    TcpListener::bind(listen)
+        .await
+        .map_err(|e| format!("cannot listen on {listen}: {e}"))
+}
+
+/// One process of `mode` on the config in `path`, until a signal stops it.
+async fn serve(mode: Mode, path: &Path) -> Result<(), String> {
+    let cfg = ServerConfig::load_for(path, mode).map_err(|e| e.to_string())?;
+    if mode == Mode::Sandboxes {
+        return serve_sandboxes(cfg).await;
+    }
+    let auth = Arc::new(Auth::new(&cfg).map_err(|e| e.to_string())?);
+    if let Some(warning) = cfg.keys_beside_tokens() {
+        eprintln!("{warning}");
+    }
+    let mut ready = format!(
         "listening on {}, kernel set {}, {} plan(s), {} account(s)",
         cfg.listen,
         cfg.kernel_set,
         cfg.plans.len(),
         cfg.accounts.len()
     );
-    let started = tokio::task::spawn_blocking(|| Service::start(cfg, Arc::new(SystemClock)));
-    let service = match started.await {
-        Ok(service) => Arc::new(service),
-        Err(e) => {
-            eprintln!("the service did not start: {e}");
-            return ExitCode::FAILURE;
-        }
+    let tcp = bind(&cfg.listen).await?;
+    let Some(router) = cfg.router.clone().filter(|_| mode == Mode::Router) else {
+        let started = tokio::task::spawn_blocking(|| Service::start(cfg, Arc::new(SystemClock)));
+        let service = started
+            .await
+            .map_err(|e| format!("the service did not start: {e}"))?;
+        return serve_api(tcp, Arc::new(service), auth, ready).await;
     };
-    let ticks = match Ticks::start(service.clone()) {
-        Ok(ticks) => ticks,
-        Err(e) => {
-            eprintln!("no sweep thread: {e}");
-            return ExitCode::FAILURE;
+    let secret = config::read_secret(&router.internal_secret_file).map_err(|e| e.to_string())?;
+    let hosts = router.sandboxes.len();
+    let remote: Arc<dyn Machines> = Arc::new(RemoteMachines::new(router.sandboxes, secret));
+    // A router start leaves the hosts' temporary sandboxes: their processes may still run.
+    let started = tokio::task::spawn_blocking(move || {
+        Service::start_with(cfg, Arc::new(SystemClock), remote, false)
+    });
+    let service = started
+        .await
+        .map_err(|e| format!("the service did not start: {e}"))?;
+    ready.push_str(&format!(", router of {hosts} sandbox host(s)"));
+    match router.tls {
+        None => serve_api(tcp, Arc::new(service), auth, ready).await,
+        Some((cert, key)) => {
+            let tls = TlsListener::new(tcp, &cert, &key)?;
+            serve_api(tls, Arc::new(service), auth, format!("{ready}, over HTTPS")).await
         }
-    };
+    }
+}
+
+/// The API on `listener` with its sweep and usage ticks, then the service's shutdown.
+async fn serve_api<L>(
+    listener: L,
+    service: Arc<Service>,
+    auth: Arc<Auth>,
+    ready: String,
+) -> Result<(), String>
+where
+    L: Listener,
+    L::Addr: Debug,
+{
+    let ticks = Ticks::start(service.clone()).map_err(|e| format!("no sweep thread: {e}"))?;
     println!("{ready}");
     let served = http::serve(listener, service.clone(), auth, signalled()).await;
     // Every answer is stored: the sandboxes can go, off the async threads.
@@ -110,17 +178,43 @@ async fn main() -> ExitCode {
         service.shutdown();
     });
     let down = down.await;
-    match (served, down) {
-        (Ok(()), Ok(())) => ExitCode::SUCCESS,
-        (Err(e), _) => {
-            eprintln!("{e}");
-            ExitCode::FAILURE
-        }
-        (_, Err(e)) => {
-            eprintln!("the shutdown failed: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    served.map_err(|e| e.to_string())?;
+    down.map_err(|e| format!("the shutdown failed: {e}"))
+}
+
+/// The internal API over this process's machines, for a router.
+async fn serve_sandboxes(cfg: ServerConfig) -> Result<(), String> {
+    let Some(sandboxes) = &cfg.sandboxes else {
+        return Err("sandboxes mode needs [sandboxes]".into());
+    };
+    let secret = config::read_secret(&sandboxes.internal_secret_file).map_err(|e| e.to_string())?;
+    let tcp = bind(&cfg.listen).await?;
+    let ready = format!(
+        "listening on {} for a router, kernel set {}, {} plan(s)",
+        cfg.listen,
+        cfg.kernel_set,
+        cfg.plans.len()
+    );
+    let cfg = Arc::new(cfg);
+    let started =
+        tokio::task::spawn_blocking(move || LocalMachines::start(cfg, Arc::new(SystemClock)));
+    let local = Arc::new(
+        started
+            .await
+            .map_err(|e| format!("the sandboxes did not start: {e}"))?,
+    );
+    let api = InternalApi::new(local.clone(), &secret);
+    drop(secret);
+    let ticks = Ticks::closing_idle(local).map_err(|e| format!("no sweep thread: {e}"))?;
+    println!("{ready}");
+    let served = internal::serve(tcp, api.clone(), signalled()).await;
+    let down = tokio::task::spawn_blocking(move || {
+        ticks.stop();
+        api.shutdown();
+    });
+    let down = down.await;
+    served.map_err(|e| e.to_string())?;
+    down.map_err(|e| format!("the shutdown failed: {e}"))
 }
 
 /// The first SIGINT or SIGTERM.
@@ -349,6 +443,56 @@ mod tests {
         let c = v.verify(&admin, SystemTime::now());
         assert_eq!(c, Err(wasmkernel_server::token::TokenError::WrongIssuer));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn parse(args: &[&str]) -> Result<Command, CliError> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        command(&args)
+    }
+
+    #[test]
+    fn each_mode_and_flag_is_a_command() {
+        let serve = |mode, path: &str| Ok(Command::Serve(mode, PathBuf::from(path)));
+        assert_eq!(
+            parse(&["--config", "c.toml"]),
+            serve(Mode::OneProcess, "c.toml")
+        );
+        assert_eq!(
+            parse(&["router", "--config", "r.toml"]),
+            serve(Mode::Router, "r.toml")
+        );
+        let sandboxes = parse(&["sandboxes", "--config", "s.toml"]);
+        assert_eq!(sandboxes, serve(Mode::Sandboxes, "s.toml"));
+        assert_eq!(parse(&["--help"]), Ok(Command::Help));
+        assert_eq!(parse(&["--version"]), Ok(Command::Version));
+        assert_eq!(
+            version(),
+            format!("wasmkernel-server {}", env!("CARGO_PKG_VERSION"))
+        );
+        let signer = parse(&["test-signer", "init", "--dir", "d"]);
+        assert_eq!(
+            signer,
+            Ok(Command::TestSigner(vec![
+                "init".into(),
+                "--dir".into(),
+                "d".into()
+            ]))
+        );
+        for args in [
+            vec![],
+            vec!["--config"],
+            vec!["router"],
+            vec!["router", "--config", "a", "--config", "b"],
+            vec!["--bogus", "x"],
+            vec!["--help", "--config", "c"],
+            vec!["serve", "--config", "c"],
+        ] {
+            let e = parse(&args).unwrap_err();
+            assert!(matches!(e, CliError::Usage(_)), "{args:?}: {e:?}");
+        }
+        for word in ["router", "sandboxes", "test-signer", "--help", "--version"] {
+            assert!(USAGE.contains(word), "{word}");
+        }
     }
 
     #[test]

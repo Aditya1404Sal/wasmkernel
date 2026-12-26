@@ -7,6 +7,7 @@
 //! routes under `/v1/admin` are outside the gate and check their own caller.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Debug;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,11 +19,11 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{self, get, post};
+use axum::serve::Listener;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use wasmkernel_sandbox::{Exit, StateView};
 
@@ -101,15 +102,19 @@ pub fn router(service: Arc<Service>, auth: Arc<Auth>) -> Router {
     app(service, auth).0
 }
 
-/// Serves the API on `listener` until `stop` completes. Then it takes no new request, lets the
-/// open ones end, and returns once every keyed call has stored its answer, also one whose
-/// client went away: only then may the service shut down.
-pub async fn serve(
-    listener: TcpListener,
+/// Serves the API on `listener` (TCP, or `tls::TlsListener`) until `stop` completes. Then it
+/// takes no new request, lets the open ones end, and returns once every keyed call has stored
+/// its answer, also one whose client went away: only then may the service shut down.
+pub async fn serve<L>(
+    listener: L,
     service: Arc<Service>,
     auth: Arc<Auth>,
     stop: impl Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    L: Listener,
+    L::Addr: Debug,
+{
     let (router, detached) = app(service, auth);
     let served = axum::serve(listener, router)
         .with_graceful_shutdown(stop)
@@ -777,10 +782,17 @@ mod tests {
             (ServiceError::BadResponse(s("x")), 502, "bad-response"),
             (ServiceError::OverLimit(s("x")), 400, "over-cap"),
             (ServiceError::BadArchive(s("x")), 400, "bad-archive"),
+            // The machines' own answers, which the service handles, are a 500 if one comes here.
+            (ServiceError::Ended(s("x")), 500, "internal"),
+            (ServiceError::NewBoot(s("x")), 500, "internal"),
         ];
         for (e, status, kind) in cases {
+            let generic = matches!(e, ServiceError::Ended(_) | ServiceError::NewBoot(_));
             let a = ApiError::from(e);
             assert_eq!((a.status.as_u16(), a.kind), (status, kind));
+            if generic {
+                assert_eq!(a.message, "internal error");
+            }
         }
     }
 

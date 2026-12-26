@@ -84,6 +84,45 @@ address, `*` or an empty name is cut as `not-a-host-name`. The plan's `max_hosts
 bounds the list; the rest is cut as `over-cap`. The effective network is `open` only when the
 plan's network is `open` and the token's claim is `open`; otherwise `mirrors`.
 
+## Two processes: router and sandboxes
+
+With no mode, one process serves the API and runs the sandboxes. `wasmkernel-server router
+--config R` serves the same API and keeps the registry, the caps, the usage and the hosts, and
+sends each sandbox call to a `sandboxes` process; `wasmkernel-server sandboxes --config S` runs the
+sandboxes and serves them to the router on an internal API.
+
+```toml
+[router]                                   # router mode
+internal_secret_file = "/run/wasmkernel/internal-secret"
+tls_cert = "/run/wasmkernel/tls/tls.crt"   # optional, with tls_key
+tls_key = "/run/wasmkernel/tls/tls.key"
+[router.sandboxes]                         # host name -> URL; a create goes to the first
+"sandboxes-0" = "http://sandboxes-0.sandboxes:7879"
+
+[sandboxes]                                # sandboxes mode
+listen = "0.0.0.0:7879"
+internal_secret_file = "/run/wasmkernel/internal-secret"
+```
+
+- **Listen.** One process: loopback only. Router: loopback, or any address with `tls_cert` and
+  `tls_key` (HTTPS). Sandboxes: `[sandboxes] listen`, any address; the top-level `listen` is not
+  read.
+- **The internal API.** `POST /internal/v1/<method>`, one per sandbox call. A request without the
+  secret in `X-Wasmkernel-Internal` is 403; each answer carries the process's boot id in
+  `X-Wasmkernel-Boot`.
+- **A new `sandboxes` process** runs no call but `boot_id`, `set_egress`, `end` and `synced`
+  until the router syncs it: the others answer `new-boot`, unrun. The router then ends that
+  host's temporary sandboxes, whose machines went with the old process, sends every
+  environment's hosts, sends `synced`, and sends the refused call once more. A router restart
+  drops nothing: its temporary sandboxes stay usable.
+- **A host that does not answer** makes the call `409 busy`, which is stored under its
+  `Idempotency-Key`, so a retry never runs a command twice. `list` and `show` show its sandboxes
+  as `suspended`.
+- **Stops.** A router stop leaves the sandboxes running. At SIGTERM a `sandboxes` process saves
+  each running sandbox it knows as kept, then stops.
+- With `[auth.tokens]`, `keys = true` and `[[accounts]]`, the server warns at start that the
+  accounts' keys work beside the tokens.
+
 ## Calling it
 
 Every call carries `Authorization: Bearer <key or token>` (see Auth modes above). A call that
