@@ -21,7 +21,7 @@ use tower::ServiceExt;
 use wasmkernel_server::auth::Auth;
 use wasmkernel_server::b64;
 use wasmkernel_server::clock::SystemClock;
-use wasmkernel_server::config::{AuthConfig, JwksSource, ServerConfig, TokensConfig};
+use wasmkernel_server::config::{AuthConfig, JwksSource, Network, ServerConfig, TokensConfig};
 use wasmkernel_server::http;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey};
 use wasmkernel_server::registry::{Entry, LOCAL_HOST, Registry};
@@ -49,6 +49,8 @@ impl Drop for TempDir {
 
 struct Api {
     app: Router,
+    /// The service behind `app`, to read what the gate stored.
+    svc: Arc<Service>,
     auth: Arc<Auth>,
     signer: Signer,
     dir: TempDir,
@@ -99,9 +101,10 @@ fn setup(keys: bool) -> (TempDir, ServerConfig, Signer) {
 fn serve(dir: TempDir, cfg: ServerConfig, signer: Signer) -> Api {
     let auth = Arc::new(Auth::new(&cfg).unwrap());
     let svc = Arc::new(Service::new(cfg, Arc::new(SystemClock)));
-    let app = http::router(svc, auth.clone());
+    let app = http::router(svc.clone(), auth.clone());
     Api {
         app,
+        svc,
         auth,
         signer,
         dir,
@@ -115,11 +118,18 @@ fn api(keys: bool) -> Api {
 
 /// An API for a test that starts sandboxes; None after the skip line without a kernel.
 fn kernel_api() -> Option<Api> {
+    kernel_api_with(|_| {})
+}
+
+/// `kernel_api`, with `change` made to the config first.
+fn kernel_api_with(change: impl FnOnce(&mut ServerConfig)) -> Option<Api> {
     if std::env::var_os("WASMKERNEL_TEST_SET").is_none() {
         eprintln!("skipped: set WASMKERNEL_TEST_SET");
         return None;
     }
-    Some(api(true))
+    let (dir, mut cfg, signer) = setup(true);
+    change(&mut cfg);
+    Some(serve(dir, cfg, signer))
 }
 
 /// A good token's claims for test-a in `environment`.
@@ -575,4 +585,87 @@ async fn an_idempotency_key_of_one_environment_is_not_replayed_in_another() {
         let path = format!("/v1/sandboxes/{name}");
         send(&t.app, "DELETE", &path, Some(token), None, None).await;
     }
+}
+
+#[tokio::test]
+async fn the_gate_stores_each_calls_hosts_and_network() {
+    let t = api(true);
+    let stored = |owner_key: &str| t.svc.hosts().get(owner_key);
+    // x's token lists hosts and asks for `open`, which plan dev does not grant (D1).
+    let wide = t.signer.token(&TokenSpec {
+        hosts: vec!["Api.Example.com.".into(), "*".into()],
+        network: Some(Network::Open),
+        ..spec("x")
+    });
+    assert_eq!(list(&t.app, &wide).await.status, StatusCode::OK);
+    let api = vec!["api.example.com".to_string()];
+    assert_eq!(stored("test-a:x"), Some((Network::Mirrors, api.clone())));
+    assert_eq!(stored("test-a:y"), None);
+    // y's call stores y's; x's stays.
+    assert_eq!(list(&t.app, &t.token("y")).await.status, StatusCode::OK);
+    assert_eq!(stored("test-a:y"), Some((Network::Mirrors, vec![])));
+    assert_eq!(stored("test-a:x"), Some((Network::Mirrors, api)));
+    // x's next token drops its hosts: the stored list follows, also for a call that fails later.
+    let r = send(
+        &t.app,
+        "GET",
+        "/v1/sandboxes/nope",
+        Some(&t.token("x")),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(stored("test-a:x"), Some((Network::Mirrors, vec![])));
+    // A refused token stores nothing.
+    let refused = t.signer.token(&TokenSpec {
+        hosts: vec!["evil.example".into()],
+        tool: Some("bash".into()),
+        ..spec("z")
+    });
+    assert_eq!(
+        list(&t.app, &refused).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(stored("test-a:z"), None);
+    // Key mode stores its TOML hosts under the account id.
+    assert_eq!(list(&t.app, "test-a-key").await.status, StatusCode::OK);
+    let toml = vec!["example.org".to_string()];
+    assert_eq!(stored("test-a"), Some((Network::Mirrors, toml)));
+    assert!(t.dir.0.join("hosts.json").is_file());
+}
+
+#[tokio::test]
+async fn create_shows_the_cut() {
+    let Some(t) = kernel_api_with(|cfg| cfg.plans.get_mut("dev").unwrap().max_hosts = 2) else {
+        return;
+    };
+    let token = t.signer.token(&TokenSpec {
+        hosts: vec!["a.example".into(), "b.example".into(), "c.example".into()],
+        ..spec("x")
+    });
+    let name = Some(json!({"name": "s"}));
+    let r = send(&t.app, "POST", "/v1/sandboxes", Some(&token), None, name).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let v = r.json();
+    assert_eq!(v["hosts"], json!(["a.example", "b.example"]));
+    assert_eq!(
+        v["hosts_cut"],
+        json!([{"host": "c.example", "reason": "over-cap"}])
+    );
+    // Nothing cut: an empty list.
+    let r = send(
+        &t.app,
+        "POST",
+        "/v1/sandboxes",
+        Some(&t.token("y")),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    assert_eq!(
+        (&r.json()["hosts"], &r.json()["hosts_cut"]),
+        (&json!([]), &json!([]))
+    );
 }

@@ -119,6 +119,13 @@ pub struct Plan {
     pub max_kept_bytes: u64,
     pub network: Network,
     pub templates: Vec<String>,
+    /// Extra hosts an environment may list; a longer list is cut.
+    #[serde(default = "sixteen_hosts")]
+    pub max_hosts: u32,
+}
+
+fn sixteen_hosts() -> u32 {
+    16
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -446,6 +453,8 @@ mod tests {
         assert_eq!(dev.max_cpus, 4);
         assert_eq!(dev.network, Network::Mirrors);
         assert_eq!(dev.templates, ["minimal", "python", "node", "full"]);
+        // Not in the file: the default.
+        assert_eq!(dev.max_hosts, 16);
         assert_eq!(cfg.accounts.len(), 2);
         assert_eq!(cfg.accounts[0].hosts, ["example.org"]);
         assert!(cfg.accounts[1].hosts.is_empty());

@@ -29,6 +29,7 @@ use crate::auth::{self, Auth};
 use crate::b64;
 use crate::caller::Caller;
 use crate::config::Network;
+use crate::hosts::Updated;
 use crate::idempotency::{self, Answer, Begin, Store};
 use crate::service::{
     AccountView, MAX_FILE_BYTES, RunRequest, RunResult, SandboxView, Service, ServiceError,
@@ -198,18 +199,21 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
-/// The key or token check, the idempotency check and the body limit, before any handler. A
-/// token is checked here, at the start, and never again: a long `run` is not cut when it expires.
-/// The handlers find the `Caller` in the request's extensions; its owner key scopes the
-/// idempotency keys.
+/// The key or token check, the caller's hosts, the idempotency check and the body limit, before
+/// any handler. A token is checked here, at the start, and never again: a long `run` is not cut
+/// when it expires. The handlers find the `Caller` and its hosts' `Updated` in the request's
+/// extensions; the caller's owner key scopes the idempotency keys.
 async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
     let bearer = auth::bearer(req.headers()).map(str::to_string);
-    let (auth, cfg) = (app.auth.clone(), app.service.config().clone());
+    let (auth, service) = (app.auth.clone(), app.service.clone());
     let checked = tokio::task::spawn_blocking(move || {
-        auth.caller(&cfg, bearer.as_deref(), SystemTime::now())
+        let caller = auth.caller(service.config(), bearer.as_deref(), SystemTime::now())?;
+        let updated = service.update_hosts(&caller);
+        Ok::<_, auth::Refused>((caller, updated))
     });
-    let caller = match checked.await {
-        Ok(Ok(caller)) => caller,
+    let (caller, updated) = match checked.await {
+        Ok(Ok((caller, Ok(updated)))) => (caller, updated),
+        Ok(Ok((_, Err(e)))) => return ApiError::from(e).into_response(),
         Ok(Err(refused)) => {
             return ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -266,6 +270,7 @@ async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
         }
     };
     parts.extensions.insert(caller);
+    parts.extensions.insert(updated);
     let req = Request::from_parts(parts, Body::from(bytes));
     let Some(guard) = guard else {
         return next.run(req).await;
@@ -412,6 +417,7 @@ struct CreateBody {
 async fn create(
     State(app): State<App>,
     Extension(caller): Extension<Caller>,
+    Extension(updated): Extension<Updated>,
     body: Bytes,
 ) -> Reply {
     let b: CreateBody = parse(&body)?;
@@ -424,8 +430,24 @@ async fn create(
         idle_minutes: b.idle_minutes,
         keep: b.keep.unwrap_or(false),
     };
-    let view = blocking(move || app.service.create(&caller, req)).await?;
-    json_reply(StatusCode::CREATED, sandbox_json(&view))
+    let owner_key = caller.owner_key();
+    let service = app.service.clone();
+    let view = blocking(move || service.create(&caller, req)).await?;
+    // The list in force for the environment, and what the gate cut from the caller's.
+    let hosts = app
+        .service
+        .hosts()
+        .get(&owner_key)
+        .map_or_else(Vec::new, |(_, hosts)| hosts);
+    let cut: Vec<Value> = updated
+        .cut
+        .iter()
+        .map(|c| json!({"host": c.host, "reason": c.reason}))
+        .collect();
+    let mut v = sandbox_json(&view);
+    v["hosts"] = json!(hosts);
+    v["hosts_cut"] = json!(cut);
+    json_reply(StatusCode::CREATED, v)
 }
 
 async fn list(State(app): State<App>, Extension(caller): Extension<Caller>) -> Reply {

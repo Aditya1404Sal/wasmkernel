@@ -9,6 +9,7 @@ pub mod caller;
 pub mod clock;
 pub mod config;
 pub mod egress;
+pub mod hosts;
 pub mod http;
 pub mod idempotency;
 pub mod jwks;

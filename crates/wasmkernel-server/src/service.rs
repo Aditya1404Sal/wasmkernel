@@ -23,6 +23,7 @@ use crate::caller::Caller;
 use crate::clock::Clock;
 use crate::config::{Plan, ServerConfig};
 use crate::egress::Refusals;
+use crate::hosts::{HostLists, Updated};
 use crate::names;
 use crate::profiles::{ProfileKey, Profiles, Using};
 use crate::registry::{Entry, InUse, LOCAL_HOST, Registry, Reservation};
@@ -187,6 +188,7 @@ pub struct Service {
     cfg: Arc<ServerConfig>,
     clock: Arc<dyn Clock>,
     refusals: Refusals,
+    hosts: HostLists,
     registry: Registry,
     profiles: Profiles,
     usage: Recorder,
@@ -246,13 +248,15 @@ impl Service {
     pub fn new(cfg: impl Into<Arc<ServerConfig>>, clock: Arc<dyn Clock>) -> Service {
         let cfg = cfg.into();
         let refusals = Refusals::new();
+        let hosts = HostLists::load(&cfg.state_dir);
         let registry = Registry::load(cfg.state_dir.join("registry.json"));
-        let profiles = Profiles::new(cfg.clone(), refusals.clone(), clock.clone());
+        let profiles = Profiles::new(cfg.clone(), refusals.clone(), hosts.clone(), clock.clone());
         let usage = Recorder::new(&cfg.state_dir);
         Service {
             cfg,
             clock,
             refusals,
+            hosts,
             registry,
             profiles,
             usage,
@@ -316,6 +320,17 @@ impl Service {
     /// The profiles the sandboxes run in.
     pub fn profiles(&self) -> &Profiles {
         &self.profiles
+    }
+
+    /// Each environment's stored hosts and network, which the egress policy reads.
+    pub fn hosts(&self) -> &HostLists {
+        &self.hosts
+    }
+
+    /// Stores the caller's hosts and network for its environment, as its plan allows; the gate
+    /// calls it for every call, so the egress follows each environment's latest token.
+    pub fn update_hosts(&self, caller: &Caller) -> Result<Updated, ServiceError> {
+        Ok(self.hosts.update(caller, self.plan(caller)?))
     }
 
     fn plan(&self, caller: &Caller) -> Result<&Plan, ServiceError> {
@@ -1399,6 +1414,78 @@ mod tests {
         // Each failed before any start.
         assert!(!cfg.state_dir.join("profiles").exists());
         assert!(!svc.show(a, "t").unwrap().keep);
+        let _ = std::fs::remove_dir_all(&cfg.state_dir);
+    }
+
+    #[test]
+    fn kept_caps_count_every_environment() {
+        let (_, mut cfg) = service("kept-envs");
+        cfg.kernel_sets
+            .insert(cfg.kernel_set.clone(), cfg.state_dir.join("no-set"));
+        let x = Caller {
+            environment: "x".into(),
+            ..Caller::from_account(&cfg.accounts[0], &cfg)
+        };
+        let y = Caller {
+            environment: "y".into(),
+            ..x.clone()
+        };
+        let plan = &cfg.plans[&x.plan];
+        let granted = settings::grant(&Requested::default(), plan, &cfg.templates).unwrap();
+        // x has a kept `same` (no saved state, so measuring it fails); y a temporary `same`.
+        let entries = [(&x, true), (&y, false)].map(|(c, kept)| Entry {
+            account: c.account.clone(),
+            environment: c.environment.clone(),
+            host: LOCAL_HOST.into(),
+            plan: c.plan.clone(),
+            name: "same".into(),
+            profile: ProfileKey::new(&granted, &cfg.kernel_set),
+            kept,
+            created_at: SystemTime::UNIX_EPOCH,
+            last_used: SystemTime::UNIX_EPOCH,
+            idle: granted.idle,
+        });
+        let with_max_kept = |max_kept: u32| {
+            let mut cfg = cfg.clone();
+            cfg.state_dir = cfg.state_dir.join(max_kept.to_string());
+            cfg.plans.get_mut("dev").unwrap().max_kept = max_kept;
+            let svc = Service::new(cfg, Arc::new(ManualClock::default()));
+            for entry in entries.clone() {
+                let (account, environment) = (entry.account.clone(), entry.environment.clone());
+                svc.registry
+                    .reserve(&account, &environment, "same")
+                    .unwrap()
+                    .commit(entry)
+                    .unwrap();
+            }
+            svc
+        };
+        let keep = || Requested {
+            keep: true,
+            ..Default::default()
+        };
+
+        // The count: x's kept sandbox takes the plan's one place, for y too.
+        let svc = with_max_kept(1);
+        let count = "the account would have 2 kept sandboxes, over the plan's cap of 1";
+        let quota = ServiceError::Quota(count.into());
+        assert_eq!(svc.keep(&y, "same").unwrap_err(), quota);
+        assert_eq!(svc.create(&y, keep()).unwrap_err(), quota);
+        assert!(!svc.show(&y, "same").unwrap().keep);
+        drop(svc);
+
+        // The bytes: keeping y's `same` counts x's `same`, which only the name shares.
+        let svc = with_max_kept(5);
+        let e = svc.keep(&y, "same").unwrap_err();
+        assert!(
+            matches!(&e, ServiceError::Internal(t)
+                if t.contains("kept bytes of sandbox same of account test-a environment x")),
+            "{e:?}"
+        );
+        // Each failed before any start.
+        for max_kept in ["1", "5"] {
+            assert!(!cfg.state_dir.join(max_kept).join("profiles").exists());
+        }
         let _ = std::fs::remove_dir_all(&cfg.state_dir);
     }
 

@@ -427,6 +427,9 @@ async fn idempotent_create_returns_the_first_answer() {
     assert_eq!(v["keep"], false);
     assert!(v["created_at"].is_u64() && v["expires_at"].is_u64(), "{v}");
     assert_eq!(v["template"], "minimal");
+    // Key mode's hosts are its TOML entry's.
+    assert_eq!(v["hosts"], json!(["example.org"]));
+    assert_eq!(v["hosts_cut"], json!([]));
 
     let second = send(
         &t.app,

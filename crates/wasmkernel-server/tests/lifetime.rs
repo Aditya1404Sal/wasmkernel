@@ -18,6 +18,7 @@ use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{Clock, ManualClock};
 use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
+use wasmkernel_server::hosts::HostLists;
 use wasmkernel_server::lifetime;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
 use wasmkernel_server::service::{RunRequest, Service, ServiceError};
@@ -257,7 +258,12 @@ fn a_profile_in_use_is_not_closed() {
 #[test]
 fn profiles_refuse_an_owner_after_shutdown() {
     let Some(l) = life() else { return };
-    let profiles = Profiles::new(Arc::new(l.cfg.clone()), Refusals::new(), l.clock.clone());
+    let profiles = Profiles::new(
+        Arc::new(l.cfg.clone()),
+        Refusals::new(),
+        HostLists::load(&l.cfg.state_dir),
+        l.clock.clone(),
+    );
     let key = l.default_key();
     profiles.owner(&key, "test-a").unwrap();
     profiles.shutdown();
@@ -283,7 +289,12 @@ fn restart_drops_temporaries_and_keeps_kept() {
     // Gone without a shutdown, as in a crash.
     drop(svc);
     // A saved state of `t`, as an idle suspend leaves one.
-    let planter = Profiles::new(Arc::new(l.cfg.clone()), Refusals::new(), l.clock.clone());
+    let planter = Profiles::new(
+        Arc::new(l.cfg.clone()),
+        Refusals::new(),
+        HostLists::load(&l.cfg.state_dir),
+        l.clock.clone(),
+    );
     let sb = planter.owner(&l.default_key(), "test-a").unwrap();
     sb.open("t").unwrap().save().unwrap();
     drop(sb);

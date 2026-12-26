@@ -616,7 +616,7 @@ fn read(path: &Path) -> Result<Vec<Entry>, String> {
 
 /// The bytes reach the disk under a temporary name, then a rename puts them in place and a sync
 /// of the folder keeps the rename.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())

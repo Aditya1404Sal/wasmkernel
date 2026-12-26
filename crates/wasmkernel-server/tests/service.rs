@@ -16,6 +16,7 @@ use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{ManualClock, SystemClock};
 use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
+use wasmkernel_server::hosts::HostLists;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
 use wasmkernel_server::service::{RunRequest, RunResult, Service, ServiceError};
 use wasmkernel_server::settings::Requested;
@@ -325,7 +326,12 @@ fn fork_and_keep() {
 fn an_idle_profile_closes_and_its_saved_sandbox_comes_back() {
     let Some(t) = setup() else { return };
     let clock = Arc::new(ManualClock::default());
-    let profiles = Profiles::new(Arc::new(t.cfg.clone()), Refusals::new(), clock.clone());
+    let profiles = Profiles::new(
+        Arc::new(t.cfg.clone()),
+        Refusals::new(),
+        HostLists::load(&t.cfg.state_dir),
+        clock.clone(),
+    );
     let key = ProfileKey {
         template: "minimal".into(),
         cpus: 2,
@@ -399,6 +405,7 @@ fn a_leftover_saved_state_is_kept_not_taken() {
     let planter = Profiles::new(
         Arc::new(t.cfg.clone()),
         Refusals::new(),
+        HostLists::load(&t.cfg.state_dir),
         Arc::new(SystemClock),
     );
     let sb = planter.owner(&key, "test-a").unwrap().open("x").unwrap();
@@ -438,6 +445,7 @@ fn a_fork_onto_a_leftover_names_the_child() {
     let planter = Profiles::new(
         Arc::new(t.cfg.clone()),
         Refusals::new(),
+        HostLists::load(&t.cfg.state_dir),
         Arc::new(SystemClock),
     );
     let sb = planter.owner(&key, "test-a").unwrap().open("kid").unwrap();
@@ -481,14 +489,29 @@ fn the_same_name_in_two_environments_is_two_sandboxes() {
     }
     assert_eq!(t.svc.read_file(&x, "same", "/root/env").unwrap(), b"x");
     assert_eq!(t.svc.read_file(&y, "same", "/root/env").unwrap(), b"y");
-    // A refusal is listed in the run of its own environment only.
-    let out = t.run(&x, "same", "wget -q -T 5 -O- http://example.com || true");
+    // A refusal is listed in the run of its own environment only: x's comes while a run of y's
+    // sandbox of the same name is open, so only the owner key keeps it out of y's list.
+    let waits = "touch /root/started; until [ -e /root/go ]; do sleep 0.1; done";
+    let (in_x, in_y) = thread::scope(|s| {
+        let open = s.spawn(|| t.run(&y, "same", waits));
+        let end = Instant::now() + Duration::from_secs(30);
+        while t.svc.read_file(&y, "same", "/root/started").is_err() {
+            assert!(Instant::now() < end, "y's run did not start");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let in_x = t.run(&x, "same", "wget -q -T 5 -O- http://example.com || true");
+        t.svc
+            .write_file(&y, "same", "/root/go", Vec::new())
+            .unwrap();
+        (in_x, open.join().unwrap())
+    });
     assert!(
-        out.blocked.iter().any(|(host, _)| host == "example.com"),
+        in_x.blocked.iter().any(|(host, _)| host == "example.com"),
         "{:?}",
-        out.blocked
+        in_x.blocked
     );
-    assert!(t.run(&y, "same", "true").blocked.is_empty());
+    assert_eq!(in_y.exit, Exit::Status(0), "{in_y:?}");
+    assert!(in_y.blocked.is_empty(), "{:?}", in_y.blocked);
     // A delete in x leaves y's.
     t.svc.delete(&x, "same").unwrap();
     assert!(matches!(
@@ -556,4 +579,38 @@ fn list_shows_one_environment() {
         t.svc.account_view(&t.account("test-a")).unwrap().usage,
         view.usage
     );
+}
+
+#[test]
+fn a_listed_host_is_allowed_only_in_its_environment() {
+    let Some(t) = setup() else { return };
+    // The callers a token of each environment makes: x lists example.com, y lists none.
+    let x = Caller {
+        hosts: vec!["example.com".into()],
+        ..t.caller("test-a", "x")
+    };
+    let y = Caller {
+        hosts: Vec::new(),
+        ..t.caller("test-a", "y")
+    };
+    for c in [&x, &y] {
+        t.svc.update_hosts(c).unwrap();
+        t.svc.create(c, named("net")).unwrap();
+    }
+    // y's lookup is refused (port 0) before any connect; x's lookup and connect pass.
+    let refused = |c: &Caller| -> Vec<(String, u16)> {
+        let out = t.run(c, "net", "wget -q -T 5 -O- http://example.com || true");
+        assert_eq!(out.exit, Exit::Status(0), "{out:?}");
+        out.blocked
+            .into_iter()
+            .filter(|(host, _)| host == "example.com")
+            .collect()
+    };
+    assert_eq!(refused(&x), []);
+    assert!(!refused(&y).is_empty());
+    // The account's key mode in `default` has its own list, from its TOML entry.
+    let a = t.account("test-a");
+    t.svc.update_hosts(&a).unwrap();
+    t.svc.create(&a, named("net")).unwrap();
+    assert!(!refused(&a).is_empty());
 }

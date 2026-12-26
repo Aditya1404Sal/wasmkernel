@@ -20,7 +20,8 @@ use wasmkernel_sandbox::{
 use crate::caller;
 use crate::clock::Clock;
 use crate::config::ServerConfig;
-use crate::egress::{self, Refusals};
+use crate::egress::{self, Refusals, Rule};
+use crate::hosts::HostLists;
 use crate::service::ServiceError;
 use crate::settings::Granted;
 
@@ -144,6 +145,7 @@ enum Place {
 pub struct Profiles {
     cfg: Arc<ServerConfig>,
     refusals: Refusals,
+    hosts: HostLists,
     clock: Arc<dyn Clock>,
     places: Mutex<HashMap<ProfileKey, Place>>,
     changed: Condvar,
@@ -176,10 +178,17 @@ impl Drop for OpeningGuard<'_> {
 }
 
 impl Profiles {
-    pub fn new(cfg: Arc<ServerConfig>, refusals: Refusals, clock: Arc<dyn Clock>) -> Profiles {
+    /// The egress policy of every profile reads `hosts` and records in `refusals`.
+    pub fn new(
+        cfg: Arc<ServerConfig>,
+        refusals: Refusals,
+        hosts: HostLists,
+        clock: Arc<dyn Clock>,
+    ) -> Profiles {
         Profiles {
             cfg,
             refusals,
+            hosts,
             clock,
             places: Mutex::new(HashMap::new()),
             changed: Condvar::new(),
@@ -299,7 +308,10 @@ impl Profiles {
             prepare: prepare.clone(),
             save_dir: Some(self.save_dir(key)),
             cache_dir: Some(cfg.state_dir.join("cache")),
-            egress: egress::policy(cfg.clone(), self.refusals.clone()),
+            egress: egress::policy(
+                Rule::new(cfg.clone(), self.hosts.clone()),
+                self.refusals.clone(),
+            ),
             limits: limits(cfg, key),
             idle: Idle {
                 timeout: Some(IDLE_SUSPEND),
@@ -458,6 +470,7 @@ mod tests {
         let profiles = Profiles::new(
             Arc::new(cfg.clone()),
             Refusals::new(),
+            HostLists::load(&cfg.state_dir),
             Arc::new(SystemClock),
         );
         let k = key();
