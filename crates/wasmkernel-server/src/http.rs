@@ -214,6 +214,11 @@ impl From<ServiceError> for ApiError {
                 eprintln!("wasmkernel-server: internal error: {detail}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
             }
+            E::Ended(_) | E::NewBoot(_) => {
+                // Answers from the machines that the service handles: never expected here.
+                eprintln!("wasmkernel-server: internal error: {e:?} reached the API");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
+            }
         };
         // `Display` of `Internal` is already generic.
         ApiError::new(status, kind, e.to_string())

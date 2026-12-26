@@ -20,8 +20,8 @@ use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{Clock, ManualClock, SystemClock};
 use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
+use wasmkernel_server::egress_table::EgressTable;
 use wasmkernel_server::guest_http::{HttpAnswer, HttpCall};
-use wasmkernel_server::hosts::HostLists;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
 use wasmkernel_server::registry::CLOSED_FOR;
 use wasmkernel_server::service::{RunRequest, RunResult, Service, ServiceError};
@@ -340,7 +340,7 @@ fn an_idle_profile_closes_and_its_saved_sandbox_comes_back() {
     let profiles = Profiles::new(
         Arc::new(t.cfg.clone()),
         Refusals::new(),
-        HostLists::load(&t.cfg.state_dir),
+        EgressTable::new(),
         clock.clone(),
     );
     let key = ProfileKey {
@@ -416,7 +416,7 @@ fn a_leftover_saved_state_is_kept_not_taken() {
     let planter = Profiles::new(
         Arc::new(t.cfg.clone()),
         Refusals::new(),
-        HostLists::load(&t.cfg.state_dir),
+        EgressTable::new(),
         Arc::new(SystemClock),
     );
     let sb = planter.owner(&key, "test-a").unwrap().open("x").unwrap();
@@ -456,7 +456,7 @@ fn a_fork_onto_a_leftover_names_the_child() {
     let planter = Profiles::new(
         Arc::new(t.cfg.clone()),
         Refusals::new(),
-        HostLists::load(&t.cfg.state_dir),
+        EgressTable::new(),
         Arc::new(SystemClock),
     );
     let sb = planter.owner(&key, "test-a").unwrap().open("kid").unwrap();
@@ -666,7 +666,7 @@ fn deleting_an_environment_removes_kept_and_temporary_sandboxes_and_files() {
         kernel_set: t.cfg.kernel_set.clone(),
         cpu_engine: CpuEngine::Default,
     };
-    let save_dir = t.svc.profiles().save_dir(&key);
+    let save_dir = t.svc.local().unwrap().profiles().save_dir(&key);
     let owner_dir = wasmkernel_sandbox::testing::owner_dir(&save_dir, &x.owner_key());
     let before = saved_files(&owner_dir);
     assert!(before.contains(&"k.kwsnap.zst".to_string()), "{before:?}");

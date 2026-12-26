@@ -366,6 +366,23 @@ pub fn contents(tar: &[u8]) -> Result<Contents, ArchiveError> {
     Ok(Contents { entries, bytes })
 }
 
+/// The regular files of a tar and their bytes: of a normalized tar, what `normalize` counted.
+pub fn files(tar: &[u8]) -> Result<(u32, u64), ArchiveError> {
+    let mut archive = Archive::new(tar);
+    let (mut files, mut bytes) = (0u32, 0u64);
+    for entry in archive.entries().map_err(malformed)? {
+        let entry = entry.map_err(malformed)?;
+        if matches!(
+            entry.header().entry_type(),
+            EntryType::Regular | EntryType::Continuous
+        ) {
+            files = files.saturating_add(1);
+            bytes = bytes.saturating_add(entry.size());
+        }
+    }
+    Ok((files, bytes))
+}
+
 fn malformed(e: io::Error) -> ArchiveError {
     ArchiveError::Malformed(e.to_string())
 }
@@ -1050,6 +1067,19 @@ mod tests {
         assert_eq!(contents(big.as_bytes()), Err(ArchiveError::OverBytes));
         let text = [b"not a tar\n".repeat(60), vec![0; 1024]].concat();
         assert!(matches!(contents(&text), Err(ArchiveError::Malformed(_))));
+    }
+
+    #[test]
+    fn files_counts_what_normalize_counted() {
+        let tar = tar_of(&[
+            dir("d/"),
+            file("d/a", b"12"),
+            file("b", b"345"),
+            symlink("l", "b"),
+        ]);
+        let n = normalize(&tar).unwrap();
+        assert_eq!((n.files, n.bytes), (2, 5));
+        assert_eq!(files(&n.tar), Ok((2, 5)));
     }
 
     #[test]

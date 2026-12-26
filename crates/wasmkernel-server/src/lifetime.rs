@@ -22,7 +22,7 @@ pub const PROFILE_IDLE: Duration = Duration::from_secs(600);
 /// profiles down.
 pub fn sweep(svc: &Service) {
     svc.expire();
-    svc.profiles().close_idle(PROFILE_IDLE);
+    svc.close_idle(PROFILE_IDLE);
 }
 
 /// The threads that sweep and sample until `stop`.

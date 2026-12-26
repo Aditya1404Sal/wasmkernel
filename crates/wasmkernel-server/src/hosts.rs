@@ -2,7 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! Each environment's extra hosts and network, as its latest call gave them. The egress policy
-//! decides later, with no request in flight, so it reads them here by owner key.
+//! decides later, with no request in flight, so the service sends them to the machines' egress
+//! table by owner key.
 //! `<state_dir>/hosts.json` keeps them across restarts; every change is written through a
 //! temporary file, a sync and a rename.
 
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::caller::Caller;
-use crate::config::{Network, Plan};
+use crate::config::{Network, Plan, ServerConfig};
 use crate::registry::write_atomic;
 
 /// A host cut because the plan allows fewer.
@@ -75,7 +76,7 @@ struct Inner {
     written: Mutex<u64>,
 }
 
-/// The stored lists by owner key, shared by the service and every profile's egress policy.
+/// The stored lists by owner key.
 #[derive(Clone)]
 pub struct HostLists {
     inner: Arc<Inner>,
@@ -135,6 +136,25 @@ impl HostLists {
         Some((s.network, s.hosts.clone()))
     }
 
+    /// What the egress tables start with: every stored entry, and each key-mode account's TOML
+    /// list and plan where it has none stored.
+    pub fn in_force(&self, cfg: &ServerConfig) -> Vec<(String, Network, Vec<String>)> {
+        let state = lock(&self.inner.state);
+        let stored = state
+            .lists
+            .iter()
+            .map(|(owner_key, s)| (owner_key.clone(), s.network, s.hosts.clone()));
+        let unstored = cfg
+            .accounts
+            .iter()
+            .filter(|a| !state.lists.contains_key(&a.id));
+        let toml = unstored.filter_map(|a| {
+            let (network, hosts, _) = effective(&Caller::from_account(a, cfg), cfg.plan_of(a)?);
+            Some((a.id.clone(), network, hosts))
+        });
+        stored.chain(toml).collect()
+    }
+
     /// Drops the entry of `owner_key`, for an environment that is deleted.
     pub fn forget(&self, owner_key: &str) {
         let removed = {
@@ -150,7 +170,7 @@ impl HostLists {
         }
     }
 
-    /// Writes the lists unless a later write has them, without the state lock, which the policy
+    /// Writes the lists unless a later write has them, without the state lock, which each call
     /// reads. A failed write is logged; the next change writes them all.
     fn persist(&self) {
         let inner = &self.inner;

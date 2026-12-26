@@ -18,8 +18,8 @@ use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{Clock, ManualClock};
 use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
+use wasmkernel_server::egress_table::EgressTable;
 use wasmkernel_server::guest_http::HttpCall;
-use wasmkernel_server::hosts::HostLists;
 use wasmkernel_server::lifetime;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
 use wasmkernel_server::service::{RunRequest, Service, ServiceError};
@@ -287,7 +287,10 @@ fn a_profile_in_use_is_not_closed() {
         s.spawn(|| {
             while !done.load(Ordering::SeqCst) {
                 l.advance(601);
-                svc.profiles().close_idle(Duration::from_secs(600));
+                svc.local()
+                    .unwrap()
+                    .profiles()
+                    .close_idle(Duration::from_secs(600));
                 thread::sleep(Duration::from_millis(5));
             }
         });
@@ -306,7 +309,7 @@ fn profiles_refuse_an_owner_after_shutdown() {
     let profiles = Profiles::new(
         Arc::new(l.cfg.clone()),
         Refusals::new(),
-        HostLists::load(&l.cfg.state_dir),
+        EgressTable::new(),
         l.clock.clone(),
     );
     let key = l.default_key();
@@ -337,7 +340,7 @@ fn restart_drops_temporaries_and_keeps_kept() {
     let planter = Profiles::new(
         Arc::new(l.cfg.clone()),
         Refusals::new(),
-        HostLists::load(&l.cfg.state_dir),
+        EgressTable::new(),
         l.clock.clone(),
     );
     let sb = planter.owner(&l.default_key(), "test-a").unwrap();
@@ -376,7 +379,13 @@ fn shutdown_saves_live_kept_sandboxes() {
     let view = svc.account_view(&a).unwrap();
     assert_eq!((view.usage.kept, view.usage.live), (1, 0), "{view:?}");
     assert!(view.usage.kept_bytes > 0, "{view:?}");
-    assert!(svc.profiles().peek(&l.default_key(), "test-a").is_none());
+    assert!(
+        svc.local()
+            .unwrap()
+            .profiles()
+            .peek(&l.default_key(), "test-a")
+            .is_none()
+    );
     let back = svc.read_file(&a, "k", "/root/late").unwrap();
     assert_eq!(back, b"after the keep\n");
     let view = svc.account_view(&a).unwrap();
@@ -462,7 +471,13 @@ fn a_kept_sandbox_keeps_its_kernel_set_after_an_upgrade() {
     assert_eq!(svc.read_file(&a, "k", "/root/f").unwrap(), b"on q1\n");
     let mut q1 = l.default_key();
     q1.kernel_set = "q1".into();
-    assert!(svc.profiles().peek(&q1, "test-a").is_some());
+    assert!(
+        svc.local()
+            .unwrap()
+            .profiles()
+            .peek(&q1, "test-a")
+            .is_some()
+    );
     svc.create(&a, named("n")).unwrap();
     let sets: Vec<(Value, Value)> = l
         .registry()
@@ -582,12 +597,25 @@ fn a_kept_sandbox_comes_back_through_run_after_its_profile_closed() {
     let _ = svc.run(&a, "k", cmd("poweroff -f"));
     let key = l.default_key();
     let end = Instant::now() + Duration::from_secs(20);
-    while svc.profiles().peek(&key, "test-a").is_some() && Instant::now() < end {
+    while svc
+        .local()
+        .unwrap()
+        .profiles()
+        .peek(&key, "test-a")
+        .is_some()
+        && Instant::now() < end
+    {
         l.advance(601);
         lifetime::sweep(&svc);
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(svc.profiles().peek(&key, "test-a").is_none());
+    assert!(
+        svc.local()
+            .unwrap()
+            .profiles()
+            .peek(&key, "test-a")
+            .is_none()
+    );
     let out = svc.run(&a, "k", cmd("cat /root/f")).unwrap();
     assert_eq!(out.stdout, b"kept\n", "{out:?}");
     assert!(svc.show(&a, "k").unwrap().keep);
@@ -623,7 +651,7 @@ fn a_version_1_registry_loads_into_default() {
     assert_eq!(n.unwrap(), 9);
     svc.keep(&a, "k").unwrap();
     // The saved state is where 0.1.x put it: the owner key of `default` is the account id.
-    let save_dir = svc.profiles().save_dir(&l.default_key());
+    let save_dir = svc.local().unwrap().profiles().save_dir(&l.default_key());
     let saved = wasmkernel_sandbox::testing::saved_disk(&save_dir, "test-a", "k");
     assert!(saved.is_some(), "no saved state of test-a's k");
     drop(svc);

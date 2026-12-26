@@ -10,9 +10,8 @@ use std::time::SystemTime;
 
 use wasmkernel_sandbox::Egress;
 
-use crate::caller::Caller;
-use crate::config::{Network, ServerConfig};
-use crate::hosts::{HostLists, effective};
+use crate::config::Network;
+use crate::egress_table::EgressTable;
 
 /// Package and source hosts every sandbox may reach on ports 80 and 443. Matched exactly, ignoring case.
 pub const MIRRORS: &[&str] = &[
@@ -101,17 +100,16 @@ fn is_mirror(host: &str) -> bool {
     MIRRORS.iter().any(|m| m.eq_ignore_ascii_case(host))
 }
 
-/// What the rule reads: each environment's stored hosts and network, and the config's key-mode
-/// accounts and plans.
+/// What the rule reads besides the mirrors: each owner's network and hosts, as the service sent
+/// them.
 #[derive(Clone)]
 pub struct Rule {
-    cfg: Arc<ServerConfig>,
-    hosts: HostLists,
+    table: EgressTable,
 }
 
 impl Rule {
-    pub fn new(cfg: Arc<ServerConfig>, hosts: HostLists) -> Rule {
-        Rule { cfg, hosts }
+    pub fn new(table: EgressTable) -> Rule {
+        Rule { table }
     }
 
     /// The whole rule. A connection needs port 80 or 443. A DNS lookup (scheme "dns", port 0)
@@ -149,22 +147,12 @@ impl Rule {
         ok
     }
 
-    /// The network and hosts stored for `owner`. A key-mode account (an owner key without `:`)
-    /// with none stored yet has what its TOML entry and plan give; any other owner, none.
+    /// The network and hosts the table has for `owner`; the empty owner (`prepare`) has none.
     fn granted(&self, owner: &str) -> Option<(Network, Vec<String>)> {
         if owner.is_empty() {
             return None;
         }
-        if let Some(stored) = self.hosts.get(owner) {
-            return Some(stored);
-        }
-        if owner.contains(':') {
-            return None;
-        }
-        let account = self.cfg.accounts.iter().find(|a| a.id == owner)?;
-        let plan = self.cfg.plan_of(account)?;
-        let (network, hosts, _) = effective(&Caller::from_account(account, &self.cfg), plan);
-        Some((network, hosts))
+        self.table.get(owner)
     }
 }
 
@@ -186,7 +174,9 @@ pub fn policy(rule: Rule, refusals: Refusals) -> Egress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Network;
+    use crate::caller::Caller;
+    use crate::config::{Network, Plan, ServerConfig};
+    use crate::hosts::HostLists;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -225,10 +215,29 @@ mod tests {
         cfg
     }
 
-    /// The rule of `cfg` with the lists of its `state_dir`.
-    fn rule_of(cfg: &ServerConfig) -> (Rule, HostLists) {
+    /// The stored lists and the table the rule reads, which the service fills from them.
+    struct Lists {
+        hosts: HostLists,
+        table: EgressTable,
+    }
+
+    impl Lists {
+        /// `HostLists::update`, and its list sent to the table as the service sends it.
+        fn update(&self, caller: &Caller, plan: &Plan) {
+            self.hosts.update(caller, plan);
+            let (network, hosts) = self.hosts.get(&caller.owner_key()).unwrap();
+            self.table.set(&caller.owner_key(), network, &hosts);
+        }
+    }
+
+    /// The rule of `cfg` with the lists of its `state_dir`, its table as a start fills it.
+    fn rule_of(cfg: &ServerConfig) -> (Rule, Lists) {
         let hosts = HostLists::load(&cfg.state_dir);
-        (Rule::new(Arc::new(cfg.clone()), hosts.clone()), hosts)
+        let table = EgressTable::new();
+        for (owner_key, network, list) in hosts.in_force(cfg) {
+            table.set(&owner_key, network, &list);
+        }
+        (Rule::new(table.clone()), Lists { hosts, table })
     }
 
     /// The rule of `cfg()` with no list stored (its `state_dir` does not exist).

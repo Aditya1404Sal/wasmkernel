@@ -2,34 +2,29 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! The sandbox operations the HTTP API calls, each by the caller's (account, environment) and a
-//! name. The registry maps a name to its profile, and the owner of the caller's owner key in that
-//! profile runs the sandbox. Caps count the whole account. Calls block.
+//! name. The registry maps a name to its place (host, profile, owner key), and the machines
+//! (`Machines`) run the sandbox there. Caps count the whole account. Calls block.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
-use wasmkernel_sandbox::{
-    Cmd, Error as LibError, Exit, Info, Limit, Limits, Opened, Owner, Sandbox, State, StateView,
-    Who,
-};
+use wasmkernel_sandbox::{Exit, StateView};
 
-use crate::archive::{self, ARCHIVE_TAR_LIMIT, ArchiveError};
+use crate::archive::{self, ArchiveError};
 use crate::caller::{self, Caller, check_id};
 use crate::clock::Clock;
 use crate::config::{Plan, ServerConfig};
-use crate::egress::Refusals;
-use crate::guest_http::{self, Bounded, GuestHttpError, HTTP_BODY_CAP, HttpAnswer, HttpCall};
+use crate::guest_http::{self, HttpAnswer, HttpCall};
 use crate::hosts::{HostLists, Updated};
 use crate::idempotency::Store;
+use crate::local::LocalMachines;
+use crate::machines::{Machines, Place, Started};
 use crate::names;
-use crate::profiles::{ProfileKey, Profiles, Using};
-use crate::registry::{Entry, InUse, LOCAL_HOST, Registry, Reservation};
+use crate::profiles::ProfileKey;
+use crate::registry::{Entry, InUse, Registry, Reservation};
 use crate::settings::{self, Requested, SettingsError};
 use crate::usage::{Event, Recorder};
 
@@ -39,12 +34,11 @@ pub const MAX_FILE_BYTES: usize = 16 << 20;
 const MAX_HOST_LEN: usize = 253;
 /// Generated names tried before a create gives up.
 const NAME_TRIES: usize = 8;
-/// How long a call that restored a sandbox being deleted waits for that delete to end.
+/// How long a call on a sandbox deleted meanwhile waits for that delete to end.
 const DELETE_WAIT: Duration = Duration::from_secs(5);
-/// The library's file of a saved state: `<name>` and this, beside its data disk.
-const SNAPSHOT_SUFFIX: &str = ".kwsnap.zst";
 
-/// Why an operation failed. Every text but `Internal`'s is for the agent and names no host path.
+/// Why an operation failed. Every text but those of `Internal`, `Ended` and `NewBoot` is for the
+/// agent and names no host path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
     OverCap(SettingsError),
@@ -72,6 +66,12 @@ pub enum ServiceError {
     BadArchive(String),
     /// Anything else. The text is for the log and can name host paths: `Display` shows none of it.
     Internal(String),
+    /// From the machines only: a temporary sandbox's machine ended, or a kept one has nothing to
+    /// restore. The service removes the entry. The text is for the log.
+    Ended(String),
+    /// From the machines only: a new process on the host, which the text names, refused the
+    /// call unrun until the service syncs it.
+    NewBoot(String),
 }
 
 impl fmt::Display for ServiceError {
@@ -90,7 +90,7 @@ impl fmt::Display for ServiceError {
             | Self::BadResponse(t)
             | Self::OverLimit(t)
             | Self::BadArchive(t) => f.write_str(t),
-            Self::Internal(_) => f.write_str("internal error"),
+            Self::Internal(_) | Self::Ended(_) | Self::NewBoot(_) => f.write_str("internal error"),
         }
     }
 }
@@ -120,34 +120,15 @@ impl From<SettingsError> for ServiceError {
     }
 }
 
-fn not_found(name: &str) -> ServiceError {
+pub(crate) fn not_found(name: &str) -> ServiceError {
     ServiceError::NotFound(format!("no sandbox {name}"))
 }
 
-/// A library error of a call on the sandbox `name`.
-fn from_library(e: LibError, name: &str) -> ServiceError {
+/// `NotFound` for a machines' `Ended`; any other error as it is.
+fn unless_ended(e: ServiceError, name: &str) -> ServiceError {
     match e {
-        LibError::InvalidName(bad) => names::check(&bad).err().unwrap_or_else(|| not_found(name)),
-        LibError::NoSuchSandbox => not_found(name),
-        LibError::SandboxEnded(_) => ServiceError::NotFound(format!("sandbox {name} has ended")),
-        LibError::Busy(why) => ServiceError::Busy(format!("sandbox {name} is busy: {why}")),
-        LibError::LimitReached(Limit::RunningPerSandbox) => ServiceError::Busy(format!(
-            "sandbox {name} runs as many commands at once as it may"
-        )),
-        LibError::LimitReached(Limit::SandboxesPerOwner) => {
-            ServiceError::Quota("the account runs as many sandboxes of this kind as it may".into())
-        }
-        LibError::LimitReached(Limit::SavedPerOwner) => ServiceError::Quota(
-            "the account has as many saved sandboxes of this kind as it may".into(),
-        ),
-        LibError::LimitReached(Limit::Sandboxes | Limit::MapCount) => {
-            ServiceError::ServerFull("the server runs as many sandboxes as it can".into())
-        }
-        LibError::FileError(why) => ServiceError::File(why),
-        LibError::FileTooLarge => ServiceError::File(format!(
-            "a file or stdin is over the limit of {MAX_FILE_BYTES} bytes"
-        )),
-        other => ServiceError::Internal(format!("sandbox {name}: {other}")),
+        ServiceError::Ended(_) => ServiceError::NotFound(format!("sandbox {name} has ended")),
+        e => e,
     }
 }
 
@@ -216,17 +197,19 @@ pub struct AccountView {
 pub struct Service {
     cfg: Arc<ServerConfig>,
     clock: Arc<dyn Clock>,
-    refusals: Refusals,
     hosts: HostLists,
     registry: Registry,
-    profiles: Profiles,
+    machines: Arc<dyn Machines>,
+    /// The machines when they are this process's.
+    local: Option<Arc<LocalMachines>>,
+    /// Owner keys whose last `set_egress` failed. Held while a list is sent, so each send has
+    /// the latest list.
+    unsent: Mutex<HashSet<String>>,
     usage: Recorder,
     idempotency: Arc<Store>,
     /// Creates, forks and keeps past their cap checks whose entries do not show them yet.
     admitted: Mutex<Vec<Admitted>>,
     next_admitted: AtomicU64,
-    /// Kept bytes by (owner key, name), good while the snapshot file stays the same.
-    sizes: Mutex<HashMap<(String, String), Size>>,
 }
 
 /// A new sandbox (`key`) or a new kept one (`keep`) that the caps count before its entry does.
@@ -249,54 +232,43 @@ impl Drop for Admission<'_> {
     }
 }
 
-/// The kept bytes of a saved state, measured when its snapshot file had `stamp`.
-struct Size {
-    snapshot: PathBuf,
-    stamp: (u64, SystemTime),
-    bytes: u64,
-}
-
-/// A sandbox an operation found: its entry, the entry's id and a handle on the sandbox, with
-/// holds for the call: no expiry takes the entry, and `close_idle` leaves its profile open.
+/// A sandbox an operation found: its entry, the entry's id and its place, with a hold for the
+/// call: no expiry takes the entry.
 struct Found<'a> {
     id: u64,
     entry: Entry,
-    sandbox: Sandbox,
+    place: Place,
     _use: InUse<'a>,
-    _profile: Using,
 }
-
-/// An owner in an open profile and what its `list` shows.
-type Listed = Option<(Owner, Vec<Info>)>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn place(entry: &Entry) -> Place {
+    Place {
+        host: entry.host.clone(),
+        profile: entry.profile.clone(),
+        owner_key: entry.owner_key(),
+        plan: entry.plan.clone(),
+    }
+}
+
 impl Service {
-    /// Loads `<state_dir>/registry.json` as it is. One `Refusals` serves every profile.
+    /// Loads `<state_dir>/registry.json` as it is; the sandboxes run in this process.
     pub fn new(cfg: impl Into<Arc<ServerConfig>>, clock: Arc<dyn Clock>) -> Service {
         let cfg = cfg.into();
-        let refusals = Refusals::new();
-        let hosts = HostLists::load(&cfg.state_dir);
-        let registry =
-            Registry::load_with_clock(cfg.state_dir.join("registry.json"), clock.clone());
-        let profiles = Profiles::new(cfg.clone(), refusals.clone(), hosts.clone(), clock.clone());
-        let usage = Recorder::new(&cfg.state_dir);
-        let idempotency = Store::new(&cfg.state_dir);
-        Service {
-            cfg,
-            clock,
-            refusals,
-            hosts,
-            registry,
-            profiles,
-            usage,
-            idempotency,
-            admitted: Mutex::new(Vec::new()),
-            next_admitted: AtomicU64::new(0),
-            sizes: Mutex::new(HashMap::new()),
-        }
+        let local = Arc::new(LocalMachines::new(cfg.clone(), clock.clone()));
+        Service::build(cfg, clock, local.clone(), Some(local))
+    }
+
+    /// `new`, the sandboxes run by `machines`.
+    pub fn with_machines(
+        cfg: impl Into<Arc<ServerConfig>>,
+        clock: Arc<dyn Clock>,
+        machines: Arc<dyn Machines>,
+    ) -> Service {
+        Service::build(cfg.into(), clock, machines, None)
     }
 
     /// The service of a new process. No machine outlives its process: every live disk goes,
@@ -304,12 +276,60 @@ impl Service {
     /// from the kernel set its entry names.
     pub fn start(cfg: impl Into<Arc<ServerConfig>>, clock: Arc<dyn Clock>) -> Service {
         let cfg = cfg.into();
-        clear_live_disks(&cfg.state_dir);
-        let svc = Service::new(cfg, clock);
-        for (id, entry) in svc.registry.ready() {
+        let local = Arc::new(LocalMachines::start(cfg.clone(), clock.clone()));
+        Service::build(cfg, clock, local.clone(), Some(local)).started(true)
+    }
+
+    /// `start` on `machines`; with `drop_temporaries`, every temporary sandbox goes.
+    pub fn start_with(
+        cfg: impl Into<Arc<ServerConfig>>,
+        clock: Arc<dyn Clock>,
+        machines: Arc<dyn Machines>,
+        drop_temporaries: bool,
+    ) -> Service {
+        Service::with_machines(cfg, clock, machines).started(drop_temporaries)
+    }
+
+    /// Sends every stored host list, and each key-mode account's from its TOML entry, before
+    /// the service serves.
+    fn build(
+        cfg: Arc<ServerConfig>,
+        clock: Arc<dyn Clock>,
+        machines: Arc<dyn Machines>,
+        local: Option<Arc<LocalMachines>>,
+    ) -> Service {
+        let hosts = HostLists::load(&cfg.state_dir);
+        let registry =
+            Registry::load_with_clock(cfg.state_dir.join("registry.json"), clock.clone());
+        let usage = Recorder::new(&cfg.state_dir);
+        let idempotency = Store::new(&cfg.state_dir);
+        let svc = Service {
+            cfg,
+            clock,
+            hosts,
+            registry,
+            machines,
+            local,
+            unsent: Mutex::new(HashSet::new()),
+            usage,
+            idempotency,
+            admitted: Mutex::new(Vec::new()),
+            next_admitted: AtomicU64::new(0),
+        };
+        svc.replay_hosts();
+        svc
+    }
+
+    /// Removes every temporary sandbox with `drop_temporaries`, and warns of each kept one whose
+    /// kernel set the config lacks.
+    fn started(self, drop_temporaries: bool) -> Service {
+        for (id, entry) in self.registry.ready() {
             if !entry.kept {
+                if !drop_temporaries {
+                    continue;
+                }
                 if let Err(e) =
-                    svc.remove(&entry.account, &entry.environment, &entry.name, Some(id))
+                    self.remove(&entry.account, &entry.environment, &entry.name, Some(id))
                 {
                     eprintln!(
                         "wasmkernel-server: warning: the temporary sandbox {} of account {} \
@@ -317,7 +337,7 @@ impl Service {
                         entry.name, entry.account, entry.environment
                     );
                 }
-            } else if !svc.cfg.kernel_sets.contains_key(&entry.profile.kernel_set) {
+            } else if !self.cfg.kernel_sets.contains_key(&entry.profile.kernel_set) {
                 eprintln!(
                     "wasmkernel-server: warning: the kept sandbox {} of account {} environment {} \
                      needs kernel set {}, which the config does not have",
@@ -325,24 +345,20 @@ impl Service {
                 );
             }
         }
-        svc
+        self
     }
 
-    /// Saves every kept sandbox whose machine runs, then shuts every profile down; later calls
+    /// Saves every kept sandbox whose machine runs, then shuts the machines down; later calls
     /// answer `ServerFull`. For the end of the process, once no request is left.
     pub fn shutdown(&self) {
-        let entries = self.entries();
-        for (at, owner) in self.running_kept(&entries) {
-            let entry = &entries[at];
-            if let Err(e) = owner.named(&entry.name).save() {
-                eprintln!(
-                    "wasmkernel-server: warning: the kept sandbox {} of account {} environment {} \
-                     was not saved at shutdown: {e}",
-                    entry.name, entry.account, entry.environment
-                );
-            }
-        }
-        self.profiles.shutdown();
+        let kept: Vec<(Place, String)> = self
+            .entries()
+            .into_iter()
+            .filter(|e| e.kept)
+            .map(|e| (place(&e), e.name))
+            .collect();
+        self.machines.save_running_kept(&kept);
+        self.machines.shutdown();
     }
 
     /// The config the service runs on.
@@ -350,12 +366,17 @@ impl Service {
         &self.cfg
     }
 
-    /// The profiles the sandboxes run in.
-    pub fn profiles(&self) -> &Profiles {
-        &self.profiles
+    /// The machines when the sandboxes run in this process.
+    pub fn local(&self) -> Option<&LocalMachines> {
+        self.local.as_deref()
     }
 
-    /// Each environment's stored hosts and network, which the egress policy reads.
+    /// Shuts down what has had no live sandbox and no call for `older_than`.
+    pub(crate) fn close_idle(&self, older_than: Duration) {
+        self.machines.close_idle(older_than);
+    }
+
+    /// Each environment's stored hosts and network, as the machines' egress policy is sent them.
     pub fn hosts(&self) -> &HostLists {
         &self.hosts
     }
@@ -375,11 +396,59 @@ impl Service {
             return Ok(Updated::default());
         }
         let updated = self.hosts.update(caller, plan);
+        let owner_key = caller.owner_key();
         // A delete that began meanwhile may have forgotten the list before this write.
         if updated.changed && closed() {
-            self.hosts.forget(&caller.owner_key());
+            self.hosts.forget(&owner_key);
+            return Ok(updated);
         }
+        self.send_hosts(&owner_key, updated.changed)?;
         Ok(updated)
+    }
+
+    /// Sends the stored list of `owner_key` to the machines when it `changed` or its last send
+    /// failed; a failed send is `Busy`, and the next call sends it again.
+    fn send_hosts(&self, owner_key: &str, changed: bool) -> Result<(), ServiceError> {
+        let mut unsent = lock(&self.unsent);
+        if !changed && !unsent.contains(owner_key) {
+            return Ok(());
+        }
+        let Some((network, hosts)) = self.hosts.get(owner_key) else {
+            unsent.remove(owner_key);
+            return Ok(());
+        };
+        let host = self.machines.new_host();
+        match self.machines.set_egress(&host, owner_key, network, &hosts) {
+            Ok(()) => {
+                unsent.remove(owner_key);
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!(
+                    "wasmkernel-server: warning: the hosts of {owner_key} were not sent to \
+                     {host}: {e:?}"
+                );
+                unsent.insert(owner_key.to_string());
+                Err(ServiceError::Busy(
+                    "the environment's hosts were not put in force; call again".into(),
+                ))
+            }
+        }
+    }
+
+    /// Sends each list in force to the machines; one that fails is sent on its owner's next call.
+    fn replay_hosts(&self) {
+        let host = self.machines.new_host();
+        let mut unsent = lock(&self.unsent);
+        for (owner_key, network, hosts) in self.hosts.in_force(&self.cfg) {
+            if let Err(e) = self.machines.set_egress(&host, &owner_key, network, &hosts) {
+                eprintln!(
+                    "wasmkernel-server: warning: the hosts of {owner_key} were not sent to \
+                     {host} at start: {e:?}"
+                );
+                unsent.insert(owner_key);
+            }
+        }
     }
 
     /// An archive command's time limit: the plan's longest.
@@ -415,15 +484,20 @@ impl Service {
         if others > plan.max_kept_bytes {
             return Err(over_kept_bytes(others, plan));
         }
-        let owner_key = caller.owner_key();
-        let started = self.holding(&key, &owner_key, &name, |owner| start_fresh(owner, &name));
+        let at = Place {
+            host: self.machines.new_host(),
+            profile: key.clone(),
+            owner_key: caller.owner_key(),
+            plan: caller.plan.clone(),
+        };
+        let started = self.machines.start(&at, &name);
         // Taken after the start: a base build is no idle time.
         let now = self.clock.now();
-        let (started, _profile) = started?;
+        let started = started.map_err(|e| unless_ended(e, &name))?;
         let mut entry = Entry {
             account: caller.account.clone(),
             environment: caller.environment.clone(),
-            host: LOCAL_HOST.to_string(),
+            host: at.host.clone(),
             plan: caller.plan.clone(),
             name: name.clone(),
             profile: key.clone(),
@@ -432,8 +506,8 @@ impl Service {
             last_used: now,
             idle: granted.idle,
         };
-        let sandbox = match started {
-            Started::Fresh(sandbox) => sandbox,
+        match started {
+            Started::Fresh => {}
             Started::Leftover => {
                 entry.kept = true;
                 reservation.commit(entry)?;
@@ -446,22 +520,23 @@ impl Service {
                     "a kept sandbox named {name} already exists"
                 )));
             }
-        };
+        }
         let mut kept_bytes = None;
         if granted.keep {
-            if let Err(e) = sandbox.save() {
-                self.discard(&key, &owner_key, &name);
-                return Err(from_library(e, &name));
+            // Not kept until its entry is: a machine that ended is not restored.
+            if let Err(e) = self.machines.save(&at, &name, false) {
+                self.discard(&at, &name);
+                return Err(unless_ended(e, &name));
             }
             let bytes = match self.kept_bytes(&entry) {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    self.discard(&key, &owner_key, &name);
+                    self.discard(&at, &name);
                     return Err(e);
                 }
             };
             if others + bytes > plan.max_kept_bytes {
-                self.discard(&key, &owner_key, &name);
+                self.discard(&at, &name);
                 return Err(keeping_over(&name, others + bytes, plan));
             }
             kept_bytes = Some(bytes);
@@ -482,48 +557,23 @@ impl Service {
         req: RunRequest,
     ) -> Result<RunResult, ServiceError> {
         let limit = settings::time_limit(req.timeout, self.plan(caller)?)?;
-        let mut cmd = Cmd::new(req.script);
-        if !req.as_user {
-            cmd = cmd.root();
+        if let Some((key, _)) = req.env.iter().find(|(key, _)| !is_shell_name(key)) {
+            return Err(ServiceError::BadName(format!(
+                "bad env name {key:?}: use [A-Za-z_][A-Za-z0-9_]*"
+            )));
         }
-        if let Some(cwd) = req.cwd {
-            cmd = cmd.cwd(cwd);
-        }
-        for (key, value) in req.env {
-            if !is_shell_name(&key) {
-                return Err(ServiceError::BadName(format!(
-                    "bad env name {key:?}: use [A-Za-z_][A-Za-z0-9_]*"
-                )));
-            }
-            cmd = cmd.env(key, value);
-        }
-        if !req.stdin.is_empty() {
-            cmd = cmd.stdin(req.stdin);
-        }
-        let found = self.find(caller, name)?;
-        // Wall time, as the policy stamps each refusal.
-        let mark = SystemTime::now();
-        let started = Instant::now();
-        let out = found.sandbox.run(cmd, Limits::time(limit));
-        let duration = started.elapsed();
-        // No second try when the machine ended: the command may have run.
-        let out = out.map_err(|e| self.failed(&found, e))?;
+        let (found, out) = self.on_sandbox(caller, name, |at, kept| {
+            self.machines.run(at, name, kept, req, limit)
+        })?;
+        let mut out = out?;
         self.used(&found);
-        self.record(Event::Run, &found.entry, Some(duration), None);
-        let blocked = self
-            .refusals
-            .since(&caller.owner_key(), name, mark)
+        self.record(Event::Run, &found.entry, Some(out.duration), None);
+        out.blocked = out
+            .blocked
             .into_iter()
             .map(|(host, port)| (cut(host), port))
             .collect();
-        Ok(RunResult {
-            exit: out.exit,
-            stdout: out.stdout,
-            stderr: out.stderr,
-            truncated: out.truncated,
-            duration,
-            blocked,
-        })
+        Ok(out)
     }
 
     /// Writes `bytes` to `path` as root; the bytes written.
@@ -534,9 +584,10 @@ impl Service {
         path: &str,
         bytes: Vec<u8>,
     ) -> Result<u64, ServiceError> {
-        let (found, done) =
-            self.on_sandbox(caller, name, |sb| sb.write_file(path, &bytes, Who::Root))?;
-        done.map_err(|e| self.failed(&found, e))?;
+        let (found, done) = self.on_sandbox(caller, name, |at, kept| {
+            self.machines.write_file(at, name, kept, path, &bytes)
+        })?;
+        done?;
         self.used(&found);
         Ok(bytes.len() as u64)
     }
@@ -548,8 +599,10 @@ impl Service {
         name: &str,
         path: &str,
     ) -> Result<Vec<u8>, ServiceError> {
-        let (found, done) = self.on_sandbox(caller, name, |sb| sb.read_file(path, Who::Root))?;
-        let bytes = done.map_err(|e| self.failed(&found, e))?;
+        let (found, done) = self.on_sandbox(caller, name, |at, kept| {
+            self.machines.read_file(at, name, kept, path)
+        })?;
+        let bytes = done?;
         self.used(&found);
         Ok(bytes)
     }
@@ -566,23 +619,25 @@ impl Service {
         tar: Vec<u8>,
         as_root: bool,
     ) -> Result<(u32, u64), ServiceError> {
-        let target = archive::guest_path(path).map_err(ServiceError::BadName)?;
+        // A bad path is refused before the lookup.
+        archive::guest_path(path).map_err(ServiceError::BadName)?;
         let limit = self.archive_limit(caller)?;
         let normalized = archive::normalize(&tar)?;
         // Gone before the parts are written: at most two whole copies at once.
         drop(tar);
-        let found = self.find(caller, name)?;
-        let unpacked = archive::unpack(&found.sandbox, &normalized.tar, &target, as_root, limit);
-        let out = unpacked.map_err(|e| self.failed(&found, e))?;
-        self.used(&found);
-        match out.exit {
-            Exit::Status(0) => Ok((normalized.files, normalized.bytes)),
-            Exit::TimedOut => Err(ServiceError::TimedOut(format!(
-                "unpacking the archive at {path} in sandbox {name} took over the plan's {} s",
-                limit.as_secs()
-            ))),
-            exit => Err(ServiceError::File(archive::failure(&out.stderr, exit))),
+        let (found, done) = self.on_sandbox(caller, name, |at, kept| {
+            let tar = normalized.tar;
+            self.machines
+                .put_archive(at, name, kept, path, tar, as_root, limit)
+        })?;
+        // The unpack ran: a failed or timed-out one is a use too.
+        if matches!(
+            done,
+            Ok(_) | Err(ServiceError::TimedOut(_) | ServiceError::File(_))
+        ) {
+            self.used(&found);
         }
+        done
     }
 
     /// A tar of `path` (relative: from `user`'s home), read as root: a folder's contents, or one
@@ -594,43 +649,25 @@ impl Service {
         name: &str,
         path: &str,
     ) -> Result<(Vec<u8>, u32), ServiceError> {
-        let target = archive::guest_path(path).map_err(ServiceError::BadName)?;
+        // A bad path is refused before the lookup.
+        archive::guest_path(path).map_err(ServiceError::BadName)?;
         let limit = self.archive_limit(caller)?;
-        let found = self.find(caller, name)?;
-        let packed = archive::pack(&found.sandbox, &target, limit);
-        let packed = packed.map_err(|e| self.failed(&found, e))?;
-        self.used(&found);
-        if packed.over {
-            return Err(ServiceError::OverLimit(format!(
-                "the archive of {path} has over {ARCHIVE_TAR_LIMIT} bytes of tar, the cap"
-            )));
-        }
-        match packed.exit {
-            Exit::Status(0) => {}
-            Exit::Status(archive::MISSING) => {
-                return Err(ServiceError::NotFound(format!(
-                    "no file or folder {path} in sandbox {name}"
-                )));
-            }
-            Exit::TimedOut => {
-                return Err(ServiceError::TimedOut(format!(
-                    "packing {path} in sandbox {name} took over the plan's {} s",
-                    limit.as_secs()
-                )));
-            }
-            exit => return Err(ServiceError::File(archive::failure(&packed.stderr, exit))),
-        }
-        let bad = |why: String| {
-            ServiceError::BadResponse(format!("sandbox {name} gave a bad tar of {path}: {why}"))
-        };
-        if let Some(why) = packed.broke {
-            return Err(bad(why));
-        }
-        let contents = archive::contents(&packed.tar).map_err(|e| match e {
-            ArchiveError::OverEntries | ArchiveError::OverBytes => e.into(),
-            e => bad(e.to_string()),
+        let (found, done) = self.on_sandbox(caller, name, |at, kept| {
+            self.machines.get_archive(at, name, kept, path, limit)
         })?;
-        Ok((packed.tar, contents.entries))
+        // The pack ran: a missing path, a cap, a timeout or a bad tar is a use too.
+        if matches!(
+            done,
+            Ok(_)
+                | Err(ServiceError::OverLimit(_)
+                    | ServiceError::NotFound(_)
+                    | ServiceError::TimedOut(_)
+                    | ServiceError::File(_)
+                    | ServiceError::BadResponse(_))
+        ) {
+            self.used(&found);
+        }
+        done
     }
 
     /// One HTTP exchange with the program on `call.port` in the sandbox, over a stream into the
@@ -656,45 +693,21 @@ impl Service {
             .into());
         }
         guest_http::check(&call).map_err(ServiceError::BadName)?;
-        let (port, deadline) = (call.port, Instant::now() + call.timeout);
-        let (found, connected) = self.on_sandbox(caller, name, |sb| {
-            match deadline.checked_duration_since(Instant::now()) {
-                Some(left) if !left.is_zero() => sb.connect(port, left),
-                _ => Err(LibError::ConnectTimedOut(port, call.timeout)),
-            }
+        let (found, answer) = self.on_sandbox(caller, name, |at, kept| {
+            self.machines.http(at, name, kept, call)
         })?;
-        let mut stream = match connected {
-            Ok(stream) => stream,
-            Err(LibError::ConnectRefused(_)) => {
-                self.used(&found);
-                return Err(ServiceError::NothingListens(format!(
-                    "nothing listens on port {port} in sandbox {name}"
-                )));
-            }
-            Err(LibError::ConnectTimedOut(_, after)) => {
-                self.used(&found);
-                return Err(ServiceError::TimedOut(format!(
-                    "connecting to port {port} in sandbox {name} timed out after {} ms",
-                    after.as_millis()
-                )));
-            }
-            Err(e) => return Err(self.failed(&found, e)),
-        };
-        let bounded = &mut Bounded::new(&mut stream, deadline);
-        let answer = guest_http::exchange(bounded, &call, deadline, HTTP_BODY_CAP);
-        // Closed before the call returns, so a later keep or fork never saves it open.
-        drop(stream);
-        self.used(&found);
-        answer.map_err(|e| match e {
-            GuestHttpError::BadCall(why) => ServiceError::BadName(why),
-            GuestHttpError::TimedOut => ServiceError::TimedOut(format!(
-                "the program on port {port} in sandbox {name} did not answer within {} ms",
-                call.timeout.as_millis()
-            )),
-            GuestHttpError::BadResponse(why) => ServiceError::BadResponse(format!(
-                "bad answer from the program on port {port} in sandbox {name}: {why}"
-            )),
-        })
+        // The connect was tried: no listener, a timeout or a bad answer is a use too.
+        if matches!(
+            answer,
+            Ok(_)
+                | Err(ServiceError::NothingListens(_)
+                    | ServiceError::TimedOut(_)
+                    | ServiceError::BadResponse(_)
+                    | ServiceError::BadName(_))
+        ) {
+            self.used(&found);
+        }
+        answer
     }
 
     /// A new temporary sandbox in the same profile, branched from `name` now.
@@ -715,20 +728,26 @@ impl Service {
         let mut reservation = self.reserve(caller, new_name.as_deref())?;
         let child = reservation.name().to_string();
         let _admission = self.admit(caller, plan, Some(&parent.profile), false)?;
-        let (found, forked) = self.on_sandbox(caller, name, |sb| sb.fork(&child))?;
-        if let Err(e) = forked {
-            // The library refuses a child name that is open or has a saved state with `Busy`
-            // naming the child; that is a taken name, not a busy parent.
-            return Err(match e {
-                LibError::Busy(why)
-                    if why == format!("{child} is open")
-                        || why == format!("{child} has a saved state") =>
-                {
-                    ServiceError::NameTaken(format!("a sandbox named {child} already exists"))
+        let mut child_at = None;
+        let ran = self.on_sandbox(caller, name, |at, kept| {
+            let forked = self.machines.fork(at, name, kept, &child);
+            if forked.is_ok() {
+                child_at = Some(at.clone());
+            }
+            forked
+        });
+        let (found, forked) = match ran {
+            Ok(ran) => ran,
+            Err(e) => {
+                // The parent went during the fork: the child goes too, while this call holds its
+                // name.
+                if let Some(at) = &child_at {
+                    self.discard(at, &child);
                 }
-                e => self.failed(&found, e),
-            });
-        }
+                return Err(e);
+            }
+        };
+        forked?;
         self.used(&found);
         let now = self.clock.now();
         // The child is made where its parent runs, in the parent's environment.
@@ -772,8 +791,9 @@ impl Service {
         if others + own > plan.max_kept_bytes {
             return Err(over_kept_bytes(others + own, plan));
         }
-        let (found, saved) = self.on_sandbox(caller, name, |sb| sb.save())?;
-        saved.map_err(|e| self.failed(&found, e))?;
+        let (found, saved) =
+            self.on_sandbox(caller, name, |at, kept| self.machines.save(at, name, kept))?;
+        saved?;
         self.used(&found);
         let bytes = self.kept_bytes(&found.entry)?;
         if !found.entry.kept && others + bytes > plan.max_kept_bytes {
@@ -1063,168 +1083,72 @@ impl Service {
 
     /// The live ones of `entries`: each temporary one, and each kept one whose machine runs.
     fn live(&self, entries: Vec<Entry>) -> Vec<Entry> {
-        let running: HashSet<usize> = self
-            .running_kept(&entries)
+        let kept: Vec<Entry> = entries.iter().filter(|e| e.kept).cloned().collect();
+        let mut running = self
+            .states(&kept)
             .into_iter()
-            .map(|(at, _)| at)
-            .collect();
+            .map(|state| state == StateView::Running);
         entries
             .into_iter()
-            .enumerate()
-            .filter(|(at, e)| !e.kept || running.contains(at))
-            .map(|(_, e)| e)
+            .filter(|e| !e.kept || running.next() == Some(true))
             .collect()
-    }
-
-    /// The kept ones of `entries` whose machine runs, by index, each with its owner: one `list`
-    /// per owner in an open profile; no profile is opened. An owner whose list fails has none
-    /// (logged).
-    fn running_kept(&self, entries: &[Entry]) -> Vec<(usize, Owner)> {
-        let mut lists: HashMap<(&ProfileKey, String), Listed> = HashMap::new();
-        let mut running = Vec::new();
-        for (at, entry) in entries.iter().enumerate().filter(|(_, e)| e.kept) {
-            let owner_key = entry.owner_key();
-            let listed = lists
-                .entry((&entry.profile, owner_key.clone()))
-                .or_insert_with(|| {
-                    let owner = self.profiles.peek(&entry.profile, &owner_key)?;
-                    match owner.list() {
-                        Ok(infos) => Some((owner, infos)),
-                        Err(e) => {
-                            eprintln!(
-                                "wasmkernel-server: warning: the sandboxes of account {} \
-                                 environment {} in profile {} were not listed: {e}",
-                                entry.account,
-                                entry.environment,
-                                entry.profile.id()
-                            );
-                            None
-                        }
-                    }
-                });
-            if let Some((owner, infos)) = listed
-                && infos
-                    .iter()
-                    .any(|i| i.name == entry.name && i.state == StateView::Running)
-            {
-                running.push((at, owner.clone()));
-            }
-        }
-        running
     }
 
     /// Commits a started sandbox's entry; a failed commit discards the sandbox while its name is
     /// still held.
     fn commit(&self, reservation: &mut Reservation<'_>, entry: &Entry) -> Result<(), ServiceError> {
         if let Err(e) = reservation.commit(entry.clone()) {
-            self.discard(&entry.profile, &entry.owner_key(), &entry.name);
+            self.discard(&place(entry), &entry.name);
             return Err(e);
         }
         Ok(())
     }
 
-    /// Runs `f` with the owner of `owner_key` in profile `key`, the profile held open meanwhile;
-    /// again with a new owner when the profile was shut down under the first.
-    fn with_owner<T>(
-        &self,
-        key: &ProfileKey,
-        owner_key: &str,
-        name: &str,
-        f: impl FnMut(&Owner) -> Result<T, LibError>,
-    ) -> Result<T, ServiceError> {
-        self.holding(key, owner_key, name, f).map(|(done, _)| done)
-    }
-
-    /// `with_owner`, the profile still held when it returns.
-    fn holding<T>(
-        &self,
-        key: &ProfileKey,
-        owner_key: &str,
-        name: &str,
-        mut f: impl FnMut(&Owner) -> Result<T, LibError>,
-    ) -> Result<(T, Using), ServiceError> {
-        let mut tries = 0;
-        loop {
-            let using = self.profiles.using(key, owner_key)?;
-            match f(using.owner()) {
-                Err(LibError::OwnerClosed) if tries < 2 => tries += 1,
-                done => {
-                    return done.map(|t| (t, using)).map_err(|e| from_library(e, name));
-                }
-            }
-        }
-    }
-
-    /// The entry of `name` in the caller's environment, a handle on its sandbox and a hold on the
-    /// entry. A live or suspended one is used as it is; one not live here (its profile was
-    /// closed, or a kept one ended) is restored from its saved state. A temporary with nothing
-    /// left of it goes: `NotFound`.
+    /// The entry of `name` in the caller's environment and a hold on it.
     fn find(&self, caller: &Caller, name: &str) -> Result<Found<'_>, ServiceError> {
         let (account, environment) = (&caller.account, &caller.environment);
         let (id, entry, hold) = self
             .registry
             .acquire(account, environment, name)
             .ok_or_else(|| not_found(name))?;
-        let found = self.holding(&entry.profile, &caller.owner_key(), name, |owner| {
-            let handle = owner.named(name);
-            match handle.state() {
-                Ok(State::Ended(_)) if !entry.kept => Ok(None),
-                Ok(State::Ended(_)) | Err(LibError::NoSuchSandbox) => owner.open(name).map(Some),
-                Ok(_) => Ok(Some(handle)),
-                Err(e) => Err(e),
-            }
-        })?;
-        let ended = || {
-            let _ = self.remove(account, environment, name, Some(id));
-            ServiceError::NotFound(format!("sandbox {name} has ended"))
-        };
-        let (Some(sandbox), profile) = found else {
-            return Err(ended());
-        };
-        if !self.registry.current(account, environment, name, id) {
-            // Deleted while this call restored it: what it started goes, under a hold on the
-            // name, so no create of the name can take this machine meanwhile. A create that
-            // holds the name already closes a machine it finds.
-            if sandbox.opened().is_some()
-                && let Some(_hold) =
-                    self.registry
-                        .reserve_after_delete(account, environment, name, DELETE_WAIT)
-            {
-                let _ = sandbox.close();
-            }
-            return Err(not_found(name));
-        }
-        if sandbox.opened() == Some(Opened::Fresh) {
-            // A new machine from the base is not the sandbox the entry names; the removal
-            // closes it.
-            return Err(ended());
-        }
         Ok(Found {
             id,
+            place: place(&entry),
             entry,
-            sandbox,
             _use: hold,
-            _profile: profile,
         })
     }
 
-    /// `op` on the sandbox `name`. When the machine of a kept sandbox ended under it, the
-    /// sandbox is found again, restored from its last save, and `op` runs once more. Not for a
-    /// command, which must never run twice.
+    /// `call` with the place and kept flag of `name`, the entry held meanwhile. The machines may
+    /// restore the sandbox for the call, so the entry is checked after it: one deleted
+    /// meanwhile answers `NotFound`, and one whose machines answer `Ended` goes.
     fn on_sandbox<T>(
         &self,
         caller: &Caller,
         name: &str,
-        mut op: impl FnMut(&Sandbox) -> Result<T, LibError>,
-    ) -> Result<(Found<'_>, Result<T, LibError>), ServiceError> {
+        call: impl FnOnce(&Place, bool) -> Result<T, ServiceError>,
+    ) -> Result<(Found<'_>, Result<T, ServiceError>), ServiceError> {
+        let (account, environment) = (&caller.account, &caller.environment);
         let found = self.find(caller, name)?;
-        let done = op(&found.sandbox);
-        if !(found.entry.kept && matches!(done, Err(LibError::SandboxEnded(_)))) {
-            return Ok((found, done));
+        let done = call(&found.place, found.entry.kept);
+        if !self.registry.current(account, environment, name, found.id) {
+            // What a restore started goes, under a hold on the name, so no create of the name
+            // can take this machine meanwhile. A create that holds the name already closes a
+            // machine it finds.
+            if let Some(_hold) =
+                self.registry
+                    .reserve_after_delete(account, environment, name, DELETE_WAIT)
+            {
+                let _ = self.machines.end(&found.place, name);
+            }
+            return Err(not_found(name));
         }
-        drop(found);
-        let found = self.find(caller, name)?;
-        let done = op(&found.sandbox);
+        let done = done.map_err(|e| {
+            if matches!(e, ServiceError::Ended(_)) {
+                let _ = self.remove(account, environment, name, Some(found.id));
+            }
+            unless_ended(e, name)
+        });
         Ok((found, done))
     }
 
@@ -1233,23 +1157,6 @@ impl Service {
         let e = &found.entry;
         self.registry
             .touch(&e.account, &e.environment, &e.name, found.id, now);
-    }
-
-    /// The error of a call on a found sandbox. A temporary one whose machine ended goes; a kept
-    /// one starts again from its last save on its next call.
-    fn failed(&self, found: &Found<'_>, e: LibError) -> ServiceError {
-        let entry = &found.entry;
-        let name = &entry.name;
-        match e {
-            LibError::SandboxEnded(_) if entry.kept => ServiceError::Busy(format!(
-                "sandbox {name} ended; its next call starts it again from its last save"
-            )),
-            LibError::SandboxEnded(_) => {
-                let _ = self.remove(&entry.account, &entry.environment, name, Some(found.id));
-                ServiceError::NotFound(format!("sandbox {name} has ended"))
-            }
-            e => from_library(e, name),
-        }
     }
 
     /// Deletes a sandbox; false when there was no entry (or another delete has it).
@@ -1271,74 +1178,44 @@ impl Service {
     /// usage line, then its entry. A failure to end it gives the entry back.
     fn end(&self, id: u64, entry: &Entry) -> Result<(), ServiceError> {
         let (account, environment) = (entry.account.as_str(), entry.environment.as_str());
-        let (owner_key, name) = (entry.owner_key(), entry.name.as_str());
-        let ended = self.with_owner(&entry.profile, &owner_key, name, |owner| {
-            match owner.named(name).close() {
-                Ok(()) | Err(LibError::NoSuchSandbox) => {}
-                Err(e) => return Err(e),
-            }
-            match owner.delete_saved(name) {
-                Ok(()) | Err(LibError::NoSavedState) => Ok(()),
-                Err(e) => Err(e),
-            }
-        });
-        if let Err(e) = ended {
+        let name = entry.name.as_str();
+        if let Err(e) = self.machines.end(&place(entry), name) {
             self.registry.cancel_delete(account, environment, name, id);
             return Err(e);
         }
-        self.refusals.forget(&owner_key, name);
-        lock(&self.sizes).remove(&(owner_key, name.to_string()));
         self.record(Event::Delete, entry, None, None);
         self.registry.remove(account, environment, name, id)
     }
 
     /// Removes what a create or fork started before its entry was committed.
-    fn discard(&self, key: &ProfileKey, owner_key: &str, name: &str) {
-        let _ = self.with_owner(key, owner_key, name, |owner| {
-            let _ = owner.named(name).close();
-            match owner.delete_saved(name) {
-                Ok(()) | Err(LibError::NoSavedState) => Ok(()),
-                Err(e) => Err(e),
-            }
-        });
-        self.refusals.forget(owner_key, name);
-        lock(&self.sizes).remove(&(owner_key.to_string(), name.to_string()));
+    fn discard(&self, at: &Place, name: &str) {
+        let _ = self.machines.end(at, name);
     }
 
-    /// The state of each entry as the library has it, without opening a profile: one that is
-    /// not open rests on disk.
+    /// The state of each entry as the machines have it, one call per place, without opening a
+    /// profile: one that is not open rests on disk.
     fn states(&self, entries: &[Entry]) -> Vec<StateView> {
-        let mut lists: Vec<(&ProfileKey, String, Option<Vec<Info>>)> = Vec::new();
-        entries
-            .iter()
-            .map(|entry| {
-                let owner_key = entry.owner_key();
-                let at = lists
-                    .iter()
-                    .position(|(k, o, _)| **k == entry.profile && *o == owner_key);
-                let at = match at {
-                    Some(at) => at,
-                    None => {
-                        let infos = self
-                            .profiles
-                            .peek(&entry.profile, &owner_key)
-                            .and_then(|owner| owner.list().ok());
-                        lists.push((&entry.profile, owner_key, infos));
-                        lists.len() - 1
-                    }
-                };
-                match &lists[at].2 {
-                    None => StateView::Suspended,
-                    Some(infos) => infos.iter().find(|info| info.name == entry.name).map_or(
-                        StateView::Ended,
-                        |info| match info.state {
-                            StateView::SavedOnly => StateView::Suspended,
-                            other => other,
-                        },
-                    ),
+        let mut groups: Vec<(Place, Vec<String>, Vec<usize>)> = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            let at = place(entry);
+            let same = |p: &Place| {
+                (&p.host, &p.profile, &p.owner_key) == (&at.host, &at.profile, &at.owner_key)
+            };
+            match groups.iter_mut().find(|(p, _, _)| same(p)) {
+                Some((_, names, indexes)) => {
+                    names.push(entry.name.clone());
+                    indexes.push(i);
                 }
-            })
-            .collect()
+                None => groups.push((at, vec![entry.name.clone()], vec![i])),
+            }
+        }
+        let mut states = vec![StateView::Suspended; entries.len()];
+        for (at, names, indexes) in groups {
+            for (i, state) in indexes.into_iter().zip(self.machines.states(&at, &names)) {
+                states[i] = state;
+            }
+        }
+        states
     }
 
     /// The expiry shown is the one `expire` keeps: by the entry's plan.
@@ -1384,49 +1261,10 @@ impl Service {
         Ok(total)
     }
 
-    /// What the saved state of `entry` takes on the host: its snapshot file's length and its
-    /// data disk's allocated bytes. It opens no profile. A kept sandbox always has a saved state,
-    /// so a failed measurement is an error, never 0. Finding the disk reads the whole snapshot,
-    /// so a size is measured again only when the snapshot file changes; a failure is not kept.
+    /// What the saved state of `entry` takes on the host, as the machines measure it. A kept
+    /// sandbox always has a saved state, so a failed measurement is an error, never 0.
     fn kept_bytes(&self, entry: &Entry) -> Result<u64, ServiceError> {
-        let key = (entry.owner_key(), entry.name.clone());
-        if let Some(size) = lock(&self.sizes).get(&key)
-            && stamp(&size.snapshot) == Some(size.stamp)
-        {
-            return Ok(size.bytes);
-        }
-        // No public call gives them; the library's file hooks find the disk as a restore does.
-        let save_dir = self.profiles.save_dir(&entry.profile);
-        let measured = wasmkernel_sandbox::testing::saved_disk(&save_dir, &key.0, &entry.name)
-            .and_then(|disk| {
-                let snapshot = disk.with_file_name(format!("{}{SNAPSHOT_SUFFIX}", entry.name));
-                let stamp = stamp(&snapshot)?;
-                let disk_bytes = wasmkernel_sandbox::testing::allocated_bytes(&disk).ok()?;
-                Some(Size {
-                    bytes: stamp.0 + disk_bytes,
-                    snapshot,
-                    stamp,
-                })
-            });
-        let mut sizes = lock(&self.sizes);
-        match measured {
-            Some(size) => {
-                let bytes = size.bytes;
-                sizes.insert(key, size);
-                Ok(bytes)
-            }
-            None => {
-                sizes.remove(&key);
-                Err(ServiceError::Internal(format!(
-                    "the kept bytes of sandbox {} of account {} environment {} were not \
-                     measured in {}",
-                    entry.name,
-                    entry.account,
-                    entry.environment,
-                    save_dir.display()
-                )))
-            }
-        }
+        self.machines.kept_bytes(&place(entry), &entry.name)
     }
 }
 
@@ -1439,12 +1277,6 @@ fn expires_at(entry: &Entry, max_age: Option<Duration>) -> Option<SystemTime> {
     let idle = entry.last_used.checked_add(entry.idle);
     let age = max_age.and_then(|age| entry.created_at.checked_add(age));
     [idle, age].into_iter().flatten().min()
-}
-
-/// A file's length and change time; a save writes a new snapshot file.
-fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
-    let meta = fs::metadata(path).ok().filter(|m| m.is_file())?;
-    Some((meta.len(), meta.modified().ok()?))
 }
 
 fn over_kept_bytes(bytes: u64, plan: &Plan) -> ServiceError {
@@ -1460,58 +1292,6 @@ fn keeping_over(name: &str, bytes: u64, plan: &Plan) -> ServiceError {
          of {} bytes",
         plan.max_kept_bytes
     ))
-}
-
-/// Removes `<state_dir>/profiles/*/saves/v1/live`: no machine outlives its process, and a
-/// profile that is not opened again would keep its live disks.
-fn clear_live_disks(state_dir: &Path) {
-    let Ok(profiles) = fs::read_dir(state_dir.join("profiles")) else {
-        return;
-    };
-    for profile in profiles.flatten() {
-        let live = profile.path().join("saves").join("v1").join("live");
-        if let Err(e) = fs::remove_dir_all(&live)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "wasmkernel-server: warning: the live disks in {} were not removed: {e}",
-                live.display()
-            );
-        }
-    }
-}
-
-/// What a create's start found under its name.
-enum Started {
-    Fresh(Sandbox),
-    /// A saved state with no entry. Its restored machine was closed; the state stays on disk.
-    Leftover,
-}
-
-/// Starts `name` fresh. A live machine under the name (a deleted or never-answered sandbox) is
-/// closed without a save and the start is made again; a saved state is a leftover.
-fn start_fresh(owner: &Owner, name: &str) -> Result<Started, LibError> {
-    let close = |sandbox: &Sandbox| match sandbox.close() {
-        Ok(()) | Err(LibError::NoSuchSandbox) => Ok(()),
-        Err(e) => Err(e),
-    };
-    let sandbox = owner.open(name)?;
-    match sandbox.opened() {
-        Some(Opened::Fresh) => return Ok(Started::Fresh(sandbox)),
-        Some(Opened::Restored) => {
-            close(&sandbox)?;
-            return Ok(Started::Leftover);
-        }
-        _ => close(&sandbox)?,
-    }
-    let again = owner.open(name)?;
-    if again.opened() == Some(Opened::Fresh) {
-        return Ok(Started::Fresh(again));
-    }
-    let _ = close(&again);
-    Err(LibError::Other(format!(
-        "{name} did not start fresh once a leftover machine was closed"
-    )))
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`, the library's rule for an env name.
@@ -1539,6 +1319,7 @@ fn cut(mut host: String) -> String {
 mod tests {
     use super::*;
     use crate::clock::ManualClock;
+    use crate::registry::LOCAL_HOST;
     use std::path::Path;
 
     fn service(tag: &str) -> (Service, ServerConfig) {
@@ -1759,51 +1540,6 @@ mod tests {
         assert_eq!(svc.keep(a, "nope").unwrap_err(), not_found("nope"));
         assert_eq!(svc.fork(a, "nope", None).unwrap_err(), not_found("nope"));
         assert_eq!(not_found("nope").to_string(), "no sandbox nope");
-    }
-
-    #[test]
-    fn library_errors_map_to_their_kinds() {
-        let map = |e| from_library(e, "x");
-        assert_eq!(map(LibError::NoSuchSandbox), not_found("x"));
-        assert!(matches!(
-            map(LibError::SandboxEnded("exit 0".into())),
-            ServiceError::NotFound(_)
-        ));
-        assert!(matches!(
-            map(LibError::Busy("a command is running".into())),
-            ServiceError::Busy(_)
-        ));
-        assert!(matches!(
-            map(LibError::LimitReached(Limit::RunningPerSandbox)),
-            ServiceError::Busy(_)
-        ));
-        for quota in [Limit::SandboxesPerOwner, Limit::SavedPerOwner] {
-            assert!(matches!(
-                map(LibError::LimitReached(quota)),
-                ServiceError::Quota(_)
-            ));
-        }
-        for full in [Limit::Sandboxes, Limit::MapCount] {
-            assert!(matches!(
-                map(LibError::LimitReached(full)),
-                ServiceError::ServerFull(_)
-            ));
-        }
-        assert!(matches!(
-            map(LibError::InvalidName("A".into())),
-            ServiceError::BadName(_)
-        ));
-        let file = map(LibError::FileError("cat: can't open 'f'".into()));
-        assert_eq!(file, ServiceError::File("cat: can't open 'f'".into()));
-        assert!(matches!(map(LibError::FileTooLarge), ServiceError::File(_)));
-        // The rest is internal, and its text, which can name host paths, is not shown.
-        let e = map(LibError::RestoreFailed("/Users/x/saves/v1 is gone".into()));
-        assert!(matches!(&e, ServiceError::Internal(t) if t.contains("/Users/x")));
-        assert_eq!(e.to_string(), "internal error");
-        assert!(matches!(
-            map(LibError::Other("y".into())),
-            ServiceError::Internal(_)
-        ));
     }
 
     #[test]
