@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 unkernel contributors
 
-//! Answers kept per (account, `Idempotency-Key`), so a call a client repeats (a retry, or a
-//! replay after the client crashed) gets the first answer and never runs twice.
+//! Answers kept per (scope, `Idempotency-Key`), so a call a client repeats (a retry, or a replay
+//! after the client crashed) gets the first answer and never runs twice. The scope is the
+//! caller's owner key: one per (account, environment), the account id alone in `default`.
 //!
-//! One file per entry under `<state_dir>/idempotency/`, named by the SHA-256 hex of
-//! `account id + "\n" + key` (a key never names a path). The file is JSON:
+//! One file per entry under `<state_dir>/idempotency/`, named by its scope's tag (the first 32
+//! hex digits of the SHA-256 of `scope`), `-` and the SHA-256 hex of `scope + "\n" + key` (a key
+//! never names a path), so `forget_scope` finds a scope's entries by name. An entry stored
+//! before the tag, under the second part alone, is still read. The file is JSON:
 //! `{"request_sha256", "status", "content_type", "body_b64", "stored_at"}`, written to a
 //! temporary file, synced and renamed. An entry older than 24 hours is dropped when read, and a
 //! sweep of the folder runs when a new answer is stored. A key whose first request is still
@@ -28,6 +31,8 @@ use tokio::sync::Notify;
 use crate::b64;
 
 const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+/// Hex digits of a scope's tag.
+const SCOPE_TAG_LEN: usize = 32;
 /// The least time between two sweeps of the folder.
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
 
@@ -80,6 +85,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The first 32 hex digits of the SHA-256 of `scope`: the prefix of its entries' names.
+fn scope_tag(scope: &str) -> String {
+    let mut tag = hex(&Sha256::digest(scope.as_bytes()));
+    tag.truncate(SCOPE_TAG_LEN);
+    tag
+}
+
 fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -104,22 +116,49 @@ impl Store {
         })
     }
 
-    fn id(account: &str, key: &str) -> String {
-        hex(&Sha256::digest(format!("{account}\n{key}").as_bytes()))
+    /// The file name of the entry of (`scope`, `key`).
+    fn id(scope: &str, key: &str) -> String {
+        let key = hex(&Sha256::digest(format!("{scope}\n{key}").as_bytes()));
+        format!("{}-{key}", scope_tag(scope))
     }
 
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(id)
     }
 
-    /// The stored answer of `id`, with its request hash; None when absent, unreadable or old.
+    /// Drops every stored answer of `scope`, for an environment that is deleted. One stored
+    /// before the tag, or by a request still running, goes when it is 24 hours old.
+    pub fn forget_scope(&self, scope: &str) {
+        let prefix = format!("{}-", scope_tag(scope));
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            if e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&prefix))
+            {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+
+    /// The stored answer of `id`, with its request hash, also one stored before the tag; None
+    /// when absent, unreadable or old.
     fn read(&self, id: &str) -> Option<(String, Answer)> {
-        let path = self.path(id);
-        let file: File = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        let older = id.get(SCOPE_TAG_LEN + 1..);
+        [Some(id), older]
+            .into_iter()
+            .flatten()
+            .find_map(|name| self.read_at(&self.path(name)))
+    }
+
+    fn read_at(&self, path: &Path) -> Option<(String, Answer)> {
+        let file: File = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         let age = unix(SystemTime::now()).saturating_sub(file.stored_at);
         let body = b64::decode(&file.body_b64);
         let (Some(body), true) = (body, age < MAX_AGE.as_secs()) else {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             return None;
         };
         Some((
@@ -161,8 +200,8 @@ impl Store {
     /// What the key stands for now. A key in flight waits for the first request to end, then
     /// looks again: a stored answer replays, and an unstored end (a 500, or a request that was
     /// dropped) lets this request run.
-    pub async fn begin(self: &Arc<Self>, account: &str, key: &str, hash: &str) -> Begin {
-        let id = Self::id(account, key);
+    pub async fn begin(self: &Arc<Self>, scope: &str, key: &str, hash: &str) -> Begin {
+        let id = Self::id(scope, key);
         loop {
             match self.look(&id, hash) {
                 Look::Done(b) => return b,
@@ -358,6 +397,49 @@ mod tests {
         assert!(!waiter.is_finished());
         first.finish(&answer(201)).await;
         assert!(matches!(waiter.await.unwrap(), Begin::Replay(a) if a.status == 201));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn forget_scope_drops_the_answers_of_that_scope_only() {
+        let d = dir("forget");
+        let store = Store::new(&d);
+        let stored = [("a:x", "k1"), ("a:x", "k2"), ("a:y", "k1"), ("a", "k1")];
+        for (scope, key) in stored {
+            let Begin::Run(g) = store.begin(scope, key, "h").await else {
+                panic!("{scope} {key} must run");
+            };
+            g.finish(&answer(201)).await;
+        }
+        store.forget_scope("a:x");
+        for key in ["k1", "k2"] {
+            assert!(matches!(store.begin("a:x", key, "h").await, Begin::Run(_)));
+        }
+        for scope in ["a:y", "a"] {
+            let got = store.begin(scope, "k1", "h").await;
+            assert!(
+                matches!(got, Begin::Replay(a) if a.status == 201),
+                "{scope}"
+            );
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn an_answer_stored_under_the_older_name_is_replayed() {
+        let d = dir("older");
+        let store = Store::new(&d);
+        let Begin::Run(g) = store.begin("a:x", "k", "h").await else {
+            panic!()
+        };
+        g.finish(&answer(201)).await;
+        // The name before the scope's tag: its second part alone.
+        let id = Store::id("a:x", "k");
+        let older = &id[SCOPE_TAG_LEN + 1..];
+        assert_eq!(older.len(), 64);
+        fs::rename(store.path(&id), store.path(older)).unwrap();
+        let got = store.begin("a:x", "k", "h").await;
+        assert!(matches!(got, Begin::Replay(a) if a.status == 201));
         let _ = fs::remove_dir_all(d);
     }
 

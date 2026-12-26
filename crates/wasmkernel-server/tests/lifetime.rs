@@ -14,9 +14,12 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::Value;
+use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{Clock, ManualClock};
-use wasmkernel_server::config::{Account, ServerConfig};
+use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
+use wasmkernel_server::egress_table::EgressTable;
+use wasmkernel_server::guest_http::HttpCall;
 use wasmkernel_server::lifetime;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
 use wasmkernel_server::service::{RunRequest, Service, ServiceError};
@@ -25,6 +28,8 @@ use wasmkernel_server::usage;
 
 /// 2025-12-17T19:33:20Z: the day's usage file is `2025-12-17.jsonl`.
 const T0: u64 = 1_766_000_000;
+/// S2's offline HTTP server, from BusyBox alone, detached so it outlives the run that starts it.
+const WEB: &str = r#"setsid nc -lk -p 8080 -e sh -c 'while read -r l && [ -n "${l%?}" ]; do :; done; printf "HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n"' >/dev/null 2>&1 < /dev/null &"#;
 
 /// A fresh folder (mode 0700), removed on drop.
 struct TempDir(PathBuf);
@@ -57,9 +62,10 @@ impl Life {
         Service::start(self.cfg.clone(), self.clock.clone())
     }
 
-    fn account(&self, id: &str) -> Account {
+    /// The key-mode caller of the account: its `default` environment.
+    fn account(&self, id: &str) -> Caller {
         let found = self.cfg.accounts.iter().find(|a| a.id == id);
-        found.unwrap().clone()
+        Caller::from_account(found.unwrap(), &self.cfg)
     }
 
     fn state_dir(&self) -> &Path {
@@ -83,9 +89,15 @@ impl Life {
     }
 
     fn registry(&self) -> Vec<Value> {
+        self.registry_file()["sandboxes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn registry_file(&self) -> Value {
         let text = fs::read_to_string(self.state_dir().join("registry.json")).unwrap();
-        let file: Value = serde_json::from_str(&text).unwrap();
-        file["sandboxes"].as_array().unwrap().clone()
+        serde_json::from_str(&text).unwrap()
     }
 }
 
@@ -190,6 +202,48 @@ fn a_temporary_sandbox_goes_after_its_idle_time() {
 }
 
 #[test]
+fn an_http_call_is_a_use_of_its_sandbox() {
+    let Some(mut l) = life() else { return };
+    l.cfg.plans.get_mut("dev").unwrap().max_age_secs = 600;
+    let svc = l.start();
+    let a = l.account("test-a");
+    let req = Requested {
+        idle_minutes: Some(1),
+        ..named("web")
+    };
+    svc.create(&a, req).unwrap();
+    svc.run(&a, "web", cmd(WEB)).unwrap();
+    // The port, waited for at T0: the clock moves only by hand.
+    let until = Instant::now() + Duration::from_secs(10);
+    let first = loop {
+        match svc.http(&a, "web", HttpCall::default()) {
+            Err(ServiceError::NothingListens(_)) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(first.unwrap().status, 200);
+
+    // Only http calls use it now: at T0 + 100 s it would have gone without them.
+    for _ in 0..2 {
+        l.advance(50);
+        assert_eq!(
+            svc.http(&a, "web", HttpCall::default()).unwrap().status,
+            200
+        );
+        lifetime::sweep(&svc);
+        assert_eq!(svc.show(&a, "web").unwrap().name, "web");
+    }
+    l.advance(50);
+    lifetime::sweep(&svc);
+    assert_eq!(svc.show(&a, "web").unwrap().name, "web");
+    l.advance(11);
+    lifetime::sweep(&svc);
+    not_found(svc.show(&a, "web"));
+}
+
+#[test]
 fn a_base_build_is_not_idle_time() {
     let Some(l) = life() else { return };
     let svc = l.start();
@@ -233,7 +287,10 @@ fn a_profile_in_use_is_not_closed() {
         s.spawn(|| {
             while !done.load(Ordering::SeqCst) {
                 l.advance(601);
-                svc.profiles().close_idle(Duration::from_secs(600));
+                svc.local()
+                    .unwrap()
+                    .profiles()
+                    .close_idle(Duration::from_secs(600));
                 thread::sleep(Duration::from_millis(5));
             }
         });
@@ -249,7 +306,12 @@ fn a_profile_in_use_is_not_closed() {
 #[test]
 fn profiles_refuse_an_owner_after_shutdown() {
     let Some(l) = life() else { return };
-    let profiles = Profiles::new(Arc::new(l.cfg.clone()), Refusals::new(), l.clock.clone());
+    let profiles = Profiles::new(
+        Arc::new(l.cfg.clone()),
+        Refusals::new(),
+        EgressTable::new(),
+        l.clock.clone(),
+    );
     let key = l.default_key();
     profiles.owner(&key, "test-a").unwrap();
     profiles.shutdown();
@@ -275,7 +337,12 @@ fn restart_drops_temporaries_and_keeps_kept() {
     // Gone without a shutdown, as in a crash.
     drop(svc);
     // A saved state of `t`, as an idle suspend leaves one.
-    let planter = Profiles::new(Arc::new(l.cfg.clone()), Refusals::new(), l.clock.clone());
+    let planter = Profiles::new(
+        Arc::new(l.cfg.clone()),
+        Refusals::new(),
+        EgressTable::new(),
+        l.clock.clone(),
+    );
     let sb = planter.owner(&l.default_key(), "test-a").unwrap();
     sb.open("t").unwrap().save().unwrap();
     drop(sb);
@@ -312,7 +379,13 @@ fn shutdown_saves_live_kept_sandboxes() {
     let view = svc.account_view(&a).unwrap();
     assert_eq!((view.usage.kept, view.usage.live), (1, 0), "{view:?}");
     assert!(view.usage.kept_bytes > 0, "{view:?}");
-    assert!(svc.profiles().peek(&l.default_key(), "test-a").is_none());
+    assert!(
+        svc.local()
+            .unwrap()
+            .profiles()
+            .peek(&l.default_key(), "test-a")
+            .is_none()
+    );
     let back = svc.read_file(&a, "k", "/root/late").unwrap();
     assert_eq!(back, b"after the keep\n");
     let view = svc.account_view(&a).unwrap();
@@ -398,7 +471,13 @@ fn a_kept_sandbox_keeps_its_kernel_set_after_an_upgrade() {
     assert_eq!(svc.read_file(&a, "k", "/root/f").unwrap(), b"on q1\n");
     let mut q1 = l.default_key();
     q1.kernel_set = "q1".into();
-    assert!(svc.profiles().peek(&q1, "test-a").is_some());
+    assert!(
+        svc.local()
+            .unwrap()
+            .profiles()
+            .peek(&q1, "test-a")
+            .is_some()
+    );
     svc.create(&a, named("n")).unwrap();
     let sets: Vec<(Value, Value)> = l
         .registry()
@@ -435,7 +514,7 @@ fn over_the_server_cpus_is_server_full() {
     let e = svc.fork(&a, "a", Some("a3".into())).unwrap_err();
     assert_eq!(e, ServiceError::ServerFull(full.into()));
     // Nothing was started for the refused ones.
-    let names = |acct: &Account| -> Vec<String> {
+    let names = |acct: &Caller| -> Vec<String> {
         svc.list(acct)
             .unwrap()
             .into_iter()
@@ -498,7 +577,9 @@ fn usage_lines_are_written_for_create_run_and_delete() {
     // The fields in the documented order.
     let first = text.lines().next().unwrap();
     assert!(
-        first.starts_with(r#"{"at":1766000000,"event":"create","account":"test-a","name":"s","#),
+        first.starts_with(
+            r#"{"at":1766000000,"event":"create","account":"test-a","environment":"default","host":"local","name":"s","#
+        ),
         "{first}"
     );
 }
@@ -516,12 +597,25 @@ fn a_kept_sandbox_comes_back_through_run_after_its_profile_closed() {
     let _ = svc.run(&a, "k", cmd("poweroff -f"));
     let key = l.default_key();
     let end = Instant::now() + Duration::from_secs(20);
-    while svc.profiles().peek(&key, "test-a").is_some() && Instant::now() < end {
+    while svc
+        .local()
+        .unwrap()
+        .profiles()
+        .peek(&key, "test-a")
+        .is_some()
+        && Instant::now() < end
+    {
         l.advance(601);
         lifetime::sweep(&svc);
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(svc.profiles().peek(&key, "test-a").is_none());
+    assert!(
+        svc.local()
+            .unwrap()
+            .profiles()
+            .peek(&key, "test-a")
+            .is_none()
+    );
     let out = svc.run(&a, "k", cmd("cat /root/f")).unwrap();
     assert_eq!(out.stdout, b"kept\n", "{out:?}");
     assert!(svc.show(&a, "k").unwrap().keep);
@@ -545,4 +639,89 @@ fn a_temporary_that_powers_itself_off_is_not_found_and_its_entry_goes() {
     not_found(svc.show(&a, "t"));
     assert!(svc.list(&a).unwrap().is_empty());
     assert!(l.registry().iter().all(|e| e["name"] != "t"));
+}
+
+#[test]
+fn a_version_1_registry_loads_into_default() {
+    let Some(l) = life() else { return };
+    let a = l.account("test-a");
+    let svc = l.start();
+    svc.create(&a, named("k")).unwrap();
+    let n = svc.write_file(&a, "k", "/root/f", b"from 0.1\n".to_vec());
+    assert_eq!(n.unwrap(), 9);
+    svc.keep(&a, "k").unwrap();
+    // The saved state is where 0.1.x put it: the owner key of `default` is the account id.
+    let save_dir = svc.local().unwrap().profiles().save_dir(&l.default_key());
+    let saved = wasmkernel_sandbox::testing::saved_disk(&save_dir, "test-a", "k");
+    assert!(saved.is_some(), "no saved state of test-a's k");
+    drop(svc);
+
+    // The file as 0.1.x wrote it: version 1, no environment, no host.
+    let path = l.state_dir().join("registry.json");
+    let mut file = l.registry_file();
+    assert_eq!(file["version"], 2);
+    file["version"] = 1.into();
+    for e in file["sandboxes"].as_array_mut().unwrap() {
+        let e = e.as_object_mut().unwrap();
+        assert_eq!(e.remove("environment"), Some("default".into()));
+        assert_eq!(e.remove("host"), Some("local".into()));
+        assert_eq!(e.remove("plan"), Some("dev".into()));
+    }
+    let v1 = serde_json::to_vec_pretty(&file).unwrap();
+    fs::write(&path, &v1).unwrap();
+
+    let svc = l.start();
+    let list = svc.list(&a).unwrap();
+    let shown: Vec<(&str, bool)> = list.iter().map(|v| (v.name.as_str(), v.keep)).collect();
+    assert_eq!(shown, [("k", true)]);
+    assert_eq!(svc.read_file(&a, "k", "/root/f").unwrap(), b"from 0.1\n");
+    // Nothing changed yet, so the file is as it was; the next change writes version 2.
+    assert_eq!(fs::read(&path).unwrap(), v1);
+    svc.create(&a, named("n")).unwrap();
+    let file = l.registry_file();
+    assert_eq!(file["version"], 2);
+    let entries: Vec<(&str, &str, &str)> = file["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let field = |k: &str| e[k].as_str().unwrap();
+            (field("name"), field("environment"), field("host"))
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [("k", "default", "local"), ("n", "default", "local")]
+    );
+}
+
+#[test]
+fn a_token_callers_temporary_sandbox_goes_at_its_plans_age() {
+    let Some(mut l) = life() else { return };
+    l.cfg.plans.get_mut("dev").unwrap().max_age_secs = 120;
+    let svc = l.start();
+    // A token's account: no [[accounts]] table names it.
+    let c = Caller {
+        account: "golem-acct".into(),
+        environment: "x".into(),
+        plan: "dev".into(),
+        network: Network::Mirrors,
+        hosts: Vec::new(),
+    };
+    let t = svc.create(&c, named("t")).unwrap();
+    assert_eq!(
+        t.expires_at,
+        Some(UNIX_EPOCH + Duration::from_secs(T0 + 120))
+    );
+    assert_eq!(l.registry()[0]["plan"], "dev");
+
+    l.advance(119);
+    svc.run(&c, "t", cmd("true")).unwrap();
+    lifetime::sweep(&svc);
+    assert_eq!(svc.show(&c, "t").unwrap().name, "t");
+    // Used a second ago, it still goes at the plan's age, not after its idle time.
+    l.advance(2);
+    lifetime::sweep(&svc);
+    not_found(svc.show(&c, "t"));
+    assert!(l.registry().is_empty());
 }

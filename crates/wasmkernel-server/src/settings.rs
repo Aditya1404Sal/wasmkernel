@@ -227,6 +227,7 @@ mod tests {
             max_kept_bytes: 10 << 30,
             network: Network::Mirrors,
             templates: vec!["minimal".into(), "python".into()],
+            max_hosts: 16,
         }
     }
 

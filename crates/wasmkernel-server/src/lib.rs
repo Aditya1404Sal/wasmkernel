@@ -3,17 +3,30 @@
 
 //! The wasmkernel sandbox service as a library, so the binary and the integration tests share it.
 
+pub mod archive;
 pub mod auth;
 pub mod b64;
+pub mod caller;
 pub mod clock;
 pub mod config;
 pub mod egress;
+pub mod egress_table;
+pub mod guest_http;
+pub mod hosts;
 pub mod http;
 pub mod idempotency;
+pub mod internal;
+pub mod jwks;
 pub mod lifetime;
+pub mod local;
+pub mod machines;
 pub mod names;
 pub mod profiles;
 pub mod registry;
+pub mod remote;
 pub mod service;
 pub mod settings;
+pub mod testsigner;
+pub mod tls;
+pub mod token;
 pub mod usage;
