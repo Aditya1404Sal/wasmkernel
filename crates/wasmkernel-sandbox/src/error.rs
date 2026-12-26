@@ -40,7 +40,8 @@ pub enum Error {
     Other(String),
     /// Nothing listens on the guest's TCP port.
     ConnectRefused(u16),
-    /// The connect to the guest's TCP port did not finish; the time it waited.
+    /// The connect to the guest's TCP port did not finish; the time it waited. kwtty caps a
+    /// guest connect at about 10 s, so a longer timeout still ends at about 10 s.
     ConnectTimedOut(u16, Duration),
 }
 

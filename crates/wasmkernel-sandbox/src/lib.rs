@@ -397,7 +397,8 @@ impl Sandbox {
     }
 
     /// A stream to TCP `port` on the guest's 127.0.0.1; no host port is opened. `ConnectRefused`
-    /// when nothing listens there, `ConnectTimedOut` when the connect does not finish in `timeout`.
+    /// when nothing listens there, `ConnectTimedOut` when the connect does not finish in `timeout`
+    /// (kwtty caps a guest connect at about 10 s, so a longer `timeout` still fails at about 10 s).
     pub fn connect(&self, port: u16, timeout: Duration) -> Result<SandboxStream, Error> {
         self.call(|at| stream::connect(&at, port, timeout))
     }

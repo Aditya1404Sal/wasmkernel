@@ -159,8 +159,8 @@ fn front_page(sb: &Sandbox) -> Result<String, Box<dyn std::error::Error>> {
   - Without `setsid`, the server dies when its start command is stopped by its time limit, by `interrupt` or by a dropped `spawn` handle: the command's whole process group is killed.
   - Without the three redirections, the server writes to the command's pipes, which nobody reads once the command has returned. Python's server then answers no request.
   - `nohup PROGRAM &` is not enough, and this BusyBox has no `setsid -f`.
-- A server can listen some time after its start command returns. Until then `connect` answers `Error::ConnectRefused`, so retry for a bounded time, as above.
-- `Error::ConnectTimedOut` means the connect did not finish within its timeout, for example to a server that accepts no more connections.
+- A server can listen some time after its start command returns. Until then `connect` answers `Error::ConnectRefused`, so retry for a bounded time, as above, and do not sleep a fixed time: Python's `http.server` listens 2.3 to 3.8 s after its start command returns.
+- `Error::ConnectTimedOut` means the connect did not finish within its timeout, for example to a server that accepts no more connections. kwtty caps a guest connect at about 10 s, so a longer timeout still fails at about 10 s.
 - While a stream is open, the sandbox is not suspended or stopped for being idle, and each read and write counts as a use.
 - A server started this way keeps running through `save`, a restore in a later process and an idle suspend. The first connect after them reaches it.
 

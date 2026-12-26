@@ -34,17 +34,20 @@ max_age_secs = 86400
 max_live = 10
 max_kept = 5
 max_kept_bytes = 10737418240
+max_hosts = 16                                    # extra hosts a token or account may name
 network = "mirrors"                               # or "open"
 templates = ["minimal", "python", "node", "full"]
 
 [auth]
 keys = true                                       # the accounts' Bearer keys; a deployment sets false
+# A key-mode admin key (its SHA-256 as hex, a key no account has) may delete environments:
+# admin_key_sha256 = "<64 hex digits>"
 # Token mode: Golem signs a short EdDSA token per call, checked against its JWKS.
 # [auth.tokens]
 # issuer = "golem-local"
 # audience = "compute"
 # jwks_file = "/path/to/jwks.json"                # or jwks_url = "https://..."; exactly one
-# admin_subject = "service:registry"
+# admin_subject = "service:registry"             # the `sub` of the admin calls; not agent:...
 
 [[accounts]]
 id = "test-a"

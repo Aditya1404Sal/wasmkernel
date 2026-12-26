@@ -20,9 +20,64 @@ sets, the templates, the plans and the accounts. An account holds the SHA-256 of
 lowercase hex (`printf %s "$KEY" | shasum -a 256`); the example's keys `test-a-key` and
 `test-b-key` are for local tests only.
 
+## Auth modes
+
+Key mode is the `[[accounts]]` keys above; every key's sandboxes live in the environment `default`.
+Token mode (`[auth.tokens]`, with `keys = false` for a deployment) takes a short EdDSA token per
+call, signed by Golem and checked against its JWKS (`jwks_file`, or `jwks_url`, fetched every 5
+minutes). A token lives at most 300 s and is checked once, at the start of the call: a long `run`
+is not cut when the token ends. Its claims:
+
+- `iss` and `aud` are the config's `issuer` and `audience`; `tool` is `compute`; `sub` is
+  `agent:<id>`.
+- `account` and `environment` say whose sandboxes the call reaches. A sandbox is found by account,
+  environment and name, so two environments can each have a sandbox `demo`. A token whose
+  environment is `default` is `401`: that name is key mode's.
+- `plan` names a plan of `[plans]`.
+- `hosts` and `network` are that environment's extra hosts and egress (Hosts, below).
+
+A key is tried first; a key that matches no account then goes to the token check.
+
+The test signer makes keys and tokens in Golem's place, for local runs:
+
+```sh
+wasmkernel-server test-signer init --dir D        # writes signer.pk8 (mode 0600) and jwks.json
+wasmkernel-server test-signer token --dir D --account A --environment E [--plan P] \
+  [--hosts h1,h2] [--network mirrors|open] [--ttl-secs N] [--aud X] [--iss X] [--tool X] [--sub X]
+wasmkernel-server --config my-config.toml         # with jwks_file = "D/jwks.json"
+```
+
+`token` prints one token (five minutes, plan `dev`, unless a flag says otherwise). Send it as the
+Bearer value. A deployment checks Golem's JWKS, never this signer's.
+
+### Admin: delete an environment
+
+`DELETE /v1/admin/environments/{id}` deletes every sandbox of the environment, kept ones too, with
+its hosts and stored answers, and answers `{"deleted": n}`. It takes an admin credential only; no
+account key or agent token passes.
+
+- Token mode: a token whose `sub` is `admin_subject`. The account is the token's `account`. The
+  environment `default` is refused with `400 bad-name`.
+- Key mode: the admin key (`[auth] admin_key_sha256`, the SHA-256 of a key no account has), with
+  `?account=<id>`. This may delete `default`.
+
+A create or fork in an environment that is being deleted is `409 busy`, and so it is for 10
+minutes after, with the message "the environment was deleted": past the life of every token issued
+before.
+
+### Hosts
+
+The hosts an environment may reach come from the token's `hosts` (key mode: the account's `hosts`)
+and are taken at each call; they are kept in `<state_dir>/hosts.json`. A create answers the
+list in force as `hosts` and what it cut as `hosts_cut`, `[{host, reason}]`. A host name is
+lowercased, has labels of 1 to 63 characters, and its last label starts with a letter; an IP
+address, `*` or an empty name is cut as `not-a-host-name`. The plan's `max_hosts` (default 16)
+bounds the list; the rest is cut as `over-cap`. The effective network is `open` only when the
+plan's network is `open` and the token's claim is `open`; otherwise `mirrors`.
+
 ## Calling it
 
-Every call carries `Authorization: Bearer <key>`. A call that changes state (POST, PUT, DELETE)
+Every call carries `Authorization: Bearer <key or token>` (see Auth modes below). A call that changes state (POST, PUT, DELETE)
 should carry an `Idempotency-Key`: the service keeps the answer to each key for 24 hours, a repeat
 of the same request gets that answer and never runs twice, a repeat of a request still running
 waits for it, and the same key on another request is `422 idempotency-key-reused`. Without the
@@ -54,10 +109,14 @@ curl -sS -X POST http://127.0.0.1:7878/v1/sandboxes/demo/run \
 | `GET /v1/sandboxes/{name}/files?path=` | | raw bytes (`application/octet-stream`) |
 | `POST /v1/sandboxes/{name}/fork` | `{new_name?}` | 201 sandbox |
 | `POST /v1/sandboxes/{name}/keep` | | `{"kept": true, "saved_bytes": n}` |
+| `POST /v1/sandboxes/{name}/http` | `{port?, method?, path, headers?: [[k, v]], body? or body_b64?, timeout_ms?}` | `{status, headers: [[k, v]], body or body_b64, truncated}` |
+| `PUT /v1/sandboxes/{name}/archive?path=[&as_root=true]` | raw tar | `{"files": n, "bytes": n}` |
+| `GET /v1/sandboxes/{name}/archive?path=` | | tar (`application/x-tar`), `X-Entries: n` |
+| `DELETE /v1/admin/environments/{id}[?account=]` | | `{"deleted": n}` |
 | `DELETE /v1/sandboxes/{name}` | | 204 |
 | `GET /v1/account` | | `{id, plan: {caps}, use: {live, kept, kept_bytes, cpus, memory_mib, disk_mib}}` |
 
-A sandbox is `{name, template, cpus, memory_mib, disk_mib, idle_minutes, keep, state, created_at,
+A create answers the sandbox with `hosts` and `hosts_cut` added. A sandbox is `{name, template, cpus, memory_mib, disk_mib, idle_minutes, keep, state, created_at,
 expires_at}`. Times are Unix seconds; `expires_at` is `null` for a kept sandbox. `exit.kind` is
 `status`, `signal`, `timed_out` or `interrupted`; `code` is the status or signal number, else `null`.
 
@@ -65,17 +124,61 @@ Errors are `{"error": {"kind", "message"}}`:
 
 | Status | Kinds |
 |---|---|
-| 400 | `over-cap`, `out-of-range`, `unknown-template`, `bad-name`, `file-error` |
+| 400 | `over-cap`, `out-of-range`, `unknown-template`, `bad-name`, `file-error`, `bad-archive` |
 | 401 | `unauthorized` |
-| 404 | `not-found` (also another account's sandbox) |
+| 404 | `not-found` (also another account's or environment's sandbox) |
 | 409 | `name-taken`, `busy` |
+| 413 | `over-cap` (a request body over its limit) |
 | 422 | `idempotency-key-reused` |
 | 429 | `quota` |
 | 500 | `internal` (the detail goes to the server's stderr only) |
+| 502 | `nothing-listens`, `bad-response` |
 | 503 | `server-full` |
+| 504 | `timeout` |
 
 Request bodies may be up to about 22 MiB: a file or stdin of the library's 16 MiB cap, as base64
-for stdin.
+for stdin. A body over its limit is `413 over-cap`; the archive push has its own limit, 320 MiB.
+
+## http: call a server in a sandbox
+
+`POST /v1/sandboxes/{name}/http` makes one HTTP/1.1 request to a program that listens on a port of
+the sandbox's `127.0.0.1`, and answers what it said. No host port is opened.
+
+- Defaults: port 8080, method `GET`, timeout 30 s, cut to the plan's `max_time_limit_secs`. An
+  asked `timeout_ms` over the plan's limit is `400 over-cap`. The deadline counts the lookup and
+  the restore of a suspended or kept sandbox too. A connect is capped by kwtty at about 10 s, so a
+  longer timeout still fails at about 10 s.
+- `502 nothing-listens` ("nothing listens on port N in sandbox NAME"), `504 timeout`, and `502
+  bad-response` when the answer is not HTTP/1.x or breaks a bound. A bad method, path or header is
+  `400 bad-name`. The caller cannot set `Host`, `Content-Length`, `Transfer-Encoding` or
+  `Connection`.
+- The answer's body is cut at 8 MiB (`truncated: true`). A body that is not UTF-8, also one cut
+  in the middle of a code point, comes back as `body_b64`, not `body`.
+- A program that answers early and never reads the rest of a large request body gets `timeout`,
+  not its answer.
+- A keyed call that got 502 or 504 replays that answer for the key's life (only 500 and 503 are
+  not kept). A client that waits for a server to come up must not reuse a key.
+- A recipe that starts a server in the sandbox must wait for the port: retry while nothing
+  listens, for a bounded time, not a fixed sleep. Python's `http.server` listens 2.3 to 3.8 s
+  after its start command returns.
+
+## Archives: copy a folder
+
+`PUT /v1/sandboxes/{name}/archive?path=P[&as_root=true]` unpacks a raw tar body at `P` and answers
+`{"files", "bytes"}`. `GET ...?path=P` answers a tar of `P` (`application/x-tar`, with `X-Entries`);
+a folder gives its contents, a file gives the file.
+
+- Caps: 256 MiB of file bytes and 20,000 entries; over is `400 over-cap` and names the cap. The
+  PUT body limit is 320 MiB (`413 over-cap`). A bad archive is `400 bad-archive`; a pull path that
+  is missing is `404` naming it.
+- Files are made 0644 and folders 0755. A push unpacks as `user`, or as root with `as_root`.
+- A relative path starts at `/home/user` for both. `run` runs as root in `/root` unless `as_user`
+  is set, so use absolute paths, or `as_user`.
+- A push needs disk room for the tar's parts (in `/var/tmp`) and the unpacked files.
+- Pull of a symlink: a link to a folder gives the folder's contents; a link to a file gives the
+  link itself.
+- The link check covers one archive. Links already in the sandbox (from an earlier push or a
+  `run`) are followed by a later push, and with `as_root` such a link can lead outside the target.
 
 ## Lifetimes, caps and usage
 
@@ -91,8 +194,8 @@ take the live sandboxes over the server's `max_cpus`, `max_memory_mib` or `max_d
 (bytes on disk), is `429 quota`, with the numbers in the message.
 
 Usage goes to `<state_dir>/usage/YYYY-MM-DD.jsonl` (the UTC day), one JSON line per event:
-`{"at", "event", "account", "name", "cpus", "memory_mib", "disk_mib", "duration_ms"?,
-"kept_bytes"?}`, `at` in Unix seconds. The events are `create`, `delete`, `keep`, `run` (with its
+`{"at", "event", "account", "environment", "host", "name", "cpus", "memory_mib", "disk_mib", "duration_ms"?,
+"kept_bytes"?}`, `at` in Unix seconds; `environment` is `default` in key mode and `host` is `local`, where the sandbox runs. The events are `create`, `delete`, `keep`, `run` (with its
 duration) and a `sample` of each live sandbox every minute (with a kept one's bytes).
 
 A `registry.json` that does not parse is left as it is, with a copy beside it
