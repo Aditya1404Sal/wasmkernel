@@ -109,12 +109,13 @@ pub struct Packed {
 /// symlinks, owned by 0:0, their mtimes kept; the root folder's own entry and pax global headers
 /// are left out. Refused: an absolute name, a `..` part, a symlink whose target leaves the root
 /// (by path rules from its folder, through the archive's own links, once all are read), an entry
-/// at or under a path an earlier entry made a symlink, any other kind of entry, and an archive
-/// past a cap.
+/// at or under a path an earlier entry made a symlink, a file or symlink at a path an earlier
+/// entry made or used as a folder, any other kind of entry, and an archive past a cap.
 pub fn normalize(tar: &[u8]) -> Result<Normalized, ArchiveError> {
     let mut archive = Archive::new(tar);
     let mut out = Builder::new(Vec::with_capacity(tar.len()));
     let mut symlinks: HashSet<Vec<u8>> = HashSet::new();
+    let mut folders = Folders::default();
     // Each symlink's path, target and name as shown, for the walk once all are read.
     let mut links: Vec<(Vec<u8>, Vec<u8>, String)> = Vec::new();
     let (mut entries, mut files, mut bytes) = (0u32, 0u32, 0u64);
@@ -156,6 +157,14 @@ pub fn normalize(tar: &[u8]) -> Result<Normalized, ArchiveError> {
             return Err(ArchiveError::Malformed(format!(
                 "the entry {shown} names the target folder itself"
             )));
+        }
+        // The guest keeps such a folder, so the link walk below would follow a link never made.
+        if kind == EntryType::Directory {
+            folders.add(&parts);
+        } else if folders.has(&parts) {
+            return Err(ArchiveError::Escapes(shown));
+        } else {
+            folders.add(&parts[..parts.len() - 1]);
         }
         let mtime = entry.header().mtime().map_err(malformed)?;
         let at = Path::new(OsStr::from_bytes(&path));
@@ -211,6 +220,36 @@ pub fn normalize(tar: &[u8]) -> Result<Normalized, ArchiveError> {
     }
     let tar = out.into_inner().map_err(malformed)?;
     Ok(Normalized { tar, files, bytes })
+}
+
+/// The folders earlier entries made or were in, as a tree of names (node 0 is the root), so a
+/// deep name costs its length once, not once per folder above it.
+#[derive(Default)]
+struct Folders(HashMap<(usize, Vec<u8>), usize>);
+
+impl Folders {
+    /// Records `parts` and each folder above it as folders.
+    fn add(&mut self, parts: &[&[u8]]) {
+        let mut node = 0;
+        for &name in parts {
+            let next = self.0.len() + 1;
+            node = *self.0.entry((node, name.to_vec())).or_insert(next);
+        }
+    }
+
+    /// Whether an earlier entry made or used `parts` as a folder.
+    fn has(&self, parts: &[&[u8]]) -> bool {
+        let mut node = 0;
+        parts
+            .iter()
+            .all(|&name| match self.0.get(&(node, name.to_vec())) {
+                Some(&next) => {
+                    node = next;
+                    true
+                }
+                None => false,
+            })
+    }
 }
 
 /// Where a walk is: a node of `Links`, and how many names below it, which no link is under.
@@ -819,6 +858,41 @@ mod tests {
         // A name that only starts like the link's is not under it.
         let tar = tar_of(&[dir("sub"), symlink("l", "sub"), file("lx/y", b"y")]);
         assert_eq!(normalize(&tar).map(|n| n.files), Ok(1));
+    }
+
+    #[test]
+    fn a_link_over_an_earlier_folder_is_refused() {
+        for (case, entries, name) in [
+            (
+                "a link over a folder that hides a link out",
+                vec![
+                    dir("a/"),
+                    symlink("t", "a/../../.."),
+                    symlink("a", "x/../b/c/d/e"),
+                ],
+                "a",
+            ),
+            (
+                "a file over a folder",
+                vec![dir("d/"), file("d", b"x")],
+                "d",
+            ),
+            (
+                "a link over a folder an entry was in",
+                vec![file("a/x", b"x"), symlink("a", "b")],
+                "a",
+            ),
+            (
+                "a file over a folder an entry was deep in",
+                vec![file("a/b/x", b"x"), file("a/b", b"y")],
+                "a/b",
+            ),
+        ] {
+            assert_eq!(normalize(&tar_of(&entries)), escapes(name), "{case}");
+        }
+        // A file again, and a folder again, are no change of kind.
+        let tar = tar_of(&[file("f", b"1"), file("f", b"2"), dir("d"), dir("d/")]);
+        assert_eq!(normalize(&tar).map(|n| n.files), Ok(2));
     }
 
     #[test]
