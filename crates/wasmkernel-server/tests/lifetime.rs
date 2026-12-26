@@ -18,6 +18,7 @@ use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::{Clock, ManualClock};
 use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
+use wasmkernel_server::guest_http::HttpCall;
 use wasmkernel_server::hosts::HostLists;
 use wasmkernel_server::lifetime;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
@@ -27,6 +28,8 @@ use wasmkernel_server::usage;
 
 /// 2025-12-17T19:33:20Z: the day's usage file is `2025-12-17.jsonl`.
 const T0: u64 = 1_766_000_000;
+/// S2's offline HTTP server, from BusyBox alone, detached so it outlives the run that starts it.
+const WEB: &str = r#"setsid nc -lk -p 8080 -e sh -c 'while read -r l && [ -n "${l%?}" ]; do :; done; printf "HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n"' >/dev/null 2>&1 < /dev/null &"#;
 
 /// A fresh folder (mode 0700), removed on drop.
 struct TempDir(PathBuf);
@@ -196,6 +199,48 @@ fn a_temporary_sandbox_goes_after_its_idle_time() {
     l.advance(21);
     lifetime::sweep(&svc);
     not_found(svc.show(&a, "u"));
+}
+
+#[test]
+fn an_http_call_is_a_use_of_its_sandbox() {
+    let Some(mut l) = life() else { return };
+    l.cfg.plans.get_mut("dev").unwrap().max_age_secs = 600;
+    let svc = l.start();
+    let a = l.account("test-a");
+    let req = Requested {
+        idle_minutes: Some(1),
+        ..named("web")
+    };
+    svc.create(&a, req).unwrap();
+    svc.run(&a, "web", cmd(WEB)).unwrap();
+    // The port, waited for at T0: the clock moves only by hand.
+    let until = Instant::now() + Duration::from_secs(10);
+    let first = loop {
+        match svc.http(&a, "web", HttpCall::default()) {
+            Err(ServiceError::NothingListens(_)) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(first.unwrap().status, 200);
+
+    // Only http calls use it now: at T0 + 100 s it would have gone without them.
+    for _ in 0..2 {
+        l.advance(50);
+        assert_eq!(
+            svc.http(&a, "web", HttpCall::default()).unwrap().status,
+            200
+        );
+        lifetime::sweep(&svc);
+        assert_eq!(svc.show(&a, "web").unwrap().name, "web");
+    }
+    l.advance(50);
+    lifetime::sweep(&svc);
+    assert_eq!(svc.show(&a, "web").unwrap().name, "web");
+    l.advance(11);
+    lifetime::sweep(&svc);
+    not_found(svc.show(&a, "web"));
 }
 
 #[test]
