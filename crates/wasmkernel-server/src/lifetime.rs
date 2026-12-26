@@ -18,6 +18,25 @@ pub const SAMPLE_EVERY: Duration = Duration::from_secs(60);
 /// A profile with no live sandbox and no call for this long shuts down.
 pub const PROFILE_IDLE: Duration = Duration::from_secs(600);
 
+/// The first SIGINT or SIGTERM; without a SIGTERM handler (logged), SIGINT only.
+pub async fn stop_signal() {
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut terminated) => tokio::select! {
+            () = interrupted => {}
+            _ = terminated.recv() => {}
+        },
+        Err(e) => {
+            eprintln!("wasmkernel-server: no SIGTERM handler ({e}): only SIGINT stops it");
+            interrupted.await;
+        }
+    }
+}
+
 /// Deletes each temporary sandbox idle longer than its idle time or older than its plan's age
 /// (its machine, live and saved disks, and entry) that no call holds, then shuts the idle
 /// profiles down.

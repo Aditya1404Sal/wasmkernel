@@ -346,6 +346,17 @@ impl Profiles {
         self.close(closing);
     }
 
+    /// Whether a profile is being made or closed, or has a live sandbox or a call in it.
+    /// Suspended and saved sandboxes are not live.
+    pub fn busy(&self) -> bool {
+        self.lock().values().any(|place| match place {
+            Place::Open { profile, .. } => {
+                profile.in_use.load(Ordering::SeqCst) > 0 || profile.sandboxes.stats().live > 0
+            }
+            Place::Opening | Place::Closing => true,
+        })
+    }
+
     /// Shuts down every profile, also one being made or closed meanwhile; later calls answer
     /// `ServerFull`.
     pub fn shutdown(&self) {

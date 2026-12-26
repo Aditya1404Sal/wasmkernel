@@ -7,12 +7,13 @@
 //! with the other arguments as JSON in `X-Wasmkernel-Call`; `read_file` and `get_archive` answer
 //! bytes. Each request carries the shared secret and, when it has an owner, the owner's account;
 //! each answer carries the process's boot id. A new process answers `new-boot` to every call but
-//! four until the router sends `synced`.
+//! four until the router sends `synced`. A worker serves the same calls to its supervisor, for
+//! its own account only, with no secret and nothing to sync.
 
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -52,7 +53,9 @@ pub const CALL_HEADER: &str = "x-wasmkernel-call";
 /// The entries of a `get_archive` tar.
 pub const ENTRIES_HEADER: &str = "x-wasmkernel-entries";
 /// The calls a new process runs before the router syncs it.
-const BEFORE_SYNC: [&str; 4] = ["boot_id", "set_egress", "end", "synced"];
+pub const BEFORE_SYNC: [&str; 4] = ["boot_id", "set_egress", "end", "synced"];
+/// The path of each call, before its method.
+pub const CALL_PATH: &str = "/internal/v1/";
 
 /// `Place` on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,10 +161,17 @@ pub struct SetEgressCall {
     pub hosts: Vec<String>,
 }
 
-/// The host a `boot_id` or `synced` call is for, as the router names it.
+/// The host a `boot_id` call is for, as the router names it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HostCall {
     pub host: String,
+}
+
+/// The process a `synced` call is for: the boot id the router's sync began with.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SyncedCall {
+    pub host: String,
+    pub boot_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -406,12 +416,12 @@ fn unb64(text: &str, field: &str) -> Result<Vec<u8>, ServiceError> {
     b64::decode(text).ok_or_else(|| ServiceError::Internal(format!("{field} is not base64")))
 }
 
-/// JSON with every character past ASCII escaped, so it fits a header value.
+/// JSON with DEL and every character past ASCII escaped, so it fits a header value.
 pub fn ascii_json(value: &impl Serialize) -> String {
     let text = serde_json::to_string(value).unwrap_or_default();
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_ascii() {
+        if c.is_ascii() && c != '\u{7f}' {
             out.push(c);
             continue;
         }
@@ -494,14 +504,50 @@ pub fn error_of(host: &str, kind: &str, message: String) -> ServiceError {
     }
 }
 
-fn error_answer(status: StatusCode, kind: &str, message: &str) -> Response {
+pub fn error_answer(status: StatusCode, kind: &str, message: &str) -> Response {
     let body = json!({"error": {"kind": kind, "message": message}});
     (status, axum::Json(body)).into_response()
 }
 
-fn service_error(e: &ServiceError) -> Response {
+pub fn service_error(e: &ServiceError) -> Response {
     let (status, kind, message) = error_kind(e);
     error_answer(status, kind, &message)
+}
+
+/// Whether `headers` carry the secret whose SHA-256 is `digest`.
+pub fn has_secret(headers: &HeaderMap, digest: &[u8; 32]) -> bool {
+    let given = headers.get(SECRET_HEADER).map(HeaderValue::as_bytes);
+    given.is_some_and(|given| {
+        let hash: [u8; 32] = Sha256::digest(given).into();
+        !given.is_empty() && config::ct_eq(&hash, digest)
+    })
+}
+
+pub fn forbidden(message: &str) -> Response {
+    error_answer(StatusCode::FORBIDDEN, "forbidden", message)
+}
+
+/// The refusal of a call on `path` that a process not yet synced does not run: before anything
+/// reads its body.
+pub fn refused_before_sync(path: &str) -> Option<Response> {
+    let method = path.strip_prefix(CALL_PATH)?;
+    if BEFORE_SYNC.contains(&method) {
+        return None;
+    }
+    let refused = ServiceError::NewBoot(
+        "this process started after the router's last sync; it ran nothing".into(),
+    );
+    Some(service_error(&refused))
+}
+
+/// The answer to a `synced` call for another process than `boot`.
+pub fn not_this_boot(boot: &str, call: &SyncedCall) -> Option<ServiceError> {
+    (call.boot_id != boot).then(|| {
+        ServiceError::NewBoot(format!(
+            "this process has the boot id {boot}, not {}; it was not synced",
+            call.boot_id
+        ))
+    })
 }
 
 /// What a call answers on success.
@@ -516,7 +562,7 @@ fn to_json(value: &impl Serialize) -> Result<Answer, ServiceError> {
         .map_err(|e| ServiceError::Internal(format!("an answer did not serialize: {e}")))
 }
 
-fn parse<T: DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T, ServiceError> {
+pub(crate) fn parse<T: DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T, ServiceError> {
     serde_json::from_slice(bytes)
         .map_err(|e| ServiceError::Internal(format!("bad {what} of an internal call: {e}")))
 }
@@ -525,31 +571,57 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Who may call an internal API.
+enum Callers {
+    /// Holders of the secret, by its SHA-256.
+    Secret([u8; 32]),
+    /// A worker's supervisor, for the worker's account; only the supervisor's uid reaches its
+    /// socket.
+    Account(String),
+}
+
 /// The internal API of one process over its machines.
 pub struct InternalApi {
     machines: Arc<dyn Machines>,
-    /// The SHA-256 of the secret.
-    secret: [u8; 32],
+    callers: Callers,
     boot: String,
     synced: AtomicBool,
     /// The sandboxes known as kept: named in a call with `kept`, or saved.
     kept: Mutex<HashMap<(String, String), Place>>,
+    /// Calls being run now.
+    running: AtomicUsize,
 }
 
 impl InternalApi {
     /// The API of a new process: it refuses calls until the router syncs it.
     pub fn new(machines: Arc<dyn Machines>, secret: &str) -> Arc<InternalApi> {
+        let digest = Sha256::digest(secret.as_bytes()).into();
+        InternalApi::with(machines, Callers::Secret(digest), false)
+    }
+
+    /// The API of the worker of `account`: its supervisor answers the sync calls.
+    pub fn worker(machines: Arc<dyn Machines>, account: &str) -> Arc<InternalApi> {
+        InternalApi::with(machines, Callers::Account(account.to_string()), true)
+    }
+
+    fn with(machines: Arc<dyn Machines>, callers: Callers, synced: bool) -> Arc<InternalApi> {
         let host = machines.new_host();
         let boot = machines
             .boot_id(&host)
             .unwrap_or_else(|_| names::random_hex(8));
         Arc::new(InternalApi {
             machines,
-            secret: Sha256::digest(secret.as_bytes()).into(),
+            callers,
             boot,
-            synced: AtomicBool::new(false),
+            synced: AtomicBool::new(synced),
             kept: Mutex::new(HashMap::new()),
+            running: AtomicUsize::new(0),
         })
+    }
+
+    /// Whether a call runs now.
+    pub fn busy(&self) -> bool {
+        self.running.load(Ordering::SeqCst) > 0
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -595,8 +667,11 @@ impl InternalApi {
                 boot_id: self.boot.clone(),
             }),
             "synced" => {
-                let c: HostCall = parse(body, "body")?;
-                m.synced(&c.host)?;
+                let c: SyncedCall = parse(body, "body")?;
+                if let Some(e) = not_this_boot(&self.boot, &c) {
+                    return Err(e);
+                }
+                m.synced(&c.host, &c.boot_id)?;
                 self.synced.store(true, Ordering::SeqCst);
                 to_json(&Empty {})
             }
@@ -717,7 +792,7 @@ fn call_header(headers: &HeaderMap) -> Result<&[u8], ServiceError> {
 
 /// The account header names the account of the call's owner, so a router that sends calls by it
 /// sends each where its owner's sandboxes are.
-fn check_account(headers: &HeaderMap, owner_key: &str) -> Result<(), ServiceError> {
+pub fn check_account(headers: &HeaderMap, owner_key: &str) -> Result<(), ServiceError> {
     let (account, _) = caller::split_owner_key(owner_key);
     match headers.get(ACCOUNT_HEADER).map(HeaderValue::as_bytes) {
         Some(given) if given == account.as_bytes() => Ok(()),
@@ -727,25 +802,39 @@ fn check_account(headers: &HeaderMap, owner_key: &str) -> Result<(), ServiceErro
     }
 }
 
-/// The secret check before anything reads the body, and the boot id on every answer.
+/// The caller check and the sync gate before anything reads the body, and the boot id on every
+/// answer.
 async fn guard(State(api): State<Arc<InternalApi>>, req: Request, next: Next) -> Response {
-    let given = req.headers().get(SECRET_HEADER).map(HeaderValue::as_bytes);
-    let ok = given.is_some_and(|given| {
-        let digest: [u8; 32] = Sha256::digest(given).into();
-        !given.is_empty() && config::ct_eq(&digest, &api.secret)
-    });
-    let mut resp = match ok {
-        true => next.run(req).await,
-        false => error_answer(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "missing or wrong X-Wasmkernel-Internal",
-        ),
+    let refused = match &api.callers {
+        Callers::Secret(digest) if !has_secret(req.headers(), digest) => {
+            Some(forbidden("missing or wrong X-Wasmkernel-Internal"))
+        }
+        Callers::Account(account)
+            if req.headers().get(ACCOUNT_HEADER).map(HeaderValue::as_bytes)
+                != Some(account.as_bytes()) =>
+        {
+            Some(forbidden("this worker serves another account"))
+        }
+        _ if !api.synced.load(Ordering::SeqCst) => refused_before_sync(req.uri().path()),
+        _ => None,
+    };
+    let mut resp = match refused {
+        Some(refused) => refused,
+        None => next.run(req).await,
     };
     if let Ok(boot) = HeaderValue::from_str(&api.boot) {
         resp.headers_mut().insert(BOOT_HEADER, boot);
     }
     resp
+}
+
+/// A call's place in `InternalApi::running`, until it drops.
+struct Running(Arc<InternalApi>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 async fn call(
@@ -754,13 +843,13 @@ async fn call(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !api.synced.load(Ordering::SeqCst) && !BEFORE_SYNC.contains(&method.as_str()) {
-        let refused = ServiceError::NewBoot(
-            "this process started after the router's last sync; it ran nothing".into(),
-        );
-        return service_error(&refused);
-    }
-    let ran = tokio::task::spawn_blocking(move || api.dispatch(&method, &headers, &body)).await;
+    api.running.fetch_add(1, Ordering::SeqCst);
+    let running = Running(api.clone());
+    let ran = tokio::task::spawn_blocking(move || {
+        let _running = running;
+        api.dispatch(&method, &headers, &body)
+    })
+    .await;
     let done = ran.unwrap_or_else(|e| Err(ServiceError::Internal(format!("the call failed: {e}"))));
     match done {
         Ok(Answer::Json(bytes)) => ([(CONTENT_TYPE, "application/json")], bytes).into_response(),
@@ -856,10 +945,10 @@ mod tests {
 
     #[test]
     fn call_json_in_a_header_is_ascii() {
-        let text = ascii_json(&json!({"path": "/root/é😀\n"}));
+        let text = ascii_json(&json!({"path": "/root/é😀\n\u{7f}"}));
         assert!(text.is_ascii(), "{text}");
         let back: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(back["path"], "/root/é😀\n");
+        assert_eq!(back["path"], "/root/é😀\n\u{7f}");
         assert!(HeaderValue::from_str(&text).is_ok());
     }
 

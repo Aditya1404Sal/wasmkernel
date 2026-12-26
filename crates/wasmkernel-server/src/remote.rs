@@ -21,7 +21,8 @@ use crate::internal::{
     self, ACCOUNT_HEADER, BOOT_HEADER, BootAnswer, BytesAnswer, CALL_HEADER, ENTRIES_HEADER, Empty,
     ErrorAnswer, ForkCall, GetArchiveCall, HostCall, HttpAnswerWire, HttpCallWire,
     INTERNAL_ANSWER_LIMIT, On, OnPath, PutArchiveCall, RunCall, RunRequestWire, RunResultWire,
-    SECRET_HEADER, SetEgressCall, StartAnswer, StartedWire, StatesAnswer, StatesCall, UnpackAnswer,
+    SECRET_HEADER, SetEgressCall, StartAnswer, StartedWire, StatesAnswer, StatesCall, SyncedCall,
+    UnpackAnswer,
 };
 use crate::machines::{Machines, Place, Started};
 use crate::service::{RunRequest, RunResult, ServiceError};
@@ -108,9 +109,11 @@ impl RemoteMachines {
             Sent::Json(body) => req
                 .header("content-type", "application/json")
                 .send(&body[..]),
+            // A process that refuses the call answers before the bytes go.
             Sent::Raw(call, bytes) => req
                 .header(CALL_HEADER, call)
                 .header("content-type", "application/octet-stream")
+                .header("expect", "100-continue")
                 .send(bytes),
         };
         let did_not_answer = |e: ureq::Error| match e {
@@ -206,8 +209,11 @@ impl Machines for RemoteMachines {
         self.hosts.keys().cloned().collect()
     }
 
-    fn synced(&self, host: &str) -> Result<(), ServiceError> {
-        let call = HostCall { host: host.into() };
+    fn synced(&self, host: &str, boot_id: &str) -> Result<(), ServiceError> {
+        let call = SyncedCall {
+            host: host.into(),
+            boot_id: boot_id.into(),
+        };
         let _: Empty = self.json(host, "synced", None, &call, CALL_TIME)?;
         Ok(())
     }

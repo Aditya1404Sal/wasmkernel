@@ -89,7 +89,8 @@ plan's network is `open` and the token's claim is `open`; otherwise `mirrors`.
 With no mode, one process serves the API and runs the sandboxes. `wasmkernel-server router
 --config R` serves the same API and keeps the registry, the caps, the usage and the hosts, and
 sends each sandbox call to a `sandboxes` process; `wasmkernel-server sandboxes --config S` runs the
-sandboxes and serves them to the router on an internal API.
+sandboxes and serves them to the router on an internal API, each account's in a worker process of
+its own.
 
 ```toml
 [router]                                   # router mode
@@ -102,6 +103,11 @@ tls_key = "/run/wasmkernel/tls/tls.key"
 [sandboxes]                                # sandboxes mode
 listen = "0.0.0.0:7879"
 internal_secret_file = "/run/wasmkernel/internal-secret"
+first_uid = 10000                          # the workers' uids: first_uid .. first_uid + uid_count - 1
+uid_count = 50000
+worker_idle_secs = 600                     # a worker with no live sandbox this long ends
+confine = true                             # default on Linux; false elsewhere
+allow_unconfined = false
 ```
 
 - **Listen.** One process: loopback only. Router: loopback, or any address with `tls_cert` and
@@ -109,17 +115,41 @@ internal_secret_file = "/run/wasmkernel/internal-secret"
   read.
 - **The internal API.** `POST /internal/v1/<method>`, one per sandbox call. A request without the
   secret in `X-Wasmkernel-Internal` is 403; each answer carries the process's boot id in
-  `X-Wasmkernel-Boot`.
+  `X-Wasmkernel-Boot`. A secret file with a control character or DEL is refused at start.
 - **A new `sandboxes` process** runs no call but `boot_id`, `set_egress`, `end` and `synced`
-  until the router syncs it: the others answer `new-boot`, unrun. The router then ends that
-  host's temporary sandboxes, whose machines went with the old process, sends every
-  environment's hosts, sends `synced`, and sends the refused call once more. A router restart
-  drops nothing: its temporary sandboxes stay usable.
+  until the router syncs it: the others answer `new-boot`, unrun and before their body is read
+  (the router sends raw bodies with `Expect: 100-continue`, so a refused upload sends none of its
+  bytes). The router then reads the process's boot id, ends that host's temporary sandboxes,
+  whose machines went with the old process, sends every environment's hosts, sends `synced` with
+  that boot id, and sends the refused call once more. A process with another boot id refuses that
+  `synced`, and a list that did not reach the host sends no `synced`: either way the call answers
+  `409 busy` and the next call syncs again. A router restart drops nothing: its temporary
+  sandboxes stay usable.
+- **One worker per account.** The `sandboxes` process is a supervisor. It answers `boot_id`,
+  `set_egress` and `synced` itself, and sends each other call, by its `X-Wasmkernel-Account`, to
+  that account's worker (`wasmkernel-server worker`), started on the account's first call. Each
+  account keeps one uid for good, from `first_uid` on, in `<state_dir>/uids.json`; its worker's
+  folder is `<state_dir>/workers/<uid>/` (mode 0700, made by the worker; its saves and its
+  cache are in it). The supervisor binds the worker's socket at `<state_dir>/run/<uid>.sock`
+  (`run/` is 0700) and hands it over as fd 3, so the worker reads no secret; a worker refuses a
+  call for another account with 403. Before a new worker's first call the supervisor sends it the
+  latest list of each of the account's environments. `states` for an account with no running
+  worker is the supervisor's answer, every name `suspended`, so no worker starts for it.
+- **A worker ends** once it has had no live sandbox for `worker_idle_secs` (suspended and kept
+  ones stay on disk for the next worker), or when it is killed. The next call of its account
+  starts another; a call that was running in it answers `409 busy` "the account's worker
+  restarted; try again", stored like any 409. Its temporary sandboxes went with it and answer
+  404; its kept ones restore from their last save. `GET /internal/v1/_workers` (with the secret)
+  lists `[{account, uid, pid, started_at}]`.
 - **A host that does not answer** makes the call `409 busy`, which is stored under its
   `Idempotency-Key`, so a retry never runs a command twice. `list` and `show` show its sandboxes
   as `suspended`.
-- **Stops.** A router stop leaves the sandboxes running. At SIGTERM a `sandboxes` process saves
-  each running sandbox it knows as kept, then stops.
+- **Stops.** A router stop leaves the sandboxes running. At SIGTERM a `sandboxes` process sends
+  SIGTERM to each worker; each saves each running sandbox it knows as kept, then stops, and the
+  supervisor waits for them (up to 100 s, then kills the rest).
+- **Not yet.** With `confine = true` the supervisor only checks that `/proc/self/uid_map` maps
+  the builder's uid (`first_uid - 1`) and the last uid, and refuses to start (exit 2) otherwise;
+  the workers do not yet run as their uids, and `allow_unconfined` is read but not used.
 - With `[auth.tokens]`, `keys = true` and `[[accounts]]`, the server warns at start that the
   accounts' keys work beside the tokens.
 

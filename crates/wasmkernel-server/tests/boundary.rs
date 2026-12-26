@@ -55,13 +55,14 @@ type During = Box<dyn FnOnce() + Send>;
 /// Machines that run nothing: each call is recorded as `<method> <name or owner key>`, and a
 /// method answers the error set for it, else a plain success. With `new_boot` set, the fake is a
 /// new process: it refuses each call unrun with `NewBoot` but the four that pass before a sync,
-/// until `synced`.
+/// until a `synced` that names its boot id.
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<String>>,
     /// The calls that ran: all but the refused ones.
     executed: Mutex<Vec<String>>,
     new_boot: AtomicBool,
+    boot: Mutex<String>,
     answers: Mutex<HashMap<&'static str, ServiceError>>,
     during: Mutex<HashMap<&'static str, During>>,
     kept_bytes: Mutex<Option<Result<u64, ServiceError>>>,
@@ -159,7 +160,7 @@ impl Fake {
 impl Machines for Fake {
     fn boot_id(&self, host: &str) -> Result<String, ServiceError> {
         self.call("boot_id", host)
-            .map(|()| "0123456789abcdef".into())
+            .map(|()| self.boot.lock().unwrap().clone())
     }
 
     fn new_host(&self) -> String {
@@ -171,7 +172,12 @@ impl Machines for Fake {
         ["fake-0".to_string()].into_iter().chain(more).collect()
     }
 
-    fn synced(&self, host: &str) -> Result<(), ServiceError> {
+    /// Another process's `synced` is refused unrun, as a new process refuses it.
+    fn synced(&self, host: &str, boot_id: &str) -> Result<(), ServiceError> {
+        if *self.boot.lock().unwrap() != boot_id {
+            self.calls.lock().unwrap().push(format!("synced {host}"));
+            return Err(ServiceError::NewBoot(host.into()));
+        }
         self.call("synced", host)
     }
 
@@ -558,11 +564,12 @@ fn a_new_boot_syncs_the_host_once_then_sends_the_call_again() {
 
     fake.new_boot.store(true, Ordering::SeqCst);
     svc.read_file(&a, "k", "/root/f").unwrap();
-    // The sync ends the host's temporary sandboxes, sends every list in force, then `synced`;
-    // only then is the refused call sent again.
+    // The sync reads the process's boot id, ends the host's temporary sandboxes, sends every
+    // list in force, then `synced` with that boot id; only then is the refused call sent again.
     let calls = fake.calls()[before..].to_vec();
     let want = [
         "read_file k",
+        "boot_id fake-0",
         "end t",
         "set_egress golem-acct:x",
         "set_egress test-a",
@@ -571,7 +578,7 @@ fn a_new_boot_syncs_the_host_once_then_sends_the_call_again() {
         "read_file k",
     ];
     let mut sorted = calls.clone();
-    sorted[2..5].sort();
+    sorted[3..6].sort();
     assert_eq!(sorted, want, "{calls:?}");
     assert_eq!(fake.ran("read_file k"), 1);
     assert_eq!(
@@ -605,6 +612,62 @@ fn a_new_boot_syncs_the_host_once_then_sends_the_call_again() {
         h.join().unwrap().unwrap();
     }
     assert_eq!(fake.count("synced fake-0"), 3);
+}
+
+#[test]
+fn a_failed_replay_skips_synced_and_the_next_call_syncs_again() {
+    let dir = TempDir::new();
+    let cfg = config(&dir.0);
+    let fake = Fake::new();
+    let svc = service(&cfg, &fake);
+    let a = test_a(&cfg);
+    svc.create(&a, kept("k")).unwrap();
+
+    fake.new_boot.store(true, Ordering::SeqCst);
+    fake.egress_failures.store(1, Ordering::SeqCst);
+    let e = svc.read_file(&a, "k", "/root/f").unwrap_err();
+    let unsent = "the sandbox host fake-0 did not take every list of hosts; call again";
+    assert_eq!(e, ServiceError::Busy(unsent.into()));
+    assert_eq!(
+        (fake.count("synced fake-0"), fake.ran("read_file k")),
+        (0, 0)
+    );
+    // The process was not told it is synced, so it refuses again, and this call syncs it.
+    svc.read_file(&a, "k", "/root/f").unwrap();
+    assert_eq!(
+        (fake.count("synced fake-0"), fake.ran("read_file k")),
+        (1, 1)
+    );
+}
+
+#[test]
+fn a_process_that_starts_during_the_sync_refuses_its_synced() {
+    let dir = TempDir::new();
+    let cfg = config(&dir.0);
+    let fake = Arc::new(Fake {
+        boot: Mutex::new("b0".into()),
+        ..Fake::default()
+    });
+    let svc = service(&cfg, &fake);
+    let a = test_a(&cfg);
+    svc.create(&a, kept("k")).unwrap();
+
+    // A new process comes up after the sync read the boot id, so a list may have gone to the
+    // old one: its `synced` names the old process, and the new one refuses it.
+    fake.new_boot.store(true, Ordering::SeqCst);
+    let restarted = fake.clone();
+    fake.during("set_egress", move || {
+        *restarted.boot.lock().unwrap() = "b1".into();
+    });
+    let e = svc.read_file(&a, "k", "/root/f").unwrap_err();
+    let again = "the sandbox host fake-0 started again during the call; call again";
+    assert_eq!(e, ServiceError::Busy(again.into()));
+    assert_eq!(fake.count("synced fake-0"), 1);
+    assert_eq!((fake.ran("synced fake-0"), fake.ran("read_file k")), (0, 0));
+    // The next call syncs the new process, by its own boot id.
+    svc.read_file(&a, "k", "/root/f").unwrap();
+    assert_eq!(fake.count("boot_id fake-0"), 2);
+    assert_eq!((fake.ran("synced fake-0"), fake.ran("read_file k")), (1, 1));
 }
 
 #[test]

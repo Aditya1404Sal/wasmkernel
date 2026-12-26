@@ -463,7 +463,9 @@ impl Service {
     }
 
     /// Sends each list in force to `hosts`; one that fails is sent on its owner's next call.
-    fn replay_hosts(&self, hosts: &[String], when: &str) {
+    /// Whether every list reached every host.
+    fn replay_hosts(&self, hosts: &[String], when: &str) -> bool {
+        let mut sent = true;
         for (owner_key, network, list) in self.hosts.in_force(&self.cfg) {
             let sending = self.sending_lock(&owner_key);
             let _sending = lock(&sending);
@@ -476,9 +478,11 @@ impl Service {
                          {host}{when}: {e:?}"
                     );
                     lock(&self.unsent).insert(owner_key.clone());
+                    sent = false;
                 }
             }
         }
+        sent
     }
 
     fn sending_lock(&self, owner_key: &str) -> Arc<Mutex<()>> {
@@ -515,13 +519,15 @@ impl Service {
 
     /// Syncs a new process on `host`, unless a sync was done there since `seen`: the host's
     /// temporary sandboxes go with their files, as at a start, every list in force is sent, and
-    /// then `synced`. One at a time per host; other hosts' calls never wait for it.
+    /// then `synced`, naming the process the sync began with. One at a time per host; other
+    /// hosts' calls never wait for it.
     fn sync(&self, host: &str, seen: u64) -> Result<(), ServiceError> {
         let gate = self.host_sync(host);
         let _running = lock(&gate.running);
         if gate.done.load(Ordering::SeqCst) != seen {
             return Ok(());
         }
+        let boot = self.machines.boot_id(host)?;
         eprintln!(
             "wasmkernel-server: the sandbox host {host} is a new process: its temporary \
              sandboxes go, and every list of hosts is sent to it"
@@ -538,8 +544,13 @@ impl Service {
                 );
             }
         }
-        self.replay_hosts(&[host.to_string()], " after its restart");
-        self.machines.synced(host)?;
+        // Not synced until it has every list: the next call syncs it again.
+        if !self.replay_hosts(&[host.to_string()], " after its restart") {
+            return Err(ServiceError::Busy(format!(
+                "the sandbox host {host} did not take every list of hosts; call again"
+            )));
+        }
+        self.machines.synced(host, &boot).map_err(restarted)?;
         gate.done.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

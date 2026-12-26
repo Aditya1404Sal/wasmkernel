@@ -11,7 +11,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use axum::http::Uri;
+use axum::http::{HeaderValue, Uri};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -360,6 +360,33 @@ struct RawRouter {
 struct RawSandboxes {
     listen: String,
     internal_secret_file: PathBuf,
+    #[serde(default = "first_uid")]
+    first_uid: u32,
+    #[serde(default = "uid_count")]
+    uid_count: u32,
+    #[serde(default = "worker_idle_secs")]
+    worker_idle_secs: u64,
+    #[serde(default = "confine_here")]
+    confine: bool,
+    #[serde(default)]
+    allow_unconfined: bool,
+}
+
+/// Inside the 65,536 ids of a user-namespaced pod, the builder at 9999, clear of 65534.
+fn first_uid() -> u32 {
+    10_000
+}
+
+fn uid_count() -> u32 {
+    50_000
+}
+
+fn worker_idle_secs() -> u64 {
+    600
+}
+
+fn confine_here() -> bool {
+    cfg!(target_os = "linux")
 }
 
 /// The `[router]` table.
@@ -376,6 +403,38 @@ pub struct RouterConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxesConfig {
     pub internal_secret_file: PathBuf,
+    /// Each account's worker runs as one uid of `first_uid..first_uid + uid_count`; the
+    /// builder's is `first_uid - 1`.
+    pub first_uid: u32,
+    pub uid_count: u32,
+    /// A worker with no live sandbox for this long ends.
+    pub worker_idle_secs: u64,
+    pub confine: bool,
+    pub allow_unconfined: bool,
+}
+
+impl RawSandboxes {
+    fn check(self) -> Result<SandboxesConfig, ConfigError> {
+        let bad = |why: &str| Err(ConfigError::Sandboxes(why.to_string()));
+        // The builder's uid, first_uid - 1, is never root.
+        if self.first_uid < 2 {
+            return bad("first_uid must be 2 or more");
+        }
+        if self.uid_count == 0 || self.first_uid.checked_add(self.uid_count - 1).is_none() {
+            return bad("uid_count must be 1 or more, and the range must end below 2^32");
+        }
+        if self.worker_idle_secs == 0 {
+            return bad("worker_idle_secs must be 1 or more");
+        }
+        Ok(SandboxesConfig {
+            internal_secret_file: self.internal_secret_file,
+            first_uid: self.first_uid,
+            uid_count: self.uid_count,
+            worker_idle_secs: self.worker_idle_secs,
+            confine: self.confine,
+            allow_unconfined: self.allow_unconfined,
+        })
+    }
 }
 
 impl RawRouter {
@@ -420,13 +479,20 @@ fn is_base_url(url: &str) -> bool {
     matches!(uri.scheme_str(), Some("http" | "https")) && authority && plain
 }
 
-/// The secret in `path`, without the whitespace around it; an empty one is refused.
+/// The secret in `path`, without the whitespace around it; an empty one is refused, and so is
+/// one that a header cannot carry.
 pub fn read_secret(path: &Path) -> Result<String, ConfigError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::Secret(path.into(), format!("cannot be read: {e}")))?;
     let secret = text.trim();
     if secret.is_empty() {
         return Err(ConfigError::Secret(path.into(), "is empty".into()));
+    }
+    if HeaderValue::from_str(secret).is_err() {
+        return Err(ConfigError::Secret(
+            path.into(),
+            "has a control character or DEL, which a header cannot carry".into(),
+        ));
     }
     Ok(secret.to_string())
 }
@@ -557,9 +623,7 @@ impl ServerConfig {
         let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
         let router = raw.router.map(RawRouter::check).transpose()?;
         let listen = listen_of(mode, raw.listen, router.as_ref(), raw.sandboxes.as_ref())?;
-        let sandboxes = raw.sandboxes.map(|s| SandboxesConfig {
-            internal_secret_file: s.internal_secret_file,
-        });
+        let sandboxes = raw.sandboxes.map(RawSandboxes::check).transpose()?;
         if !raw.kernel_sets.contains_key(&raw.kernel_set) {
             return Err(ConfigError::UnknownKernelSet(raw.kernel_set));
         }
@@ -1077,6 +1141,47 @@ mod tests {
     }
 
     #[test]
+    fn the_sandboxes_table_has_the_worker_defaults() {
+        let example = include_str!("../config.example.toml");
+        let read = |extra: &str| {
+            ServerConfig::parse_for(&format!("{example}\n{SANDBOXES}{extra}"), Mode::Sandboxes)
+                .map(|cfg| cfg.sandboxes.unwrap())
+        };
+        let s = read("").unwrap();
+        assert_eq!(
+            (s.first_uid, s.uid_count, s.worker_idle_secs),
+            (10_000, 50_000, 600)
+        );
+        assert_eq!(s.confine, cfg!(target_os = "linux"));
+        assert!(!s.allow_unconfined);
+        let s = read(
+            "first_uid = 300\nuid_count = 7\nworker_idle_secs = 3\nconfine = false\n\
+             allow_unconfined = true\n",
+        )
+        .unwrap();
+        assert_eq!((s.first_uid, s.uid_count, s.worker_idle_secs), (300, 7, 3));
+        assert!(!s.confine && s.allow_unconfined);
+        for (extra, why) in [
+            ("first_uid = 1\n", "first_uid must be 2 or more"),
+            (
+                "uid_count = 0\n",
+                "uid_count must be 1 or more, and the range must end below 2^32",
+            ),
+            (
+                "first_uid = 4294967295\nuid_count = 2\n",
+                "uid_count must be 1 or more, and the range must end below 2^32",
+            ),
+            (
+                "worker_idle_secs = 0\n",
+                "worker_idle_secs must be 1 or more",
+            ),
+        ] {
+            let err = read(extra).unwrap_err();
+            assert_eq!(err.to_string(), format!("[sandboxes]: {why}"), "{extra}");
+        }
+    }
+
+    #[test]
     fn the_secret_file_is_read_without_its_whitespace_and_never_shown() {
         let dir = std::env::temp_dir().join(format!("wks-secret-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1092,6 +1197,19 @@ mod tests {
         );
         let err = read_secret(&dir.join("none")).unwrap_err();
         assert!(err.to_string().contains("cannot be read"), "{err}");
+        // Refused at start: a header could not carry it, and every call would read as unanswered.
+        for bad in ["s3cret\u{7f}value", "s3c\u{1}ret"] {
+            std::fs::write(&file, bad).unwrap();
+            let err = read_secret(&file).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "the internal secret {}: has a control character or DEL, which a header \
+                     cannot carry",
+                    file.display()
+                )
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

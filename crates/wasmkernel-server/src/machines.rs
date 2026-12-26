@@ -47,8 +47,9 @@ pub trait Machines: Send + Sync {
     /// Every host; each is sent every owner's egress.
     fn hosts(&self) -> Vec<String>;
 
-    /// Tells a new process on `host` that the service has synced it.
-    fn synced(&self, host: &str) -> Result<(), ServiceError>;
+    /// Tells the process `boot_id` on `host` that the service has synced it; a process with
+    /// another boot id refuses with `NewBoot`.
+    fn synced(&self, host: &str, boot_id: &str) -> Result<(), ServiceError>;
 
     /// Starts `name` fresh.
     fn start(&self, at: &Place, name: &str) -> Result<Started, ServiceError>;

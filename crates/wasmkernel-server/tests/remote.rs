@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::guest_http::{HttpAnswer, HttpCall};
-use wasmkernel_server::internal::{self, InternalApi};
+use wasmkernel_server::internal::{self, InternalApi, PlaceWire};
 use wasmkernel_server::local::LocalMachines;
 use wasmkernel_server::machines::{Machines, Place};
 use wasmkernel_server::names;
@@ -393,15 +393,29 @@ fn internal_call(
     method: &str,
     secret: Option<&str>,
 ) -> (u16, Option<String>, serde_json::Value) {
+    internal_post(addr, &format!("/internal/v1/{method}"), secret, None, b"{}")
+}
+
+/// A `POST` of `body` to `path` with `secret` and `account` when given.
+fn internal_post(
+    addr: SocketAddr,
+    path: &str,
+    secret: Option<&str>,
+    account: Option<&str>,
+    body: &[u8],
+) -> (u16, Option<String>, serde_json::Value) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .build()
         .into();
-    let mut req = agent.post(format!("http://{addr}/internal/v1/{method}"));
+    let mut req = agent.post(format!("http://{addr}{path}"));
     if let Some(secret) = secret {
         req = req.header("x-wasmkernel-internal", secret);
     }
-    let mut resp = req.send(&b"{}"[..]).unwrap();
+    if let Some(account) = account {
+        req = req.header("x-wasmkernel-account", account);
+    }
+    let mut resp = req.send(body).unwrap();
     let boot = resp
         .headers()
         .get("x-wasmkernel-boot")
@@ -427,6 +441,22 @@ fn a_missing_or_wrong_secret_is_403() {
         assert_eq!(body["error"]["kind"], "forbidden", "{body}");
         assert!(!body.to_string().contains(&rig.secret[..8]), "{body}");
     }
+    // A route the API does not have is behind the secret too.
+    let (status, _, body) = internal_post(addr, "/internal/v2/boot_id", None, None, b"{}");
+    assert_eq!((status, &body["error"]["kind"]), (403, &"forbidden".into()));
+    // With the secret, a call whose account header is not its owner's account is refused.
+    let end = serde_json::json!({"at": place(&rig.pod_cfg), "name": "k"}).to_string();
+    let path = "/internal/v1/end";
+    let (status, _, body) = internal_post(
+        addr,
+        path,
+        Some(&rig.secret),
+        Some("test-b"),
+        end.as_bytes(),
+    );
+    assert_eq!((status, &body["error"]["kind"]), (500, &"internal".into()));
+    let (status, _, body) = internal_post(addr, path, Some(&rig.secret), None, end.as_bytes());
+    assert_eq!((status, &body["error"]["kind"]), (500, &"internal".into()));
     let (status, boot, body) = internal_call(addr, "boot_id", Some(&rig.secret));
     assert_eq!(status, 200, "{body}");
     let boot = boot.unwrap();
@@ -448,10 +478,8 @@ fn a_missing_or_wrong_secret_is_403() {
     assert_eq!(rig.remote().boot_id(HOST).unwrap(), boot);
 }
 
-#[test]
-fn a_new_process_refuses_calls_until_synced() {
-    let rig = Rig::on(None);
-    let remote = rig.remote();
+/// test-a's place in a small profile on the pod.
+fn place(cfg: &ServerConfig) -> PlaceWire {
     let at = Place {
         host: HOST.into(),
         profile: ProfileKey {
@@ -459,15 +487,26 @@ fn a_new_process_refuses_calls_until_synced() {
             cpus: 2,
             memory_mib: 512,
             disk_mib: 1024,
-            kernel_set: rig.pod_cfg.kernel_set.clone(),
+            kernel_set: cfg.kernel_set.clone(),
             cpu_engine: CpuEngine::Default,
         },
         owner_key: "test-a".into(),
         plan: "dev".into(),
     };
+    PlaceWire::from(&at)
+}
+
+#[test]
+fn a_new_process_refuses_calls_until_synced() {
+    let rig = Rig::on(None);
+    let remote = rig.remote();
+    let at = Place::from(place(&rig.pod_cfg));
     let new_boot = ServiceError::NewBoot(HOST.into());
     assert_eq!(remote.kept_bytes(&at, "k"), Err(new_boot.clone()));
-    assert_eq!(remote.read_file(&at, "k", true, "/f"), Err(new_boot));
+    assert_eq!(
+        remote.read_file(&at, "k", true, "/f"),
+        Err(new_boot.clone())
+    );
     // The four calls that pass before the sync; `end` opens the profile, which has no kernel.
     remote
         .set_egress(HOST, "test-a", Network::Open, &["a.example".into()])
@@ -477,8 +516,10 @@ fn a_new_process_refuses_calls_until_synced() {
         matches!(&ended, Err(ServiceError::Internal(t)) if t.contains("kernel set")),
         "{ended:?}"
     );
-    remote.boot_id(HOST).unwrap();
-    remote.synced(HOST).unwrap();
+    let boot = remote.boot_id(HOST).unwrap();
+    // `synced` names the process it syncs; another process refuses it.
+    assert_eq!(remote.synced(HOST, "0123456789abcdef"), Err(new_boot));
+    remote.synced(HOST, &boot).unwrap();
     let table = rig.pod.local.egress_table();
     assert_eq!(
         table.get("test-a"),
@@ -500,6 +541,39 @@ fn a_new_process_refuses_calls_until_synced() {
     );
     let names = ["k".to_string(), "t".to_string()];
     assert_eq!(gone.states(&at, &names), [StateView::Suspended; 2]);
+}
+
+/// The answer to a request of `head` alone, its body never sent: what came back before the
+/// server closed, or the read error after 10 s.
+fn answer_to_head(addr: SocketAddr, head: &str) -> std::io::Result<String> {
+    let mut tcp = TcpStream::connect(addr)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+    tcp.write_all(head.as_bytes())?;
+    let mut answer = String::new();
+    tcp.read_to_string(&mut answer)?;
+    Ok(answer)
+}
+
+#[test]
+fn a_refused_call_reads_no_body() {
+    let rig = Rig::on(None);
+    // The refusal comes before the body: these 300 MB are never sent.
+    let head = format!(
+        "POST /internal/v1/put_archive HTTP/1.1\r\nhost: pod\r\nx-wasmkernel-internal: {}\r\n\
+         x-wasmkernel-account: test-a\r\ncontent-length: 300000000\r\n\r\n",
+        rig.secret
+    );
+    let answer = answer_to_head(rig.pod.addr, &head).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    assert!(answer.contains(r#""kind":"new-boot""#), "{answer}");
+    // The router's machines ask before they upload, so a refused tar still reads as new-boot.
+    let tar = vec![0u8; 64 << 20];
+    let at = Place::from(place(&rig.pod_cfg));
+    let limit = Duration::from_secs(5);
+    let refused = rig
+        .remote()
+        .put_archive(&at, "k", true, "/root", &tar, false, limit);
+    assert_eq!(refused, Err(ServiceError::NewBoot(HOST.into())));
 }
 
 #[test]

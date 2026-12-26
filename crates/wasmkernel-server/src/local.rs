@@ -223,7 +223,7 @@ impl Machines for LocalMachines {
         vec![LOCAL_HOST.to_string()]
     }
 
-    fn synced(&self, _host: &str) -> Result<(), ServiceError> {
+    fn synced(&self, _host: &str, _boot_id: &str) -> Result<(), ServiceError> {
         Ok(())
     }
 
