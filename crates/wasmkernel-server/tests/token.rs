@@ -852,6 +852,14 @@ async fn key_mode_deletes_with_the_admin_key_and_an_account() {
     let r = delete_environment(&t.app, &at("?account=a.b"), Some(admin_key)).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.error().0, "bad-name");
+    // An account id that 0.1.x took, which a token could not name, is its own.
+    let (dir, mut cfg, signer) = setup(true);
+    cfg.auth.admin_key_sha256 = Some(Sha256::digest(admin_key.as_bytes()).into());
+    cfg.accounts[0].id = "a.b".into();
+    let old = serve(dir, cfg, signer);
+    let r = delete_environment(&old.app, &at("?account=a.b"), Some(admin_key)).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json(), json!({"deleted": 0}));
     // An account's key is no admin key, nor is the admin key an account's.
     let r = delete_environment(&t.app, &at("?account=test-a"), Some("test-a-key")).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);

@@ -20,6 +20,15 @@ sets, the templates, the plans and the accounts. An account holds the SHA-256 of
 lowercase hex (`printf %s "$KEY" | shasum -a 256`); the example's keys `test-a-key` and
 `test-b-key` are for local tests only.
 
+## Upgrading from 0.1.x
+
+A 0.1.x config and `state_dir` work as they are, with two changes. An account id with a `:` is
+refused at start, naming the id: the server joins an account to an environment with `:`, so the
+id would mix its sandboxes with another environment's. Renaming an account loses its kept
+sandboxes, as their saved states are filed under its id. An account's `hosts` now pass the
+host-name rule and the plan's `max_hosts` (Hosts, below): an IP address, or a host past the cap,
+is cut, and a create names it in `hosts_cut`.
+
 ## Auth modes
 
 Key mode is the `[[accounts]]` keys above; every key's sandboxes live in the environment `default`.

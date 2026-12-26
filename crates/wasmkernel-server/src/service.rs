@@ -802,7 +802,10 @@ impl Service {
         account: &str,
         environment: &str,
     ) -> Result<u32, ServiceError> {
-        check_id("account", account)?;
+        // A key-mode account keeps the id 0.1.x took; the config refuses a `:` in it.
+        if !self.cfg.accounts.iter().any(|a| a.id == account) {
+            check_id("account", account)?;
+        }
         check_id("environment", environment)?;
         let mark = self.registry.mark_environment(account, environment)?;
         let (mut deleted, mut failed) = (0, Vec::new());

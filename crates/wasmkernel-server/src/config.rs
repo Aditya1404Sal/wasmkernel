@@ -13,8 +13,6 @@ use axum::http::Uri;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::caller::check_id;
-
 /// Template name to the text that prepares the sandbox (empty for none).
 pub type Templates = BTreeMap<String, String>;
 
@@ -24,7 +22,7 @@ pub enum ConfigError {
     Parse(String),
     ListenNotLoopback(String),
     EmptyAccountId,
-    /// An id `check_id` refuses: one with `:` would read as another environment's owner key.
+    /// An id with `:`, which would read as another environment's owner key.
     BadAccountId(String),
     DuplicateAccountId(String),
     DuplicateKeyHash {
@@ -64,9 +62,12 @@ impl fmt::Display for ConfigError {
                  plain HTTP with bearer keys"
             ),
             Self::EmptyAccountId => write!(f, "account id \"\" is empty"),
-            Self::BadAccountId(id) => {
-                write!(f, "account id \"{id}\" is not 1 to 64 of A-Z a-z 0-9 _ -")
-            }
+            Self::BadAccountId(id) => write!(
+                f,
+                "account id \"{id}\" has a ':', which joins an account to an environment in the \
+                 server's owner keys, so its sandboxes would mix with another environment's: \
+                 rename the account (see \"Upgrading from 0.1.x\" in the README)"
+            ),
             Self::DuplicateAccountId(id) => write!(f, "account id \"{id}\" appears twice"),
             Self::DuplicateKeyHash { first, second } => {
                 write!(f, "accounts {first} and {second} have the same key_sha256")
@@ -398,7 +399,8 @@ impl ServerConfig {
             if a.id.is_empty() {
                 return Err(ConfigError::EmptyAccountId);
             }
-            if check_id("account", &a.id).is_err() {
+            // 0.1.x took any other id; ids reach file names only hashed.
+            if a.id.contains(':') {
                 return Err(ConfigError::BadAccountId(a.id));
             }
             if accounts.iter().any(|b: &Account| b.id == a.id) {
@@ -513,10 +515,20 @@ mod tests {
     const TOKENS: &str = "[auth.tokens]\nissuer = \"golem-local\"\naudience = \"compute\"\n";
 
     #[test]
-    fn an_account_id_that_is_not_an_id_is_refused_by_name() {
+    fn an_account_id_that_0_1_x_took_loads() {
         let example = include_str!("../config.example.toml");
         let over = "a".repeat(65);
-        for bad in ["a:b", "test b", "a/b", over.as_str()] {
+        for id in ["team.a", "test b", "a/b", "é", over.as_str()] {
+            let text = example.replace("id = \"test-b\"", &format!("id = \"{id}\""));
+            let cfg = ServerConfig::parse(&text).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(cfg.account_by_key("test-b-key").unwrap().id, id);
+        }
+    }
+
+    #[test]
+    fn an_account_id_with_a_colon_is_refused_by_name() {
+        let example = include_str!("../config.example.toml");
+        for bad in ["a:b", ":", "a:"] {
             let text = example.replace("id = \"test-b\"", &format!("id = \"{bad}\""));
             let err = ServerConfig::parse(&text).unwrap_err();
             assert!(
@@ -527,7 +539,9 @@ mod tests {
         let text = example.replace("id = \"test-b\"", "id = \"a:b\"");
         assert_eq!(
             ServerConfig::parse(&text).unwrap_err().to_string(),
-            "account id \"a:b\" is not 1 to 64 of A-Z a-z 0-9 _ -"
+            "account id \"a:b\" has a ':', which joins an account to an environment in the \
+             server's owner keys, so its sandboxes would mix with another environment's: rename \
+             the account (see \"Upgrading from 0.1.x\" in the README)"
         );
     }
 
