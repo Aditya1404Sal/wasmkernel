@@ -2869,9 +2869,9 @@ sets>` mounts the sets and sets `WASMKERNEL_TEST_SET`. Without `WASMKERNEL_TEST_
 suites run unconfined (`confine = false`, `allow_unconfined = true`), as CI's non-root run does.
 `tests/bases.rs`'s `a_second_accounts_first_create_takes_under_100_ms` prints the median of five
 new accounts' first creates and asserts that it is under 100 ms only with
-`WASMKERNEL_TEST_TIMED=1`, which a loaded suite run and CI never set. Run it timed, alone, under
-the CPU lock (`locks.sh timed "<what>" -- <command>`), after a release build with the shipping
-profile: `WASMKERNEL_TEST_TIMED=1 WASMKERNEL_TEST_CONFINE=1 KERNELS=<folder of kernel sets> sh
+`WASMKERNEL_TEST_TIMED=1`, which a loaded suite run and CI never set. Run it timed, alone, on a
+quiet machine (nothing else heavy running; if your machine has a lock for timed runs, take it),
+after a release build with the shipping profile: `WASMKERNEL_TEST_TIMED=1 WASMKERNEL_TEST_CONFINE=1 KERNELS=<folder of kernel sets> sh
 deploy/linux-test.sh --pod <the bases test binary> a_second_accounts_first_create_takes_under_100_ms
 --exact`, and again without `WASMKERNEL_TEST_CONFINE=1` and `--pod`.
 
@@ -2893,9 +2893,11 @@ its release `test-files-1`. CI reads them with the read-only token in the secret
 `TEST_FILES_TOKEN`; a pull request from a fork gets no secrets, so its kernel tests are
 skipped with a notice. The test lines run on arm64 and on x86_64 Linux, and both must
 pass. On both, the `crates` part ends with the confinement tests as root: it builds
-`tests/confine.rs` with `cargo test -p wasmkernel-server --test confine --no-run` as the
-runner's user, so that no file of root's lands in `target/` or `~/.cargo`, and runs that binary
-under `sudo -E` with `--ignored --test-threads=1`. The job `image` builds `deploy/Dockerfile`
+`tests/confine.rs` and `tests/workers.rs` with `cargo test -p wasmkernel-server --test confine
+--test workers --no-run` as the runner's user, so that no file of root's lands in `target/` or
+`~/.cargo`, runs the confine binary under `sudo -E` with `--ignored --test-threads=1`, and, with
+the test files, the workers binary's `two_accounts_run_in_two_processes` with
+`WASMKERNEL_TEST_CONFINE=1`. The job `image` builds `deploy/Dockerfile`
 for the runner's architecture and keeps it on the runner. The job `kind` runs only in a run by
 hand (`workflow_dispatch`; `gh workflow run` above starts it too): on x86_64 it builds the
 amd64 image, makes a kind cluster from `deploy/acceptance/kind.yaml` with kind and kubectl
@@ -3084,6 +3086,3 @@ without the account (the test writes its bytes itself); a restore from
 Node's profiling snapshots checks that sampling is off; the late bring-up
 is covered at 1, 2 and 4 CPUs. 8 and 16 CPUs run only at the end of the
 program, on a quiet machine.
-
-This repository has no CI yet. In unkernel's repository the checks above ran in
-`.github/workflows/rust.yml` on Linux x86_64, Linux arm64 and macOS arm64.
