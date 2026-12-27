@@ -87,6 +87,14 @@ impl Fake {
         })
     }
 
+    /// The host's process starts again: a new boot id, and every call refused until a sync.
+    fn restart(&self) {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        *self.boot.lock().unwrap() = format!("boot-{n}");
+        self.new_boot.store(true, Ordering::SeqCst);
+    }
+
     /// `method` answers `e` from now on.
     fn answer(&self, method: &'static str, e: ServiceError) {
         self.answers.lock().unwrap().insert(method, e);
@@ -492,7 +500,7 @@ fn a_run_is_never_sent_twice() {
 
     // A new process refuses the run unrun; after the sync the run is sent once more, and runs once.
     fake.clear("run");
-    fake.new_boot.store(true, Ordering::SeqCst);
+    fake.restart();
     svc.run(&a, "k", req).unwrap();
     assert_eq!((fake.count("run k"), fake.ran("run k")), (3, 2));
     assert_eq!(fake.count("synced fake-0"), 1);
@@ -562,7 +570,7 @@ fn a_new_boot_syncs_the_host_once_then_sends_the_call_again() {
     svc.create(&a, kept("k")).unwrap();
     let before = fake.calls().len();
 
-    fake.new_boot.store(true, Ordering::SeqCst);
+    fake.restart();
     svc.read_file(&a, "k", "/root/f").unwrap();
     // The sync reads the process's boot id, ends the host's temporary sandboxes, sends every
     // list in force, then `synced` with that boot id; only then is the refused call sent again.
@@ -589,14 +597,14 @@ fn a_new_boot_syncs_the_host_once_then_sends_the_call_again() {
 
     // A temporary whose own call meets the new process ends with it: 404, never sent again.
     svc.create(&a, named("u")).unwrap();
-    fake.new_boot.store(true, Ordering::SeqCst);
+    fake.restart();
     let e = svc.read_file(&a, "u", "/root/f").unwrap_err();
     assert_eq!(e, ServiceError::NotFound("sandbox u has ended".into()));
     assert_eq!((fake.count("read_file u"), fake.ran("read_file u")), (1, 0));
     assert_eq!(fake.count("end u"), 1);
 
     // Two calls refused at once: one sync.
-    fake.new_boot.store(true, Ordering::SeqCst);
+    fake.restart();
     fake.during("synced", || thread::sleep(Duration::from_millis(300)));
     let barrier = Arc::new(Barrier::new(2));
     let both: Vec<_> = (0..2)
@@ -623,7 +631,7 @@ fn a_failed_replay_skips_synced_and_the_next_call_syncs_again() {
     let a = test_a(&cfg);
     svc.create(&a, kept("k")).unwrap();
 
-    fake.new_boot.store(true, Ordering::SeqCst);
+    fake.restart();
     fake.egress_failures.store(1, Ordering::SeqCst);
     let e = svc.read_file(&a, "k", "/root/f").unwrap_err();
     let unsent = "the sandbox host fake-0 did not take every list of hosts; call again";
@@ -668,6 +676,40 @@ fn a_process_that_starts_during_the_sync_refuses_its_synced() {
     svc.read_file(&a, "k", "/root/f").unwrap();
     assert_eq!(fake.count("boot_id fake-0"), 2);
     assert_eq!((fake.ran("synced fake-0"), fake.ran("read_file k")), (1, 1));
+}
+
+#[tokio::test]
+async fn a_new_boot_from_the_process_last_synced_ends_nothing() {
+    let dir = TempDir::new();
+    let cfg = config(&dir.0);
+    let fake = Fake::new();
+    let svc = Arc::new(service(&cfg, &fake));
+    let (a, b) = (test_a(&cfg), Caller::from_account(&cfg.accounts[1], &cfg));
+    // A new process: the first call syncs it.
+    fake.restart();
+    svc.create(&b, named("b")).unwrap();
+    svc.create(&a, kept("k")).unwrap();
+    assert_eq!(fake.count("synced fake-0"), 1);
+
+    // The same process answers a's calls new-boot, as an escaped worker could: the host is not
+    // synced again, and b's temporary stays.
+    fake.answer("read_file", ServiceError::NewBoot("fake-0".into()));
+    let e = svc.read_file(&a, "k", "/root/f").unwrap_err();
+    assert!(
+        matches!(&e, ServiceError::Internal(t) if t.contains("was synced already")),
+        "{e:?}"
+    );
+    let (status, v) = get(&svc, &cfg, "/v1/sandboxes/k/files?path=/root/f").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(v["error"]["kind"], "internal");
+    assert_eq!((fake.count("end b"), fake.count("synced fake-0")), (0, 1));
+    assert!(!svc.show(&b, "b").unwrap().keep);
+
+    // A process that is new again is synced, and b's temporary ends with the old one.
+    fake.clear("read_file");
+    fake.restart();
+    svc.read_file(&a, "k", "/root/f").unwrap();
+    assert_eq!((fake.count("end b"), fake.count("synced fake-0")), (1, 2));
 }
 
 #[test]

@@ -225,7 +225,8 @@ pub struct Service {
 /// time, and the count of those done.
 #[derive(Default)]
 struct HostSync {
-    running: Mutex<()>,
+    /// Held by a sync: the boot id of the process the last one synced.
+    synced: Mutex<Option<String>>,
     done: AtomicU64,
 }
 
@@ -525,14 +526,21 @@ impl Service {
     /// Syncs a new process on `host`, unless a sync was done there since `seen`: the host's
     /// temporary sandboxes go with their files, as at a start, every list in force is sent, and
     /// then `synced`, naming the process the sync began with. One at a time per host; other
-    /// hosts' calls never wait for it.
+    /// hosts' calls never wait for it. The process the last sync named is not new, so its
+    /// `NewBoot` removes nothing: only an escaped worker could have said it.
     fn sync(&self, host: &str, seen: u64) -> Result<(), ServiceError> {
         let gate = self.host_sync(host);
-        let _running = lock(&gate.running);
+        let mut synced = lock(&gate.synced);
         if gate.done.load(Ordering::SeqCst) != seen {
             return Ok(());
         }
         let boot = self.machines.boot_id(host)?;
+        if synced.as_deref() == Some(boot.as_str()) {
+            return Err(ServiceError::Internal(format!(
+                "the sandbox host {host} answered new-boot, but its process {boot} was synced \
+                 already; nothing was removed"
+            )));
+        }
         eprintln!(
             "wasmkernel-server: the sandbox host {host} is a new process: its temporary \
              sandboxes go, and every list of hosts is sent to it"
@@ -556,6 +564,7 @@ impl Service {
             )));
         }
         self.machines.synced(host, &boot).map_err(restarted)?;
+        *synced = Some(boot);
         gate.done.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

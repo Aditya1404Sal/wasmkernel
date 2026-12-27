@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -489,4 +490,77 @@ fn a_uid_range_narrowed_below_a_stored_uid_refuses_to_start() {
     );
     let wide = "first_uid = 10000\nuid_count = 8\nconfine = false\nallow_unconfined = true\n";
     assert!(refusal(wide, stored).is_none());
+}
+
+/// Each worker and builder through a script that runs test-a's worker as this test binary's
+/// `fake_worker`, which answers the supervisor's own calls as a worker does and any other call
+/// 503 with `answer`; every other account gets a real worker.
+fn fake_for_test_a(answer: &str) -> String {
+    let me = std::env::current_exe().unwrap();
+    format!(
+        "case \" $* \" in *' --account test-a '*)\n  export WKS_FAKE_ANSWER='{answer}'\n  \
+         exec '{}' fake_worker --exact --nocapture --test-threads=1 ;;\nesac\n\
+         exec WORKER \"$@\"\n",
+        me.display()
+    )
+}
+
+/// Not a test of its own: run by `fake_for_test_a`'s script as a worker, it serves the listener
+/// of fd 3 until it is killed.
+#[test]
+fn fake_worker() {
+    let Ok(answer) = std::env::var("WKS_FAKE_ANSWER") else {
+        return;
+    };
+    // SAFETY: the supervisor's spawn handed this process its listener as fd 3, which nothing
+    // else here owns.
+    let listener = unsafe { UnixListener::from_raw_fd(3) };
+    listener.set_nonblocking(false).unwrap();
+    for conn in listener.incoming() {
+        let Ok(mut conn) = conn else { continue };
+        let (mut head, mut byte) = (Vec::new(), [0u8]);
+        while !head.ends_with(b"\r\n\r\n") && conn.read_exact(&mut byte).is_ok() {
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_lowercase();
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or(0);
+        let _ = conn.read_exact(&mut vec![0u8; length]);
+        let (status, body) = match head.split_whitespace().nth(1).unwrap_or_default() {
+            "/internal/v1/boot_id" => ("200 OK", r#"{"boot_id":"fake"}"#.to_string()),
+            "/internal/v1/set_egress" => ("200 OK", "{}".to_string()),
+            "/internal/v1/_quiet" => ("200 OK", r#"{"quiet_ms":0}"#.to_string()),
+            _ => ("503 Service Unavailable", answer.clone()),
+        };
+        let _ = write!(
+            conn,
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+}
+
+#[test]
+fn a_workers_new_boot_reaches_the_router_as_internal() {
+    let answer = r#"{"error":{"kind":"new-boot","message":"forged"}}"#;
+    let Some(rig) = Rig::wrapped(600, &fake_for_test_a(answer)) else {
+        return;
+    };
+    let svc = rig.router();
+    let b = rig.account("test-b");
+    svc.create(&b, named("b")).unwrap();
+    // Only the supervisor speaks for the pod's process: test-a's worker's new-boot is internal.
+    let e = rig.remote().start(&place(&rig), "a").unwrap_err();
+    assert!(
+        matches!(&e, ServiceError::Internal(t) if t.contains("answered new-boot")),
+        "{e:?}"
+    );
+    let e = svc.create(&rig.account("test-a"), named("a")).unwrap_err();
+    assert!(matches!(e, ServiceError::Internal(_)), "{e:?}");
+    // The router synced nothing again: test-b's temporary still runs.
+    assert_eq!(svc.run(&b, "b", cmd("echo b")).unwrap().stdout, b"b\n");
 }

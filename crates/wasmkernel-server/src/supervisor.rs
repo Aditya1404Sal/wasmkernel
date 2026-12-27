@@ -85,6 +85,8 @@ const LOOK_AT_MOST: Duration = Duration::from_secs(1);
 const QUIET_CALL_TIME: Duration = Duration::from_secs(2);
 /// The answer of a call that a worker that ended took with it.
 const RESTARTED: &str = "the account's worker restarted; try again";
+/// The most bytes of a worker's error answer, which the supervisor reads to check its kind.
+const ERROR_ANSWER_LIMIT: usize = 64 << 10;
 /// The warning of a pod on Linux that does not confine.
 const UNCONFINED: &str =
     "confine = false: the workers run as the supervisor's uid, with no landlock and no seccomp";
@@ -1246,7 +1248,10 @@ impl Supervisor {
                 resp.headers_mut().insert(name, value.clone());
             }
         }
-        Ok(resp)
+        match resp.status().is_success() {
+            true => Ok(resp),
+            false => no_new_boot(resp, &account).await,
+        }
     }
 
     /// No new worker or builder from now on; each one running ends as at SIGTERM, a worker
@@ -1373,7 +1378,28 @@ async fn connect(socket: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(socket).await
 }
 
-/// `Err(profile)` if `answer` is a worker's `no-base`, else the answer as it came.
+/// A worker's error answer, read whole. Only the supervisor answers `new-boot`, for the pod's
+/// process: a worker's would make the router end every account's temporary sandboxes on the
+/// host, so it is `internal`.
+async fn no_new_boot(answer: Response, account: &str) -> Result<Response, ServiceError> {
+    let (parts, body) = answer.into_parts();
+    let bytes = axum::body::to_bytes(body, ERROR_ANSWER_LIMIT)
+        .await
+        .map_err(|e| {
+            ServiceError::Internal(format!(
+                "the error answer of the worker of account {account} was not read: {e}"
+            ))
+        })?;
+    if serde_json::from_slice::<ErrorAnswer>(&bytes).is_ok_and(|e| e.error.kind == "new-boot") {
+        return Err(ServiceError::Internal(format!(
+            "the worker of account {account} answered new-boot, which only the supervisor answers"
+        )));
+    }
+    Ok(Response::from_parts(parts, Body::from(bytes)))
+}
+
+/// `Err(profile)` if `answer` is a worker's `no-base`, else the answer as it came: from
+/// `forward`, so never a worker's `new-boot`.
 async fn no_base(answer: Response) -> Result<Result<Response, String>, ServiceError> {
     if answer.status() != StatusCode::SERVICE_UNAVAILABLE {
         return Ok(Ok(answer));
