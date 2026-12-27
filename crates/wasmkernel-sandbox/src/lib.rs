@@ -213,6 +213,18 @@ impl Sandboxes {
         wasmkernel::precompile(&opts).map_err(Error::Other)
     }
 
+    /// The name of the base of `config`: its files in a base folder are `v1/base/<name>.*`.
+    /// Checks the config; takes a kernel set's hashes as it lists them, without hashing its
+    /// files.
+    pub fn base_name(config: &Config) -> Result<String, Error> {
+        config.check()?;
+        let set = match &config.kernels {
+            Kernels::Set(set) => set.clone(),
+            _ => config::resolve(config)?,
+        };
+        Ok(base::base_key(config, &set))
+    }
+
     /// Opens `name` of the default owner, `"default"`, for single-tenant use.
     pub fn open(&self, name: &str) -> Result<Sandbox, Error> {
         self.default_owner().open(name)
