@@ -3,8 +3,9 @@
 
 //! `wasmkernel-server worker`: the sandboxes of one account, in a process of its own that the
 //! supervisor started. It serves the internal API on the listener the supervisor handed it as
-//! fd 3, over its own `LocalMachines` in `<state_dir>/workers/<uid>/`, for its account only. Once
-//! it has had no live sandbox and no call running for `worker_idle_secs`, or at SIGTERM, it
+//! fd 3, over its own `LocalMachines` in `<state_dir>/workers/<uid>/`, for its account only, and
+//! answers `GET /internal/v1/_quiet` with how long it has had no live sandbox and no call. At
+//! SIGTERM, which the supervisor also sends once it has been quiet for `worker_idle_secs`, it
 //! saves its running sandboxes known as kept, shuts its profiles down and ends; suspended and
 //! saved sandboxes stay for the next worker.
 
@@ -14,7 +15,7 @@ use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::clock::SystemClock;
 use crate::config::{Mode, ServerConfig};
@@ -35,12 +36,11 @@ pub struct WorkerArgs {
     pub socket_fd: RawFd,
 }
 
-/// The worker, until it is idle or a signal stops it.
+/// The worker, until a signal stops it.
 pub async fn run(args: WorkerArgs) -> Result<(), StartError> {
     let failed = |e: String| StartError::Failed(e);
     let mut cfg =
         ServerConfig::load_for(&args.config, Mode::Sandboxes).map_err(|e| failed(e.to_string()))?;
-    let idle = cfg.sandboxes.as_ref().map_or(600, |s| s.worker_idle_secs);
     let folder = cfg.state_dir.join("workers").join(args.uid.to_string());
     own_folder(&folder).map_err(StartError::Refused)?;
     let listener = take_listener(args.socket_fd).map_err(StartError::Refused)?;
@@ -55,19 +55,8 @@ pub async fn run(args: WorkerArgs) -> Result<(), StartError> {
     );
     let api = InternalApi::worker(local.clone(), &args.account);
     let ticks = Ticks::closing_idle(local.clone()).map_err(|e| failed(format!("no sweep: {e}")))?;
-    let quiet = quiet_for(
-        api.clone(),
-        local,
-        Duration::from_secs(idle),
-        args.account.clone(),
-    );
-    let stop = async move {
-        tokio::select! {
-            () = lifetime::stop_signal() => {}
-            () = quiet => {}
-        }
-    };
-    let served = internal::serve(listener, api.clone(), stop).await;
+    tokio::spawn(watch(api.clone(), local, args.account.clone()));
+    let served = internal::serve(listener, api.clone(), lifetime::stop_signal()).await;
     let down = tokio::task::spawn_blocking(move || {
         ticks.stop();
         api.shutdown();
@@ -77,16 +66,10 @@ pub async fn run(args: WorkerArgs) -> Result<(), StartError> {
     down.map_err(|e| failed(format!("the shutdown failed: {e}")))
 }
 
-/// Returns once the worker has had no live sandbox and no call running for `idle`. If its
-/// parent, the supervisor, ends first, the worker ends at once: the next one starts another.
-async fn quiet_for(
-    api: Arc<InternalApi>,
-    local: Arc<LocalMachines>,
-    idle: Duration,
-    account: String,
-) {
+/// Notes a live sandbox in the API's quiet time. If the worker's parent, the supervisor, ends,
+/// the worker ends at once: the next supervisor starts another.
+async fn watch(api: Arc<InternalApi>, local: Arc<LocalMachines>, account: String) {
     let parent = std::os::unix::process::parent_id();
-    let mut quiet_since: Option<Instant> = None;
     let mut every = tokio::time::interval(LOOK_EVERY);
     loop {
         every.tick().await;
@@ -96,12 +79,8 @@ async fn quiet_for(
             );
             std::process::exit(1);
         }
-        if api.busy() || local.profiles().busy() {
-            quiet_since = None;
-            continue;
-        }
-        if quiet_since.get_or_insert_with(Instant::now).elapsed() >= idle {
-            return;
+        if local.profiles().busy() {
+            api.note_busy();
         }
     }
 }

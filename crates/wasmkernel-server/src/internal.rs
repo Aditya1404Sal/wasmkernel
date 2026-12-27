@@ -15,7 +15,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -24,7 +24,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::serve::Listener;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,8 @@ pub const ENTRIES_HEADER: &str = "x-wasmkernel-entries";
 pub const BEFORE_SYNC: [&str; 4] = ["boot_id", "set_egress", "end", "synced"];
 /// The path of each call, before its method.
 pub const CALL_PATH: &str = "/internal/v1/";
+/// A worker's quiet time, which its supervisor polls; the poll is not a call.
+pub const QUIET_PATH: &str = "/internal/v1/_quiet";
 
 /// `Place` on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,6 +385,11 @@ pub struct BootAnswer {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct QuietAnswer {
+    pub quiet_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BytesAnswer {
     pub bytes: u64,
 }
@@ -590,6 +597,8 @@ pub struct InternalApi {
     kept: Mutex<HashMap<(String, String), Place>>,
     /// Calls being run now.
     running: AtomicUsize,
+    /// When a call last ended, or something was last noted busy.
+    busy_at: Mutex<Instant>,
 }
 
 impl InternalApi {
@@ -616,17 +625,29 @@ impl InternalApi {
             synced: AtomicBool::new(synced),
             kept: Mutex::new(HashMap::new()),
             running: AtomicUsize::new(0),
+            busy_at: Mutex::new(Instant::now()),
         })
     }
 
-    /// Whether a call runs now.
-    pub fn busy(&self) -> bool {
-        self.running.load(Ordering::SeqCst) > 0
+    /// Restarts the quiet time, as a live sandbox does.
+    pub fn note_busy(&self) {
+        *lock(&self.busy_at) = Instant::now();
+    }
+
+    /// How long no call has run and nothing was noted busy.
+    pub fn quiet_for(&self) -> Duration {
+        match self.running.load(Ordering::SeqCst) {
+            0 => lock(&self.busy_at).elapsed(),
+            _ => Duration::ZERO,
+        }
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new()
-            .route("/internal/v1/{method}", post(call))
+        let mut routes = Router::new().route("/internal/v1/{method}", post(call));
+        if matches!(self.callers, Callers::Account(_)) {
+            routes = routes.route(QUIET_PATH, get(quiet));
+        }
+        routes
             .fallback(|| async {
                 error_answer(StatusCode::NOT_FOUND, "internal", "no such internal route")
             })
@@ -833,8 +854,14 @@ struct Running(Arc<InternalApi>);
 
 impl Drop for Running {
     fn drop(&mut self) {
+        self.0.note_busy();
         self.0.running.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+async fn quiet(State(api): State<Arc<InternalApi>>) -> Response {
+    let quiet_ms = u64::try_from(api.quiet_for().as_millis()).unwrap_or(u64::MAX);
+    axum::Json(QuietAnswer { quiet_ms }).into_response()
 }
 
 async fn call(

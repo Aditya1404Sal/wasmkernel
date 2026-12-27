@@ -29,6 +29,7 @@ use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::http;
+use wasmkernel_server::internal::StatesCall;
 use wasmkernel_server::machines::{Machines, Place};
 use wasmkernel_server::names;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey};
@@ -365,6 +366,23 @@ fn on_socket(socket: &Path, head: &str, body: &str) -> String {
     answer.lines().next().unwrap_or_default().to_string()
 }
 
+/// A place of `test-a` on the pod.
+fn place(rig: &Rig) -> Place {
+    Place {
+        host: HOST.into(),
+        profile: ProfileKey {
+            template: "minimal".into(),
+            cpus: 2,
+            memory_mib: 512,
+            disk_mib: 1024,
+            kernel_set: rig.router_cfg.kernel_set.clone(),
+            cpu_engine: CpuEngine::Default,
+        },
+        owner_key: "test-a".into(),
+        plan: "dev".into(),
+    }
+}
+
 fn mode_of(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
 }
@@ -593,6 +611,70 @@ fn an_idle_worker_ends_and_comes_back() {
     assert_eq!(svc.run(&a, "u", cmd("echo u")).unwrap().stdout, b"u\n");
 }
 
+/// A worker that ends 2 s after its SIGTERM, as one saving its sandboxes does.
+const SLOW_EXIT: &str =
+    "WORKER \"$@\" &\nchild=$!\ntrap 'sleep 2; kill -TERM $child' TERM\nwait $child\nwait $child\n";
+
+#[test]
+fn a_call_while_its_worker_retires_runs_on_a_new_one() {
+    let Some(rig) = Rig::wrapped(3, SLOW_EXIT) else {
+        return;
+    };
+    let svc = rig.router();
+    let a = rig.account("test-a");
+    svc.create(&a, named("t")).unwrap();
+    let (pid, _) = rig.worker_of("test-a").unwrap();
+    svc.delete(&a, "t").unwrap();
+    // Quiet for its idle time: out of the table at once, its process still ending.
+    assert!(rig.gone_within("test-a", pid, Duration::from_secs(6)));
+    assert_eq!(rig.processes("test-a"), [pid]);
+
+    // A call now waits for that end, then runs on a new worker.
+    svc.create(&a, named("u")).unwrap();
+    let (again, _) = rig.worker_of("test-a").unwrap();
+    assert_ne!(again, pid);
+    assert_eq!(rig.processes("test-a"), [again]);
+    assert_eq!(svc.run(&a, "u", cmd("echo u")).unwrap().stdout, b"u\n");
+}
+
+#[test]
+fn a_call_whose_body_is_arriving_keeps_its_worker() {
+    let Some(rig) = Rig::new(3) else { return };
+    let svc = rig.router();
+    let a = rig.account("test-a");
+    svc.create(&a, named("t")).unwrap();
+    svc.delete(&a, "t").unwrap();
+    let (pid, _) = rig.worker_of("test-a").unwrap();
+    // Its body comes slower than the idle time: in flight, though the worker has not begun it.
+    let call = StatesCall {
+        at: (&place(&rig)).into(),
+        names: Vec::new(),
+    };
+    let body = serde_json::to_vec(&call).unwrap();
+    let head = format!(
+        "POST /internal/v1/states HTTP/1.1\r\nhost: pod\r\nx-wasmkernel-internal: {}\r\n\
+         x-wasmkernel-account: test-a\r\ncontent-type: application/json\r\n\
+         connection: close\r\ncontent-length: {}\r\n\r\n",
+        rig.secret,
+        body.len()
+    );
+    let mut tcp = TcpStream::connect(rig.pod.addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.write_all(head.as_bytes()).unwrap();
+    tcp.write_all(&body[..1]).unwrap();
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(rig.worker_of("test-a").map(|w| w.0), Some(pid));
+    tcp.write_all(&body[1..]).unwrap();
+    let mut answer = String::new();
+    tcp.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert!(answer.ends_with(r#"{"states":[]}"#), "{answer}");
+
+    // The worker that took it is still the account's.
+    svc.create(&a, named("u")).unwrap();
+    assert_eq!(rig.worker_of("test-a").map(|w| w.0), Some(pid));
+}
+
 /// The hosts `script` was refused, as names.
 fn blocked(svc: &Service, caller: &Caller, name: &str, script: &str) -> Vec<String> {
     let out = svc.run(caller, name, cmd(script)).unwrap();
@@ -679,19 +761,7 @@ fn the_supervisor_answers_the_sync_calls_itself() {
         "{boot}"
     );
     assert_eq!(rig.workers_with(None).0, 403);
-    let at = Place {
-        host: HOST.into(),
-        profile: ProfileKey {
-            template: "minimal".into(),
-            cpus: 2,
-            memory_mib: 512,
-            disk_mib: 1024,
-            kernel_set: rig.router_cfg.kernel_set.clone(),
-            cpu_engine: CpuEngine::Default,
-        },
-        owner_key: "test-a".into(),
-        plan: "dev".into(),
-    };
+    let at = place(&rig);
     // Before the sync every call is refused unrun, before its body: no worker starts.
     let new_boot = ServiceError::NewBoot(HOST.into());
     assert_eq!(remote.kept_bytes(&at, "k"), Err(new_boot.clone()));

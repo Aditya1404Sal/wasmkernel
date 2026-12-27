@@ -407,7 +407,7 @@ pub struct SandboxesConfig {
     /// builder's is `first_uid - 1`.
     pub first_uid: u32,
     pub uid_count: u32,
-    /// A worker with no live sandbox for this long ends.
+    /// A worker with no live sandbox and no call for this long is ended by its supervisor.
     pub worker_idle_secs: u64,
     pub confine: bool,
     pub allow_unconfined: bool,

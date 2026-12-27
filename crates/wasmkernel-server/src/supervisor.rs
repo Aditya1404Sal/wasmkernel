@@ -6,7 +6,9 @@
 //! the account's first call and again on the call after it ended. It answers `boot_id`,
 //! `set_egress` and `synced` itself and holds the sync gate; it proxies every other call, by its
 //! account header, to that account's worker, over a Unix socket in a folder only it can reach.
-//! One thread, as long-lived as the supervisor, spawns and reaps the workers.
+//! It ends a worker that has been quiet for `worker_idle_secs` with no call in flight; a call
+//! that comes meanwhile waits for that end and starts another. One thread, as long-lived as the
+//! supervisor, spawns and reaps the workers.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -22,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,12 +46,14 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::net::UnixStream;
 use tokio::sync::{oneshot, watch};
+use tokio::time::MissedTickBehavior;
 
 use crate::caller;
 use crate::config::{self, Mode, Network, ServerConfig};
 use crate::internal::{
     self, ACCOUNT_HEADER, BOOT_HEADER, BootAnswer, CALL_HEADER, CALL_PATH, ENTRIES_HEADER, Empty,
-    INTERNAL_ANSWER_LIMIT, SetEgressCall, StateWire, StatesAnswer, StatesCall, SyncedCall,
+    INTERNAL_ANSWER_LIMIT, QUIET_PATH, QuietAnswer, SetEgressCall, StateWire, StatesAnswer,
+    StatesCall, SyncedCall,
 };
 use crate::names;
 use crate::service::ServiceError;
@@ -65,6 +69,11 @@ const WORKER_CALL_TIME: Duration = Duration::from_secs(60);
 const EXIT_WAIT: Duration = Duration::from_secs(30);
 /// The wait for the workers at a stop, inside the pod's 120 s grace.
 const STOP_WAIT: Duration = Duration::from_secs(100);
+/// The most time between two looks at the workers' quiet times; a quarter of the idle time if
+/// that is less.
+const LOOK_AT_MOST: Duration = Duration::from_secs(1);
+/// A worker's answer to a look at its quiet time.
+const QUIET_CALL_TIME: Duration = Duration::from_secs(2);
 /// The answer of a call that a worker that ended took with it.
 const RESTARTED: &str = "the account's worker restarted; try again";
 
@@ -144,6 +153,10 @@ struct Worker {
     start: u64,
     socket: PathBuf,
     started_at: SystemTime,
+    /// The calls sent to it whose answer's head has not come yet.
+    in_flight: usize,
+    /// The calls sent to it so far.
+    calls: u64,
 }
 
 #[derive(Default)]
@@ -383,6 +396,8 @@ pub struct Supervisor {
     /// The pod's boot id: a worker that starts again is not a new pod.
     boot: String,
     synced: AtomicBool,
+    /// `worker_idle_secs`.
+    idle: Duration,
     uids: Arc<Uids>,
     shared: Arc<Shared>,
     spawner: Spawner,
@@ -424,6 +439,7 @@ impl Supervisor {
             secret: Sha256::digest(secret.as_bytes()).into(),
             boot: names::random_hex(8),
             synced: AtomicBool::new(false),
+            idle: Duration::from_secs(sandboxes.worker_idle_secs),
             uids: Arc::new(uids),
             shared,
             spawner,
@@ -486,18 +502,20 @@ impl Supervisor {
         self.until(gone, EXIT_WAIT).await
     }
 
-    /// The worker of `account`, started if there is none. `stale` is a start whose worker a
-    /// call found gone. Before a start the account's last process ends (one gone stale, one
-    /// leaving, or one whose start was cut off), as the next one uses its folder.
-    async fn worker(&self, account: &str, stale: Option<u64>) -> Result<Worker, ServiceError> {
+    /// The worker of `account` for one call, started if there is none. `stale` is a start whose
+    /// worker a call found gone. Before a start the account's last process ends (one gone stale,
+    /// one leaving, or one whose start was cut off), as the next one uses its folder.
+    async fn worker(&self, account: &str, stale: Option<u64>) -> Result<Picked<'_>, ServiceError> {
         let gate = self.gate(account);
         let _starting = gate.lock().await;
         let holder = {
-            let state = self.table();
-            if let Some(worker) = state.workers.get(account)
+            let mut state = self.table();
+            if let Some(worker) = state.workers.get_mut(account)
                 && Some(worker.start) != stale
             {
-                return Ok(worker.clone());
+                worker.in_flight += 1;
+                worker.calls += 1;
+                return Ok(self.picked(account, worker.clone()));
             }
             state.holders.get(account).copied()
         };
@@ -508,11 +526,20 @@ impl Supervisor {
                 "the worker of account {account} (pid {pid}) did not end"
             )));
         }
-        self.start(account).await
+        let worker = self.start(account).await?;
+        Ok(self.picked(account, worker))
+    }
+
+    fn picked(&self, account: &str, worker: Worker) -> Picked<'_> {
+        Picked {
+            sup: self,
+            account: account.to_string(),
+            worker,
+        }
     }
 
     /// A new worker of `account`, under its gate: spawned, its first answer, then each list of
-    /// the account, before any call reaches it.
+    /// the account, before any call reaches it. It counts the call that started it in flight.
     async fn start(&self, account: &str) -> Result<Worker, ServiceError> {
         if self.table().stopping {
             return Err(ServiceError::ServerFull(
@@ -563,6 +590,8 @@ impl Supervisor {
                 start: state.starts,
                 socket,
                 started_at: SystemTime::now(),
+                in_flight: 1,
+                calls: 1,
             }
         };
         if let Err(why) = self.ready(&worker, account).await {
@@ -598,6 +627,27 @@ impl Supervisor {
             worker_call(worker, account, "set_egress", body).await?;
         }
         Ok(())
+    }
+
+    /// `account`'s worker leaves if it is still `seen`, with no call sent to it since and none in
+    /// flight: out of the table, so that calls wait for its end, then SIGTERM, which saves its
+    /// kept sandboxes. It holds its folder until it is reaped.
+    fn retire(&self, account: &str, seen: &Worker) {
+        let gate = self.gate(account);
+        let Ok(_retiring) = gate.try_lock() else {
+            return;
+        };
+        let mut state = self.table();
+        let unchanged = state
+            .workers
+            .get(account)
+            .is_some_and(|w| w.start == seen.start && w.calls == seen.calls && w.in_flight == 0);
+        if !unchanged || state.stopping {
+            return;
+        }
+        state.workers.remove(account);
+        drop(state);
+        self.spawner.signal(seen.pid, sys::SIGTERM);
     }
 
     fn synced_call(&self, body: &[u8]) -> Result<Response, ServiceError> {
@@ -651,11 +701,11 @@ impl Supervisor {
         let account = account_of(req.headers())?;
         let (parts, body) = req.into_parts();
         let mut stale = None;
-        let (worker, stream) = loop {
-            let worker = self.worker(&account, stale).await?;
-            match UnixStream::connect(&worker.socket).await {
-                Ok(stream) => break (worker, stream),
-                Err(_) if stale.is_none() => stale = Some(worker.start),
+        let (picked, stream) = loop {
+            let picked = self.worker(&account, stale).await?;
+            match UnixStream::connect(&picked.worker.socket).await {
+                Ok(stream) => break (picked, stream),
+                Err(_) if stale.is_none() => stale = Some(picked.worker.start),
                 Err(e) => {
                     return Err(ServiceError::Internal(format!(
                         "the new worker of account {account} took no call: {e}"
@@ -678,7 +728,11 @@ impl Supervisor {
         let to_worker = to_worker.body(body).map_err(|e| {
             ServiceError::Internal(format!("a call to a worker did not build: {e}"))
         })?;
-        let Ok(answer) = send(stream, to_worker).await else {
+        let sent = send(stream, to_worker).await;
+        // The answer's head came, or none will: the call is no longer in flight.
+        let pid = picked.worker.pid;
+        drop(picked);
+        let Ok(answer) = sent else {
             return Err(ServiceError::Busy(RESTARTED.into()));
         };
         let (parts, incoming) = answer.into_parts();
@@ -686,9 +740,8 @@ impl Supervisor {
         let length = length.and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         if length.is_none_or(|n| n > INTERNAL_ANSWER_LIMIT) {
             return Err(ServiceError::Internal(format!(
-                "the worker of account {account} (pid {}) answered {method} with {length:?} \
-                 bytes; at most {INTERNAL_ANSWER_LIMIT} are taken",
-                worker.pid
+                "the worker of account {account} (pid {pid}) answered {method} with {length:?} \
+                 bytes; at most {INTERNAL_ANSWER_LIMIT} are taken"
             )));
         }
         let mut resp = Response::new(Body::new(incoming));
@@ -734,6 +787,50 @@ impl Supervisor {
     }
 }
 
+/// A call's worker, counted in its `in_flight` until this drops: when the answer's head came,
+/// or when the call is dropped.
+struct Picked<'a> {
+    sup: &'a Supervisor,
+    account: String,
+    worker: Worker,
+}
+
+impl Drop for Picked<'_> {
+    fn drop(&mut self) {
+        let mut state = self.sup.table();
+        if let Some(w) = state.workers.get_mut(&self.account)
+            && w.start == self.worker.start
+        {
+            w.in_flight = w.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+/// Retires each worker that has been quiet for `idle`, looking every quarter of it, at most
+/// `LOOK_AT_MOST` apart, while the supervisor lasts.
+async fn retire_idle(sup: Weak<Supervisor>, idle: Duration) {
+    let mut every = tokio::time::interval((idle / 4).min(LOOK_AT_MOST));
+    every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let Some(sup) = sup.upgrade() else {
+            return;
+        };
+        let seen: Vec<(String, Worker)> = sup
+            .table()
+            .workers
+            .iter()
+            .filter(|(_, w)| w.in_flight == 0)
+            .map(|(account, w)| (account.clone(), w.clone()))
+            .collect();
+        for (account, worker) in seen {
+            if quiet_of(&worker, &account).await.is_ok_and(|q| q >= idle) {
+                sup.retire(&account, &worker);
+            }
+        }
+    }
+}
+
 /// The account a call is for, from its header.
 fn account_of(headers: &HeaderMap) -> Result<String, ServiceError> {
     let account = headers
@@ -773,16 +870,38 @@ async fn worker_call(
     method: &str,
     body: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    let req = HttpRequest::post(format!("{CALL_PATH}{method}"))
+        .header(HOST, "worker")
+        .header(ACCOUNT_HEADER, account)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .map_err(|e| e.to_string())?;
+    exchange(worker, req, method, WORKER_CALL_TIME).await
+}
+
+/// How long `worker` has been quiet, by its own answer.
+async fn quiet_of(worker: &Worker, account: &str) -> Result<Duration, String> {
+    let req = HttpRequest::get(QUIET_PATH)
+        .header(HOST, "worker")
+        .header(ACCOUNT_HEADER, account)
+        .body(Body::empty())
+        .map_err(|e| e.to_string())?;
+    let bytes = exchange(worker, req, "_quiet", QUIET_CALL_TIME).await?;
+    let answer: QuietAnswer = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    Ok(Duration::from_millis(answer.quiet_ms))
+}
+
+/// `req` on a new connection to `worker`, answered within `within`: the answer's body.
+async fn exchange(
+    worker: &Worker,
+    req: Request,
+    what: &str,
+    within: Duration,
+) -> Result<Vec<u8>, String> {
     let call = async {
         let stream = UnixStream::connect(&worker.socket)
             .await
             .map_err(|e| format!("{}: {e}", worker.socket.display()))?;
-        let req = HttpRequest::post(format!("{CALL_PATH}{method}"))
-            .header(HOST, "worker")
-            .header(ACCOUNT_HEADER, account)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(body))
-            .map_err(|e| e.to_string())?;
         let answer = send(stream, req).await.map_err(|e| e.to_string())?;
         let status = answer.status();
         let bytes = axum::body::to_bytes(Body::new(answer.into_body()), 1 << 20)
@@ -791,16 +910,16 @@ async fn worker_call(
         match status.is_success() {
             true => Ok(bytes.to_vec()),
             false => Err(format!(
-                "{method} answered {status}: {}",
+                "{what} answered {status}: {}",
                 String::from_utf8_lossy(&bytes)
             )),
         }
     };
-    match tokio::time::timeout(WORKER_CALL_TIME, call).await {
+    match tokio::time::timeout(within, call).await {
         Ok(done) => done,
         Err(_) => Err(format!(
-            "{method} had no answer within {} s",
-            WORKER_CALL_TIME.as_secs()
+            "{what} had no answer within {} s",
+            within.as_secs()
         )),
     }
 }
@@ -888,6 +1007,7 @@ where
     L: Listener,
     L::Addr: Debug,
 {
+    let retiring = tokio::spawn(retire_idle(Arc::downgrade(&sup), sup.idle));
     let stopping = sup.clone();
     let served = axum::serve(listener, sup.router())
         .with_graceful_shutdown(async move {
@@ -895,6 +1015,7 @@ where
             stopping.begin_stop();
         })
         .await;
+    retiring.abort();
     sup.finish_stop().await;
     served
 }

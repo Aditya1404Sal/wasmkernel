@@ -135,12 +135,14 @@ allow_unconfined = false
   call for another account with 403. Before a new worker's first call the supervisor sends it the
   latest list of each of the account's environments. `states` for an account with no running
   worker is the supervisor's answer, every name `suspended`, so no worker starts for it.
-- **A worker ends** once it has had no live sandbox for `worker_idle_secs` (suspended and kept
-  ones stay on disk for the next worker), or when it is killed. The next call of its account
-  starts another; a call that was running in it answers `409 busy` "the account's worker
-  restarted; try again", stored like any 409. Its temporary sandboxes went with it and answer
-  404; its kept ones restore from their last save. `GET /internal/v1/_workers` (with the secret)
-  lists `[{account, uid, pid, started_at}]`.
+- **A worker ends** when it has had no live sandbox and no call for `worker_idle_secs`
+  (suspended and kept ones stay on disk for the next worker): the supervisor, which counts each
+  worker's calls in flight, takes it out of its table and sends it SIGTERM. A call that comes
+  meanwhile waits for that end, then starts another worker. A worker also ends when it is
+  killed: the next call of its account starts another, and a call that was running in it answers
+  `409 busy` "the account's worker restarted; try again", stored like any 409. Its temporary
+  sandboxes went with it and answer 404; its kept ones restore from their last save.
+  `GET /internal/v1/_workers` (with the secret) lists `[{account, uid, pid, started_at}]`.
 - **A host that does not answer** makes the call `409 busy`, which is stored under its
   `Idempotency-Key`, so a retry never runs a command twice. `list` and `show` show its sandboxes
   as `suspended`.
