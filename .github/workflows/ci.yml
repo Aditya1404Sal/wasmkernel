@@ -8,7 +8,8 @@ name: ci
 
 on:
   pull_request:
-  # Main is checked once a night, not at each push: a run takes about 50 of the account's minutes.
+  # Main is checked once a night, not at each push: a run takes about 90 of the account's minutes
+  # (per architecture: crates 15-19, core 14-15, release 6-8, image 3-4).
   schedule:
     - cron: "47 21 * * *"
   workflow_dispatch:
@@ -187,20 +188,29 @@ jobs:
         run: >-
           scripts/check-tests.sh crates 2 --workspace --exclude wasmkernel-guest --exclude wasmkernel
           --all-features
-      # The confinement tests need root and no test files. Cargo builds them as the runner's user,
-      # so that no file of root's lands in target/ or ~/.cargo before the cache is saved.
+      # The confinement tests need root and no test files; with the test files, two real workers
+      # also run confined. Cargo builds both as the runner's user, so that no file of root's lands
+      # in target/ or ~/.cargo before the cache is saved.
       - name: confinement tests, as root
         if: matrix.part == 'crates' && !cancelled()
         timeout-minutes: 30
+        env:
+          HAVE_FILES: ${{ steps.files.outputs.have }}
         run: |
-          bin=$(cargo test -p wasmkernel-server --test confine --no-run \
+          built=$(cargo test -p wasmkernel-server --test confine --test workers --no-run \
             --message-format=json-render-diagnostics |
-            jq -r 'select(.reason == "compiler-artifact" and .target.name == "confine") | .executable // empty')
+            jq -r 'select(.reason == "compiler-artifact") | "\(.target.name) \(.executable // "")"')
+          bin=$(echo "$built" | awk '$1 == "confine" { print $2 }')
+          workers=$(echo "$built" | awk '$1 == "workers" { print $2 }')
           [ -n "$bin" ]
+          [ -n "$workers" ]
           # Each probe runs as a uid of its own, which must reach the binaries in the home folder.
           d=$(dirname "$bin")
           while [ "$d" != / ]; do sudo chmod o+x "$d"; d=$(dirname "$d"); done
           sudo -E "$bin" --ignored --test-threads=1
+          if [ "$HAVE_FILES" = true ]; then
+            sudo -E env WASMKERNEL_TEST_CONFINE=1 "$workers" --exact two_accounts_run_in_two_processes
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
