@@ -102,3 +102,22 @@ kubectl apply -k deploy/k8s
   no `emptyDir` is mounted.
 - The supervisor ends a worker after 10 minutes with no live sandbox and no call
   (`worker_idle_secs`).
+
+## Acceptance on a test cluster
+
+`acceptance/` checks the two-pod form on a one-node kind cluster, from two accounts in two
+workers to the network wall (the items are in `acceptance/run.sh`):
+
+```sh
+kind create cluster --name wk-accept --config deploy/acceptance/kind.yaml
+kind load docker-image wasmkernel-server:dev --name wk-accept
+sh deploy/acceptance/run.sh --context kind-wk-accept init
+kubectl --context kind-wk-accept apply -f deploy/k8s/namespace.yaml
+kubectl --context kind-wk-accept apply -k deploy/acceptance
+sh deploy/acceptance/run.sh --context kind-wk-accept
+```
+
+The overlay sizes the example for one machine and adds a plan with an open network for the
+network wall. `run.sh init` makes the test signer, the internal secret and the router's TLS pair
+in `acceptance/.signer/`, which git ignores. `run.sh` prints PASS or FAIL per item; its header
+lists what it needs and the variables it reads.
