@@ -304,6 +304,18 @@ jobs:
             kn exec sandboxes-0 -c sandboxes -- grep -E '^(NoNewPrivs|Seccomp):' /proc/self/status
             echo "== sandboxes log"; kn logs sandboxes-0 -c sandboxes --tail=200
             echo "== router log"; kn logs deployment/router --tail=200
+            # A pod that never starts says why only in its events and the node's runtime log.
+            echo "== sandboxes pod"; kn describe pod sandboxes-0
+            echo "== events"; kn get events --sort-by=.lastTimestamp
+            echo "== host: storage, user namespaces"
+            docker info --format '{{.Driver}} {{.DockerRootDir}}'
+            stat -f -c %T "$(docker info --format '{{.DockerRootDir}}')"
+            sysctl kernel.apparmor_restrict_unprivileged_userns user.max_user_namespaces
+            echo "== node: filesystems, runtime log"
+            docker exec wk-accept-control-plane sh -c \
+              'stat -f -c "%n %T" /var /var/lib/kubelet /var/lib/containerd
+               journalctl -u containerd -u kubelet --no-pager |
+                 grep -iE "sandboxes-0|userns|idmap|mapping" | tail -n 150'
           } > "$ART/facts.txt" 2>&1
           cp "$OUT"/calls.log "$OUT"/i6-* "$OUT"/i8-* "$ART"/ 2> /dev/null
           true
