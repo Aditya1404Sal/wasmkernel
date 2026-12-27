@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 unkernel contributors
 #
-# The checks of AGENTS.md that run on Linux. The native lane's machine tests and the timing tests need a
-# real arm64 Mac, so they are not here.
+# The checks of AGENTS.md that run on Linux, the confinement tests as root and the image of
+# deploy/Dockerfile. The native lane's machine tests and the timing tests need a real arm64 Mac, so
+# they are not here.
 name: ci
 
 on:
@@ -186,9 +187,40 @@ jobs:
         run: >-
           scripts/check-tests.sh crates 2 --workspace --exclude wasmkernel-guest --exclude wasmkernel
           --all-features
+      # The confinement tests need root and no test files. Cargo builds them as the runner's user,
+      # so that no file of root's lands in target/ or ~/.cargo before the cache is saved.
+      - name: confinement tests, as root
+        if: matrix.part == 'crates' && !cancelled()
+        timeout-minutes: 30
+        run: |
+          bin=$(cargo test -p wasmkernel-server --test confine --no-run \
+            --message-format=json-render-diagnostics |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "confine") | .executable // empty')
+          [ -n "$bin" ]
+          # Each probe runs as a uid of its own, which must reach the binaries in the home folder.
+          d=$(dirname "$bin")
+          while [ "$d" != / ]; do sudo chmod o+x "$d"; d=$(dirname "$d"); done
+          sudo -E "$bin" --ignored --test-threads=1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: logs-${{ matrix.part }}-${{ matrix.runner }}
           path: target/check-logs
           retention-days: 7
+
+  # The image of deploy/Dockerfile for the runner's architecture, kept on the runner.
+  image:
+    needs: new-commit
+    if: ${{ !failure() && !cancelled() && needs.new-commit.outputs.wanted != 'false' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: >-
+          docker buildx build --platform "linux/$(dpkg --print-architecture)" --load
+          -t wasmkernel-server:dev -f deploy/Dockerfile .
+      - run: docker run --rm wasmkernel-server:dev --version
