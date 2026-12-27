@@ -51,6 +51,12 @@ spec:
           ports:
             - name: internal
               containerPort: 7879
+          # Ready once the kernel cache is compiled and the port listens. No liveness probe: a
+          # TCP check cannot see a hung supervisor, and a restart ends every live sandbox.
+          readinessProbe:
+            tcpSocket:
+              port: internal
+            periodSeconds: 5
           securityContext:
             runAsUser: 0
             allowPrivilegeEscalation: false

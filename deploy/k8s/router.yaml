@@ -32,6 +32,8 @@ spec:
         app: router
     spec:
       automountServiceAccountToken: false
+      # The longest call of the default plans: a run of 1800 s, plus the router's 30 s margin.
+      terminationGracePeriodSeconds: 1830
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -47,6 +49,11 @@ spec:
           ports:
             - name: https
               containerPort: 7878
+          # Readiness only: a restart for a failed check would end the calls in flight.
+          readinessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 5
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

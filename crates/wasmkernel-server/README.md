@@ -168,9 +168,14 @@ doh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]  # default []: 
 - **A host that does not answer** makes the call `409 busy`, which is stored under its
   `Idempotency-Key`, so a retry never runs a command twice. `list` and `show` show its sandboxes
   as `suspended`.
-- **Stops.** A router stop leaves the sandboxes running. At SIGTERM a `sandboxes` process sends
-  SIGTERM to each worker and builder; each worker saves each running sandbox it knows as kept,
-  then stops, and the supervisor waits for them (up to 100 s, then kills the rest).
+- **Stops.** A router stop leaves the sandboxes running. At SIGTERM the router takes no new
+  connection and waits for the calls in flight. A keyed call that the router's end cuts (a crash
+  or a kill) runs on in its worker; before such a call is sent the router writes a marker beside
+  its idempotency entries, and at its next start each marker with no answer becomes the stored
+  answer `409 busy` "the router restarted during this call; it may have run". At SIGTERM a
+  `sandboxes` process sends SIGTERM to each worker and builder; each worker saves each running
+  sandbox it knows as kept, then stops. The supervisor waits for the calls in flight to end, then
+  up to 100 s for the workers, and kills those left.
 - **Confinement (Linux).** With `confine = true` the supervisor runs as uid 0 with only the
   `SETUID` and `SETGID` capabilities. It refuses to start (exit 2) when it is not uid 0, when
   `/proc/self/uid_map` does not map the builder's uid (`first_uid - 1`) and the last uid, when

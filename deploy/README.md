@@ -93,6 +93,12 @@ kubectl apply -k deploy/k8s
 - Spec 12 item 7: what the sandboxes pod asks of the cluster. It is the two capabilities `SETUID`
   and `SETGID`, `hostUsers: false` where the cluster supports it, and no other privilege. The
   operators decide whether their cluster grants these.
+- Probes: each pod has a TCP readiness probe on its port (7878, 7879), so a rollout waits for
+  the sandboxes supervisor to compile the kernel cache and listen. There is no liveness probe: a
+  TCP check cannot see a hung supervisor that still accepts, and a restart ends every account's
+  live sandboxes. The kubelet probes from the node, and whether the sandboxes policy, which takes
+  calls from the router only, lets that through is the CNI's choice (kindnet does); where it
+  does not, add an ingress rule for the nodes' addresses on 7879. Tune the probes as you need.
 - Pod Security: the namespace needs the `baseline` level. `restricted` refuses the sandboxes pod
   for its `SETUID` and `SETGID`; the router pod passes `restricted`.
 - `hostUsers: false` with a volume needs idmapped mounts in the runtime and the volume's file
@@ -105,9 +111,19 @@ kubectl apply -k deploy/k8s
 
 - A registry entry whose host is not in `[router.sandboxes]` (for example `local`, after a move
   from one-process mode) answers 500. Move or delete such entries.
-- A router restart or rollout leaves the sandboxes pod's sandboxes running. When the sandboxes
-  pod stops, the supervisor sends SIGTERM on to each worker, and each saves its running kept
-  sandboxes and exits; `terminationGracePeriodSeconds: 120` gives the saves time to finish.
+- A router restart or rollout leaves the sandboxes pod's sandboxes running. At SIGTERM the
+  router takes no new connection and waits for the calls in flight:
+  `terminationGracePeriodSeconds: 1830` covers the longest call of the default plans (a `run` of
+  1800 s and the router's 30 s margin). A call that the router's end cuts (a crash, a kill, a call
+  past the grace) goes on in its worker, and its answer is lost. Its retry under the same
+  `Idempotency-Key` answers the stored `409 busy` "the router restarted during this call; it may
+  have run" and runs nothing; a call without a key has no stored answer, so its retry runs it
+  again. With one replica and `Recreate`, a rollout has no router until the old one ends: a
+  shorter grace makes rollouts shorter, and the calls it cuts answer that 409.
+- When the sandboxes pod stops, the supervisor sends SIGTERM on to each worker and builder, and
+  each worker saves its running kept sandboxes and exits. The supervisor waits for the calls in
+  flight to end, then up to 100 s for the workers, and kills those left;
+  `terminationGracePeriodSeconds: 120` bounds the whole stop.
 - Both pods run with a read-only root file system. A run of the image under the same limits
   (no capability but SETUID and SETGID, no new privileges) wrote only to the state volume, so
   no `emptyDir` is mounted.
