@@ -5,7 +5,7 @@
 //! owner per (account, environment) in it, found by its owner key.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasmkernel_sandbox::{
-    Config, Error as LibError, HostLimits, Idle, IdleAction, KernelSet, Kernels, Owner, OwnerSpec,
-    Sandboxes,
+    Config, Egress, Error as LibError, HostLimits, Idle, IdleAction, KernelSet, Kernels, Owner,
+    OwnerSpec, Sandboxes,
 };
 
 use crate::caller;
@@ -72,6 +72,29 @@ impl ProfileKey {
         )
     }
 
+    /// The key whose `canonical` text is `text`.
+    pub fn from_canonical(text: &str) -> Option<ProfileKey> {
+        fn value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+            line.strip_prefix(name)?.strip_prefix(' ')
+        }
+        let lines: Vec<&str> = text.strip_suffix('\n')?.split('\n').collect();
+        let [template, cpus, memory, disk, set, engine] = lines.as_slice() else {
+            return None;
+        };
+        let key = ProfileKey {
+            template: value(template, "template")?.to_string(),
+            cpus: value(cpus, "cpus")?.parse().ok()?,
+            memory_mib: value(memory, "memory_mib")?.parse().ok()?,
+            disk_mib: value(disk, "disk_mib")?.parse().ok()?,
+            kernel_set: value(set, "kernel_set")?.to_string(),
+            cpu_engine: match value(engine, "cpu_engine")? {
+                "default" => CpuEngine::Default,
+                _ => return None,
+            },
+        };
+        (key.canonical() == text).then_some(key)
+    }
+
     /// The first 16 hex digits of the SHA-256 of `canonical`.
     pub fn id(&self) -> String {
         Sha256::digest(self.canonical().as_bytes())[..8]
@@ -79,6 +102,73 @@ impl ProfileKey {
             .map(|b| format!("{b:02x}"))
             .collect()
     }
+}
+
+/// The folders of a profile's library config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dirs {
+    pub save_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    /// None: the base is in `save_dir`.
+    pub base_dir: Option<PathBuf>,
+    pub build_base: bool,
+}
+
+/// Where a process's profiles get their bases and their compiled kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bases {
+    /// Each base is built into its profile's save folder; the cache is `<state_dir>/cache`.
+    Own,
+    /// A pod's `<state_dir>/shared`, which its supervisor fills: read only here.
+    Shared(PathBuf),
+}
+
+/// `<shared>/cache`, the compiled kernel the supervisor writes.
+pub fn shared_cache(shared: &Path) -> PathBuf {
+    shared.join("cache")
+}
+
+/// `<shared>/bases`, the library `base_dir` of the bases the supervisor installs.
+pub fn shared_bases(shared: &Path) -> PathBuf {
+    shared.join("bases")
+}
+
+/// The library config of the profile `key`, for a worker and for a builder alike.
+pub fn profile_config(
+    cfg: &ServerConfig,
+    key: &ProfileKey,
+    dirs: Dirs,
+    egress: Egress,
+) -> Result<Config, ServiceError> {
+    let dir = cfg.kernel_sets.get(&key.kernel_set).ok_or_else(|| {
+        ServiceError::Internal(format!(
+            "kernel set {} is not in the config",
+            key.kernel_set
+        ))
+    })?;
+    let set = KernelSet::from_dir(dir)
+        .map_err(|e| ServiceError::Internal(format!("kernel set {}: {e}", key.kernel_set)))?;
+    let prepare = cfg.templates.get(&key.template).ok_or_else(|| {
+        ServiceError::Internal(format!("template {} is not in the config", key.template))
+    })?;
+    Ok(Config {
+        kernels: Kernels::Set(set),
+        cpus: key.cpus,
+        memory_mib: key.memory_mib,
+        prepare: prepare.clone(),
+        save_dir: Some(dirs.save_dir),
+        base_dir: dirs.base_dir,
+        build_base: dirs.build_base,
+        cache_dir: Some(dirs.cache_dir),
+        egress,
+        limits: limits(cfg, key),
+        idle: Idle {
+            timeout: Some(IDLE_SUSPEND),
+            action: IdleAction::Suspend,
+        },
+        data_disk_mib: Some(key.disk_mib),
+        ..Config::default()
+    })
 }
 
 struct Profile {
@@ -144,6 +234,7 @@ enum Place {
 /// Every open profile of the service.
 pub struct Profiles {
     cfg: Arc<ServerConfig>,
+    bases: Bases,
     refusals: Refusals,
     table: EgressTable,
     clock: Arc<dyn Clock>,
@@ -181,12 +272,14 @@ impl Profiles {
     /// The egress policy of every profile reads `table` and records in `refusals`.
     pub fn new(
         cfg: Arc<ServerConfig>,
+        bases: Bases,
         refusals: Refusals,
         table: EgressTable,
         clock: Arc<dyn Clock>,
     ) -> Profiles {
         Profiles {
             cfg,
+            bases,
             refusals,
             table,
             clock,
@@ -289,34 +382,23 @@ impl Profiles {
 
     /// The library config of the profile `key`.
     pub(crate) fn config(&self, key: &ProfileKey) -> Result<Config, ServiceError> {
-        let cfg = &self.cfg;
-        let dir = cfg.kernel_sets.get(&key.kernel_set).ok_or_else(|| {
-            ServiceError::Internal(format!(
-                "kernel set {} is not in the config",
-                key.kernel_set
-            ))
-        })?;
-        let set = KernelSet::from_dir(dir)
-            .map_err(|e| ServiceError::Internal(format!("kernel set {}: {e}", key.kernel_set)))?;
-        let prepare = cfg.templates.get(&key.template).ok_or_else(|| {
-            ServiceError::Internal(format!("template {} is not in the config", key.template))
-        })?;
-        Ok(Config {
-            kernels: Kernels::Set(set),
-            cpus: key.cpus,
-            memory_mib: key.memory_mib,
-            prepare: prepare.clone(),
-            save_dir: Some(self.save_dir(key)),
-            cache_dir: Some(cfg.state_dir.join("cache")),
-            egress: egress::policy(Rule::new(self.table.clone()), self.refusals.clone()),
-            limits: limits(cfg, key),
-            idle: Idle {
-                timeout: Some(IDLE_SUSPEND),
-                action: IdleAction::Suspend,
+        let save_dir = self.save_dir(key);
+        let dirs = match &self.bases {
+            Bases::Own => Dirs {
+                save_dir,
+                cache_dir: self.cfg.state_dir.join("cache"),
+                base_dir: None,
+                build_base: true,
             },
-            data_disk_mib: Some(key.disk_mib),
-            ..Config::default()
-        })
+            Bases::Shared(shared) => Dirs {
+                save_dir,
+                cache_dir: shared_cache(shared),
+                base_dir: Some(shared_bases(shared)),
+                build_base: false,
+            },
+        };
+        let egress = egress::policy(Rule::new(self.table.clone()), self.refusals.clone());
+        profile_config(&self.cfg, key, dirs, egress)
     }
 
     /// Shuts down each profile that has had no live sandbox, no call in it and no `owner` call
@@ -452,6 +534,23 @@ mod tests {
         assert_ne!(other.id(), k.id());
     }
 
+    #[test]
+    fn a_key_comes_back_from_its_canonical_text() {
+        let k = key();
+        assert_eq!(ProfileKey::from_canonical(&k.canonical()), Some(k.clone()));
+        let text = k.canonical();
+        for bad in [
+            text.trim_end(),
+            &text.replace("cpus 2", "cpus two"),
+            &text.replace("cpu_engine default", "cpu_engine lane"),
+            &format!("{text}extra 1\n"),
+            &text.replace("cpus 2", "cpus 02"),
+            "",
+        ] {
+            assert_eq!(ProfileKey::from_canonical(bad), None, "{bad:?}");
+        }
+    }
+
     /// A set folder's layout, which `KernelSet::from_dir` accepts; its files are empty.
     fn fake_set(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
@@ -475,17 +574,32 @@ mod tests {
         cfg.state_dir = tmp.join("state");
         cfg.kernel_sets
             .insert(cfg.kernel_set.clone(), tmp.join("set"));
-        let profiles = Profiles::new(
-            Arc::new(cfg.clone()),
-            Refusals::new(),
-            EgressTable::new(),
-            Arc::new(SystemClock),
-        );
+        let with = |bases: Bases| {
+            Profiles::new(
+                Arc::new(cfg.clone()),
+                bases,
+                Refusals::new(),
+                EgressTable::new(),
+                Arc::new(SystemClock),
+            )
+        };
+        let profiles = with(Bases::Own);
         let k = key();
         let c = profiles.config(&k).unwrap();
         let saves = tmp.join("state/profiles").join(k.id()).join("saves");
         assert_eq!(c.save_dir.as_deref(), Some(saves.as_path()));
         assert_eq!(c.cache_dir, Some(tmp.join("state/cache")));
+        assert_eq!((c.base_dir.as_deref(), c.build_base), (None, true));
+        // A worker's: the pod's shared cache and bases, which it only reads.
+        let shared = with(Bases::Shared(tmp.join("pod/shared")));
+        let w = shared.config(&k).unwrap();
+        assert_eq!(w.save_dir, c.save_dir);
+        assert_eq!(w.cache_dir, Some(tmp.join("pod/shared/cache")));
+        let bases = tmp.join("pod/shared/bases");
+        assert_eq!(
+            (w.base_dir.as_deref(), w.build_base),
+            (Some(&*bases), false)
+        );
         assert_eq!(
             (c.cpus, c.memory_mib, c.data_disk_mib),
             (2, 1024, Some(2048))

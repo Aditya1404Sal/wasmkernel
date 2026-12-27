@@ -3,7 +3,8 @@
 
 //! `wasmkernel-server worker`: the sandboxes of one account, in a process of its own that the
 //! supervisor started. It serves the internal API on the listener the supervisor handed it as
-//! fd 3, over its own `LocalMachines` in `<state_dir>/workers/<uid>/`, for its account only, and
+//! fd 3, over its own `LocalMachines` in `<state_dir>/workers/<uid>/`, for its account only, with
+//! the bases and the kernel cache of `<state_dir>/shared/`, which it only reads, and
 //! answers `GET /internal/v1/_quiet` with how long it has had no live sandbox and no call. At
 //! SIGTERM, which the supervisor also sends once it has been quiet for `worker_idle_secs`, it
 //! saves its running sandboxes known as kept, shuts its profiles down and ends; suspended and
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::bases;
 use crate::clock::SystemClock;
 use crate::config::{Mode, ServerConfig};
 use crate::internal::{self, InternalApi};
@@ -44,10 +46,12 @@ pub async fn run(args: WorkerArgs) -> Result<(), StartError> {
     let folder = cfg.state_dir.join("workers").join(args.uid.to_string());
     own_folder(&folder).map_err(StartError::Refused)?;
     let listener = take_listener(args.socket_fd).map_err(StartError::Refused)?;
+    let shared = bases::shared_dir(&cfg.state_dir);
     cfg.state_dir = folder;
     let cfg = Arc::new(cfg);
-    let started =
-        tokio::task::spawn_blocking(move || LocalMachines::start(cfg, Arc::new(SystemClock)));
+    let started = tokio::task::spawn_blocking(move || {
+        LocalMachines::start_shared(cfg, Arc::new(SystemClock), shared)
+    });
     let local = Arc::new(
         started
             .await

@@ -460,6 +460,7 @@ pub fn error_kind(e: &ServiceError) -> (StatusCode, &'static str, String) {
         E::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         E::Ended(_) => (StatusCode::GONE, "ended"),
         E::NewBoot(_) => (StatusCode::SERVICE_UNAVAILABLE, "new-boot"),
+        E::NoBase(_) => (StatusCode::SERVICE_UNAVAILABLE, "no-base"),
         E::OverCap(s) | E::OutOfRange(s) | E::UnknownTemplate(s) => {
             let detail = format!("a settings error reached the sandbox host: {s}");
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal", detail);
@@ -480,7 +481,8 @@ pub fn error_kind(e: &ServiceError) -> (StatusCode, &'static str, String) {
         | E::BadArchive(t)
         | E::Internal(t)
         | E::Ended(t)
-        | E::NewBoot(t) => t.clone(),
+        | E::NewBoot(t)
+        | E::NoBase(t) => t.clone(),
         E::OverCap(_) | E::OutOfRange(_) | E::UnknownTemplate(_) => String::new(),
     };
     (status, kind, message)
@@ -504,6 +506,7 @@ pub fn error_of(host: &str, kind: &str, message: String) -> ServiceError {
         "bad-archive" => E::BadArchive(message),
         "ended" => E::Ended(message),
         "new-boot" => E::NewBoot(host.to_string()),
+        "no-base" => E::NoBase(message),
         "internal" => E::Internal(format!("the sandbox host {host}: {message}")),
         other => E::Internal(format!(
             "the sandbox host {host} answered {other}: {message}"
@@ -933,6 +936,7 @@ mod tests {
             ServiceError::OverLimit(s("k")),
             ServiceError::BadArchive(s("l")),
             ServiceError::Ended(s("m")),
+            ServiceError::NoBase(s("template minimal\n")),
         ];
         for e in cases {
             let (_, kind, message) = error_kind(&e);

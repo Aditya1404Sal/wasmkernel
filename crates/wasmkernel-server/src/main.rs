@@ -19,11 +19,14 @@ use std::sync::Arc;
 use axum::serve::Listener;
 use tokio::net::TcpListener;
 use wasmkernel_server::auth::Auth;
+use wasmkernel_server::b64;
+use wasmkernel_server::bases::{self, BuilderArgs};
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::{self, Mode, Network, ServerConfig};
 use wasmkernel_server::http;
 use wasmkernel_server::lifetime::{self, Ticks};
 use wasmkernel_server::machines::Machines;
+use wasmkernel_server::profiles::ProfileKey;
 use wasmkernel_server::remote::RemoteMachines;
 use wasmkernel_server::service::Service;
 use wasmkernel_server::supervisor::{self, StartError, Supervisor, WORKER_SOCKET_FD};
@@ -33,6 +36,7 @@ use wasmkernel_server::worker::{self, WorkerArgs};
 
 const USAGE: &str = "usage: wasmkernel-server [router | sandboxes] --config PATH
        wasmkernel-server worker --config PATH --account A --uid N --socket-fd 3
+       wasmkernel-server builder --config PATH --profile KEY --out DIR
        wasmkernel-server test-signer init --dir D
        wasmkernel-server test-signer token --dir D --account A --environment E [--plan P] \
 [--hosts h1,h2] [--network mirrors|open] [--ttl-secs N] [--aud X] [--iss X] [--tool X] [--sub X]
@@ -41,13 +45,15 @@ const USAGE: &str = "usage: wasmkernel-server [router | sandboxes] --config PATH
 With no mode, one process serves the API and runs the sandboxes. router serves the API and sends
 each sandbox call to the hosts of [router.sandboxes]; sandboxes runs the sandboxes for a router,
 on [sandboxes] listen, each account's in a worker process of its own, which it starts as worker
-with the account's listener as fd 3.";
+with the account's listener as fd 3. It starts builder to build the base of a profile (KEY: the
+base64 of its canonical text) in DIR.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Serve(Mode, PathBuf),
     Worker(WorkerArgs),
+    Builder(BuilderArgs),
     TestSigner(Vec<String>),
     Help,
     Version,
@@ -61,6 +67,7 @@ fn command(args: &[String]) -> Result<Command, CliError> {
     let (mode, rest) = match args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
         Some(("test-signer", rest)) => return Ok(Command::TestSigner(rest.to_vec())),
         Some(("worker", rest)) => return worker_args(rest).map(Command::Worker),
+        Some(("builder", rest)) => return builder_args(rest).map(Command::Builder),
         Some(("--help" | "-h", [])) => return Ok(Command::Help),
         Some(("--version", [])) => return Ok(Command::Version),
         Some(("router", rest)) => (Mode::Router, rest),
@@ -91,6 +98,21 @@ fn worker_args(args: &[String]) -> Result<WorkerArgs, CliError> {
         account: need(&f, "account")?.to_string(),
         uid: number("uid")?,
         socket_fd: socket_fd as i32,
+    })
+}
+
+/// A builder's flags, all three needed; `--profile` is the base64 of a canonical profile key.
+fn builder_args(args: &[String]) -> Result<BuilderArgs, CliError> {
+    let f = flags(args, &["config", "profile", "out"])?;
+    let text = need(&f, "profile")?;
+    let key = b64::decode(text)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|canonical| ProfileKey::from_canonical(&canonical))
+        .ok_or_else(|| usage(format!("--profile {text}: not the base64 of a profile key")))?;
+    Ok(BuilderArgs {
+        config: PathBuf::from(need(&f, "config")?),
+        profile: key,
+        out: PathBuf::from(need(&f, "out")?),
     })
 }
 
@@ -131,6 +153,15 @@ async fn main() -> ExitCode {
             }
         },
         Ok(Command::Worker(args)) => exit_on(worker::run(args).await),
+        Ok(Command::Builder(args)) => {
+            match tokio::task::spawn_blocking(move || bases::builder(&args)).await {
+                Ok(code) => ExitCode::from(code),
+                Err(e) => {
+                    eprintln!("the builder failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(Command::Serve(Mode::Sandboxes, path)) => exit_on(serve_sandboxes(&path).await),
         Ok(Command::Serve(mode, path)) => match serve(mode, &path).await {
             Ok(()) => ExitCode::SUCCESS,
@@ -222,7 +253,11 @@ where
 async fn serve_sandboxes(path: &Path) -> Result<(), StartError> {
     let exe = std::env::current_exe()
         .map_err(|e| StartError::Failed(format!("cannot find this program's file: {e}")))?;
-    let sup = Supervisor::new(path, exe)?;
+    let path = path.to_path_buf();
+    // The kernel compiles before the start: off the async threads.
+    let sup = tokio::task::spawn_blocking(move || Supervisor::new(&path, exe))
+        .await
+        .map_err(|e| StartError::Failed(format!("the supervisor did not start: {e}")))??;
     let cfg = sup.config();
     let tcp = bind(&cfg.listen).await.map_err(StartError::Failed)?;
     let first = cfg.sandboxes.as_ref().map_or(0, |s| s.first_uid);
@@ -366,6 +401,7 @@ mod tests {
     use super::*;
     use std::time::SystemTime;
     use wasmkernel_server::config::{JwksSource, TokensConfig};
+    use wasmkernel_server::profiles::CpuEngine;
     use wasmkernel_server::token::TokenVerifier;
 
     fn run(args: &[&str]) -> Result<String, CliError> {
@@ -493,6 +529,31 @@ mod tests {
             socket_fd: 3,
         };
         assert_eq!(worker, Ok(Command::Worker(args)));
+        let key = ProfileKey {
+            template: "python".into(),
+            cpus: 2,
+            memory_mib: 512,
+            disk_mib: 1024,
+            kernel_set: "d972500-d7.1".into(),
+            cpu_engine: CpuEngine::Default,
+        };
+        let profile = b64::encode(key.canonical().as_bytes());
+        let builder = [
+            "builder",
+            "--config",
+            "s.toml",
+            "--profile",
+            &profile,
+            "--out",
+            "o",
+        ];
+        let not_a_key = b64::encode(b"template python\n");
+        let args = BuilderArgs {
+            config: PathBuf::from("s.toml"),
+            profile: key,
+            out: PathBuf::from("o"),
+        };
+        assert_eq!(parse(&builder), Ok(Command::Builder(args)));
         let signer = parse(&["test-signer", "init", "--dir", "d"]);
         assert_eq!(
             signer,
@@ -533,6 +594,17 @@ mod tests {
                 "--socket-fd",
                 "0",
             ],
+            vec!["builder", "--config", "c", "--profile", &profile],
+            vec!["builder", "--config", "c", "--profile", "%%", "--out", "o"],
+            vec![
+                "builder",
+                "--config",
+                "c",
+                "--profile",
+                &not_a_key,
+                "--out",
+                "o",
+            ],
         ] {
             let e = parse(&args).unwrap_err();
             assert!(matches!(e, CliError::Usage(_)), "{args:?}: {e:?}");
@@ -542,6 +614,8 @@ mod tests {
             "sandboxes",
             "worker",
             "--socket-fd 3",
+            "builder",
+            "--profile",
             "test-signer",
             "--help",
             "--version",

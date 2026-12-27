@@ -219,7 +219,7 @@ impl From<ServiceError> for ApiError {
                 eprintln!("wasmkernel-server: internal error: {detail}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
             }
-            E::Ended(_) | E::NewBoot(_) => {
+            E::Ended(_) | E::NewBoot(_) | E::NoBase(_) => {
                 // Answers from the machines that the service handles: never expected here.
                 eprintln!("wasmkernel-server: internal error: {e:?} reached the API");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
@@ -785,9 +785,13 @@ mod tests {
             // The machines' own answers, which the service handles, are a 500 if one comes here.
             (ServiceError::Ended(s("x")), 500, "internal"),
             (ServiceError::NewBoot(s("x")), 500, "internal"),
+            (ServiceError::NoBase(s("x")), 500, "internal"),
         ];
         for (e, status, kind) in cases {
-            let generic = matches!(e, ServiceError::Ended(_) | ServiceError::NewBoot(_));
+            let generic = matches!(
+                e,
+                ServiceError::Ended(_) | ServiceError::NewBoot(_) | ServiceError::NoBase(_)
+            );
             let a = ApiError::from(e);
             assert_eq!((a.status.as_u16(), a.kind), (status, kind));
             if generic {

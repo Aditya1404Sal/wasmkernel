@@ -6,6 +6,7 @@
 pub mod archive;
 pub mod auth;
 pub mod b64;
+pub mod bases;
 pub mod caller;
 pub mod clock;
 pub mod config;
@@ -27,6 +28,8 @@ pub mod remote;
 pub mod service;
 pub mod settings;
 pub mod supervisor;
+#[doc(hidden)]
+pub mod testing;
 pub mod testsigner;
 pub mod tls;
 pub mod token;

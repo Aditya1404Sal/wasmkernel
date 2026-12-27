@@ -7,24 +7,28 @@
 //! `set_egress` and `synced` itself and holds the sync gate; it proxies every other call, by its
 //! account header, to that account's worker, over a Unix socket in a folder only it can reach.
 //! It ends a worker that has been quiet for `worker_idle_secs` with no call in flight; a call
-//! that comes meanwhile waits for that end and starts another. One thread, as long-lived as the
-//! supervisor, spawns and reaps the workers.
+//! that comes meanwhile waits for that end and starts another. At its start it compiles the
+//! shared kernel cache, then builds the bases of `warm_profiles`; a worker's `start` that finds
+//! no base has its profile's built by a `wasmkernel-server builder` process and is sent again,
+//! once (`bases`). One thread, as long-lived as the supervisor, spawns and reaps the workers and
+//! the builders.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::{self, Debug};
 use std::fs::{self, Permissions};
 use std::future::Future;
-use std::io;
+use std::io::{self, BufRead, BufReader};
+use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,18 +48,22 @@ use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::net::UnixStream;
+use tokio::io::unix::AsyncFd;
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
+use crate::b64;
+use crate::bases::{self, Builds, Report};
 use crate::caller;
 use crate::config::{self, Mode, Network, ServerConfig};
 use crate::internal::{
     self, ACCOUNT_HEADER, BOOT_HEADER, BootAnswer, CALL_HEADER, CALL_PATH, ENTRIES_HEADER, Empty,
-    INTERNAL_ANSWER_LIMIT, QUIET_PATH, QuietAnswer, SetEgressCall, StateWire, StatesAnswer,
-    StatesCall, SyncedCall,
+    ErrorAnswer, INTERNAL_ANSWER_LIMIT, QUIET_PATH, QuietAnswer, SetEgressCall, StateWire,
+    StatesAnswer, StatesCall, SyncedCall,
 };
 use crate::names;
+use crate::profiles::{self, ProfileKey};
 use crate::service::ServiceError;
 use crate::uids::Uids;
 
@@ -144,6 +152,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// macOS gives a new socket close-on-exec only after it exists, so a spawn in between would hand
+/// it to the child: a spawn holds this for writing, the making of a socket for reading. Linux
+/// makes every fd with close-on-exec at once.
+static FDS: RwLock<()> = RwLock::new(());
+
+/// While a socket is made.
+fn making_fds() -> Option<RwLockReadGuard<'static, ()>> {
+    cfg!(target_os = "macos").then(|| FDS.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// While a child is spawned.
+fn spawning() -> Option<RwLockWriteGuard<'static, ()>> {
+    cfg!(target_os = "macos").then(|| FDS.write().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// A worker that answered its first call and took every list of its account.
 #[derive(Debug, Clone)]
 struct Worker {
@@ -170,6 +193,8 @@ struct Table {
     gates: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// The latest list of each owner key.
     egress: BTreeMap<String, (Network, Vec<String>)>,
+    /// The builder processes from their spawn until they are reaped.
+    builders: HashSet<u32>,
     stopping: bool,
     starts: u64,
 }
@@ -184,6 +209,8 @@ struct Shared {
 impl Shared {
     fn exited(&self, pid: u32, status: ExitStatus) {
         let mut state = lock(&self.table);
+        // A builder's end is in its report, which its build logs.
+        let builder = state.builders.remove(&pid);
         let account = state
             .holders
             .iter()
@@ -196,7 +223,7 @@ impl Shared {
             }
         }
         drop(state);
-        if !status.success() {
+        if !status.success() && !builder {
             let whose = account.map_or_else(String::new, |a| format!(" of account {a}"));
             eprintln!("wasmkernel-server: the worker{whose} (pid {pid}) ended: {status}");
         }
@@ -214,7 +241,20 @@ enum Order {
         orders: mpsc::Sender<Order>,
         done: oneshot::Sender<io::Result<Spawned>>,
     },
+    /// A builder with `args`, its stdin and stdout piped.
+    Build {
+        args: Vec<OsString>,
+        done: oneshot::Sender<io::Result<Builder>>,
+    },
     Signal(u32, i32),
+}
+
+/// A spawned builder: its stdout carries its report, and the close of its stdin tells it that
+/// its base is installed.
+struct Builder {
+    pid: u32,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
 }
 
 /// A spawned worker that no start has claimed yet: it gets SIGKILL when this drops, also unread
@@ -276,9 +316,25 @@ impl Spawner {
             .map_err(|_| io::Error::other("the spawner thread ended"))?
     }
 
+    /// A builder with `args`.
+    async fn build(&self, args: Vec<OsString>) -> io::Result<Builder> {
+        let (done, built) = oneshot::channel();
+        self.orders
+            .send(Order::Build { args, done })
+            .map_err(|_| io::Error::other("the spawner thread ended"))?;
+        built
+            .await
+            .map_err(|_| io::Error::other("the spawner thread ended"))?
+    }
+
     /// `sig` to `pid` if it is a child not yet reaped, so its pid is not another process's.
     fn signal(&self, pid: u32, sig: i32) {
-        let _ = self.orders.send(Order::Signal(pid, sig));
+        if self.orders.send(Order::Signal(pid, sig)).is_err() {
+            eprintln!(
+                "wasmkernel-server: warning: signal {sig} to pid {pid} was not sent: the spawner \
+                 thread ended"
+            );
+        }
     }
 }
 
@@ -304,8 +360,28 @@ fn spawner(exe: &Path, orders: &mpsc::Receiver<Order>, shared: &Shared) {
                         orders,
                     }
                 });
-                // A start already gone drops the answer, and with it the child, killed.
-                drop(done.send(spawned));
+                // A start already gone: its child ends before the next order, so that no later
+                // start of the account runs beside it.
+                if let Err(Ok(mut lost)) = done.send(spawned) {
+                    lost.claimed = true;
+                    end_now(&mut children, lost.pid, shared);
+                }
+            }
+            Ok(Order::Build { args, done }) => {
+                let built = spawn_builder(exe, &args).map(|mut child| {
+                    let pid = child.id();
+                    lock(&shared.table).builders.insert(pid);
+                    let builder = Builder {
+                        pid,
+                        stdin: child.stdin.take(),
+                        stdout: child.stdout.take(),
+                    };
+                    children.push(child);
+                    builder
+                });
+                if let Err(Ok(lost)) = done.send(built) {
+                    end_now(&mut children, lost.pid, shared);
+                }
             }
             Ok(Order::Signal(pid, sig)) => {
                 if children.iter().any(|c| c.id() == pid)
@@ -337,6 +413,25 @@ fn spawner(exe: &Path, orders: &mpsc::Receiver<Order>, shared: &Shared) {
     }
 }
 
+/// Kills and reaps the child `pid` at once.
+fn end_now(children: &mut Vec<Child>, pid: u32, shared: &Shared) {
+    if let Some(i) = children.iter().position(|c| c.id() == pid) {
+        let mut child = children.swap_remove(i);
+        let _ = child.kill();
+        if let Ok(status) = child.wait() {
+            shared.exited(pid, status);
+        }
+    }
+}
+
+/// `exe` with `args`, its stdin and stdout piped.
+fn spawn_builder(exe: &Path, args: &[OsString]) -> io::Result<Child> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let _spawning = spawning();
+    cmd.spawn()
+}
+
 /// `exe` with `args`, `listener` as its fd 3; the parent's copy closes on return.
 fn spawn(exe: &Path, args: &[OsString], listener: StdUnixListener) -> io::Result<Child> {
     // A dup2 onto its own number would keep close-on-exec, so fd 3 itself is never handed over.
@@ -352,6 +447,7 @@ fn spawn(exe: &Path, args: &[OsString], listener: StdUnixListener) -> io::Result
     unsafe {
         cmd.pre_exec(move || sys::dup_onto(fd, WORKER_SOCKET_FD));
     }
+    let _spawning = spawning();
     cmd.spawn()
 }
 
@@ -401,12 +497,16 @@ pub struct Supervisor {
     uids: Arc<Uids>,
     shared: Arc<Shared>,
     spawner: Spawner,
+    /// `<state_dir>/shared`: the kernel cache and the bases that workers read.
+    shared_dir: PathBuf,
+    builds: Arc<Builds>,
 }
 
 impl Supervisor {
-    /// The supervisor of the sandboxes config at `config`, whose workers run `exe`. It makes
-    /// `<state_dir>/workers` and `builds` (mode 1733: others may make a folder there, not list
-    /// it) and `run` (0700, the workers' sockets).
+    /// The supervisor of the sandboxes config at `config`, whose workers and builders run `exe`.
+    /// It makes `<state_dir>/workers` and `builds` (mode 1733: others may make a folder there,
+    /// not list it) and `run` (0700, the workers' sockets), and compiles the kernel cache in
+    /// `shared/cache`: a kernel of the config's own set that does not compile fails the start.
     pub fn new(config: &Path, exe: PathBuf) -> Result<Arc<Supervisor>, StartError> {
         let failed = |e: String| StartError::Failed(e);
         let cfg =
@@ -427,6 +527,8 @@ impl Supervisor {
         folder(&state_dir.join("run"), 0o700).map_err(failed)?;
         let uids =
             Uids::load(state_dir, sandboxes.first_uid, sandboxes.uid_count).map_err(failed)?;
+        let shared_dir = bases::shared_dir(state_dir);
+        bases::precompile(&cfg, &shared_dir).map_err(failed)?;
         let shared = Arc::new(Shared {
             table: Mutex::new(Table::default()),
             exits: watch::Sender::new(0),
@@ -443,12 +545,19 @@ impl Supervisor {
             uids: Arc::new(uids),
             shared,
             spawner,
+            shared_dir,
+            builds: Arc::new(Builds::default()),
         }))
     }
 
     /// The config it was started with.
     pub fn config(&self) -> &ServerConfig {
         &self.cfg
+    }
+
+    /// The bases its builders built so far.
+    pub fn builds(&self) -> u64 {
+        self.builds.built()
     }
 
     fn router(self: &Arc<Self>) -> Router {
@@ -492,9 +601,12 @@ impl Supervisor {
         }
     }
 
-    /// Waits for `pid`'s exit, killing it if it does not end in time: whether it ended.
+    /// Waits for the exit of `pid`, a worker or a builder, killing it if it does not end in time:
+    /// whether it ended.
     async fn ended(&self, pid: u32) -> bool {
-        let gone = |state: &Table| !state.holders.values().any(|p| *p == pid);
+        let gone = |state: &Table| {
+            !state.holders.values().any(|p| *p == pid) && !state.builders.contains(&pid)
+        };
         if self.until(gone, EXIT_WAIT).await {
             return true;
         }
@@ -562,8 +674,10 @@ impl Supervisor {
         {
             return Err(not_started(format!("{}: {e}", socket.display())));
         }
-        let listener = StdUnixListener::bind(&socket)
-            .map_err(|e| not_started(format!("{}: {e}", socket.display())))?;
+        let made = making_fds();
+        let listener = StdUnixListener::bind(&socket);
+        drop(made);
+        let listener = listener.map_err(|e| not_started(format!("{}: {e}", socket.display())))?;
         let args: Vec<OsString> = vec![
             "worker".into(),
             "--config".into(),
@@ -679,13 +793,24 @@ impl Supervisor {
         json_answer(&Empty {})
     }
 
-    /// An account with no running worker has nothing live: every name rests on disk.
+    /// Through the account's running worker, in flight from before its body comes; an account
+    /// with none has nothing live, as every name rests on disk, and no worker starts for it.
     async fn states(&self, req: Request) -> Result<Response, ServiceError> {
         let account = account_of(req.headers())?;
-        if self.running(&account).is_some() {
-            return self.proxy("states", req).await;
-        }
         let (parts, body) = req.into_parts();
+        let running = self.table().workers.get_mut(&account).map(|worker| {
+            worker.in_flight += 1;
+            worker.calls += 1;
+            worker.clone()
+        });
+        if let Some(worker) = running {
+            let picked = self.picked(&account, worker);
+            if let Ok(stream) = connect(&picked.worker.socket).await {
+                return self
+                    .forward("states", &parts.headers, body, picked, stream)
+                    .await;
+            }
+        }
         let body = read_body(body).await?;
         let c: StatesCall = internal::parse(&body, "body")?;
         internal::check_account(&parts.headers, &c.at.owner_key)?;
@@ -694,16 +819,137 @@ impl Supervisor {
         })
     }
 
-    /// `method` on the worker of the call's account, its body and answer streamed. A worker
-    /// found gone before the call reached it is started again; one that ends during the call
-    /// makes it `Busy`, which the router stores, as the call may have run.
-    async fn proxy(&self, method: &str, req: Request) -> Result<Response, ServiceError> {
-        let account = account_of(req.headers())?;
+    /// `start`, whose small body is kept: a worker that finds no base for its profile answers
+    /// `no-base` with the profile, whose base a builder then builds before the one resend.
+    async fn start_call(self: &Arc<Self>, req: Request) -> Result<Response, ServiceError> {
         let (parts, body) = req.into_parts();
+        let body = read_body(body).await?;
+        let first = self
+            .proxy("start", &parts.headers, Body::from(body.clone()))
+            .await?;
+        let profile = match no_base(first).await? {
+            Ok(answer) => return Ok(answer),
+            Err(profile) => profile,
+        };
+        let key = ProfileKey::from_canonical(&profile).ok_or_else(|| {
+            ServiceError::Internal(format!("a worker answered no-base for {profile:?}"))
+        })?;
+        self.build_base(&key).await?;
+        let again = self
+            .proxy("start", &parts.headers, Body::from(body))
+            .await?;
+        match no_base(again).await? {
+            Ok(answer) => Ok(answer),
+            Err(_) => Err(ServiceError::Internal(format!(
+                "profile {} had no base after its build",
+                key.id()
+            ))),
+        }
+    }
+
+    /// The base of `key` in `shared/bases`, by one builder however many calls wait for it.
+    async fn build_base(self: &Arc<Self>, key: &ProfileKey) -> Result<(), ServiceError> {
+        let (sup, k) = (self.clone(), key.clone());
+        self.builds
+            .once(key.id(), async move { sup.run_build(&k).await })
+            .await
+    }
+
+    /// A builder for `key`, its report, the install of what it built, then its end.
+    async fn run_build(&self, key: &ProfileKey) -> Result<(), ServiceError> {
+        if self.table().stopping {
+            return Err(ServiceError::ServerFull(
+                "the sandboxes are stopping".into(),
+            ));
+        }
+        let failed = |why: String| {
+            ServiceError::Internal(format!("the base of profile {}: {why}", key.id()))
+        };
+        let out = bases::build_dir(&self.cfg.state_dir, key);
+        let args: Vec<OsString> = vec![
+            "builder".into(),
+            "--config".into(),
+            self.config.clone().into(),
+            "--profile".into(),
+            b64::encode(key.canonical().as_bytes()).into(),
+            "--out".into(),
+            out.clone().into(),
+        ];
+        let mut builder = self
+            .spawner
+            .build(args)
+            .await
+            .map_err(|e| failed(format!("no builder: {e}")))?;
+        let stdout = builder.stdout.take();
+        let report = tokio::task::spawn_blocking(move || read_report(stdout))
+            .await
+            .map_err(|e| failed(e.to_string()))
+            .and_then(|r| r.map_err(failed));
+        let done = match report {
+            Ok(Report::Present) => Ok(()),
+            Ok(Report::Built) => {
+                self.builds.count_built();
+                let (builds, bases) = (
+                    self.builds.clone(),
+                    profiles::shared_bases(&self.shared_dir),
+                );
+                let installed = tokio::task::spawn_blocking(move || {
+                    let _one = lock(&builds.installing);
+                    bases::install(&out, &bases)
+                })
+                .await
+                .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+                match installed {
+                    Ok(()) => Ok(()),
+                    Err(e) if bases::no_space(&e) => {
+                        eprintln!(
+                            "wasmkernel-server: the base of profile {} was not installed: {e}",
+                            key.id()
+                        );
+                        Err(ServiceError::ServerFull(bases::NO_SPACE.into()))
+                    }
+                    Err(e) => Err(failed(format!("not installed: {e}"))),
+                }
+            }
+            Ok(Report::Failed {
+                no_space: true,
+                message,
+            }) => {
+                eprintln!(
+                    "wasmkernel-server: the base of profile {} was not built: {message}",
+                    key.id()
+                );
+                Err(ServiceError::ServerFull(bases::NO_SPACE.into()))
+            }
+            Ok(Report::Failed { message, .. }) => Err(failed(format!("not built: {message}"))),
+            Err(e) => Err(e),
+        };
+        // The close of its stdin: the builder removes its folder and ends.
+        drop(builder.stdin.take());
+        if !self.ended(builder.pid).await {
+            eprintln!(
+                "wasmkernel-server: warning: the builder of profile {} (pid {}) did not end",
+                key.id(),
+                builder.pid
+            );
+        }
+        done
+    }
+
+    /// `method` on the worker of the call's account, `body` sent as it comes and the answer
+    /// streamed. A worker found gone before the call reached it is started again; one that ends
+    /// during the call makes it `Busy`, which the router stores, as the call may have run.
+    async fn proxy(
+        &self,
+        method: &str,
+        headers: &HeaderMap,
+        body: Body,
+    ) -> Result<Response, ServiceError> {
+        let account = account_of(headers)?;
         let mut stale = None;
         let (picked, stream) = loop {
             let picked = self.worker(&account, stale).await?;
-            match UnixStream::connect(&picked.worker.socket).await {
+            match connect(&picked.worker.socket).await {
                 Ok(stream) => break (picked, stream),
                 Err(_) if stale.is_none() => stale = Some(picked.worker.start),
                 Err(e) => {
@@ -713,6 +959,19 @@ impl Supervisor {
                 }
             }
         };
+        self.forward(method, headers, body, picked, stream).await
+    }
+
+    /// The call on `picked`'s worker over `stream`.
+    async fn forward(
+        &self,
+        method: &str,
+        headers: &HeaderMap,
+        body: Body,
+        picked: Picked<'_>,
+        stream: UnixStream,
+    ) -> Result<Response, ServiceError> {
+        let account = picked.account.clone();
         let mut to_worker =
             HttpRequest::post(format!("{CALL_PATH}{method}")).header(HOST, "worker");
         for name in [
@@ -721,7 +980,7 @@ impl Supervisor {
             ACCOUNT_HEADER,
             CALL_HEADER,
         ] {
-            if let Some(value) = parts.headers.get(name) {
+            if let Some(value) = headers.get(name) {
                 to_worker = to_worker.header(name, value);
             }
         }
@@ -732,8 +991,15 @@ impl Supervisor {
         // The answer's head came, or none will: the call is no longer in flight.
         let pid = picked.worker.pid;
         drop(picked);
-        let Ok(answer) = sent else {
-            return Err(ServiceError::Busy(RESTARTED.into()));
+        let answer = match sent {
+            Ok(answer) => answer,
+            Err(e) => {
+                eprintln!(
+                    "wasmkernel-server: {method} on the worker of account {account} (pid {pid}) \
+                     had no answer: {e}"
+                );
+                return Err(ServiceError::Busy(RESTARTED.into()));
+            }
         };
         let (parts, incoming) = answer.into_parts();
         let length = parts.headers.get(CONTENT_LENGTH);
@@ -754,13 +1020,14 @@ impl Supervisor {
         Ok(resp)
     }
 
-    /// No new worker from now on; each one running ends as at SIGTERM, saving its kept
-    /// sandboxes.
+    /// No new worker or builder from now on; each one running ends as at SIGTERM, a worker
+    /// saving its kept sandboxes.
     fn begin_stop(&self) {
         let pids: Vec<u32> = {
             let mut state = self.table();
             state.stopping = true;
-            state.holders.values().copied().collect()
+            let builders = state.builders.iter().copied();
+            state.holders.values().copied().chain(builders).collect()
         };
         for pid in pids {
             self.spawner.signal(pid, sys::SIGTERM);
@@ -770,13 +1037,17 @@ impl Supervisor {
     /// The end of a stop: every worker has ended, the last ones killed after `STOP_WAIT`.
     async fn finish_stop(&self) {
         self.begin_stop();
-        let none = |state: &Table| state.holders.is_empty();
+        let none = |state: &Table| state.holders.is_empty() && state.builders.is_empty();
         if self.until(none, STOP_WAIT).await {
             return;
         }
-        let pids: Vec<u32> = self.table().holders.values().copied().collect();
+        let pids: Vec<u32> = {
+            let state = self.table();
+            let builders = state.builders.iter().copied();
+            state.holders.values().copied().chain(builders).collect()
+        };
         eprintln!(
-            "wasmkernel-server: warning: {} worker(s) did not end within {} s; they are killed",
+            "wasmkernel-server: warning: {} process(es) did not end within {} s; they are killed",
             pids.len(),
             STOP_WAIT.as_secs()
         );
@@ -854,6 +1125,57 @@ fn json_answer(value: &impl Serialize) -> Result<Response, ServiceError> {
     Ok(([(CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
+/// A new connection to a worker's socket, made while no child is spawned.
+async fn connect(socket: &Path) -> io::Result<UnixStream> {
+    let made = making_fds();
+    let stream = std::os::unix::net::UnixStream::connect(socket);
+    drop(made);
+    let stream = stream?;
+    stream.set_nonblocking(true)?;
+    UnixStream::from_std(stream)
+}
+
+/// `Err(profile)` if `answer` is a worker's `no-base`, else the answer as it came.
+async fn no_base(answer: Response) -> Result<Result<Response, String>, ServiceError> {
+    if answer.status() != StatusCode::SERVICE_UNAVAILABLE {
+        return Ok(Ok(answer));
+    }
+    let (parts, body) = answer.into_parts();
+    let bytes = read_body(body).await?;
+    if let Ok(e) = serde_json::from_slice::<ErrorAnswer>(&bytes)
+        && e.error.kind == "no-base"
+    {
+        return Ok(Err(e.error.message));
+    }
+    Ok(Ok(Response::from_parts(parts, Body::from(bytes))))
+}
+
+/// A builder's one report line.
+fn read_report(stdout: Option<ChildStdout>) -> Result<Report, String> {
+    let stdout = stdout.ok_or("the builder has no stdout")?;
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .map_err(|e| format!("the builder's report was not read: {e}"))?;
+    serde_json::from_str(line.trim())
+        .map_err(|e| format!("the builder ended with no report ({e}): {:?}", line.trim()))
+}
+
+/// Warm bases, one after another, while the supervisor lasts.
+async fn build_warm(sup: Weak<Supervisor>, keys: Vec<ProfileKey>) {
+    for key in keys {
+        let Some(sup) = sup.upgrade() else {
+            return;
+        };
+        if let Err(e) = sup.build_base(&key).await {
+            eprintln!(
+                "wasmkernel-server: warning: the warm base of template {} was not built: {e:?}",
+                key.template
+            );
+        }
+    }
+}
+
 /// One request on a new connection to a worker.
 async fn send(stream: UnixStream, req: Request) -> Result<hyper::Response<Incoming>, hyper::Error> {
     let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await?;
@@ -899,7 +1221,7 @@ async fn exchange(
     within: Duration,
 ) -> Result<Vec<u8>, String> {
     let call = async {
-        let stream = UnixStream::connect(&worker.socket)
+        let stream = connect(&worker.socket)
             .await
             .map_err(|e| format!("{}: {e}", worker.socket.display()))?;
         let answer = send(stream, req).await.map_err(|e| e.to_string())?;
@@ -967,7 +1289,11 @@ async fn call(
             }
         }
         "states" => sup.states(req).await,
-        method => sup.proxy(method, req).await,
+        "start" => sup.start_call(req).await,
+        method => {
+            let (parts, body) = req.into_parts();
+            sup.proxy(method, &parts.headers, body).await
+        }
     };
     done.unwrap_or_else(|e| {
         if let ServiceError::Internal(detail) = &e {
@@ -996,18 +1322,77 @@ async fn workers(State(sup): State<Arc<Supervisor>>) -> Response {
     axum::Json(rows).into_response()
 }
 
+/// The internal API's listener: on macOS each accept holds `making_fds`, so that a child spawned
+/// meanwhile gets no copy of the new connection.
+struct Accepts(AsyncFd<std::net::TcpListener>);
+
+impl Accepts {
+    fn new(listener: TcpListener) -> io::Result<Accepts> {
+        let listener = listener.into_std()?;
+        listener.set_nonblocking(true)?;
+        // SAFETY: the AsyncFd owns the listener, so its fd stays open and the same while it lasts.
+        let fd = unsafe { AsyncFd::register(listener) };
+        Ok(Accepts(fd.map_err(io::Error::from)?))
+    }
+
+    async fn try_accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        loop {
+            let mut ready = self.0.readable().await?;
+            let made = making_fds();
+            let accepted = ready.try_io(|l| l.get_ref().accept());
+            drop(made);
+            if let Ok(accepted) = accepted {
+                let (stream, addr) = accepted?;
+                stream.set_nonblocking(true)?;
+                return Ok((TcpStream::from_std(stream)?, addr));
+            }
+        }
+    }
+}
+
+impl Listener for Accepts {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (TcpStream, SocketAddr) {
+        loop {
+            match self.try_accept().await {
+                Ok(accepted) => return accepted,
+                // As axum's own TCP listener: a connection that went is skipped, any other
+                // error waits a second.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(e) => {
+                    eprintln!("wasmkernel-server: warning: an accept failed: {e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.get_ref().local_addr()
+    }
+}
+
 /// Serves the internal API on `listener` until `stop` completes; the open calls end first, then
-/// every worker, as at SIGTERM.
-pub async fn serve<L>(
-    listener: L,
+/// every worker and builder, as at SIGTERM. Meanwhile the warm bases are built.
+pub async fn serve(
+    listener: TcpListener,
     sup: Arc<Supervisor>,
     stop: impl Future<Output = ()> + Send + 'static,
-) -> io::Result<()>
-where
-    L: Listener,
-    L::Addr: Debug,
-{
+) -> io::Result<()> {
+    let listener = Accepts::new(listener)?;
     let retiring = tokio::spawn(retire_idle(Arc::downgrade(&sup), sup.idle));
+    let warm = sup.cfg.sandboxes.as_ref().map(|s| s.warm_profiles.clone());
+    let warm = warm.unwrap_or_default();
+    let keys = warm.iter().map(|t| bases::warm_key(&sup.cfg, t)).collect();
+    let warming = tokio::spawn(build_warm(Arc::downgrade(&sup), keys));
     let stopping = sup.clone();
     let served = axum::serve(listener, sup.router())
         .with_graceful_shutdown(async move {
@@ -1016,6 +1401,50 @@ where
         })
         .await;
     retiring.abort();
+    warming.abort();
     sup.finish_stop().await;
     served
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spawn_whose_start_is_gone_ends_before_the_next_order() {
+        let dir = std::env::temp_dir().join(format!("wks-spawner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let shared = Arc::new(Shared {
+            table: Mutex::new(Table::default()),
+            exits: watch::Sender::new(0),
+        });
+        let (orders, taken) = mpsc::channel();
+        let order = |n: u32, done| Order::Spawn {
+            account: "a".into(),
+            args: vec!["30".into()],
+            listener: StdUnixListener::bind(dir.join(format!("{n}.sock"))).unwrap(),
+            orders: orders.clone(),
+            done,
+        };
+        // Both orders wait before the thread runs: the first one's start is gone already.
+        let (lost, _) = oneshot::channel();
+        orders.send(order(1, lost)).unwrap();
+        let (done, spawned) = oneshot::channel();
+        orders.send(order(2, done)).unwrap();
+        let thread = {
+            let shared = shared.clone();
+            thread::spawn(move || spawner(Path::new("/bin/sleep"), &taken, &shared))
+        };
+        let second = spawned.blocking_recv().unwrap().unwrap();
+        // The first child was killed and reaped before the second spawn.
+        assert_eq!(*shared.exits.borrow(), 1);
+        let holders = lock(&shared.table).holders.clone();
+        assert_eq!(holders, HashMap::from([("a".to_string(), second.pid)]));
+        drop(second);
+        drop(orders);
+        thread.join().unwrap();
+        assert!(lock(&shared.table).holders.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

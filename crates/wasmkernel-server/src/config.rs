@@ -370,6 +370,7 @@ struct RawSandboxes {
     confine: bool,
     #[serde(default)]
     allow_unconfined: bool,
+    warm_profiles: Option<Vec<String>>,
 }
 
 /// Inside the 65,536 ids of a user-namespaced pod, the builder at 9999, clear of 65534.
@@ -411,10 +412,13 @@ pub struct SandboxesConfig {
     pub worker_idle_secs: u64,
     pub confine: bool,
     pub allow_unconfined: bool,
+    /// Templates whose base the supervisor builds at its start, each at the default settings
+    /// with `kernel_set`; other profiles get theirs on first use. The default: every template.
+    pub warm_profiles: Vec<String>,
 }
 
 impl RawSandboxes {
-    fn check(self) -> Result<SandboxesConfig, ConfigError> {
+    fn check(self, templates: &Templates) -> Result<SandboxesConfig, ConfigError> {
         let bad = |why: &str| Err(ConfigError::Sandboxes(why.to_string()));
         // The builder's uid, first_uid - 1, is never root.
         if self.first_uid < 2 {
@@ -426,6 +430,12 @@ impl RawSandboxes {
         if self.worker_idle_secs == 0 {
             return bad("worker_idle_secs must be 1 or more");
         }
+        let warm = (self.warm_profiles).unwrap_or_else(|| templates.keys().cloned().collect());
+        if let Some(t) = warm.iter().find(|t| !templates.contains_key(*t)) {
+            return bad(&format!(
+                "warm_profiles: template {t} is not in [templates]"
+            ));
+        }
         Ok(SandboxesConfig {
             internal_secret_file: self.internal_secret_file,
             first_uid: self.first_uid,
@@ -433,6 +443,7 @@ impl RawSandboxes {
             worker_idle_secs: self.worker_idle_secs,
             confine: self.confine,
             allow_unconfined: self.allow_unconfined,
+            warm_profiles: warm,
         })
     }
 }
@@ -623,7 +634,9 @@ impl ServerConfig {
         let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
         let router = raw.router.map(RawRouter::check).transpose()?;
         let listen = listen_of(mode, raw.listen, router.as_ref(), raw.sandboxes.as_ref())?;
-        let sandboxes = raw.sandboxes.map(RawSandboxes::check).transpose()?;
+        let sandboxes = (raw.sandboxes)
+            .map(|s| s.check(&raw.templates))
+            .transpose()?;
         if !raw.kernel_sets.contains_key(&raw.kernel_set) {
             return Err(ConfigError::UnknownKernelSet(raw.kernel_set));
         }
@@ -1154,6 +1167,15 @@ mod tests {
         );
         assert_eq!(s.confine, cfg!(target_os = "linux"));
         assert!(!s.allow_unconfined);
+        assert_eq!(s.warm_profiles, ["full", "minimal", "node", "python"]);
+        let s = read("warm_profiles = [\"python\"]\n").unwrap();
+        assert_eq!(s.warm_profiles, ["python"]);
+        assert!(
+            read("warm_profiles = []\n")
+                .unwrap()
+                .warm_profiles
+                .is_empty()
+        );
         let s = read(
             "first_uid = 300\nuid_count = 7\nworker_idle_secs = 3\nconfine = false\n\
              allow_unconfined = true\n",
@@ -1174,6 +1196,10 @@ mod tests {
             (
                 "worker_idle_secs = 0\n",
                 "worker_idle_secs must be 1 or more",
+            ),
+            (
+                "warm_profiles = [\"minimal\", \"rust\"]\n",
+                "warm_profiles: template rust is not in [templates]",
             ),
         ] {
             let err = read(extra).unwrap_err();

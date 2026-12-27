@@ -26,7 +26,7 @@ use crate::egress_table::EgressTable;
 use crate::guest_http::{self, Bounded, GuestHttpError, HTTP_BODY_CAP, HttpAnswer, HttpCall};
 use crate::machines::{Machines, Place, Started};
 use crate::names;
-use crate::profiles::{ProfileKey, Profiles, Using};
+use crate::profiles::{Bases, ProfileKey, Profiles, Using};
 use crate::registry::LOCAL_HOST;
 use crate::service::{MAX_FILE_BYTES, RunRequest, RunResult, ServiceError, not_found};
 
@@ -80,6 +80,8 @@ fn from_library(e: LibError, name: &str) -> ServiceError {
         LibError::FileTooLarge => ServiceError::File(format!(
             "a file or stdin is over the limit of {MAX_FILE_BYTES} bytes"
         )),
+        // Outside `start`, a missing base means nothing to restore.
+        LibError::NoBase(_) => ended(name, "it has no saved state to restore"),
         other => ServiceError::Internal(format!("sandbox {name}: {other}")),
     }
 }
@@ -104,9 +106,13 @@ fn failed(kept: bool, name: &str, e: LibError) -> ServiceError {
 impl LocalMachines {
     /// One `Refusals` and one egress table serve every profile.
     pub fn new(cfg: Arc<ServerConfig>, clock: Arc<dyn Clock>) -> LocalMachines {
+        LocalMachines::with_bases(cfg, clock, Bases::Own)
+    }
+
+    fn with_bases(cfg: Arc<ServerConfig>, clock: Arc<dyn Clock>, bases: Bases) -> LocalMachines {
         let refusals = Refusals::new();
         let table = EgressTable::new();
-        let profiles = Profiles::new(cfg, refusals.clone(), table.clone(), clock);
+        let profiles = Profiles::new(cfg, bases, refusals.clone(), table.clone(), clock);
         LocalMachines {
             refusals,
             table,
@@ -121,6 +127,17 @@ impl LocalMachines {
     pub fn start(cfg: Arc<ServerConfig>, clock: Arc<dyn Clock>) -> LocalMachines {
         clear_live_disks(&cfg.state_dir);
         LocalMachines::new(cfg, clock)
+    }
+
+    /// `start` for a pod's worker: the bases and the cache are the supervisor's, in `shared`,
+    /// and a `start` with no base answers `NoBase`.
+    pub fn start_shared(
+        cfg: Arc<ServerConfig>,
+        clock: Arc<dyn Clock>,
+        shared: PathBuf,
+    ) -> LocalMachines {
+        clear_live_disks(&cfg.state_dir);
+        LocalMachines::with_bases(cfg, clock, Bases::Shared(shared))
     }
 
     /// The profiles the sandboxes run in.
@@ -228,9 +245,16 @@ impl Machines for LocalMachines {
     }
 
     fn start(&self, at: &Place, name: &str) -> Result<Started, ServiceError> {
-        self.with_owner(&at.profile, &at.owner_key, name, |owner| {
-            start_fresh(owner, name)
-        })
+        let started = self.with_owner(
+            &at.profile,
+            &at.owner_key,
+            name,
+            |owner| match start_fresh(owner, name) {
+                Err(LibError::NoBase(_)) => Ok(None),
+                done => done.map(Some),
+            },
+        )?;
+        started.ok_or_else(|| ServiceError::NoBase(at.profile.canonical()))
     }
 
     fn run(
@@ -678,6 +702,10 @@ mod tests {
         let file = map(LibError::FileError("cat: can't open 'f'".into()));
         assert_eq!(file, ServiceError::File("cat: can't open 'f'".into()));
         assert!(matches!(map(LibError::FileTooLarge), ServiceError::File(_)));
+        assert!(matches!(
+            map(LibError::NoBase("0a".into())),
+            ServiceError::Ended(_)
+        ));
         // The rest is internal, and its text, which can name host paths, is not shown.
         let e = map(LibError::RestoreFailed("/Users/x/saves/v1 is gone".into()));
         assert!(matches!(&e, ServiceError::Internal(t) if t.contains("/Users/x")));

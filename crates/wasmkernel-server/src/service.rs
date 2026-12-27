@@ -37,8 +37,8 @@ const NAME_TRIES: usize = 8;
 /// How long a call on a sandbox deleted meanwhile waits for that delete to end.
 const DELETE_WAIT: Duration = Duration::from_secs(5);
 
-/// Why an operation failed. Every text but those of `Internal`, `Ended` and `NewBoot` is for the
-/// agent and names no host path.
+/// Why an operation failed. Every text but those of `Internal`, `Ended`, `NewBoot` and `NoBase`
+/// is for the agent and names no host path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
     OverCap(SettingsError),
@@ -72,6 +72,9 @@ pub enum ServiceError {
     /// From the machines only: a new process on the host, which the text names, refused the
     /// call unrun until the service syncs it.
     NewBoot(String),
+    /// From a worker to its supervisor only: a `start` found no base for its profile, whose
+    /// `ProfileKey::canonical` the text is. The supervisor builds it and starts again.
+    NoBase(String),
 }
 
 impl fmt::Display for ServiceError {
@@ -90,7 +93,9 @@ impl fmt::Display for ServiceError {
             | Self::BadResponse(t)
             | Self::OverLimit(t)
             | Self::BadArchive(t) => f.write_str(t),
-            Self::Internal(_) | Self::Ended(_) | Self::NewBoot(_) => f.write_str("internal error"),
+            Self::Internal(_) | Self::Ended(_) | Self::NewBoot(_) | Self::NoBase(_) => {
+                f.write_str("internal error")
+            }
         }
     }
 }

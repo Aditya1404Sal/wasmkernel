@@ -21,7 +21,7 @@ use wasmkernel_server::egress::Refusals;
 use wasmkernel_server::egress_table::EgressTable;
 use wasmkernel_server::guest_http::HttpCall;
 use wasmkernel_server::lifetime;
-use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
+use wasmkernel_server::profiles::{Bases, CpuEngine, ProfileKey, Profiles};
 use wasmkernel_server::service::{RunRequest, Service, ServiceError};
 use wasmkernel_server::settings::Requested;
 use wasmkernel_server::usage;
@@ -308,6 +308,7 @@ fn profiles_refuse_an_owner_after_shutdown() {
     let Some(l) = life() else { return };
     let profiles = Profiles::new(
         Arc::new(l.cfg.clone()),
+        Bases::Own,
         Refusals::new(),
         EgressTable::new(),
         l.clock.clone(),
@@ -339,6 +340,7 @@ fn restart_drops_temporaries_and_keeps_kept() {
     // A saved state of `t`, as an idle suspend leaves one.
     let planter = Profiles::new(
         Arc::new(l.cfg.clone()),
+        Bases::Own,
         Refusals::new(),
         EgressTable::new(),
         l.clock.clone(),

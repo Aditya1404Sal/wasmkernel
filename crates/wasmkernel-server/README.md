@@ -106,6 +106,7 @@ internal_secret_file = "/run/wasmkernel/internal-secret"
 first_uid = 10000                          # the workers' uids: first_uid .. first_uid + uid_count - 1
 uid_count = 50000
 worker_idle_secs = 600                     # a worker with no live sandbox this long ends
+warm_profiles = ["minimal", "node"]        # templates whose bases are built at start; default all
 confine = true                             # default on Linux; false elsewhere
 allow_unconfined = false
 ```
@@ -129,12 +130,25 @@ allow_unconfined = false
   `set_egress` and `synced` itself, and sends each other call, by its `X-Wasmkernel-Account`, to
   that account's worker (`wasmkernel-server worker`), started on the account's first call. Each
   account keeps one uid for good, from `first_uid` on, in `<state_dir>/uids.json`; its worker's
-  folder is `<state_dir>/workers/<uid>/` (mode 0700, made by the worker; its saves and its
-  cache are in it). The supervisor binds the worker's socket at `<state_dir>/run/<uid>.sock`
+  folder is `<state_dir>/workers/<uid>/` (mode 0700, made by the worker; its saves are in it). The supervisor binds the worker's socket at `<state_dir>/run/<uid>.sock`
   (`run/` is 0700) and hands it over as fd 3, so the worker reads no secret; a worker refuses a
   call for another account with 403. Before a new worker's first call the supervisor sends it the
   latest list of each of the account's environments. `states` for an account with no running
   worker is the supervisor's answer, every name `suspended`, so no worker starts for it.
+- **One kernel cache and one base per profile, shared.** At start the supervisor compiles the
+  kernel of each kernel set into `<state_dir>/shared/cache/` (folders 0755, files 0644; a kernel
+  of the config's own set that does not compile fails the start), then builds the base of each
+  template of `warm_profiles` with the default settings (2 CPUs, 512 MiB, a 1024 MiB disk). The
+  workers only read `shared/`. A worker's `start` that finds no base for its profile answers
+  `no-base`; the supervisor then has it built and sends the `start` again, once. A base is built
+  by `wasmkernel-server builder --config C --profile KEY --out DIR` (KEY: the base64 of the
+  profile's canonical text) in its own `<state_dir>/builds/<profile id>/`, with the mirrors-only
+  network, and leaves its files 0644; the supervisor copies each one into
+  `shared/bases/v1/base/` (a clone where the file system can, else a copy that keeps the disk's
+  holes; the snapshot last, each through a temporary name), and the builder then removes its
+  folder. Creates of one profile wait for its one build. A failed build or copy installs
+  nothing; a full volume makes the create `503 server-full` "no space left on the sandbox host
+  to build the base of this profile".
 - **A worker ends** when it has had no live sandbox and no call for `worker_idle_secs`
   (suspended and kept ones stay on disk for the next worker): the supervisor, which counts each
   worker's calls in flight, takes it out of its table and sends it SIGTERM. A call that comes
@@ -147,11 +161,12 @@ allow_unconfined = false
   `Idempotency-Key`, so a retry never runs a command twice. `list` and `show` show its sandboxes
   as `suspended`.
 - **Stops.** A router stop leaves the sandboxes running. At SIGTERM a `sandboxes` process sends
-  SIGTERM to each worker; each saves each running sandbox it knows as kept, then stops, and the
-  supervisor waits for them (up to 100 s, then kills the rest).
+  SIGTERM to each worker and builder; each worker saves each running sandbox it knows as kept,
+  then stops, and the supervisor waits for them (up to 100 s, then kills the rest).
 - **Not yet.** With `confine = true` the supervisor only checks that `/proc/self/uid_map` maps
   the builder's uid (`first_uid - 1`) and the last uid, and refuses to start (exit 2) otherwise;
-  the workers do not yet run as their uids, and `allow_unconfined` is read but not used.
+  the workers and builders do not yet run as their uids, and `allow_unconfined` is read but not
+  used.
 - With `[auth.tokens]`, `keys = true` and `[[accounts]]`, the server warns at start that the
   accounts' keys work beside the tokens.
 

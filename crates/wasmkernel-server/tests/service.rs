@@ -22,7 +22,7 @@ use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::egress::Refusals;
 use wasmkernel_server::egress_table::EgressTable;
 use wasmkernel_server::guest_http::{HttpAnswer, HttpCall};
-use wasmkernel_server::profiles::{CpuEngine, ProfileKey, Profiles};
+use wasmkernel_server::profiles::{Bases, CpuEngine, ProfileKey, Profiles};
 use wasmkernel_server::registry::CLOSED_FOR;
 use wasmkernel_server::service::{RunRequest, RunResult, Service, ServiceError};
 use wasmkernel_server::settings::Requested;
@@ -339,6 +339,7 @@ fn an_idle_profile_closes_and_its_saved_sandbox_comes_back() {
     let clock = Arc::new(ManualClock::default());
     let profiles = Profiles::new(
         Arc::new(t.cfg.clone()),
+        Bases::Own,
         Refusals::new(),
         EgressTable::new(),
         clock.clone(),
@@ -415,6 +416,7 @@ fn a_leftover_saved_state_is_kept_not_taken() {
     };
     let planter = Profiles::new(
         Arc::new(t.cfg.clone()),
+        Bases::Own,
         Refusals::new(),
         EgressTable::new(),
         Arc::new(SystemClock),
@@ -455,6 +457,7 @@ fn a_fork_onto_a_leftover_names_the_child() {
     };
     let planter = Profiles::new(
         Arc::new(t.cfg.clone()),
+        Bases::Own,
         Refusals::new(),
         EgressTable::new(),
         Arc::new(SystemClock),
