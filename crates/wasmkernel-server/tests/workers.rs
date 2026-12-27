@@ -16,12 +16,15 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wasmkernel_sandbox::StateView;
+use wasmkernel_server::auth::Auth;
 use wasmkernel_server::caller::Caller;
 use wasmkernel_server::config::{Network, ServerConfig};
+use wasmkernel_server::http;
 use wasmkernel_server::internal::StatesCall;
 use wasmkernel_server::machines::Machines;
 use wasmkernel_server::profiles::{CpuEngine, ProfileKey};
@@ -598,4 +601,55 @@ fn place_profile() -> ProfileKey {
         kernel_set: String::new(),
         cpu_engine: CpuEngine::Default,
     }
+}
+
+#[test]
+fn a_keyed_run_cut_by_a_router_restart_answers_409_and_runs_once() {
+    let Some(rig) = Rig::new(600) else { return };
+    let svc = rig.router();
+    let a = rig.account("test-a");
+    svc.create(&a, named("t")).unwrap();
+    // The first router serves on a runtime of its own, which ends as a crash ends the process:
+    // its tasks go unfinished, while the run goes on in the worker.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let auth = Arc::new(Auth::new(&rig.router_cfg).unwrap());
+    let tcp = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let app = tcp.local_addr().unwrap();
+    rt.spawn(http::serve(tcp, svc.clone(), auth, std::future::pending()));
+    let run = r#"{"script": "echo x >> /root/n; sleep 5"}"#;
+    let mut conn = TcpStream::connect(app).unwrap();
+    let head = format!(
+        "POST /v1/sandboxes/t/run HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer \
+         test-a-key\r\nidempotency-key: r1\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n{run}",
+        run.len()
+    );
+    conn.write_all(head.as_bytes()).unwrap();
+    thread::sleep(Duration::from_secs(2));
+    rt.shutdown_background();
+    drop(conn);
+    // The old router is gone once the run ends: its answer had nowhere to go.
+    let old = Arc::downgrade(&svc);
+    drop(svc);
+    let until = Instant::now() + Duration::from_secs(30);
+    while old.strong_count() > 0 && Instant::now() < until {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(old.strong_count(), 0, "the first run did not end");
+
+    // A new router on the same state: the retry answers 409, and nothing runs again.
+    let svc = rig.router();
+    let (app, stop, served) = serve_api(&rig, &svc);
+    let (status, body) = post(app, "/v1/sandboxes/t/run", run, Some("r1"));
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["kind"], "busy");
+    assert_eq!(
+        body["error"]["message"],
+        "the router restarted during this call; it may have run"
+    );
+    assert_eq!(svc.read_file(&a, "t", "/root/n").unwrap(), b"x\n");
+    let _ = stop.send(());
+    rig.rt.block_on(served).unwrap().unwrap();
 }

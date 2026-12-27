@@ -330,7 +330,7 @@ impl Service {
         let registry =
             Registry::load_with_clock(cfg.state_dir.join("registry.json"), clock.clone());
         let usage = Recorder::new(&cfg.state_dir);
-        let idempotency = Store::new(&cfg.state_dir);
+        let idempotency = Store::start(&cfg.state_dir);
         let svc = Service {
             cfg,
             clock,

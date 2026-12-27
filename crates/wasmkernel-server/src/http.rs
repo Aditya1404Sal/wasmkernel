@@ -314,6 +314,25 @@ async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
                     .into_response();
                 }
                 Begin::Run(g) => Some(g),
+                // Without its marker a router that ended during the call could run it twice.
+                Begin::Unmarked(e) => {
+                    eprintln!("wasmkernel-server: a call was not recorded before it ran: {e}");
+                    return match e.kind() == std::io::ErrorKind::StorageFull
+                        || e.raw_os_error() == Some(28)
+                    {
+                        true => ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "server-full",
+                            "no space left on the router to record the call; it did not run",
+                        ),
+                        false => ApiError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal",
+                            "internal error",
+                        ),
+                    }
+                    .into_response();
+                }
             }
         }
     };
