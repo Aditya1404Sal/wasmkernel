@@ -17,8 +17,11 @@
 # kubectl, curl, jq, tar, openssl (init) and Docker, which runs IMAGE's test-signer (default
 # wasmkernel-server:dev) unless WK_SERVER names a wasmkernel-server binary. WK_TIMED goes before
 # the timed parts (item 6's creates, fork), such as a lock command ending in --. WALL_EXTRA adds
-# item 8 targets outside the cluster, HOST:PORT each, which the control pod must reach. OUT keeps
-# the calls and answers (default: a new temporary folder).
+# item 8 targets outside the cluster, HOST:PORT each, which the control pod must reach: on kind,
+# the kind network's gateway and a container on that network (deploy/README.md). OUT keeps the
+# calls and answers, and the timed parts' stderr (default: a temporary folder, removed at the
+# end). config.toml must be deploy/k8s/config.yaml's config but for [server], [plans.open] and
+# warm_profiles: run.sh checks that first.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 NS=wasmkernel-compute
@@ -29,7 +32,7 @@ IMAGE=${IMAGE:-wasmkernel-server:dev}
 SIGNER=$here/.signer
 CONTEXT=
 
-usage() { sed -n '5,21p' "$0" >&2; exit 2; }
+usage() { sed -n '5,24p' "$0" >&2; exit 2; }
 while [ $# -gt 0 ]; do
     case $1 in
         --context) [ $# -ge 2 ] || usage; CONTEXT=$2; shift 2 ;;
@@ -43,7 +46,7 @@ done
 k() { kubectl --context "$CONTEXT" "$@"; }
 kn() { k -n "$NS" "$@"; }
 pod() { kn exec sandboxes-0 -c sandboxes -- "$@"; }
-say() { echo "$(date '+%H:%M:%S') $*"; }
+say() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*"; }
 
 # signer DIR COMMAND [FLAG...]: the test signer of DIR.
 signer() {
@@ -65,22 +68,46 @@ if [ "${1:-}" = init ]; then
     [ -f "$SIGNER/other/signer.pk8" ] || signer "$SIGNER/other" init || exit 1
     [ -f "$SIGNER/internal-secret" ] ||
         head -c 32 /dev/urandom | base64 | tr -d '\n' > "$SIGNER/internal-secret"
-    if [ ! -f "$SIGNER/tls.crt" ]; then
+    # A pair lasts 30 days: one that ends within a day is made again, and needs a new apply.
+    tls="kept"
+    if [ ! -f "$SIGNER/tls.crt" ] ||
+        ! openssl x509 -checkend 86400 -noout -in "$SIGNER/tls.crt" > /dev/null 2>&1; then
         printf '[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n[dn]\nCN = %s\n[ext]\nsubjectAltName = DNS:%s\n' \
             "$HOST" "$HOST" > "$SIGNER/req.cnf"
         openssl req -x509 -newkey rsa:2048 -nodes -days 30 -config "$SIGNER/req.cnf" \
             -keyout "$SIGNER/tls.key" -out "$SIGNER/tls.crt" 2> /dev/null || exit 1
+        tls="new: apply again"
     fi
     chmod 0644 "$SIGNER/jwks.json"
-    echo "made $SIGNER: the signer, a second signer, the internal secret, the router's TLS pair"
+    echo "made $SIGNER: the signer, a second signer, the internal secret, the router's TLS pair ($tls)"
     exit 0
+fi
+
+# The lines of a config without its comments, blank lines and the parts the acceptance changes.
+config_lines() {
+    awk '/^[ \t]*#/ || /^[ \t]*$/ {next}
+        /^\[/ {skip = ($0 == "[server]" || $0 == "[plans.open]")}
+        skip || /^warm_profiles[ \t]*=/ {next}
+        {print}'
+}
+example=$(sed -n '/^  config.toml: |$/,$p' "$here/../k8s/config.yaml" | sed '1d; s/^    //' |
+    config_lines)
+if [ -z "$example" ] || [ "$example" != "$(config_lines < "$here/config.toml")" ]; then
+    echo "run.sh: config.toml differs from deploy/k8s/config.yaml beyond [server], [plans.open] and warm_profiles:" >&2
+    _t=$(mktemp -d)
+    printf '%s\n' "$example" > "$_t/deploy-k8s"
+    config_lines < "$here/config.toml" > "$_t/acceptance"
+    (cd "$_t" && diff deploy-k8s acceptance) >&2
+    rm -rf "$_t"
+    exit 1
 fi
 for f in signer.pk8 other/signer.pk8 jwks.json tls.crt; do
     [ -f "$SIGNER/$f" ] || { echo "run.sh: no $SIGNER/$f: run init, then apply" >&2; exit 2; }
 done
 
-OUT=${OUT:-$(mktemp -d)}
-mkdir -p "$OUT/tokens" "$OUT/calls"
+# A named OUT stays; a temporary one is made below, for a run, and goes at its end.
+OUT_KEEP=${OUT:+1}
+OUT=${OUT:-}
 RUN=${WK_RUN:-$(date +%s)}
 A=acc-a-$RUN
 B=acc-b-$RUN
@@ -88,6 +115,7 @@ passed=0
 failed=0
 n=0
 FWD=
+WALL=
 PORT=${WK_PORT:-}
 UA=- UE=- UF=
 
@@ -178,44 +206,55 @@ forward() {
     kubectl --context "$CONTEXT" -n "$NS" port-forward svc/router 0:7878 > "$OUT/forward.log" 2>&1 &
     FWD=$!
     PORT=
-    _i=0
-    while [ $_i -lt 150 ] && [ -z "$PORT" ] && kill -0 "$FWD" 2> /dev/null; do
+    _fi=0
+    while [ $_fi -lt 150 ] && [ -z "$PORT" ] && kill -0 "$FWD" 2> /dev/null; do
         sleep 0.2
         PORT=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$OUT/forward.log")
-        _i=$((_i + 1))
+        _fi=$((_fi + 1))
     done
     [ -n "$PORT" ] || { say "no forward to the router: $(cat "$OUT/forward.log")"; return 1; }
 }
 # Waits until the router answers; a forward that ended is made again.
 ready() {
-    _i=0
-    while [ $_i -lt 150 ]; do
+    _ri=0
+    while [ $_ri -lt 150 ]; do
         kill -0 "$FWD" 2> /dev/null || forward || true
         api GET /v1/account "$(tok "$A" ready)"
         [ "$code" = 200 ] && return 0
         sleep 2
-        _i=$((_i + 1))
+        _ri=$((_ri + 1))
     done
     say "the router does not answer: $code $(head -c 300 "$body")"
     return 1
 }
+# Waits until the sandboxes pod's supervisor listens: it compiles the kernel cache first.
+listening() {
+    _li=0
+    while [ $_li -lt 300 ]; do
+        kn logs sandboxes-0 -c sandboxes 2> /dev/null | grep -q ' for a router, ' && return 0
+        sleep 2
+        _li=$((_li + 1))
+    done
+    say "the sandboxes pod does not listen: $(kn logs sandboxes-0 -c sandboxes --tail=3 2>&1)"
+    return 1
+}
 # wait_pod LABEL: until the one pod of LABEL is ready and not being deleted.
 wait_pod() {
-    _i=0
-    while [ $_i -lt 150 ]; do
+    _wi=0
+    while [ $_wi -lt 150 ]; do
         _s=$(kn get pod -l "$1" -o jsonpath='{range .items[*]}{.metadata.deletionTimestamp}|{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}')
         [ "$_s" = "|True" ] && return 0
         sleep 2
-        _i=$((_i + 1))
+        _wi=$((_wi + 1))
     done
     return 1
 }
 # Stops the router's pod and the sandboxes pod (at SIGTERM the workers save their kept
-# sandboxes), then waits for the new pods and the router's answer.
+# sandboxes), then waits for the new pods, the router's answer and the supervisor's listen.
 restart() {
     kn delete pod -l app=router --wait=true > /dev/null &&
         kn delete pod sandboxes-0 --wait=true > /dev/null &&
-        wait_pod app=router && wait_pod app=sandboxes && forward && ready
+        wait_pod app=router && wait_pod app=sandboxes && forward && ready && listening
 }
 
 # "pid uid account" of each worker process in the sandboxes pod.
@@ -265,16 +304,20 @@ i1() {
     pa=${wa% *} ua=${wa#* } pb=${wb% *} ub=${wb#* }
     check "two worker processes with two uids: $A pid $pa uid $ua, $B pid $pb uid $ub" \
         '[ -n "$pa" ] && [ -n "$pb" ] && [ "$pa" != "$pb" ] && [ "$ua" != "$ub" ]'
+    file=$STATE/workers/$ua/i1-file
     own=$(probe "$ua" read "$STATE/workers/$ua")
+    put=$(probe "$ua" write "$file")
     ab=$(probe "$ub" read "$STATE/workers/$ua")
+    abf=$(probe "$ub" read "$file")
     ba=$(probe "$ua" read "$STATE/workers/$ub")
-    check "as worker uids: $ua reads its own folder ($own), $ub reads $ua's ($ab), $ua reads $ub's ($ba)" \
-        '[ "$own" = ok ] && [ "$ab" = "errno 13" ] && [ "$ba" = "errno 13" ]'
+    as "$ua" "rm -f $file"
+    check "as worker uids: $ua reads its own folder ($own) and writes a file in it ($put); $ub reads $ua's folder ($ab) and that file ($abf); $ua reads $ub's folder ($ba)" \
+        '[ "$own" = ok ] && [ "$put" = ok ] && [ "$ab" = "errno 13" ] && [ "$abf" = "errno 13" ] && [ "$ba" = "errno 13" ]'
     as "$ua" "kill -KILL $pa"
-    _i=0
-    while [ $_i -lt 50 ] && pod test -d "/proc/$pa" 2> /dev/null; do
+    _ki=0
+    while [ $_ki -lt 50 ] && pod test -d "/proc/$pa" 2> /dev/null; do
         sleep 0.2
-        _i=$((_i + 1))
+        _ki=$((_ki + 1))
     done
     check "$A's worker $pa is gone after SIGKILL" 'pod test ! -d "/proc/$pa" 2> /dev/null'
     run two 'echo still'
@@ -286,7 +329,7 @@ i1() {
     api GET /v1/sandboxes/one "$(T)"
     say "     $A's temporary sandbox after its worker's end: $code $(json '.state // .error.kind')"
     del one
-    result 1 "two accounts' sandboxes in two workers (pids $pa, $pb; uids $ua, $ub); killing $A's left $B's running; neither reads the other's folder"
+    result 1 "two accounts' sandboxes in two workers (pids $pa, $pb; uids $ua, $ub); killing $A's left $B's running; neither reads the other's folder or a file in it"
 }
 
 i2() {
@@ -296,12 +339,12 @@ i2() {
     run web 'setsid python3 -m http.server 8080 > /tmp/http.log 2>&1 < /dev/null &'
     check "python3 -m http.server 8080 starts detached: $rc" '[ "$rc" = 0 ]'
     get() {
-        _i=0
-        while [ $_i -lt "$1" ]; do
+        _gi=0
+        while [ $_gi -lt "$1" ]; do
             send POST /v1/sandboxes/web/http '{"path": "/"}'
             [ "$code" = 200 ] && [ "$(json .status)" = 200 ] && return 0
             sleep 1
-            _i=$((_i + 1))
+            _gi=$((_gi + 1))
         done
         return 1
     }
@@ -363,6 +406,16 @@ i3() {
     cap=$(json .error.message)
     check "20,001 entries: $code $(json .error.kind): $cap" \
         '[ "$code" = 400 ] && [ "$(json .error.kind)" = over-cap ] && [ "$cap" = "the archive has over 20000 entries, the cap" ]'
+    mkdir -p "$d/big"
+    dd if=/dev/zero of="$d/big/f" bs=1048576 count=257 2> /dev/null
+    tarc -cf "$d/big.tar" -C "$d/big" .
+    rm -f "$d/big/f"
+    api PUT "/v1/sandboxes/build/archive?path=big" "$(T)" -H 'Content-Type: application/x-tar' \
+        -T "$d/big.tar"
+    rm -f "$d/big.tar"
+    bytes=$(json .error.message)
+    check "257 MiB of files: $code $(json .error.kind): $bytes" \
+        '[ "$code" = 400 ] && [ "$(json .error.kind)" = over-cap ] && [ "$bytes" = "the archive has over 268435456 bytes, the cap" ]'
     echo evil > "$d/dots/evil.txt"
     echo ok > "$d/dots/a/ok.txt"
     (cd "$d/dots/a" && tarc -P -cf "$d/dots.tar" ok.txt ../evil.txt)
@@ -375,10 +428,10 @@ i3() {
     put t "$d/link.tar"
     check "a symlink l -> ../../etc: $code $(json .error.kind): $(json .error.message)" \
         '[ "$code" = 400 ] && [ "$(json .error.kind)" = bad-archive ]'
-    run build 'ls -A /home /home/user | tr "\n" " "; test ! -e /home/evil.txt && test ! -e /home/user/evil.txt && test ! -e /home/user/t && test ! -e /home/user/many'
+    run build 'ls -A /home /home/user | tr "\n" " "; test ! -e /home/evil.txt && test ! -e /home/user/evil.txt && test ! -e /home/user/t && test ! -e /home/user/many && test ! -e /home/user/big'
     check "nothing of the refused archives landed: $out" '[ "$rc" = 0 ]'
     del build
-    result 3 "500 files pushed, built and pulled back equal; over the cap: $cap; ../ and a symlink out refused, nothing landed"
+    result 3 "500 files pushed, built and pulled back equal; over the caps: $cap; $bytes; ../ and a symlink out refused, nothing landed"
 }
 
 i4() {
@@ -495,8 +548,8 @@ i6() {
     del base6
     if [ -n "${WK_TIMED:-}" ]; then
         # shellcheck disable=SC2086 # WK_TIMED is a command line
-        WK_RUN=$RUN WK_PORT=$PORT OUT=$OUT $WK_TIMED sh "$0" --context "$CONTEXT" _timed_first \
-            > "$OUT/i6-times"
+        WK_RUN=$RUN WK_PORT=$PORT OUT=$OUT $WK_TIMED sh "$here/run.sh" --context "$CONTEXT" \
+            _timed_first > "$OUT/i6-times" 2> "$OUT/i6-timed.err"
     else
         timed_first > "$OUT/i6-times"
     fi
@@ -514,7 +567,7 @@ i6() {
     check "each made its sandboxes ($codes) in a worker of its own ($new of 5)" \
         '[ "$codes" = "201 201 201 201 201 201 201 201 201 201 " ] && [ "$new" = 5 ]'
     check "the median first create is under 100 ms: $ms ms (a second create: $(median again) ms; GET /v1/account: $(median account) ms)" \
-        'awk -v m="$ms" "BEGIN {exit !(m < 100)}"'
+        '[ -n "$ms" ] && awk -v m="$ms" "BEGIN {exit !(m < 100)}"'
     result 6 "a worker cannot write a base or the cached kernel; a new account's first create takes $ms ms (median of 5)"
 }
 
@@ -576,18 +629,18 @@ guest_reached() {
 field() { awk -v t="$1" '$1 == t {$1 = ""; sub(/^ /, ""); print}' "$2"; }
 
 i8() {
-    wall=wk-wall-$RUN
+    WALL=wk-wall-$RUN
     k apply -f - > /dev/null << EOF
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: $wall
+  name: $WALL
 ---
 apiVersion: v1
 kind: Pod
 metadata:
   name: control
-  namespace: $wall
+  namespace: $WALL
 spec:
   automountServiceAccountToken: false
   terminationGracePeriodSeconds: 1
@@ -601,21 +654,23 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: target
-  namespace: $wall
+  namespace: $WALL
 spec:
   automountServiceAccountToken: false
   terminationGracePeriodSeconds: 1
   containers:
     - name: httpd
-      image: busybox:1.37.0
+      image: busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
       command: [sh, -c, 'echo ok > /tmp/index.html && exec httpd -f -p 80 -h /tmp']
 EOF
-    k -n "$wall" wait --for=condition=Ready pod/control pod/target --timeout=300s > /dev/null
+    k -n "$WALL" wait --for=condition=Ready pod/control pod/target --timeout=300s > /dev/null
     up=$?
-    check "a control pod and a target pod in namespace $wall, which has no policy" '[ "$up" = 0 ]'
+    check "a control pod and a target pod in namespace $WALL, which has no policy" '[ "$up" = 0 ]'
     svc() { k -n "$1" get svc "$2" -o jsonpath='{.spec.clusterIP}'; }
+    router_svc=$(svc "$NS" router)
     router_pod=$(kn get pod -l app=router -o jsonpath='{.items[0].status.podIP}')
-    target_pod=$(k -n "$wall" get pod target -o jsonpath='{.status.podIP}')
+    target_pod=$(k -n "$WALL" get pod target -o jsonpath='{.status.podIP}')
+    api_svc=$(svc default kubernetes)
     api_ep=$(k -n default get endpointslice -l kubernetes.io/service-name=kubernetes \
         -o jsonpath='{.items[0].endpoints[0].addresses[0]}:{.items[0].ports[0].port}')
     node=$(k get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
@@ -625,11 +680,18 @@ EOF
         sed 's/\(..\)\(..\)\(..\)\(..\)/\4 \3 \2 \1/' | {
         read -r a b c d && printf '%d.%d.%d.%d' "0x$a" "0x$b" "0x$c" "0x$d"
     })
-    targets="$(svc "$NS" router):7878 $router_pod:7878 $target_pod:80 $(svc default kubernetes):443 $api_ep $node:10250 $dns:53 $gw:80 169.254.169.254:80 ${WALL_EXTRA:-}"
+    # A lookup that found nothing would drop its target from the list: each must be there.
+    for a in "router Service=$router_svc" "router pod=$router_pod" "target pod=$target_pod" \
+        "Kubernetes API Service=$api_svc" "Kubernetes API endpoint=$api_ep" "node=$node" \
+        "kube-dns Service=$dns" "pod gateway=$gw"; do
+        check "the address of the ${a%%=*}: ${a#*=}" \
+            'case ${a#*=} in "" | :* | *:) false ;; *) true ;; esac'
+    done
+    targets="$router_svc:7878 $router_pod:7878 $target_pod:80 $api_svc:443 $api_ep $node:10250 $dns:53 $gw:80 169.254.169.254:80 ${WALL_EXTRA:-}"
     open="1.1.1.1:80 1.1.1.1:443"
-    say "     targets: the router's Service and pod, a pod of $wall, the Kubernetes API's Service and endpoint, the kubelet, kube-dns, the pod's gateway, the metadata address${WALL_EXTRA:+, then $WALL_EXTRA}; reachable: $open"
+    say "     targets: the router's Service and pod, a pod of $WALL, the Kubernetes API's Service and endpoint, the kubelet, kube-dns, the pod's gateway, the metadata address${WALL_EXTRA:+, then $WALL_EXTRA}; reachable: $open"
     # shellcheck disable=SC2086 # the targets are words
-    k -n "$wall" exec control -- bash -c "$NETPROBE" netprobe $targets $open "udp:$dns" > "$OUT/i8-control"
+    k -n "$WALL" exec control -- bash -c "$NETPROBE" netprobe $targets $open "udp:$dns" > "$OUT/i8-control"
     # shellcheck disable=SC2086
     pod bash -c "$NETPROBE" netprobe $targets $open "udp:$dns" > "$OUT/i8-pod"
     use "$A" w8 --plan open --network open
@@ -684,7 +746,7 @@ EOF
     mirror=$(probe "$wu" resolve dl-cdn.alpinelinux.org)
     check "a worker's DoH lookup of a mirror: $mirror" '[ "${mirror%% *}" = ok ]'
     del wall
-    k delete namespace "$wall" --wait=false > /dev/null
+    k delete namespace "$WALL" --wait=false > /dev/null && WALL=
     result 8 "from a guest, a worker and the sandboxes pod, the router, the service and pod ranges, the Kubernetes API, kube-dns, the gateway and the metadata address are out of reach; the internet on 80 and 443 is not"
 }
 
@@ -712,8 +774,8 @@ forks() {
     fs=$(pod stat -f -c %T "$STATE")
     if [ -n "${WK_TIMED:-}" ]; then
         # shellcheck disable=SC2086 # WK_TIMED is a command line
-        WK_RUN=$RUN WK_PORT=$PORT OUT=$OUT $WK_TIMED sh "$0" --context "$CONTEXT" _timed_forks \
-            > "$OUT/fork-times"
+        WK_RUN=$RUN WK_PORT=$PORT OUT=$OUT $WK_TIMED sh "$here/run.sh" --context "$CONTEXT" \
+            _timed_forks > "$OUT/fork-times" 2> "$OUT/fork-timed.err"
     else
         timed_forks > "$OUT/fork-times"
     fi
@@ -726,7 +788,8 @@ forks() {
     result fork "a fork of a 4096 MiB disk with 512 MiB written, on $fs: median $ms ms of 5, after one"
 }
 
-# Deletes what an item that failed left behind, and ends the forward.
+# At the end of a run: deletes each sandbox the run made (one that was deleted answers 404) and
+# the wall namespace if item 8 did not get to it, ends the forward and removes a temporary OUT.
 cleanup() {
     if [ -f "$OUT/made" ] && [ -n "$PORT" ]; then
         sort -u "$OUT/made" | while read -r a e s; do
@@ -734,10 +797,12 @@ cleanup() {
             del "$s"
         done
     fi
-    [ -n "$FWD" ] && kill "$FWD" 2> /dev/null
+    [ -z "$WALL" ] || k delete namespace "$WALL" --wait=false > /dev/null 2>&1
+    [ -z "$FWD" ] || kill "$FWD" 2> /dev/null
+    [ -n "$OUT_KEEP" ] || rm -rf "$OUT"
 }
 
-# The timed parts, run again as their own process under WK_TIMED.
+# The timed parts, run again as their own process under WK_TIMED, in the run's OUT.
 case ${1:-} in
     _timed_first) n=100000; timed_first; exit 0 ;;
     _timed_forks) n=100000; use "$A" f9; timed_forks; exit 0 ;;
@@ -747,10 +812,15 @@ items=${*:-1 2 3 4 5 6 7 8}
 for i in $items; do
     case $i in 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | fork) ;; *) usage ;; esac
 done
+OUT=${OUT:-$(mktemp -d)}
+mkdir -p "$OUT/tokens" "$OUT/calls"
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-say "run $RUN: items $items; calls and answers in $OUT"
-forward && ready || exit 1
+gone=
+[ -n "$OUT_KEEP" ] || gone=" (a temporary folder, removed at the end: name OUT to keep it)"
+say "run $RUN: items $items; calls and answers in $OUT$gone"
+say "config.toml is deploy/k8s/config.yaml's config but for [server], [plans.open] and warm_profiles"
+forward && ready && listening || exit 1
 case " $items " in
     *" 4 "*)
         EXPIRED=$(tok "$A" y4 --ttl-secs 0)

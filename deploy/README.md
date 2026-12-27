@@ -79,13 +79,17 @@ kubectl apply -k deploy/k8s
   a private range needs its own `ipBlock` on 443 in the sandboxes policy.
 - Node needs: Linux 6.8 or later (landlock ABI 4), x86_64 or arm64, and a CNI that enforces
   NetworkPolicy egress. A cgroup of its own is used only when the cluster delegates one.
+- A cluster whose Kubernetes API endpoint is a public address on 443 must add that address to
+  the sandboxes policy's `except` list. The policy allows 443 to every public address, and it
+  can name the API server only by its address. `acceptance/run.sh` tries the endpoint's own
+  address in item 8, so on such a cluster the acceptance fails item 8 until the address is out.
 - Spec 12 item 7: what the sandboxes pod asks of the cluster. It is the two capabilities `SETUID`
   and `SETGID`, `hostUsers: false` where the cluster supports it, and no other privilege. The
   operators decide whether their cluster grants these.
 - Pod Security: the namespace needs the `baseline` level. `restricted` refuses the sandboxes pod
   for its `SETUID` and `SETGID`; the router pod passes `restricted`.
 - `hostUsers: false` with a volume needs idmapped mounts in the runtime and the volume's file
-  system: Btrfs and XFS have them, NFS does not.
+  system: checked on Btrfs; XFS and ext4 support them; NFS does not.
 - The router's volume must be writable by uid 10001. `fsGroup: 10001` does that where the
   storage applies it; storage that ignores it (kind's local-path does) needs a folder that uid
   10001 can write (local-path makes it 0777).
@@ -106,18 +110,28 @@ kubectl apply -k deploy/k8s
 ## Acceptance on a test cluster
 
 `acceptance/` checks the two-pod form on a one-node kind cluster, from two accounts in two
-workers to the network wall (the items are in `acceptance/run.sh`):
+workers to the network wall (the items are in `acceptance/run.sh`). The cluster's kubeconfig
+goes to a file of its own, so `~/.kube/config` and its current context stay as they are:
 
 ```sh
-kind create cluster --name wk-accept --config deploy/acceptance/kind.yaml
+export KUBECONFIG="$HOME/wk-accept.kubeconfig"
+kind create cluster --name wk-accept --config deploy/acceptance/kind.yaml --kubeconfig "$KUBECONFIG"
 kind load docker-image wasmkernel-server:dev --name wk-accept
+# A private address outside the cluster, for the network wall.
+docker run -d --name wk-accept-lan --network kind \
+  busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028 \
+  sh -c 'echo ok > /tmp/index.html && exec httpd -f -p 80 -h /tmp'
 sh deploy/acceptance/run.sh --context kind-wk-accept init
 kubectl --context kind-wk-accept apply -f deploy/k8s/namespace.yaml
 kubectl --context kind-wk-accept apply -k deploy/acceptance
-sh deploy/acceptance/run.sh --context kind-wk-accept
+gw=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' | tr ' ' '\n' | grep -m1 '\.')
+lan=$(docker inspect wk-accept-lan -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+WALL_EXTRA="$gw:80 $lan:80" sh deploy/acceptance/run.sh --context kind-wk-accept
 ```
 
 The overlay sizes the example for one machine and adds a plan with an open network for the
 network wall. `run.sh init` makes the test signer, the internal secret and the router's TLS pair
-in `acceptance/.signer/`, which git ignores. `run.sh` prints PASS or FAIL per item; its header
-lists what it needs and the variables it reads.
+in `acceptance/.signer/`, which git ignores, and makes the pair again when it ends within a day
+(apply again then). `WALL_EXTRA` adds to item 8 the targets that `run.sh` cannot find from the
+cluster: here the node's gateway (the kind network's) and a container beside the node. `run.sh`
+prints PASS or FAIL per item; its header lists what it needs and the variables it reads.
