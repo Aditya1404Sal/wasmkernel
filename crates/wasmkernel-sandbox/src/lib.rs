@@ -124,6 +124,7 @@ mod testing;
 pub mod testing;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -189,9 +190,21 @@ impl Sandboxes {
     }
 
     /// Builds the base (boot, `prepare`, save) unless it is there; `open` calls it when needed.
-    /// After `shutdown`, `OwnerClosed`.
+    /// Without `Config::build_base`, `NoBase` when its folder has none. After `shutdown`,
+    /// `OwnerClosed`.
     pub fn prepare(&self) -> Result<(), Error> {
         self.inner.base(false).map(drop)
+    }
+
+    /// Compiles the kernel of `config` into its cache folder as its machines load it, unless it
+    /// is there (`wasmkernel::precompile`: a file of mode 0644 in folders of 0755, for other uids
+    /// to read); the cache file. Checks the config and the kernel set; runs no guest code.
+    pub fn precompile(config: Config) -> Result<PathBuf, Error> {
+        config.check()?;
+        let set = config::resolve(&config)?;
+        let net = egress::net(&config, "", "");
+        let opts = options::options(&config, &set, net, None, None);
+        wasmkernel::precompile(&opts).map_err(Error::Other)
     }
 
     /// Opens `name` of the default owner, `"default"`, for single-tenant use.

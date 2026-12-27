@@ -43,6 +43,8 @@ pub enum Error {
     /// The connect to the guest's TCP port did not finish; the time it waited. kwtty caps a
     /// guest connect at about 10 s, so a longer timeout still ends at about 10 s.
     ConnectTimedOut(u16, Duration),
+    /// `build_base` is off and the base folder has no base: the base's key.
+    NoBase(String),
 }
 
 impl fmt::Display for Error {
@@ -66,6 +68,7 @@ impl fmt::Display for Error {
             Error::ConnectTimedOut(port, after) => {
                 write!(f, "connecting to port {port} timed out after {after:?}")
             }
+            Error::NoBase(_) => f.write_str("no-base: no base for this profile"),
         }
     }
 }
@@ -118,6 +121,10 @@ mod tests {
         );
         assert_eq!(Limit::MapCount.to_string(), "map-count");
         assert_eq!(Error::Config("cpus".into()).to_string(), "config: cpus");
+        assert_eq!(
+            Error::NoBase("0a1b".into()).to_string(),
+            "no-base: no base for this profile"
+        );
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub(crate) struct Inner {
     pub(crate) config: Config,
     pub(crate) set: KernelSet,
     pub(crate) paths: Option<Paths>,
+    /// Where the base's files are: `base_dir`, else `save_dir`.
+    base_paths: Option<Paths>,
     pub(crate) registry: Mutex<Registry>,
     pub(crate) permits: Permits,
     base: BaseCell,
@@ -238,6 +240,7 @@ impl Inner {
         if let Some(paths) = &paths {
             paths.clear_live();
         }
+        let base_paths = config.base_dir.as_deref().map(Paths::new).or(paths.clone());
         let registry = Registry {
             shut: false,
             slots: 0,
@@ -249,6 +252,7 @@ impl Inner {
                 freed: Condvar::new(),
             },
             paths,
+            base_paths,
             config,
             set,
             registry: Mutex::new(registry),
@@ -274,13 +278,14 @@ impl Inner {
 
     /// The base: built on this thread by the first caller, the others wait. `covered`: the
     /// caller's slot reservation covers the base machine, which stops before the slot's starts.
+    /// Without `build_base`, a base folder with none is `NoBase`.
     pub(crate) fn base(&self, covered: bool) -> Result<Arc<Snapshot>, Error> {
         if lock(&self.registry).shut {
             return Err(Error::OwnerClosed);
         }
         self.base.get(|| {
             let key = base::base_key(&self.config, &self.set);
-            if let Some(paths) = &self.paths {
+            if let Some(paths) = &self.base_paths {
                 let file = paths.base(&key);
                 // A base state made with a data disk restores only onto a copy of that disk.
                 let disk_kept =
@@ -295,6 +300,9 @@ impl Inner {
                     }
                 }
             }
+            if !self.config.build_base {
+                return Err(Error::NoBase(key));
+            }
             // Under the registry's lock: `shutdown` stops this machine, or the build sees `shut`.
             let control = {
                 let reg = lock(&self.registry);
@@ -307,7 +315,7 @@ impl Inner {
             };
             self.bases_built.fetch_add(1, Ordering::SeqCst);
             let files = self
-                .paths
+                .base_paths
                 .as_ref()
                 .filter(|_| self.config.data_disk_mib.is_some())
                 .map(|paths| (paths.base_disk(&key), paths.base(&key)));
@@ -317,9 +325,15 @@ impl Inner {
             let made = base::build(&self.config, &self.set, control, covered, disk);
             *lock(&self.building) = None;
             let made = made?;
-            if let Some(paths) = &self.paths
+            if let Some(paths) = &self.base_paths
                 && let Err(e) = store::write_base(paths, &key, &self.config, &self.set, &made)
             {
+                // A shared folder is the base's purpose: one only in memory helps no other process.
+                if self.config.base_dir.is_some() {
+                    return Err(Error::Other(format!(
+                        "the base was not saved in base_dir: {e}"
+                    )));
+                }
                 tracing::warn!("{}: the base was not saved: {e}", self.config.log_prefix);
             }
             Ok(made)
@@ -570,7 +584,9 @@ impl Inner {
             }
             Source::Base(base) => {
                 let key = base::base_key(&self.config, &self.set);
-                let from = self.disk_paths().map(|paths| paths.base_disk(&key));
+                let from = (self.base_paths.as_ref())
+                    .filter(|_| self.disk_paths().is_some())
+                    .map(|paths| paths.base_disk(&key));
                 (base, Opened::Fresh, from)
             }
         };
