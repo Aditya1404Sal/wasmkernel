@@ -631,6 +631,9 @@ fn check_uid_map(first: u32, count: u32) -> Result<(), StartError> {
     const MAP: &str = "/proc/self/uid_map";
     let map = fs::read_to_string(MAP)
         .map_err(|e| StartError::Refused(format!("cannot read {MAP}: {e}")))?;
+    if let Some(warning) = crate::uids::identity_warning(MAP, &map) {
+        eprintln!("wasmkernel-server: warning: {warning}");
+    }
     crate::uids::check_mapped(MAP, &map, first, count).map_err(StartError::Refused)
 }
 

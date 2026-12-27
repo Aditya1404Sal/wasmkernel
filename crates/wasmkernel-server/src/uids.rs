@@ -149,6 +149,20 @@ pub fn check_mapped(map_path: &str, map: &str, first: u32, count: u32) -> Result
     Ok(())
 }
 
+/// The warning for the identity map at `map_path` (its text `map`), `0 0 4294967295`: the pod
+/// has no user namespace, so the two capabilities reach every uid of the node.
+pub fn identity_warning(map_path: &str, map: &str) -> Option<String> {
+    let fields: Vec<&str> = map.split_whitespace().collect();
+    (fields == ["0", "0", "4294967295"]).then(|| {
+        format!(
+            "{map_path} is the identity map (0 0 4294967295): the pod has no user namespace \
+             (hostUsers: false is not in effect), so its uid 0 is the node's root and SETUID and \
+             SETGID reach every uid of the node; spec 12 item 7 leaves this grant to the \
+             operators (deploy/README.md)"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +260,16 @@ mod tests {
         assert!(check_mapped("/proc/self/uid_map", host, 200_000, 50_000).is_ok());
         assert!(!mapped("", 0));
         assert!(mapped("0 0 1\n5 9 2\n", 6) && !mapped("0 0 1\n5 9 2\n", 7));
+    }
+
+    #[test]
+    fn the_identity_map_gets_a_warning() {
+        let map = "/proc/self/uid_map";
+        let w = identity_warning(map, "         0          0 4294967295\n").unwrap();
+        assert!(w.starts_with("/proc/self/uid_map is the identity map"), "{w}");
+        assert!(w.contains("hostUsers: false") && w.contains("spec 12 item 7"), "{w}");
+        for other in ["0 100000 65536\n", "0 0 65536\n", ""] {
+            assert_eq!(identity_warning(map, other), None, "{other:?}");
+        }
     }
 }
