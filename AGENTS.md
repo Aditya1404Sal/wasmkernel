@@ -134,7 +134,7 @@ Files below are in `crates/wasmkernel/src/`.
 | `smp.rs` | The CPUs other than 0 (Many CPUs, below): the CPU count and its lines, `Smp` (start, the interrupt words, the end), the `irq0` watcher thread. |
 | `kpatch.rs`, `kpatch/remap.rs` | Node's `js/core/kpatch.ts` and `kremap.ts`: the bundle's patch from the UP kernel to the SMP kernel (KWP1 and the code remap), both SHA-256 hashes checked. |
 | `load.rs` | The kernel file: the bundle sections (`unkernel.initrd`, `unkernel.cmdline`, `unkernel.datadisk`; `unkernel.kernel.smp.kwpatch` is `kpatch.rs`'s), the type of `env.memory`, whether the kernel is SMP, its memory shared and whether it imports the lane's probe (`kernel_kind`'s `smp`, `shared` and `lane`), the lane's data section (`data_holds`), the initrd fit check. |
-| `engine.rs` | The wasmtime settings (no native unwind info: on macOS it cost every run about 150 ms at exit) and the compile cache of the kernel. |
+| `engine.rs` | The wasmtime settings (no native unwind info: on macOS it cost every run about 150 ms at exit) and the compile cache of the kernel: its name hashed once per process for each kernel file, and `precompile`'s file (0644 in 0755 folders) for other uids to read. |
 | `mem.rs` | The bounds-checked view of guest memory that every import uses: a raw base and length over a plain or a shared memory (`Ram`), with atomic access to interrupt words. Its `unsafe` is the raw view and `AtomicU32::from_ptr`, each with a `// SAFETY:` line. |
 | `wasi.rs` | The WASI preview 1 subset: fd 0 to 2, a preopened `/` holding `initrd`, clocks, random, `poll_oneoff`. |
 | `console.rs` | Input queue, window size, stop and sync requests between threads; the output sink. |
@@ -181,6 +181,7 @@ Files below are in `crates/wasmkernel/src/`.
 | `ws.rs` | The guest WebSocket client (Node's `websocketOver`, `js/core/ws.ts`): `GuestWebSocket` over `Machine::connect`, with its own frame codec (Guest channel, below). |
 | `limits.rs` | `ChannelLimits`, the guest channel's bounds, with its open and closed presets. |
 | `api.rs` | `Machine`, a machine on a thread of its own (the library's other entry, beside `run()`), and its handles: `Command`, `Process`, `Pty`, `GuestStream`, `Forward`, `CancelToken`. |
+| `ficlone.rs` | Linux only: `ficlone`, a copy-on-write clone of a whole file (`ioctl(FICLONE)`, XFS and Btrfs); false where the file system cannot. Its one `unsafe`, with a `// SAFETY:` line. |
 | `procinfo.rs` | `process_thread_count()` and `process_rss_bytes()`, for an embedder that checks a machine for leaks: `Threads:` and `VmRSS:` of `/proc/self/status` on Linux, `proc_pidinfo(PROC_PIDTASKINFO)` on macOS (its one `unsafe`, with a `// SAFETY:` line), `None` elsewhere. |
 | `cli.rs`, `main.rs` | Flags, the `--input` script, usage text; the terminal, signals, timeout, `{sync}` and exit. Only `main.rs` exits the process. |
 | `entropy.rs` | The host's random bytes (`getentropy`): session and disk ids, TCP sequence seeds, WebSocket masks, WASI `random_get`, a restored host's first port. |

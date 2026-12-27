@@ -20,6 +20,8 @@ mod disk;
 mod engine;
 mod entropy;
 mod fetch;
+#[cfg(target_os = "linux")]
+mod ficlone;
 mod forward;
 mod fs;
 mod fswork;
@@ -108,6 +110,8 @@ pub use fetch::{
     FetchBody, FetchCode, FetchError, FetchRequest, FetchResponse, HTTP_MAX_HEADER_BYTES,
     ResponseBody, fetch_over,
 };
+#[cfg(target_os = "linux")]
+pub use ficlone::ficlone;
 pub use fs::{
     Errno, FileCaps, FileKind, Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags, FsSetAttr,
     FsStatFs,
