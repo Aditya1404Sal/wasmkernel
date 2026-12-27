@@ -2867,6 +2867,13 @@ For a change to the server's supervisor, workers, builders or confinement, also 
 capabilities and Docker's default seccomp profile, as a pod does. `KERNELS=<folder of kernel
 sets>` mounts the sets and sets `WASMKERNEL_TEST_SET`. Without `WASMKERNEL_TEST_CONFINE=1` the
 suites run unconfined (`confine = false`, `allow_unconfined = true`), as CI's non-root run does.
+`tests/bases.rs`'s `a_second_accounts_first_create_takes_under_100_ms` prints the median of five
+new accounts' first creates and asserts that it is under 100 ms only with
+`WASMKERNEL_TEST_TIMED=1`, which a loaded suite run and CI never set. Run it timed, alone, under
+the CPU lock (`locks.sh timed "<what>" -- <command>`), after a release build with the shipping
+profile: `WASMKERNEL_TEST_TIMED=1 WASMKERNEL_TEST_CONFINE=1 KERNELS=<folder of kernel sets> sh
+deploy/linux-test.sh --pod <the bases test binary> a_second_accounts_first_create_takes_under_100_ms
+--exact`, and again without `WASMKERNEL_TEST_CONFINE=1` and `--pod`.
 
 The second-to-last test line runs the `wall_` vector tests of `wasmkernel-lane`
 (see "Wall proof"). For a change to `proofs/wall/`, or to code its vectors
@@ -2885,7 +2892,16 @@ their sources); set Q, which the lane's tests compare set R with, is the kernel 
 its release `test-files-1`. CI reads them with the read-only token in the secret
 `TEST_FILES_TOKEN`; a pull request from a fork gets no secrets, so its kernel tests are
 skipped with a notice. The test lines run on arm64 and on x86_64 Linux, and both must
-pass.
+pass. On both, the `crates` part ends with the confinement tests as root: it builds
+`tests/confine.rs` with `cargo test -p wasmkernel-server --test confine --no-run` as the
+runner's user, so that no file of root's lands in `target/` or `~/.cargo`, and runs that binary
+under `sudo -E` with `--ignored --test-threads=1`. The job `image` builds `deploy/Dockerfile`
+for the runner's architecture and keeps it on the runner. The job `kind` runs only in a run by
+hand (`workflow_dispatch`; `gh workflow run` above starts it too): on x86_64 it builds the
+amd64 image, makes a kind cluster from `deploy/acceptance/kind.yaml` with kind and kubectl
+pinned by checksum, starts a container beside the node, and runs `deploy/acceptance/run.sh`
+with that container and the kind network's gateway in `WALL_EXTRA`; its output and the
+cluster's facts are the artifact `kind-acceptance`.
 
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
 

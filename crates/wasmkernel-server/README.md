@@ -2,6 +2,10 @@
 
 A local HTTP service that runs wasmkernel sandboxes for several accounts. It listens on the
 loopback address of its config and is meant to be called by a tool (for AI agents), not by browsers.
+It also runs as two processes: a router, which serves the API (over HTTPS when it leaves
+loopback), and a sandboxes process, which runs each account's sandboxes in a worker process of
+its own, confined on Linux to its own uid, files and ports (Two processes, below). The
+repository's `deploy/` runs the two as pods on Kubernetes (Kubernetes, below).
 
 It is for one owner's own accounts. Do not give its keys to other people yet: [SECURITY.md](../../SECURITY.md)
 lists what is not hardened.
@@ -199,6 +203,14 @@ doh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]  # default []: 
   that the plan caps and the pod's limits bound the workers.
 - With `[auth.tokens]`, `keys = true` and `[[accounts]]`, the server warns at start that the
   accounts' keys work beside the tokens.
+
+## Kubernetes
+
+The repository's [`deploy/`](../../deploy/README.md) holds what runs the two processes as two pods:
+a multi-arch image with the pinned kernel set, example manifests (the router's Deployment, the
+sandboxes StatefulSet, their NetworkPolicies and PVCs), and an acceptance run on a kind cluster,
+from two accounts in two workers to the network wall. The sandboxes pod needs only the `SETUID`
+and `SETGID` capabilities, with `hostUsers: false` where the cluster supports it.
 
 ## Calling it
 
