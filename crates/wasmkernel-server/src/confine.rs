@@ -7,9 +7,11 @@
 //! landlock first (the ABI 4 file system rights and TCP bind and connect, all handled; the paths
 //! of `Rules`; TCP connect to ports 80 and 443 only), then seccomp, which answers EPERM to the
 //! calls that could leave the pod's uid, mount or namespace, load kernel code or reach other
-//! processes, and ENOSYS to `clone3`, so the C library falls back to `clone`, whose namespace
-//! flags it refuses. A call of another ABI than the binary's kills the process; on x86_64 a
-//! second filter refuses the x32 numbers.
+//! processes, and to a socket of another family than unix, IPv4, IPv6 and netlink's route
+//! protocol (landlock governs TCP only), and ENOSYS to `clone3`, so the C library falls back to
+//! `clone`, whose namespace flags it refuses. A call of another ABI than the binary's kills the
+//! process (so does i386's `socketcall` on x86_64); on x86_64 a second filter refuses the x32
+//! numbers.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -40,6 +42,10 @@ const PORTS: [u16; 2] = [80, 443];
 const NAMESPACE_FLAGS: u64 = 0x7E02_0080;
 /// The bit of an x32 call's number on x86_64.
 const X32_BIT: u32 = 0x4000_0000;
+/// The socket families a confined process may use. Netlink is for its route protocol only:
+/// `getifaddrs` reads the host's addresses with it, which a sandbox's network refuses.
+const SOCKET_FAMILIES: [libc::c_int; 4] =
+    [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK];
 
 /// The kernel's landlock ABI, lowered by `WASMKERNEL_TEST_LANDLOCK_ABI`, or the error of the
 /// version query.
@@ -354,6 +360,9 @@ fn filters() -> Result<Vec<BpfProgram>, String> {
         namespaces.push(SeccompRule::new(vec![flag.map_err(e)?]).map_err(e)?);
     }
     rules.insert(libc::SYS_clone, namespaces);
+    for call in [libc::SYS_socket, libc::SYS_socketpair] {
+        rules.insert(call, socket_rules().map_err(e)?);
+    }
     let errno = |n: i32| SeccompAction::Errno(n as u32);
     let refusals = SeccompFilter::new(rules, SeccompAction::Allow, errno(libc::EPERM), arch);
     let clone3 = BTreeMap::from([(libc::SYS_clone3, Vec::new())]);
@@ -367,6 +376,23 @@ fn filters() -> Result<Vec<BpfProgram>, String> {
         filters.push(x32_filter());
     }
     Ok(filters)
+}
+
+/// The match of a `socket` or `socketpair` of another family than `SOCKET_FAMILIES`, or of
+/// netlink with another protocol than its route protocol.
+fn socket_rules() -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
+    let arg = |index, op, value: libc::c_int| {
+        SeccompCondition::new(index, SeccompCmpArgLen::Dword, op, value as u64)
+    };
+    let other = SOCKET_FAMILIES
+        .iter()
+        .map(|family| arg(0, SeccompCmpOp::Ne, *family))
+        .collect::<Result<Vec<_>, _>>()?;
+    let netlink = vec![
+        arg(0, SeccompCmpOp::Eq, libc::AF_NETLINK)?,
+        arg(2, SeccompCmpOp::Ne, libc::NETLINK_ROUTE)?,
+    ];
+    Ok(vec![SeccompRule::new(other)?, SeccompRule::new(netlink)?])
 }
 
 /// EPERM for any call whose number has the x32 bit.

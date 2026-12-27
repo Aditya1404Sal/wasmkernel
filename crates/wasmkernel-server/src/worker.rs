@@ -69,7 +69,25 @@ pub enum Probe {
     Maps,
     /// The IPv4 addresses of a name, as a sandbox's lookup gets them.
     Resolve(String),
+    /// A socket of one of `SOCKET_KINDS`.
+    Socket(String),
+    /// A socket pair of one of `SOCKET_KINDS`.
+    SocketPair(String),
+    /// The count of the host's IPv4 addresses, which a sandbox's network reads to refuse them.
+    Addresses,
 }
+
+/// The kinds of socket of a `socket` or `socketpair` probe.
+pub const SOCKET_KINDS: [&str; 8] = [
+    "unix",
+    "inet",
+    "inet6",
+    "netlink-route",
+    "netlink-diag",
+    "vsock",
+    "packet",
+    "alg",
+];
 
 /// The command line of a probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,7 +325,67 @@ fn tried(probe: &Probe, cfg: &ServerConfig) -> String {
             Err(wasmkernel::LookupError::NotFound) => "not found".into(),
             Err(wasmkernel::LookupError::Failed(why)) => format!("failed: {why}"),
         },
+        Probe::Socket(kind) | Probe::SocketPair(kind) => {
+            let Some((family, kind, protocol)) = socket_of(kind) else {
+                return format!("failed: no socket kind {kind}");
+            };
+            let mut fds: [libc::c_int; 2] = [-1, -1];
+            let kind = kind | libc::SOCK_CLOEXEC;
+            // SAFETY: plain calls with a two-fd array to fill; each fd made is closed below.
+            let made = unsafe {
+                match probe {
+                    Probe::SocketPair(_) => {
+                        libc::socketpair(family, kind, protocol, fds.as_mut_ptr())
+                    }
+                    _ => {
+                        fds[0] = libc::socket(family, kind, protocol);
+                        fds[0]
+                    }
+                }
+            };
+            let done = if made < 0 { Err(last()) } else { Ok(()) };
+            for fd in fds.into_iter().filter(|fd| *fd >= 0) {
+                // SAFETY: an fd this probe made, closed once.
+                unsafe { libc::close(fd) };
+            }
+            answer(done)
+        }
+        Probe::Addresses => {
+            let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+            // SAFETY: `head` is an out-pointer; on success the list is freed below.
+            if unsafe { libc::getifaddrs(&mut head) } != 0 {
+                return answer(Err(last()));
+            }
+            let (mut count, mut cur) = (0, head);
+            while !cur.is_null() {
+                // SAFETY: a node of the list, alive until `freeifaddrs`; a non-null address
+                // points to a sockaddr.
+                let ifa = unsafe { &*cur };
+                let family = (!ifa.ifa_addr.is_null()).then(|| unsafe { (*ifa.ifa_addr).sa_family });
+                count += usize::from(family.is_some_and(|f| i32::from(f) == libc::AF_INET));
+                cur = ifa.ifa_next;
+            }
+            // SAFETY: the list of a successful `getifaddrs`, freed once.
+            unsafe { libc::freeifaddrs(head) };
+            format!("ok {count}")
+        }
     }
+}
+
+/// The family, type and protocol of a socket kind of `SOCKET_KINDS`.
+#[cfg(target_os = "linux")]
+fn socket_of(kind: &str) -> Option<(libc::c_int, libc::c_int, libc::c_int)> {
+    Some(match kind {
+        "unix" => (libc::AF_UNIX, libc::SOCK_STREAM, 0),
+        "inet" => (libc::AF_INET, libc::SOCK_STREAM, 0),
+        "inet6" => (libc::AF_INET6, libc::SOCK_DGRAM, 0),
+        "netlink-route" => (libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE),
+        "netlink-diag" => (libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_SOCK_DIAG),
+        "vsock" => (libc::AF_VSOCK, libc::SOCK_STREAM, 0),
+        "packet" => (libc::AF_PACKET, libc::SOCK_DGRAM, 0),
+        "alg" => (libc::AF_ALG, libc::SOCK_SEQPACKET, 0),
+        _ => return None,
+    })
 }
 
 /// A fork-like clone's return in the parent: the child, which sees 0, exits at once, and is

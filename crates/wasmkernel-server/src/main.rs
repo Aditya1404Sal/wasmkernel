@@ -32,7 +32,7 @@ use wasmkernel_server::service::Service;
 use wasmkernel_server::supervisor::{self, StartError, Supervisor, WORKER_SOCKET_FD};
 use wasmkernel_server::testsigner::{JWKS_FILE, KEY_FILE, Signer, TokenSpec};
 use wasmkernel_server::tls::TlsListener;
-use wasmkernel_server::worker::{self, Probe, ProbeArgs, WorkerArgs};
+use wasmkernel_server::worker::{self, Probe, ProbeArgs, SOCKET_KINDS, WorkerArgs};
 
 const USAGE: &str = "usage: wasmkernel-server [router | sandboxes] --config PATH
        wasmkernel-server worker --config PATH --account A --uid N --socket-fd 3
@@ -51,8 +51,10 @@ with the account's listener as fd 3. It starts builder to build the base of a pr
 base64 of its canonical text) in DIR. worker --probe, as uid 0, runs as uid N, confines itself as
 a worker and tries WHAT: read PATH, write PATH, connect HOST:PORT, ptrace, unshare, clone-newuser
 (a raw clone into a new user namespace), clone3, cache (load the shared kernel cache), maps (read
-vm.max_map_count) or resolve NAME (look a name up as a sandbox does, over [sandboxes] doh if set);
-it prints ok, errno N or what failed. builder --probe confines as a builder of DIR instead.";
+vm.max_map_count), resolve NAME (look a name up as a sandbox does, over [sandboxes] doh if set),
+socket KIND or socketpair KIND (KIND: unix, inet, inet6, netlink-route, netlink-diag, vsock,
+packet or alg) or addresses (count the host's IPv4 addresses, as a sandbox's network does); it
+prints ok, errno N or what failed. builder --probe confines as a builder of DIR instead.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -160,9 +162,24 @@ fn probe_of(words: &[String]) -> Result<(Probe, usize), CliError> {
         Some("cache") => Ok((Probe::Cache, 1)),
         Some("maps") => Ok((Probe::Maps, 1)),
         Some("resolve") => Ok((Probe::Resolve(arg("resolve")?), 2)),
+        Some(what @ ("socket" | "socketpair")) => {
+            let kind = arg(what)?;
+            if !SOCKET_KINDS.contains(&kind.as_str()) {
+                return Err(usage(format!(
+                    "--probe {what} {kind}: use one of {}",
+                    SOCKET_KINDS.join(", ")
+                )));
+            }
+            match what {
+                "socket" => Ok((Probe::Socket(kind), 2)),
+                _ => Ok((Probe::SocketPair(kind), 2)),
+            }
+        }
+        Some("addresses") => Ok((Probe::Addresses, 1)),
         Some(other) => Err(usage(format!(
             "--probe {other}: use read PATH, write PATH, connect HOST:PORT, ptrace, unshare, \
-             clone-newuser, clone3, cache, maps or resolve NAME"
+             clone-newuser, clone3, cache, maps, resolve NAME, socket KIND, socketpair KIND or \
+             addresses"
         ))),
         None => Err(usage("--probe needs what to try".into())),
     }
@@ -635,6 +652,9 @@ mod tests {
             &["resolve", "example.com"],
             Probe::Resolve("example.com".into()),
         );
+        probe(&["socket", "vsock"], Probe::Socket("vsock".into()));
+        probe(&["socketpair", "unix"], Probe::SocketPair("unix".into()));
+        probe(&["addresses"], Probe::Addresses);
         let reordered = parse(&[
             "worker", "--config", "s.toml", "--uid", "7", "--probe", "maps",
         ]);
@@ -717,6 +737,7 @@ mod tests {
             ],
             vec!["worker", "--probe", "fly", "--uid", "1", "--config", "c"],
             vec!["worker", "--probe", "read", "--uid", "1", "--config", "c"],
+            vec!["worker", "--probe", "socket", "tipc", "--uid", "1", "--config", "c"],
             vec!["worker", "--probe", "ptrace", "--config", "c"],
             vec![
                 "worker",

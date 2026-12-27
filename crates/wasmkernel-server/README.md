@@ -180,13 +180,16 @@ doh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]  # default []: 
   then confines itself before it starts a thread. Landlock lets it read and run the binary and
   the system's libraries, read a few system files, the kernel sets and `shared/`, read and write
   its own folder, and connect over TCP to ports 80 and 443 only. Seccomp answers `EPERM` to
-  ptrace, mounts, new namespaces, module and kexec calls, bpf, io_uring, uid changes and the like.
+  ptrace, mounts, new namespaces, module and kexec calls, bpf, io_uring, uid changes and the like,
+  and to a socket of any family but unix, IPv4, IPv6 and netlink's route protocol (which
+  `getifaddrs` needs: a sandbox's network refuses the host's own addresses).
   A builder has the same lists with its build folder to write. `confine = false` on Linux needs
   `allow_unconfined = true`, and the supervisor warns at start and at each worker's start.
   `wasmkernel-server worker --probe WHAT --uid N --config C`, run as uid 0, drops to uid N,
   confines as a worker, tries one thing (`read PATH`, `write PATH`, `connect HOST:PORT`,
-  `ptrace`, `unshare`, `clone-newuser`, `clone3`, `cache`, `maps`, `resolve NAME`) and prints
-  `ok` or `errno <n>` (the addresses after `ok` for `resolve`). `builder --probe WHAT --uid N
+  `ptrace`, `unshare`, `clone-newuser`, `clone3`, `cache`, `maps`, `resolve NAME`,
+  `socket KIND`, `socketpair KIND`, `addresses`) and prints `ok` or `errno <n>` (the addresses
+  after `ok` for `resolve`, their count for `addresses`). `builder --probe WHAT --uid N
   --config C --out DIR` confines as a builder of `DIR` instead.
 - **Names over HTTPS.** A confined worker may reach no DNS server, so with `[sandboxes] doh` its
   sandboxes' names (and a builder's) are looked up by DNS over HTTPS (RFC 8484): each query

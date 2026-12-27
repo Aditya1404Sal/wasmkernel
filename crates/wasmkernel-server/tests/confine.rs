@@ -251,6 +251,37 @@ fn a_worker_cannot_clone_a_new_namespace() {
 
 #[test]
 #[ignore = "needs root on Linux: deploy/linux-test.sh or the CI root step"]
+fn a_worker_makes_only_unix_inet_and_route_sockets() {
+    let pod = Pod::new();
+    // Netlink's route protocol stays: the C library reads the host's addresses with it.
+    let want = [
+        ("socket", "unix", "ok"),
+        ("socket", "inet", "ok"),
+        ("socket", "inet6", "ok"),
+        ("socket", "netlink-route", "ok"),
+        ("socket", "netlink-diag", "errno 1"),
+        ("socket", "vsock", "errno 1"),
+        ("socket", "packet", "errno 1"),
+        ("socket", "alg", "errno 1"),
+        ("socketpair", "unix", "ok"),
+        ("socketpair", "alg", "errno 1"),
+    ];
+    let got: Vec<_> = want
+        .iter()
+        .map(|(call, kind, _)| (*call, *kind, pod.probe(A, &[call, kind])))
+        .collect();
+    let want: Vec<_> = want.iter().map(|(c, k, w)| (*c, *k, w.to_string())).collect();
+    assert_eq!(got, want);
+    // A sandbox's network refuses the host's own addresses, which it reads this way.
+    let count = pod.probe(A, &["addresses"]);
+    let count = count.strip_prefix("ok ").and_then(|n| n.parse::<u32>().ok());
+    assert!(count.is_some_and(|n| n > 0), "{count:?}");
+    let out = pod.state.join("builds").join(BUILDER.to_string()).join("k");
+    assert_eq!(pod.build_probe(BUILDER, &out, &["socket", "alg"]), "errno 1");
+}
+
+#[test]
+#[ignore = "needs root on Linux: deploy/linux-test.sh or the CI root step"]
 fn a_builder_cannot_write_shared_or_read_a_worker() {
     let pod = Pod::new();
     let saved = pod.own(A).join("saved");
