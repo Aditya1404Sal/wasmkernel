@@ -270,14 +270,22 @@ fn a_worker_makes_only_unix_inet_and_route_sockets() {
         .iter()
         .map(|(call, kind, _)| (*call, *kind, pod.probe(A, &[call, kind])))
         .collect();
-    let want: Vec<_> = want.iter().map(|(c, k, w)| (*c, *k, w.to_string())).collect();
+    let want: Vec<_> = want
+        .iter()
+        .map(|(c, k, w)| (*c, *k, w.to_string()))
+        .collect();
     assert_eq!(got, want);
     // A sandbox's network refuses the host's own addresses, which it reads this way.
     let count = pod.probe(A, &["addresses"]);
-    let count = count.strip_prefix("ok ").and_then(|n| n.parse::<u32>().ok());
+    let count = count
+        .strip_prefix("ok ")
+        .and_then(|n| n.parse::<u32>().ok());
     assert!(count.is_some_and(|n| n > 0), "{count:?}");
     let out = pod.state.join("builds").join(BUILDER.to_string()).join("k");
-    assert_eq!(pod.build_probe(BUILDER, &out, &["socket", "alg"]), "errno 1");
+    assert_eq!(
+        pod.build_probe(BUILDER, &out, &["socket", "alg"]),
+        "errno 1"
+    );
 }
 
 #[test]

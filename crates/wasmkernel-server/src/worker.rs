@@ -361,7 +361,8 @@ fn tried(probe: &Probe, cfg: &ServerConfig) -> String {
                 // SAFETY: a node of the list, alive until `freeifaddrs`; a non-null address
                 // points to a sockaddr.
                 let ifa = unsafe { &*cur };
-                let family = (!ifa.ifa_addr.is_null()).then(|| unsafe { (*ifa.ifa_addr).sa_family });
+                let family =
+                    (!ifa.ifa_addr.is_null()).then(|| unsafe { (*ifa.ifa_addr).sa_family });
                 count += usize::from(family.is_some_and(|f| i32::from(f) == libc::AF_INET));
                 cur = ifa.ifa_next;
             }

@@ -44,8 +44,12 @@ const NAMESPACE_FLAGS: u64 = 0x7E02_0080;
 const X32_BIT: u32 = 0x4000_0000;
 /// The socket families a confined process may use. Netlink is for its route protocol only:
 /// `getifaddrs` reads the host's addresses with it, which a sandbox's network refuses.
-const SOCKET_FAMILIES: [libc::c_int; 4] =
-    [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK];
+const SOCKET_FAMILIES: [libc::c_int; 4] = [
+    libc::AF_UNIX,
+    libc::AF_INET,
+    libc::AF_INET6,
+    libc::AF_NETLINK,
+];
 
 /// The kernel's landlock ABI, lowered by `WASMKERNEL_TEST_LANDLOCK_ABI`, or the error of the
 /// version query.
@@ -430,7 +434,10 @@ mod tests {
         assert!(nosys.contains("(os error 38)"), "{nosys}");
         assert!(nosys.contains("seccomp profile"), "{nosys}");
         let off = refused(libc::EOPNOTSUPP);
-        assert!(off.contains("(os error 95)") && off.contains("lsm="), "{off}");
+        assert!(
+            off.contains("(os error 95)") && off.contains("lsm="),
+            "{off}"
+        );
         let perm = refused(libc::EPERM);
         assert!(perm.contains("(os error 1)"), "{perm}");
         assert_eq!(abi_refusal(Ok(3)).unwrap_err(), "landlock ABI 3 is below 4");

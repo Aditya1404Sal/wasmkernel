@@ -266,8 +266,14 @@ mod tests {
     fn the_identity_map_gets_a_warning() {
         let map = "/proc/self/uid_map";
         let w = identity_warning(map, "         0          0 4294967295\n").unwrap();
-        assert!(w.starts_with("/proc/self/uid_map is the identity map"), "{w}");
-        assert!(w.contains("hostUsers: false") && w.contains("spec 12 item 7"), "{w}");
+        assert!(
+            w.starts_with("/proc/self/uid_map is the identity map"),
+            "{w}"
+        );
+        assert!(
+            w.contains("hostUsers: false") && w.contains("spec 12 item 7"),
+            "{w}"
+        );
         for other in ["0 100000 65536\n", "0 0 65536\n", ""] {
             assert_eq!(identity_warning(map, other), None, "{other:?}");
         }

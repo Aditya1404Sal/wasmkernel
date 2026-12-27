@@ -614,9 +614,15 @@ mod tests {
         let d = dir("unmarked");
         fs::write(d.join("idempotency"), "a file, not a folder").unwrap();
         let store = Store::new(&d);
-        assert!(matches!(store.begin("a", "k", "h").await, Begin::Unmarked(_)));
+        assert!(matches!(
+            store.begin("a", "k", "h").await,
+            Begin::Unmarked(_)
+        ));
         // The key is not held: the next request tries again.
-        assert!(matches!(store.begin("a", "k", "h").await, Begin::Unmarked(_)));
+        assert!(matches!(
+            store.begin("a", "k", "h").await,
+            Begin::Unmarked(_)
+        ));
         let _ = fs::remove_dir_all(d);
     }
 

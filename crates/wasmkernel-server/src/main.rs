@@ -737,7 +737,9 @@ mod tests {
             ],
             vec!["worker", "--probe", "fly", "--uid", "1", "--config", "c"],
             vec!["worker", "--probe", "read", "--uid", "1", "--config", "c"],
-            vec!["worker", "--probe", "socket", "tipc", "--uid", "1", "--config", "c"],
+            vec![
+                "worker", "--probe", "socket", "tipc", "--uid", "1", "--config", "c",
+            ],
             vec!["worker", "--probe", "ptrace", "--config", "c"],
             vec![
                 "worker",

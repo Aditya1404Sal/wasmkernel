@@ -474,7 +474,10 @@ impl RawRouter {
             if name.is_empty() {
                 return bad("a sandbox host has an empty name".into());
             }
-            if url.parse::<Uri>().is_ok_and(|u| u.scheme_str() == Some("https")) {
+            if url
+                .parse::<Uri>()
+                .is_ok_and(|u| u.scheme_str() == Some("https"))
+            {
                 return bad(format!(
                     "the sandbox host {name} has the URL {url:?}: a sandbox host serves plain \
                      HTTP only, so use http://; a mesh with mTLS between the pods can carry the \
