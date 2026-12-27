@@ -124,6 +124,47 @@ fn with_server(sb: &Sandbox) -> Result<(), Error> {
 - `sb.interrupt()` stops every command in the sandbox, from any thread.
 - A sandbox runs up to 4 commands at once (`limits.max_running_per_sandbox`).
 
+## Reach a program in a sandbox
+
+`connect` gives a byte stream to a TCP port inside the sandbox. It opens no port on the host.
+
+```rust,no_run
+use std::io::{Read, Write};
+use std::thread;
+use std::time::{Duration, Instant};
+use wasmkernel_sandbox::{Error, Limits, Sandbox};
+
+fn front_page(sb: &Sandbox) -> Result<String, Box<dyn std::error::Error>> {
+    let start = "setsid python3 -m http.server 8080 >/tmp/http.log 2>&1 </dev/null &";
+    sb.run(start, Limits::default())?; // returns at once; the server runs on
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match sb.connect(8080, Duration::from_secs(5)) {
+            // Python listens a few seconds after the command returns.
+            Err(Error::ConnectRefused(_)) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            other => break other?,
+        }
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+    let mut page = String::new();
+    stream.read_to_string(&mut page)?;
+    Ok(page)
+}
+```
+
+- Start a server with `setsid PROGRAM ARGS >LOG 2>&1 </dev/null &`, all of it. `LOG` is `/dev/null` or a file in the sandbox.
+  - Without `setsid`, the server dies when its start command is stopped by its time limit, by `interrupt` or by a dropped `spawn` handle: the command's whole process group is killed.
+  - Without the three redirections, the server writes to the command's pipes, which nobody reads once the command has returned. Python's server then answers no request.
+  - `nohup PROGRAM &` is not enough, and this BusyBox has no `setsid -f`.
+- A server can listen some time after its start command returns. Until then `connect` answers `Error::ConnectRefused`, so retry for a bounded time, as above, and do not sleep a fixed time: Python's `http.server` listens 2.3 to 3.8 s after its start command returns.
+- `Error::ConnectTimedOut` means the connect did not finish within its timeout, for example to a server that accepts no more connections. kwtty caps a guest connect at about 10 s, so a longer timeout still fails at about 10 s.
+- While a stream is open, the sandbox is not suspended or stopped for being idle, and each read and write counts as a use.
+- A server started this way keeps running through `save`, a restore in a later process and an idle suspend. The first connect after them reaches it.
+- `save` and `fork` do not wait for open streams, and such a stream runs on in the sandbox it came from. In the restored sandbox, and in the fork's new one, the guest's end of that connection is closed, so a server that takes one connection at a time takes the next one.
+
 ## Copy files in and out
 
 ```rust,no_run

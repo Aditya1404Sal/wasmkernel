@@ -298,7 +298,7 @@ fn ended_now(machine: &Machine) -> Option<Error> {
     Some(Error::SandboxEnded(end_reason(&exit)))
 }
 
-fn session_failed(machine: &Machine, e: SessionError) -> Error {
+pub(crate) fn session_failed(machine: &Machine, e: SessionError) -> Error {
     let text = Error::Other(format!("{}: {}", e.code.name(), e.message));
     if e.code == SessionCode::Econnaborted {
         return machine_ended(machine, text);

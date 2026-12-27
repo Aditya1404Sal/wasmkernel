@@ -13,15 +13,18 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use wasmkernel_server::archive::ARCHIVE_TAR_LIMIT;
+use wasmkernel_server::auth::Auth;
+use wasmkernel_server::caller::Caller;
 use wasmkernel_server::clock::SystemClock;
 use wasmkernel_server::config::ServerConfig;
 use wasmkernel_server::http;
-use wasmkernel_server::idempotency::{self, Begin, Store};
-use wasmkernel_server::service::Service;
+use wasmkernel_server::idempotency::{self, Answer, Begin, Store};
+use wasmkernel_server::service::{MAX_FILE_BYTES, Service};
 use wasmkernel_server::settings::Requested;
 
 struct TempDir(PathBuf);
@@ -45,8 +48,20 @@ impl Drop for TempDir {
 
 struct Api {
     app: Router,
+    /// The service behind `app`, for calls key mode cannot make.
+    svc: Arc<Service>,
     cfg: ServerConfig,
     dir: TempDir,
+}
+
+impl Api {
+    /// test-a's caller in `environment`.
+    fn caller(&self, environment: &str) -> Caller {
+        Caller {
+            environment: environment.into(),
+            ..Caller::from_account(&self.cfg.accounts[0], &self.cfg)
+        }
+    }
 }
 
 const KEY_A: &str = "test-a-key";
@@ -64,11 +79,23 @@ fn config(dir: &Path) -> ServerConfig {
     cfg
 }
 
+/// Key mode: the example has no `[auth.tokens]`.
+fn auth(cfg: &ServerConfig) -> Arc<Auth> {
+    Arc::new(Auth::new(cfg).unwrap())
+}
+
 fn api() -> Api {
+    api_with(|_| {})
+}
+
+/// `api`, with `change` made to the config before the service starts.
+fn api_with(change: impl FnOnce(&mut ServerConfig)) -> Api {
     let dir = TempDir::new();
-    let cfg = config(&dir.0);
-    let app = http::router(Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock))));
-    Api { app, cfg, dir }
+    let mut cfg = config(&dir.0);
+    change(&mut cfg);
+    let svc = Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock)));
+    let app = http::router(svc.clone(), auth(&cfg));
+    Api { app, svc, cfg, dir }
 }
 
 /// An API for a test that starts sandboxes; None after the skip line without a kernel.
@@ -83,6 +110,7 @@ fn kernel_api() -> Option<Api> {
 struct Reply {
     status: StatusCode,
     content_type: Option<String>,
+    headers: HeaderMap,
     body: Vec<u8>,
 }
 
@@ -152,6 +180,7 @@ async fn send(app: &Router, c: Call<'_>) -> Reply {
         .headers()
         .get("content-type")
         .map(|v| v.to_str().unwrap().to_string());
+    let headers = resp.headers().clone();
     let body = resp
         .into_body()
         .collect()
@@ -162,6 +191,7 @@ async fn send(app: &Router, c: Call<'_>) -> Reply {
     Reply {
         status,
         content_type,
+        headers,
         body,
     }
 }
@@ -290,14 +320,17 @@ async fn the_stored_answer_outlives_the_router_and_is_dropped_after_a_day() {
         .unwrap()
         .unwrap()
         .path();
-    // The file name is a SHA-256 hex: the key names no path.
+    // The file name is the scope's tag and a SHA-256 hex: the key names no path.
     let stem = name.file_name().unwrap().to_str().unwrap().to_string();
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    let (tag, key) = stem.split_once('-').unwrap();
     assert!(
-        stem.len() >= 64 && stem[..64].bytes().all(|b| b.is_ascii_hexdigit()),
+        tag.len() == 32 && hex(tag) && key.len() == 64 && hex(key),
         "{stem}"
     );
 
-    let app2 = http::router(Arc::new(Service::new(t.cfg.clone(), Arc::new(SystemClock))));
+    let svc2 = Arc::new(Service::new(t.cfg.clone(), Arc::new(SystemClock)));
+    let app2 = http::router(svc2, auth(&t.cfg));
     let again = send(&app2, req()).await;
     assert_eq!((again.status, &again.body), (first.status, &first.body));
 
@@ -406,6 +439,9 @@ async fn idempotent_create_returns_the_first_answer() {
     assert_eq!(v["keep"], false);
     assert!(v["created_at"].is_u64() && v["expires_at"].is_u64(), "{v}");
     assert_eq!(v["template"], "minimal");
+    // Key mode's hosts are its TOML entry's.
+    assert_eq!(v["hosts"], json!(["example.org"]));
+    assert_eq!(v["hosts_cut"], json!([]));
 
     let second = send(
         &t.app,
@@ -588,7 +624,7 @@ async fn a_keyed_request_in_flight_at_shutdown_keeps_its_answer() {
     let dir = TempDir::new();
     let cfg = config(&dir.0);
     let svc = Arc::new(Service::new(cfg.clone(), Arc::new(SystemClock)));
-    let (s, a) = (svc.clone(), cfg.accounts[0].clone());
+    let (s, a) = (svc.clone(), Caller::from_account(&cfg.accounts[0], &cfg));
     let made = tokio::task::spawn_blocking(move || {
         s.create(
             &a,
@@ -603,7 +639,7 @@ async fn a_keyed_request_in_flight_at_shutdown_keeps_its_answer() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(http::serve(listener, svc.clone(), async move {
+    let server = tokio::spawn(http::serve(listener, svc.clone(), auth(&cfg), async move {
         let _ = stopped.await;
     }));
     let body = br#"{"script":"echo x >> /root/n; sleep 2"}"#;
@@ -641,4 +677,470 @@ async fn a_keyed_request_in_flight_at_shutdown_keeps_its_answer() {
     assert_eq!(answer.status, 200, "{text}");
     let v: Value = serde_json::from_slice(&answer.body).unwrap();
     assert_eq!(v["exit"], json!({"kind": "status", "code": 0}), "{text}");
+}
+
+#[tokio::test]
+async fn idempotency_keys_are_per_environment() {
+    let Some(t) = kernel_api() else { return };
+    let body = br#"{}"#;
+    let hash = idempotency::request_hash("POST", "/v1/sandboxes", body);
+    // Key mode: the gate keeps the answer under the scope of `default`, the account id.
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes")
+            .idem("same")
+            .raw(body.to_vec()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let store = Store::new(&t.cfg.state_dir);
+    let Begin::Replay(kept) = store.begin("test-a", "same", &hash).await else {
+        panic!("the gate kept no answer under test-a");
+    };
+    assert_eq!(kept.body, r.body);
+    let mut names = vec![r.json()["name"].as_str().unwrap().to_string()];
+
+    // x and y, which key mode cannot name: the gate's steps, with the same key and request.
+    for env in ["x", "y"] {
+        let c = t.caller(env);
+        let Begin::Run(first) = store.begin(&c.owner_key(), "same", &hash).await else {
+            panic!("the key in {env} must run its own request");
+        };
+        let svc = t.svc.clone();
+        let made = tokio::task::spawn_blocking(move || svc.create(&c, Requested::default()));
+        let name = made.await.unwrap().unwrap().name;
+        let answer = Answer {
+            status: 201,
+            content_type: None,
+            body: name.clone().into_bytes(),
+        };
+        first.finish(&answer).await;
+        names.push(name);
+    }
+    for (env, name) in ["x", "y"].into_iter().zip(&names[1..]) {
+        let Begin::Replay(a) = store.begin(&t.caller(env).owner_key(), "same", &hash).await else {
+            panic!("no answer in {env}");
+        };
+        assert_eq!(a.body, name.as_bytes(), "{env}");
+    }
+    // Three sandboxes, one in each environment.
+    for (env, name) in ["default", "x", "y"].into_iter().zip(&names) {
+        let listed: Vec<String> = t
+            .svc
+            .list(&t.caller(env))
+            .unwrap()
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(listed, std::slice::from_ref(name), "{env}");
+    }
+    assert!(names[0] != names[1] && names[1] != names[2] && names[0] != names[2]);
+}
+
+#[tokio::test]
+async fn usage_lines_name_the_environment_and_host() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "u"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let (svc, x) = (t.svc.clone(), t.caller("x"));
+    let asked = Requested {
+        name: Some("u".into()),
+        ..Default::default()
+    };
+    let made = tokio::task::spawn_blocking(move || svc.create(&x, asked));
+    made.await.unwrap().unwrap();
+
+    let mut lines = Vec::new();
+    for file in fs::read_dir(t.dir.0.join("usage")).unwrap() {
+        let text = fs::read_to_string(file.unwrap().path()).unwrap();
+        lines.extend(text.lines().map(str::to_string));
+    }
+    // Right after the account, in this order.
+    for env in ["default", "x"] {
+        let fields = format!(
+            r#","event":"create","account":"test-a","environment":"{env}","host":"local","name":"u","#
+        );
+        let n = lines.iter().filter(|l| l.contains(&fields)).count();
+        assert_eq!(n, 1, "{env}: {lines:#?}");
+    }
+}
+
+/// S2's offline HTTP server, which first adds a line to /root/hits for each request.
+const HITS: &str = r#"setsid nc -lk -p 8080 -e sh -c 'echo hit >> /root/hits; while read -r l && [ -n "${l%?}" ]; do :; done; printf "HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n"' >/dev/null 2>&1 < /dev/null &"#;
+
+/// The stdout of `script` run in `name`, which must exit 0.
+async fn run_ok(app: &Router, name: &str, script: &str) -> String {
+    let r = send(
+        app,
+        call("POST", &format!("/v1/sandboxes/{name}/run")).json(json!({"script": script})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let v = r.json();
+    assert_eq!(v["exit"], json!({"kind": "status", "code": 0}), "{v}");
+    String::from_utf8(unb64(v["stdout_b64"].as_str().unwrap())).unwrap()
+}
+
+#[tokio::test]
+async fn a_keyed_post_reaches_the_program_once() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "web"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    run_ok(&t.app, "web", HITS).await;
+    // Wait for the port: 502 nothing-listens until the server listens, for up to 10 s.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let r = send(
+            &t.app,
+            call("POST", "/v1/sandboxes/web/http").json(json!({"path": "/"})),
+        )
+        .await;
+        if r.status == StatusCode::OK {
+            break;
+        }
+        assert_eq!(r.error_kind(), "nothing-listens", "{:?}", r.json());
+        assert!(
+            std::time::Instant::now() < until,
+            "nothing listens after 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The wait's own requests are not counted.
+    run_ok(&t.app, "web", "rm -f /root/hits").await;
+
+    let post = || {
+        call("POST", "/v1/sandboxes/web/http")
+            .idem("hit-1")
+            .json(json!({"method": "POST", "path": "/hit"}))
+    };
+    let first = send(&t.app, post()).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json());
+    let want = json!({
+        "status": 200,
+        "headers": [["Content-Length", "3"]],
+        "body": "ok\n",
+        "truncated": false,
+    });
+    assert_eq!(first.json(), want);
+    let again = send(&t.app, post()).await;
+    assert_eq!((again.status, &again.body), (first.status, &first.body));
+    assert_eq!(
+        run_ok(&t.app, "web", "wc -l < /root/hits").await.trim(),
+        "1"
+    );
+}
+
+#[tokio::test]
+async fn an_http_call_is_checked_before_the_sandbox_is_looked_up() {
+    let t = api();
+    let http = |v: Value| call("POST", "/v1/sandboxes/ghost/http").json(v);
+    for (case, body, kind) in [
+        (
+            "both bodies",
+            json!({"path": "/", "body": "a", "body_b64": "YQ=="}),
+            "out-of-range",
+        ),
+        (
+            "bad base64",
+            json!({"path": "/", "body_b64": "!!"}),
+            "out-of-range",
+        ),
+        ("no path", json!({}), "out-of-range"),
+        ("port 0", json!({"path": "/", "port": 0}), "out-of-range"),
+        (
+            "port over 65535",
+            json!({"path": "/", "port": 65536}),
+            "out-of-range",
+        ),
+        (
+            "timeout over the plan",
+            json!({"path": "/", "timeout_ms": 1_800_001}),
+            "out-of-range",
+        ),
+        ("a relative path", json!({"path": "x"}), "bad-name"),
+        (
+            "a lower-case method",
+            json!({"path": "/", "method": "get"}),
+            "bad-name",
+        ),
+        (
+            "Host",
+            json!({"path": "/", "headers": [["Host", "evil"]]}),
+            "bad-name",
+        ),
+        (
+            "CR LF in a value",
+            json!({"path": "/", "headers": [["X-A", "1\r\nX-Injected: 2"]]}),
+            "bad-name",
+        ),
+    ] {
+        let r = send(&t.app, http(body)).await;
+        assert_eq!(
+            (r.status, r.error_kind()),
+            (StatusCode::BAD_REQUEST, kind.into()),
+            "{case}: {:?}",
+            r.json()
+        );
+    }
+    let r = send(&t.app, http(json!({"path": "/"}))).await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::NOT_FOUND, "not-found".into())
+    );
+}
+
+#[tokio::test]
+async fn the_default_http_timeout_is_capped_at_the_plans_limit() {
+    let t = api_with(|cfg| cfg.plans.get_mut("dev").unwrap().max_time_limit_secs = 5);
+    let http = |v: Value| call("POST", "/v1/sandboxes/ghost/http").json(v);
+    // No timeout asked: 30 s cut to the plan's 5 s, so the call gets to the lookup.
+    for body in [
+        json!({"path": "/"}),
+        json!({"path": "/", "timeout_ms": 5000}),
+    ] {
+        let r = send(&t.app, http(body.clone())).await;
+        let got = (r.status, r.error_kind());
+        assert_eq!(got, (StatusCode::NOT_FOUND, "not-found".into()), "{body}");
+    }
+    // An asked timeout over the plan's limit is still refused.
+    let r = send(&t.app, http(json!({"path": "/", "timeout_ms": 5001}))).await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::BAD_REQUEST, "over-cap".into())
+    );
+    let message = r.json()["error"]["message"].as_str().unwrap().to_string();
+    assert_eq!(message, "timeout_ms 5001 is over the plan's cap of 5000");
+}
+
+/// One raw tar entry, its name copied in as it is (the tar crate refuses `..`).
+fn raw_entry(name: &str, kind: tar::EntryType, data: &[u8], link: &str) -> Vec<u8> {
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(kind);
+    h.set_mode(0o644);
+    h.set_size(data.len() as u64);
+    let old = h.as_old_mut();
+    old.name[..name.len()].copy_from_slice(name.as_bytes());
+    old.linkname[..link.len()].copy_from_slice(link.as_bytes());
+    h.set_cksum();
+    let mut out = h.as_bytes().to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().next_multiple_of(512), 0);
+    out
+}
+
+/// The entries and the end of the archive.
+fn tar_of(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = entries.concat();
+    out.extend_from_slice(&[0; 1024]);
+    out
+}
+
+fn tar_file(name: &str, data: &[u8]) -> Vec<u8> {
+    raw_entry(name, tar::EntryType::Regular, data, "")
+}
+
+#[tokio::test]
+async fn an_archive_over_the_cap_names_the_cap() {
+    let t = api();
+    // Checked before the sandbox is looked up: `ghost` does not exist.
+    let put = |body: Vec<u8>| call("PUT", "/v1/sandboxes/ghost/archive?path=x").raw(body);
+    let many: Vec<_> = (0..20_001)
+        .map(|i| tar_file(&format!("f{i}"), b""))
+        .collect();
+    let mut big = tar::Header::new_gnu();
+    big.set_path("big").unwrap();
+    big.set_size((256 << 20) + 1);
+    big.set_cksum();
+    for (case, body, message) in [
+        (
+            "entries",
+            tar_of(&many),
+            "the archive has over 20000 entries, the cap",
+        ),
+        (
+            "bytes",
+            big.as_bytes().to_vec(),
+            "the archive has over 268435456 bytes, the cap",
+        ),
+    ] {
+        let r = send(&t.app, put(body)).await;
+        assert_eq!(
+            (r.status, r.error_kind()),
+            (StatusCode::BAD_REQUEST, "over-cap".into()),
+            "{case}"
+        );
+        assert_eq!(r.json()["error"]["message"], message, "{case}");
+    }
+    let r = send(&t.app, put(tar_of(&many[..20_000]))).await;
+    assert_eq!(
+        r.status,
+        StatusCode::NOT_FOUND,
+        "20000 entries are within the cap"
+    );
+}
+
+#[tokio::test]
+async fn only_the_archive_route_takes_a_body_over_the_body_limit() {
+    let t = api();
+    // The gate's limit for every other route: a file at the library's cap as base64, and room.
+    let body_limit = MAX_FILE_BYTES / 3 * 4 + (1 << 20);
+    let archive_limit = usize::try_from(ARCHIVE_TAR_LIMIT).unwrap();
+    // Zeros: an empty tar, and pages that are never touched until read.
+    let r = send(
+        &t.app,
+        call("PUT", "/v1/sandboxes/ghost/files?path=f").raw(vec![0; body_limit + 1]),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::PAYLOAD_TOO_LARGE, "over-cap".into())
+    );
+    let message = format!("the request body is over the limit of {body_limit} bytes");
+    assert_eq!(r.json()["error"]["message"], message.as_str());
+    let archive = || call("PUT", "/v1/sandboxes/ghost/archive?path=x");
+    let r = send(&t.app, archive().raw(vec![0; body_limit + 1])).await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::NOT_FOUND, "not-found".into())
+    );
+    let r = send(&t.app, archive().raw(vec![0; archive_limit + 1])).await;
+    assert_eq!(
+        (r.status, r.error_kind()),
+        (StatusCode::PAYLOAD_TOO_LARGE, "over-cap".into())
+    );
+    let message = format!("the request body is over the limit of {archive_limit} bytes");
+    assert_eq!(r.json()["error"]["message"], message.as_str());
+}
+
+#[tokio::test]
+async fn an_archive_path_must_name_something() {
+    let t = api();
+    for (method, target, kind) in [
+        ("PUT", "/v1/sandboxes/ghost/archive", "bad-name"),
+        ("PUT", "/v1/sandboxes/ghost/archive?path=", "bad-name"),
+        ("GET", "/v1/sandboxes/ghost/archive?path=a%00b", "bad-name"),
+        ("GET", "/v1/sandboxes/ghost/archive", "bad-name"),
+        (
+            "PUT",
+            "/v1/sandboxes/ghost/archive?path=x&as_root=yes",
+            "out-of-range",
+        ),
+    ] {
+        let r = send(&t.app, call(method, target).raw(tar_of(&[]))).await;
+        let got = (r.status, r.error_kind());
+        assert_eq!(
+            got,
+            (StatusCode::BAD_REQUEST, kind.into()),
+            "{method} {target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_dotdot_archive_is_400_bad_archive_and_writes_nothing() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "dots"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let link = raw_entry("l", tar::EntryType::Symlink, b"", "../../etc");
+    for (case, tar, named) in [
+        (
+            "../",
+            tar_of(&[tar_file("ok.txt", b"ok"), tar_file("../evil.txt", b"evil")]),
+            "../evil.txt",
+        ),
+        (
+            "a symlink out",
+            tar_of(&[tar_file("ok.txt", b"ok"), link]),
+            "l -> ../../etc",
+        ),
+    ] {
+        let r = send(
+            &t.app,
+            call("PUT", "/v1/sandboxes/dots/archive?path=t").raw(tar),
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.error_kind()),
+            (StatusCode::BAD_REQUEST, "bad-archive".into()),
+            "{case}"
+        );
+        let message = r.json()["error"]["message"].as_str().unwrap().to_string();
+        assert!(message.contains(named), "{case}: {message}");
+    }
+    let left = run_ok(
+        &t.app,
+        "dots",
+        "ls -a /home/user; ls -a /home | grep -c evil; find /tmp /var/tmp -name '.kw-archive-*' | wc -l",
+    )
+    .await;
+    assert_eq!(left, ".\n..\nREADME\n0\n0\n");
+}
+
+#[tokio::test]
+async fn an_archive_round_trips_over_http() {
+    let Some(t) = kernel_api() else { return };
+    let r = send(
+        &t.app,
+        call("POST", "/v1/sandboxes").json(json!({"name": "arc"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    // A folder of mode 0700 in the archive: pushed, it is 0755 whatever the archive says.
+    let mut folder = tar::Header::new_gnu();
+    folder.set_entry_type(tar::EntryType::Directory);
+    folder.set_path("e").unwrap();
+    folder.set_mode(0o700);
+    folder.set_size(0);
+    folder.set_mtime(0);
+    folder.set_cksum();
+    let tar = tar_of(&[
+        tar_file("a", b"12"),
+        tar_file("b/c", b"345"),
+        folder.as_bytes().to_vec(),
+        raw_entry("l", tar::EntryType::Symlink, b"", "a"),
+    ]);
+    let r = send(
+        &t.app,
+        call("PUT", "/v1/sandboxes/arc/archive?path=t")
+            .idem("push-1")
+            .raw(tar),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json(), json!({"files": 2, "bytes": 5}));
+    let made = run_ok(
+        &t.app,
+        "arc",
+        "cd /home/user/t && stat -c '%a %U %n' e a b/c && readlink l",
+    )
+    .await;
+    assert_eq!(made, "755 user e\n644 user a\n644 user b/c\na\n");
+    let r = send(&t.app, call("GET", "/v1/sandboxes/arc/archive?path=t")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.content_type.as_deref(), Some("application/x-tar"));
+    // `./`, `./a`, `./b/`, `./b/c`, `./e/` and `./l`.
+    assert_eq!(
+        r.headers.get("x-entries").map(|v| v.to_str().unwrap()),
+        Some("6")
+    );
+    let mut archive = tar::Archive::new(r.body.as_slice());
+    let mut names: Vec<String> = archive
+        .entries()
+        .unwrap()
+        .map(|e| String::from_utf8(e.unwrap().path_bytes().into_owned()).unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["./", "./a", "./b/", "./b/c", "./e/", "./l"]);
 }

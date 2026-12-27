@@ -16,7 +16,7 @@ use std::sync::atomic::{
     AtomicBool,
     Ordering::{Acquire, Release},
 };
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,26 @@ const DATAGRAM_COST: usize = 64;
 pub(crate) const UDP_QUEUE: usize = 64;
 pub(crate) const UDP_QUEUE_BYTES: usize = 256 * 1024;
 
-pub(crate) type Resolve = fn(&str) -> Result<Vec<Ipv4Addr>, LookupError>;
+/// A resolver of names to IPv4 addresses: `getaddrinfo_v4` unless the embedder set one.
+pub type Resolve = fn(&str) -> Result<Vec<Ipv4Addr>, LookupError>;
+
+/// The resolver that `set_resolver` set, once for the process.
+static RESOLVER: OnceLock<Resolve> = OnceLock::new();
+
+/// Makes `f` the resolver of the direct backend's lookups in this process, for the machines
+/// started after it; the host's `getaddrinfo` otherwise. The first call wins: a second gets
+/// its `f` back.
+pub fn set_resolver(f: Resolve) -> Result<(), Resolve> {
+    set_in(&RESOLVER, f)
+}
+
+fn set_in(cell: &OnceLock<Resolve>, f: Resolve) -> Result<(), Resolve> {
+    cell.set(f)
+}
+
+fn resolver_in(cell: &OnceLock<Resolve>) -> Resolve {
+    cell.get().copied().unwrap_or(getaddrinfo_v4)
+}
 
 #[derive(Clone)]
 pub(crate) struct DirectConfig {
@@ -56,7 +75,7 @@ impl Default for DirectConfig {
     fn default() -> Self {
         DirectConfig {
             connect_timeout: Duration::from_secs(20),
-            resolve: getaddrinfo_v4,
+            resolve: resolver_in(&RESOLVER),
             dns_threads: 4,
             policy: Policy::open(),
         }
@@ -1316,6 +1335,17 @@ mod tests {
         let got = h.until(|_| Instant::now() > end, Duration::from_millis(200));
         assert!(got.is_empty(), "{got:?}");
         assert_eq!(h.be.sockets(), 0);
+    }
+
+    #[test]
+    fn a_set_resolver_answers_once_set_and_a_second_set_is_refused() {
+        let cell = OnceLock::new();
+        let host = resolver_in(&cell)("localhost").unwrap();
+        assert!(host.contains(&Ipv4Addr::LOCALHOST), "{host:?}");
+        assert!(set_in(&cell, not_found).is_ok());
+        assert_eq!(resolver_in(&cell)("localhost"), Err(LookupError::NotFound));
+        assert!(set_in(&cell, getaddrinfo_v4).is_err());
+        assert_eq!(resolver_in(&cell)("localhost"), Err(LookupError::NotFound));
     }
 
     #[test]

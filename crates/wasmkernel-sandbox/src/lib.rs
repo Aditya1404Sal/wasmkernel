@@ -114,6 +114,7 @@ mod save;
 mod shell;
 mod slot;
 mod store;
+mod stream;
 #[cfg(test)]
 mod testing;
 /// The unit tests have their own `testing` above.
@@ -123,7 +124,9 @@ mod testing;
 pub mod testing;
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use command::{Cmd, Exit, Limits, Output, Stream, Who};
 pub use config::{Config, HostLimits, Idle, IdleAction, Kernels, MapShare, Stats};
@@ -131,11 +134,18 @@ pub use egress::{Egress, EgressRequest};
 pub use error::{Error, Limit};
 pub use names::check_name;
 pub use running::{Guard, OutputStream, Running};
+pub use stream::SandboxStream;
 pub use wasmkernel::{CpuEngine, Download, KernelSet, PinnedSet, SET_Q, SET_R, Snapshot};
 
 use command::Place;
 use keeper::OwnerAlive;
 use registry::{Inner, OwnerState};
+
+/// Copies the file `from` to `to` as the library copies a disk: a clone where the file system
+/// can (APFS, Btrfs, XFS), else a copy that keeps the holes of `from`.
+pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    disk::copy_file(from, to).map(drop)
+}
 
 /// The quick start in the top README compiles as written.
 #[cfg(doctest)]
@@ -186,9 +196,33 @@ impl Sandboxes {
     }
 
     /// Builds the base (boot, `prepare`, save) unless it is there; `open` calls it when needed.
-    /// After `shutdown`, `OwnerClosed`.
+    /// Without `Config::build_base`, `NoBase` when its folder has none. After `shutdown`,
+    /// `OwnerClosed`.
     pub fn prepare(&self) -> Result<(), Error> {
         self.inner.base(false).map(drop)
+    }
+
+    /// Compiles the kernel of `config` into its cache folder as its machines load it, unless it
+    /// is there (`wasmkernel::precompile`: a file of mode 0644 in folders of 0755, for other uids
+    /// to read); the cache file. Checks the config and the kernel set; runs no guest code.
+    pub fn precompile(config: Config) -> Result<PathBuf, Error> {
+        config.check()?;
+        let set = config::resolve(&config)?;
+        let net = egress::net(&config, "", "");
+        let opts = options::options(&config, &set, net, None, None);
+        wasmkernel::precompile(&opts).map_err(Error::Other)
+    }
+
+    /// The name of the base of `config`: its files in a base folder are `v1/base/<name>.*`.
+    /// Checks the config; takes a kernel set's hashes as it lists them, without hashing its
+    /// files.
+    pub fn base_name(config: &Config) -> Result<String, Error> {
+        config.check()?;
+        let set = match &config.kernels {
+            Kernels::Set(set) => set.clone(),
+            _ => config::resolve(config)?,
+        };
+        Ok(base::base_key(config, &set))
     }
 
     /// Opens `name` of the default owner, `"default"`, for single-tenant use.
@@ -391,6 +425,13 @@ impl Sandbox {
     /// default time limit.
     pub fn read_file(&self, path: &str, who: Who) -> Result<Vec<u8>, Error> {
         self.call(|at| command::read_file(&at, path, who))
+    }
+
+    /// A stream to TCP `port` on the guest's 127.0.0.1; no host port is opened. `ConnectRefused`
+    /// when nothing listens there, `ConnectTimedOut` when the connect does not finish in `timeout`
+    /// (kwtty caps a guest connect at about 10 s, so a longer `timeout` still fails at about 10 s).
+    pub fn connect(&self, port: u16, timeout: Duration) -> Result<SandboxStream, Error> {
+        self.call(|at| stream::connect(&at, port, timeout))
     }
 
     /// Saves now (zstd, caches dropped; the machine runs on): the size on disk. `Busy` while a

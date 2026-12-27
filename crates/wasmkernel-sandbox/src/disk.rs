@@ -156,16 +156,35 @@ fn sparse_copy(from: &Path, to: &Path) -> io::Result<()> {
     dst.set_len(src.metadata()?.len())
 }
 
-/// The copy of one file: an APFS clone on macOS, a sparse copy elsewhere (the Linux reflink fast
-/// path, FICLONE, is later work).
-#[cfg(target_os = "macos")]
-fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
-    fs::copy(from, to).map(|_| ())
+/// How `copy_file` copied a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Copied {
+    /// A copy-on-write clone.
+    Clone,
+    /// A copy that keeps the holes of the source.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Sparse,
 }
 
-#[cfg(not(target_os = "macos"))]
-fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
-    sparse_copy(from, to)
+/// The copy of one file: an APFS clone on macOS; on Linux a clone (`FICLONE`) where the file
+/// system can, as XFS and Btrfs can, else a sparse copy; a sparse copy elsewhere.
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_file(from: &Path, to: &Path) -> io::Result<Copied> {
+    fs::copy(from, to).map(|_| Copied::Clone)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn copy_file(from: &Path, to: &Path) -> io::Result<Copied> {
+    let source = File::open(from)?;
+    if wasmkernel::ficlone(&source, &File::create(to)?)? {
+        return Ok(Copied::Clone);
+    }
+    sparse_copy(from, to).map(|()| Copied::Sparse)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn copy_file(from: &Path, to: &Path) -> io::Result<Copied> {
+    sparse_copy(from, to).map(|()| Copied::Sparse)
 }
 
 /// Copies `from` to `to` through a temporary name and a rename, and gives the copy the source's
@@ -423,6 +442,62 @@ mod tests {
         clone(&src, &dst).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"disk");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The file system of `dir`, as `stat -f -c %T` names it on Linux.
+    #[cfg(target_os = "linux")]
+    fn fs_type(dir: &Path) -> String {
+        let out = std::process::Command::new("stat")
+            .args(["-f", "-c", "%T"])
+            .arg(dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// In the test's temporary folder (in the Linux container, on its volume) and in a tmpfs,
+    /// which has no `FICLONE`.
+    #[test]
+    fn a_clone_keeps_content_on_any_file_system() {
+        let mut dirs = vec![dir("anyfs")];
+        if cfg!(target_os = "linux") && Path::new("/dev/shm").is_dir() {
+            let shm = Path::new("/dev/shm").join(format!("wks-disk-anyfs-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&shm);
+            fs::create_dir_all(&shm).unwrap();
+            dirs.push(shm);
+        }
+        for d in dirs {
+            let (src, dst) = (d.join("s.kwdisk"), d.join("d.kwdisk"));
+            let f = File::create(&src).unwrap();
+            f.set_len(16 << 20).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&f, &[0x5a; 1 << 20], 8 << 20).unwrap();
+            drop(f);
+            let copied = copy_file(&src, &dst).unwrap();
+            assert!(
+                fs::read(&src).unwrap() == fs::read(&dst).unwrap(),
+                "{}",
+                d.display()
+            );
+            // The holes of the source stay holes (APFS may fill them in the source already).
+            let (have, got) = (
+                allocated_bytes(&src).unwrap(),
+                allocated_bytes(&dst).unwrap(),
+            );
+            assert!(got <= have + (1 << 20), "{}: {got} > {have}", d.display());
+            #[cfg(target_os = "linux")]
+            {
+                let kind = fs_type(&d);
+                println!("COPY {}: {kind}: {copied:?}", d.display());
+                match kind.as_str() {
+                    "btrfs" | "xfs" => assert_eq!(copied, Copied::Clone, "{kind}"),
+                    "tmpfs" => assert_eq!(copied, Copied::Sparse, "{kind}"),
+                    _ => {}
+                }
+            }
+            #[cfg(target_os = "macos")]
+            assert_eq!(copied, Copied::Clone);
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

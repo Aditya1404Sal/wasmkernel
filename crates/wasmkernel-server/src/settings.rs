@@ -16,6 +16,10 @@ const TIME_LIMIT_MS: (u64, u64) = (1000, 1_800_000);
 const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(60);
 const DEFAULT_IDLE_MINUTES: u32 = 30;
 const DEFAULT_TEMPLATE: &str = "minimal";
+/// A create's settings when it asks for none.
+pub const DEFAULT_CPUS: u32 = 2;
+pub const DEFAULT_MEMORY_MIB: u64 = 512;
+pub const DEFAULT_DISK_MIB: u32 = 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct Requested {
@@ -134,21 +138,21 @@ pub fn grant(
     let cpus = pick(
         "cpus",
         req.cpus.map(u64::from),
-        2,
+        DEFAULT_CPUS.into(),
         CPU_STEPS,
         plan.max_cpus.into(),
     )?;
     let memory_mib = pick(
         "memory_mib",
         req.memory_mib,
-        512,
+        DEFAULT_MEMORY_MIB,
         MEMORY_STEPS,
         plan.max_memory_mib,
     )?;
     let disk_mib = pick(
         "disk_mib",
         req.disk_mib.map(u64::from),
-        1024,
+        DEFAULT_DISK_MIB.into(),
         DISK_STEPS,
         plan.max_disk_mib.into(),
     )?;
@@ -227,6 +231,7 @@ mod tests {
             max_kept_bytes: 10 << 30,
             network: Network::Mirrors,
             templates: vec!["minimal".into(), "python".into()],
+            max_hosts: 16,
         }
     }
 

@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+# The router: the only part that talks to Golem. One replica; Recreate, because the volume is
+# ReadWriteOnce and two routers must never write one state_dir.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: router-state
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: router
+  labels:
+    app: router
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: router
+  template:
+    metadata:
+      labels:
+        app: router
+    spec:
+      automountServiceAccountToken: false
+      # The longest call of the default plans: a run of 1800 s, plus the router's 30 s margin.
+      terminationGracePeriodSeconds: 1830
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: router
+          image: wasmkernel-server:dev
+          imagePullPolicy: IfNotPresent
+          args: [router, --config, /etc/wasmkernel/config/config.toml]
+          ports:
+            - name: https
+              containerPort: 7878
+          # Readiness only: a restart for a failed check would end the calls in flight.
+          readinessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/wasmkernel
+            - name: config
+              mountPath: /etc/wasmkernel/config
+              readOnly: true
+            - name: internal-secret
+              mountPath: /etc/wasmkernel/internal
+              readOnly: true
+            - name: tls
+              mountPath: /etc/wasmkernel/tls
+              readOnly: true
+            - name: jwks
+              mountPath: /etc/wasmkernel/jwks
+              readOnly: true
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: router-state
+        - name: config
+          configMap:
+            name: wasmkernel-config
+        - name: internal-secret
+          secret:
+            secretName: internal-secret
+        - name: tls
+          secret:
+            secretName: router-tls
+        - name: jwks
+          configMap:
+            name: jwks
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: router
+spec:
+  selector:
+    app: router
+  ports:
+    - name: https
+      port: 7878
+      targetPort: https

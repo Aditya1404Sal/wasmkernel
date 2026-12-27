@@ -20,6 +20,8 @@ mod disk;
 mod engine;
 mod entropy;
 mod fetch;
+#[cfg(target_os = "linux")]
+mod ficlone;
 mod forward;
 mod fs;
 mod fswork;
@@ -108,6 +110,8 @@ pub use fetch::{
     FetchBody, FetchCode, FetchError, FetchRequest, FetchResponse, HTTP_MAX_HEADER_BYTES,
     ResponseBody, fetch_over,
 };
+#[cfg(target_os = "linux")]
+pub use ficlone::ficlone;
 pub use fs::{
     Errno, FileCaps, FileKind, Fs, FsAttr, FsDirEntry, FsError, FsFile, FsOpenFlags, FsSetAttr,
     FsStatFs,
@@ -117,18 +121,22 @@ pub use images::is_name;
 pub use jit::JitTuning;
 pub use kernelset::{Download, KernelSet, KernelSetError, PinnedFile, PinnedSet, SET_Q, SET_R};
 pub use limits::ChannelLimits;
-pub use machine::{CpuEngine, DataArg, DiskArg, Distro, Initrd, Options, Swap, disk_of, run};
+pub use machine::{
+    CpuEngine, DataArg, DiskArg, Distro, Initrd, Options, Swap, disk_of, precompile, run,
+};
 pub use memfs::{ChangeKind, ListenerId, MemChange, MemFs, RmOptions};
 pub use mounts::{
     Mount, MountCode, MountError, MountOptions, MountSpec, MountStats, normalize_mount_path,
 };
 pub use net::{Net, NetBackendKind};
+pub use netdirect::{Resolve, set_resolver};
 pub use netpolicy::{Kind, Policy, Range};
 pub use netroutes::{FetchRoute, RouteBody, RouteHandler, RouteRequest, RouteResponse};
 pub use netsni::{
     NamePolicy, PolicyFn, PolicyInfo, SniffProtocol, Sniffed, Transport, Verdict, sniff_http,
     sniff_tls,
 };
+pub use netstack::LookupError;
 pub use procinfo::{process_rss_bytes, process_thread_count};
 pub use shm::{Shm, ShmClose, ShmCode, ShmError, ShmFile, ShmInfo, ShmOrigin, ShmStats};
 pub use snapshot::{DiskState, HoldDecision, Snapshot, SnapshotError, SnapshotOptions, TtySession};

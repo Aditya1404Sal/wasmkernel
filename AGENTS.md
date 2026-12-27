@@ -65,7 +65,7 @@ integrations/
 | `wasmkernel` | wasmtime, libc, wasmkernel-lane, sha2, flate2, serde_json, ureq (rustls), mio, tungstenite, rustls, webpki-roots, zstd (optional) | tokio, async-std, smol, futures-executor, any wash or wasmcloud crate |
 | `wasmkernel-sandbox` | `wasmkernel` (feature `zstd`), `tracing` (features `std`, `log`), serde_json, sha2, flate2 | the same |
 | `wasmkernel-wit` | `wasmkernel-sandbox`, wasmtime (`component-model`, `component-model-async`), tokio (`rt`, `sync`) | any wash or wasmcloud crate |
-| `wasmkernel-server` | `wasmkernel-sandbox`, tokio (`rt-multi-thread`, `macros`, `signal`, `time`), axum, serde, serde_json, toml, sha2, getrandom | any wash or wasmcloud crate |
+| `wasmkernel-server` | `wasmkernel` (the resolver seam), `wasmkernel-sandbox`, tokio (`rt-multi-thread`, `macros`, `signal`, `time`, `net`), axum, hyper (`client`, `http1`), hyper-util (`tokio`), serde, serde_json, toml, sha2, getrandom, ring, ureq (rustls), httparse, tar (no default features), tokio-rustls (no default features; `ring`, `tls12`, `logging`), libc (Unix), landlock and seccompiler (Linux) | any wash or wasmcloud crate |
 | `wasmkernel-guest` | wit-bindgen 0.60 (`async-spawn`, `inter-task-wakeup`), futures | |
 | `wasmkernel-lane` | libc | any wasmtime type, any other crate, a non-MIT dependency |
 
@@ -134,7 +134,7 @@ Files below are in `crates/wasmkernel/src/`.
 | `smp.rs` | The CPUs other than 0 (Many CPUs, below): the CPU count and its lines, `Smp` (start, the interrupt words, the end), the `irq0` watcher thread. |
 | `kpatch.rs`, `kpatch/remap.rs` | Node's `js/core/kpatch.ts` and `kremap.ts`: the bundle's patch from the UP kernel to the SMP kernel (KWP1 and the code remap), both SHA-256 hashes checked. |
 | `load.rs` | The kernel file: the bundle sections (`unkernel.initrd`, `unkernel.cmdline`, `unkernel.datadisk`; `unkernel.kernel.smp.kwpatch` is `kpatch.rs`'s), the type of `env.memory`, whether the kernel is SMP, its memory shared and whether it imports the lane's probe (`kernel_kind`'s `smp`, `shared` and `lane`), the lane's data section (`data_holds`), the initrd fit check. |
-| `engine.rs` | The wasmtime settings (no native unwind info: on macOS it cost every run about 150 ms at exit) and the compile cache of the kernel. |
+| `engine.rs` | The wasmtime settings (no native unwind info: on macOS it cost every run about 150 ms at exit) and the compile cache of the kernel: its name hashed once per process for each kernel file, and `precompile`'s file (0644 in 0755 folders) for other uids to read. |
 | `mem.rs` | The bounds-checked view of guest memory that every import uses: a raw base and length over a plain or a shared memory (`Ram`), with atomic access to interrupt words. Its `unsafe` is the raw view and `AtomicU32::from_ptr`, each with a `// SAFETY:` line. |
 | `wasi.rs` | The WASI preview 1 subset: fd 0 to 2, a preopened `/` holding `initrd`, clocks, random, `poll_oneoff`. |
 | `console.rs` | Input queue, window size, stop and sync requests between threads; the output sink. |
@@ -153,7 +153,7 @@ Files below are in `crates/wasmkernel/src/`.
 | `netpolicy.rs` | The policy: the one check before every host connect, new UDP flow and DNS answer, its caps, the open and closed presets. |
 | `netstack.rs` | The stack (Node's `js/core/net.ts` without its tunnel): ARP, DHCP, DNS, ICMP echo, UDP flows, and TCP in `netstack/tcp.rs`. No I/O (no sockets, threads or clock reads), so tests drive it with frames; its fuzz test is `netstack/random.rs`. |
 | `netloop.rs` | The network thread: a `mio` loop that owns the stack and the backend, its timers, start and stop. |
-| `netdirect.rs` | The direct backend (Node's `js/node/net.ts`): the host's TCP and UDP sockets, and `getaddrinfo` on a pool of 4 threads. |
+| `netdirect.rs` | The direct backend (Node's `js/node/net.ts`): the host's TCP and UDP sockets, and `getaddrinfo` on a pool of 4 threads, or the resolver an embedder set once per process with `set_resolver`. |
 | `netwisp.rs` | The Wisp v1 backend (Node's `js/core/net-wisp.ts`): one WebSocket on a thread of its own, the fake addresses of names. |
 | `loopthread.rs` | The thread of a `mio` loop (the network's, the channel's) and its one stop: a flag, a wake, a wait of up to 2 s. |
 | `netroutes.rs` | `fetchRoutes` (Node's `js/core/net-fetch.ts`): the routes, names the host answers on port 80 with a base URL or a Rust closure, as a wrapper around the backend (Network wrappers, below). |
@@ -181,6 +181,7 @@ Files below are in `crates/wasmkernel/src/`.
 | `ws.rs` | The guest WebSocket client (Node's `websocketOver`, `js/core/ws.ts`): `GuestWebSocket` over `Machine::connect`, with its own frame codec (Guest channel, below). |
 | `limits.rs` | `ChannelLimits`, the guest channel's bounds, with its open and closed presets. |
 | `api.rs` | `Machine`, a machine on a thread of its own (the library's other entry, beside `run()`), and its handles: `Command`, `Process`, `Pty`, `GuestStream`, `Forward`, `CancelToken`. |
+| `ficlone.rs` | Linux only: `ficlone`, a copy-on-write clone of a whole file (`ioctl(FICLONE)`, XFS and Btrfs); false where the file system cannot. Its one `unsafe`, with a `// SAFETY:` line. |
 | `procinfo.rs` | `process_thread_count()` and `process_rss_bytes()`, for an embedder that checks a machine for leaks: `Threads:` and `VmRSS:` of `/proc/self/status` on Linux, `proc_pidinfo(PROC_PIDTASKINFO)` on macOS (its one `unsafe`, with a `// SAFETY:` line), `None` elsewhere. |
 | `cli.rs`, `main.rs` | Flags, the `--input` script, usage text; the terminal, signals, timeout, `{sync}` and exit. Only `main.rs` exits the process. |
 | `entropy.rs` | The host's random bytes (`getentropy`): session and disk ids, TCP sequence seeds, WebSocket masks, WASI `random_get`, a restored host's first port. |
@@ -1170,7 +1171,10 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   and 256 KiB while it cannot send; 10.0.2.2 is the host's 127.0.0.1.
   Names go to `getaddrinfo` (IPv4) on a pool of 4 threads, so the host's
   `/etc/hosts` and resolver apply; at most 256 lookups are in flight, and a
-  query past them gets SERVFAIL.
+  query past them gets SERVFAIL. An embedder may replace `getaddrinfo` once
+  per process with `wasmkernel::set_resolver(f)` (a second call gets `f`
+  back), for the machines started after it: `f` answers the addresses, or
+  `LookupError::NotFound` (NXDOMAIN) or `Failed` (SERVFAIL).
 - The Wisp backend (`netwisp.rs`, `--net-wisp URL`, Node's
   `js/core/net-wisp.ts`) carries the guest's TCP connections and UDP flows
   as streams of one Wisp v1 WebSocket (`ws://`, or `wss://` with rustls;
@@ -2853,6 +2857,24 @@ cargo +stable test --workspace --exclude wasmkernel-guest --all-features -- --sh
 cargo +stable test -p wasmkernel-lane --test engine -- a_ring_round_trip_costs_about_half_an_exit --exact --nocapture
 ```
 
+For a change to the server's supervisor, workers, builders or confinement, also run on Linux
+(`deploy/linux-test.sh` runs a command in a `rust` container, as root): the confinement tests
+`sh deploy/linux-test.sh cargo test --release -p wasmkernel-server --test confine -- --ignored
+--test-threads=1`. Then build the test binaries with `cargo test --release -p wasmkernel-server
+--no-run` and run the binaries of `tests/workers.rs`, `tests/bases.rs` and `tests/confine.rs`
+(the last with `--ignored`) through `sh deploy/linux-test.sh --pod`, with
+`WASMKERNEL_TEST_CONFINE=1`. The `--pod` mode keeps only the `SETUID` and `SETGID`
+capabilities and Docker's default seccomp profile, as a pod does. `KERNELS=<folder of kernel
+sets>` mounts the sets and sets `WASMKERNEL_TEST_SET`. Without `WASMKERNEL_TEST_CONFINE=1` the
+suites run unconfined (`confine = false`, `allow_unconfined = true`), as CI's non-root run does.
+`tests/bases.rs`'s `a_second_accounts_first_create_takes_under_100_ms` prints the median of five
+new accounts' first creates and asserts that it is under 100 ms only with
+`WASMKERNEL_TEST_TIMED=1`, which a loaded suite run and CI never set. Run it timed, alone, on a
+quiet machine (nothing else heavy running; if your machine has a lock for timed runs, take it),
+after a release build with the shipping profile: `WASMKERNEL_TEST_TIMED=1 WASMKERNEL_TEST_CONFINE=1 KERNELS=<folder of kernel sets> sh
+deploy/linux-test.sh --pod <the bases test binary> a_second_accounts_first_create_takes_under_100_ms
+--exact`, and again without `WASMKERNEL_TEST_CONFINE=1` and `--pod`.
+
 The second-to-last test line runs the `wall_` vector tests of `wasmkernel-lane`
 (see "Wall proof"). For a change to `proofs/wall/`, or to code its vectors
 cover, also run from `proofs/wall/`: `lake build`, which must print no
@@ -2870,7 +2892,20 @@ their sources); set Q, which the lane's tests compare set R with, is the kernel 
 its release `test-files-1`. CI reads them with the read-only token in the secret
 `TEST_FILES_TOKEN`; a pull request from a fork gets no secrets, so its kernel tests are
 skipped with a notice. The test lines run on arm64 and on x86_64 Linux, and both must
-pass.
+pass. On both, the `crates` part ends with the confinement tests as root: it builds
+`tests/confine.rs` and `tests/workers.rs` with `cargo test -p wasmkernel-server --test confine
+--test workers --no-run` as the runner's user, so that no file of root's lands in `target/` or
+`~/.cargo`, runs the confine binary under `sudo -E` with `--ignored --test-threads=1`, and, with
+the test files, the workers binary's `two_accounts_run_in_two_processes` with
+`WASMKERNEL_TEST_CONFINE=1`. The job `image` builds `deploy/Dockerfile`
+for the runner's architecture and keeps it on the runner. The job `kind` runs only in a run by
+hand (`workflow_dispatch`; `gh workflow run` above starts it too): on x86_64 it builds the
+amd64 image, makes a kind cluster from `deploy/acceptance/kind.yaml` with kind and kubectl
+pinned by checksum, takes kind's mounts over files off the node's `/sys` (which make the
+kernel refuse a `hostUsers: false` pod's sysfs; deploy/README.md), starts a container beside
+the node, and runs `deploy/acceptance/run.sh` with that container and the kind network's
+gateway in `WALL_EXTRA`; its output, what user namespaces may mount on the runner and in the
+node, and the cluster's facts are the artifact `kind-acceptance`.
 
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
 
@@ -3051,6 +3086,3 @@ without the account (the test writes its bytes itself); a restore from
 Node's profiling snapshots checks that sampling is off; the late bring-up
 is covered at 1, 2 and 4 CPUs. 8 and 16 CPUs run only at the end of the
 program, on a quiet machine.
-
-This repository has no CI yet. In unkernel's repository the checks above ran in
-`.github/workflows/rust.yml` on Linux x86_64, Linux arm64 and macOS arm64.

@@ -235,7 +235,7 @@ fn writer(l: &Lookup, r: &Release) -> Result<PathBuf, String> {
 /// Writes `file` whole through a temporary file and a rename. A failure is one log line: the
 /// run has the bytes, and a later one reads them again.
 fn keep(file: &Path, bytes: &[u8], log: &dyn Fn(&str)) {
-    if let Err(e) = engine::store(file, bytes) {
+    if let Err(e) = engine::store(file, bytes, 0o600) {
         log(&format!("[host] cannot write {}: {e}", file.display()));
     }
 }
@@ -500,7 +500,7 @@ fn recorded(file: &Path, md: &std::fs::Metadata, e: &Entry) -> bool {
 pub(crate) fn record(file: &Path, md: &std::fs::Metadata, sha256: &str) {
     let (size, ns) = (md.len(), mtime_ns(md));
     let text = format!(r#"{{"size":{size},"mtimeNs":"{ns}","sha256":"{sha256}"}}"#);
-    let _ = engine::store(&suffixed(file, VERIFIED), text.as_bytes());
+    let _ = engine::store(&suffixed(file, VERIFIED), text.as_bytes(), 0o600);
 }
 
 /// What the cache holds under a file's name.

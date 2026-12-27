@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+# The example of deploy/k8s on a small test cluster (kind), for run.sh: the local image, sizes
+# for one machine, the acceptance config and the objects that hold keys. `run.sh init` makes
+# those in .signer/ (git-ignored): the test signer, the internal secret and the router's TLS pair.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: wasmkernel-compute
+resources:
+  - ../k8s
+patches:
+  - path: local.yaml
+configMapGenerator:
+  - name: wasmkernel-config
+    behavior: replace
+    files: [config.toml]
+  - name: jwks
+    files: [.signer/jwks.json]
+secretGenerator:
+  - name: internal-secret
+    files: [secret=.signer/internal-secret]
+  - name: router-tls
+    type: kubernetes.io/tls
+    files: [tls.crt=.signer/tls.crt, tls.key=.signer/tls.key]
+generatorOptions:
+  disableNameSuffixHash: true

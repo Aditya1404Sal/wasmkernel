@@ -3,8 +3,8 @@
 
 //! Usage records for billing: JSON lines in `<state_dir>/usage/YYYY-MM-DD.jsonl`, the UTC day
 //! of the service's clock. One line per create, delete, keep and run, and a `sample` of each
-//! live sandbox every minute: `{"at", "event", "account", "name", "cpus", "memory_mib",
-//! "disk_mib", "duration_ms"?, "kept_bytes"?}`, `at` in Unix seconds.
+//! live sandbox every minute: `{"at", "event", "account", "environment", "host", "name", "cpus",
+//! "memory_mib", "disk_mib", "duration_ms"?, "kept_bytes"?}`, `at` in Unix seconds.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -45,6 +45,8 @@ struct Line<'a> {
     at: u64,
     event: &'static str,
     account: &'a str,
+    environment: &'a str,
+    host: &'a str,
     name: &'a str,
     cpus: u32,
     memory_mib: u64,
@@ -84,6 +86,8 @@ impl Recorder {
             at,
             event: event.name(),
             account: &entry.account,
+            environment: &entry.environment,
+            host: &entry.host,
             name: &entry.name,
             cpus: entry.profile.cpus,
             memory_mib: entry.profile.memory_mib,

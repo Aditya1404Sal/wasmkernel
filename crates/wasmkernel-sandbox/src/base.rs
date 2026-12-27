@@ -524,6 +524,14 @@ mod tests {
             .collect();
         let key = base_key(&cfg, &set);
         assert_eq!(key, hex);
+        // The public name is the key, from the listed hashes: the files are not hashed.
+        let named = Config {
+            kernels: crate::Kernels::Set(set.clone()),
+            ..cfg.clone()
+        };
+        assert_eq!(crate::Sandboxes::base_name(&named).unwrap(), key);
+        let bad = Config { cpus: 0, ..named };
+        assert!(crate::Sandboxes::base_name(&bad).is_err());
 
         let other = KernelSet::new(&k, &"c".repeat(64), &i, &ia).unwrap();
         assert_ne!(base_key(&cfg, &other), key, "kernel");

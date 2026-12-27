@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+# The image is loaded into the cluster (kind load), never pulled. The sandboxes pod's limits are
+# config.toml's [server] totals plus 2 CPUs and 4 GiB, as in deploy/k8s; its requests are small,
+# so that it also fits a CI machine of 4 CPUs. The volumes are small.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: router
+spec:
+  template:
+    spec:
+      containers:
+        - name: router
+          imagePullPolicy: Never
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: router-state
+spec:
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sandboxes
+spec:
+  template:
+    spec:
+      containers:
+        - name: sandboxes
+          imagePullPolicy: Never
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "14"
+              memory: 10Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 30Gi

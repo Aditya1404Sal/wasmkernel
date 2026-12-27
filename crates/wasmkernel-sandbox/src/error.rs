@@ -4,6 +4,7 @@
 //! The library's errors.
 
 use std::fmt;
+use std::time::Duration;
 
 use wasmkernel::KernelSetError;
 
@@ -37,6 +38,13 @@ pub enum Error {
     Config(String),
     Kernel(KernelSetError),
     Other(String),
+    /// Nothing listens on the guest's TCP port.
+    ConnectRefused(u16),
+    /// The connect to the guest's TCP port did not finish; the time it waited. kwtty caps a
+    /// guest connect at about 10 s, so a longer timeout still ends at about 10 s.
+    ConnectTimedOut(u16, Duration),
+    /// `build_base` is off and the base folder has no base: the base's key.
+    NoBase(String),
 }
 
 impl fmt::Display for Error {
@@ -56,6 +64,11 @@ impl fmt::Display for Error {
             Error::Config(t) => write!(f, "config: {t}"),
             Error::Kernel(e) => write!(f, "kernel: {e}"),
             Error::Other(t) => write!(f, "other: {t}"),
+            Error::ConnectRefused(port) => write!(f, "nothing listens on port {port}"),
+            Error::ConnectTimedOut(port, after) => {
+                write!(f, "connecting to port {port} timed out after {after:?}")
+            }
+            Error::NoBase(_) => f.write_str("no-base: no base for this profile"),
         }
     }
 }
@@ -108,5 +121,21 @@ mod tests {
         );
         assert_eq!(Limit::MapCount.to_string(), "map-count");
         assert_eq!(Error::Config("cpus".into()).to_string(), "config: cpus");
+        assert_eq!(
+            Error::NoBase("0a1b".into()).to_string(),
+            "no-base: no base for this profile"
+        );
+    }
+
+    #[test]
+    fn a_connect_error_names_the_port() {
+        assert_eq!(
+            Error::ConnectRefused(8081).to_string(),
+            "nothing listens on port 8081"
+        );
+        assert_eq!(
+            Error::ConnectTimedOut(8080, Duration::from_secs(5)).to_string(),
+            "connecting to port 8080 timed out after 5s"
+        );
     }
 }

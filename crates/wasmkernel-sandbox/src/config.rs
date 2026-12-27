@@ -35,6 +35,12 @@ pub struct Config {
     pub prepare_time_limit: Duration,
     /// None: no save, idle stops, the base is built in each process.
     pub save_dir: Option<PathBuf>,
+    /// Where the base's files are, `<base_dir>/v1/base/<key>.*`, so that processes can share
+    /// them. None: `save_dir`. A base built here that cannot be written there is an error.
+    pub base_dir: Option<PathBuf>,
+    /// Build the base when its folder has none. False: `open` and `prepare` answer
+    /// `Error::NoBase`, and nothing is written into `base_dir`, which may be read only.
+    pub build_base: bool,
     /// None: `wasmkernel::default_cache_dir()` (compiled kernel, downloaded sets).
     pub cache_dir: Option<PathBuf>,
     pub egress: Egress,
@@ -65,6 +71,8 @@ impl Default for Config {
             prepare: String::new(),
             prepare_time_limit: Duration::from_secs(600),
             save_dir: None,
+            base_dir: None,
+            build_base: true,
             cache_dir: None,
             egress: Egress::None,
             limits: HostLimits::default(),
@@ -270,6 +278,7 @@ mod tests {
         assert_eq!(c.prepare, "");
         assert_eq!(c.prepare_time_limit, Duration::from_secs(600));
         assert!(c.save_dir.is_none() && c.cache_dir.is_none());
+        assert!(c.base_dir.is_none() && c.build_base);
         assert!(matches!(c.egress, Egress::None));
         let l = c.limits;
         assert_eq!(

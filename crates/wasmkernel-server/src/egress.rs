@@ -10,7 +10,8 @@ use std::time::SystemTime;
 
 use wasmkernel_sandbox::Egress;
 
-use crate::config::{Network, ServerConfig};
+use crate::config::Network;
+use crate::egress_table::EgressTable;
 
 /// Package and source hosts every sandbox may reach on ports 80 and 443. Matched exactly, ignoring case.
 pub const MIRRORS: &[&str] = &[
@@ -99,53 +100,67 @@ fn is_mirror(host: &str) -> bool {
     MIRRORS.iter().any(|m| m.eq_ignore_ascii_case(host))
 }
 
-/// The whole rule. A connection needs port 80 or 443. A DNS lookup (scheme "dns", port 0) is
-/// decided by the host alone, by the same rule as a connection: on a `mirrors` plan it reaches
-/// the host's resolver only for the mirrors and the account's hosts, so no other name carries
-/// data out; on an `open` plan every name is looked up. The owner is the account id; the empty
-/// owner (`prepare`) and an owner that matches no account get the mirrors only.
-pub fn allows(cfg: &ServerConfig, scheme: &str, host: &str, port: u16, owner: &str) -> bool {
-    if scheme != "dns" && port != 80 && port != 443 {
-        return false;
-    }
-    if is_mirror(host) {
-        return true;
-    }
-    if owner.is_empty() {
-        return false;
-    }
-    let Some(account) = cfg.accounts.iter().find(|a| a.id == owner) else {
-        return false;
-    };
-    let open = cfg
-        .plan_of(account)
-        .is_some_and(|p| p.network == Network::Open);
-    open || account.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+/// What the rule reads besides the mirrors: each owner's network and hosts, as the service sent
+/// them.
+#[derive(Clone)]
+pub struct Rule {
+    table: EgressTable,
 }
 
-/// `allows`, and a refusal is recorded as `(host, port)` under `(owner, sandbox)`.
-pub fn decide_and_record(
-    cfg: &ServerConfig,
-    refusals: &Refusals,
-    scheme: &str,
-    host: &str,
-    port: u16,
-    owner: &str,
-    sandbox: &str,
-) -> bool {
-    let ok = allows(cfg, scheme, host, port, owner);
-    if !ok {
-        refusals.record(owner, sandbox, host, port);
+impl Rule {
+    pub fn new(table: EgressTable) -> Rule {
+        Rule { table }
     }
-    ok
+
+    /// The whole rule. A connection needs port 80 or 443. A DNS lookup (scheme "dns", port 0)
+    /// is decided by the host alone, by the same rule as a connection: on a `mirrors` network
+    /// it reaches the host's resolver only for the mirrors and the owner's hosts, so no other
+    /// name carries data out; on an `open` network every name is looked up. The owner is the
+    /// owner key; the empty owner (`prepare`) gets the mirrors only.
+    pub fn allows(&self, scheme: &str, host: &str, port: u16, owner: &str) -> bool {
+        if scheme != "dns" && port != 80 && port != 443 {
+            return false;
+        }
+        if is_mirror(host) {
+            return true;
+        }
+        let Some((network, hosts)) = self.granted(owner) else {
+            return false;
+        };
+        network == Network::Open || hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+    }
+
+    /// `allows`, and a refusal is recorded as `(host, port)` under `(owner, sandbox)`.
+    pub fn decide_and_record(
+        &self,
+        refusals: &Refusals,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        owner: &str,
+        sandbox: &str,
+    ) -> bool {
+        let ok = self.allows(scheme, host, port, owner);
+        if !ok {
+            refusals.record(owner, sandbox, host, port);
+        }
+        ok
+    }
+
+    /// The network and hosts the table has for `owner`; the empty owner (`prepare`) has none.
+    fn granted(&self, owner: &str) -> Option<(Network, Vec<String>)> {
+        if owner.is_empty() {
+            return None;
+        }
+        self.table.get(owner)
+    }
 }
 
 /// The egress for the sandbox `Config`. It runs on the library's `net-policy` threads, so it
 /// does no I/O and no lookup.
-pub fn policy(cfg: Arc<ServerConfig>, refusals: Refusals) -> Egress {
+pub fn policy(rule: Rule, refusals: Refusals) -> Egress {
     Egress::Policy(Arc::new(move |req| {
-        decide_and_record(
-            &cfg,
+        rule.decide_and_record(
             &refusals,
             req.scheme,
             req.host,
@@ -159,9 +174,29 @@ pub fn policy(cfg: Arc<ServerConfig>, refusals: Refusals) -> Egress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Network;
-    use std::path::Path;
+    use crate::caller::Caller;
+    use crate::config::{Network, Plan, ServerConfig};
+    use crate::hosts::HostLists;
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new(tag: &str) -> Tmp {
+            let d = std::env::temp_dir().join(format!("wks-egress-{}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            Tmp(d)
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     /// The example config plus an account on an `open` plan.
     fn cfg() -> ServerConfig {
@@ -180,55 +215,152 @@ mod tests {
         cfg
     }
 
+    /// The stored lists and the table the rule reads, which the service fills from them.
+    struct Lists {
+        hosts: HostLists,
+        table: EgressTable,
+    }
+
+    impl Lists {
+        /// `HostLists::update`, and its list sent to the table as the service sends it.
+        fn update(&self, caller: &Caller, plan: &Plan) {
+            self.hosts.update(caller, plan);
+            let (network, hosts) = self.hosts.get(&caller.owner_key()).unwrap();
+            self.table.set(&caller.owner_key(), network, &hosts);
+        }
+    }
+
+    /// The rule of `cfg` with the lists of its `state_dir`, its table as a start fills it.
+    fn rule_of(cfg: &ServerConfig) -> (Rule, Lists) {
+        let hosts = HostLists::load(&cfg.state_dir);
+        let table = EgressTable::new();
+        for (owner_key, network, list) in hosts.in_force(cfg) {
+            table.set(&owner_key, network, &list);
+        }
+        (Rule::new(table.clone()), Lists { hosts, table })
+    }
+
+    /// The rule of `cfg()` with no list stored (its `state_dir` does not exist).
+    fn rule() -> Rule {
+        rule_of(&cfg()).0
+    }
+
     #[test]
     fn mirrors_are_allowed_on_443() {
-        let cfg = cfg();
+        let r = rule();
         for m in MIRRORS {
-            assert!(allows(&cfg, "https", m, 443, "test-b"), "{m}");
-            assert!(allows(&cfg, "http", m, 80, "test-b"), "{m}");
+            assert!(r.allows("https", m, 443, "test-b"), "{m}");
+            assert!(r.allows("http", m, 80, "test-b"), "{m}");
         }
-        assert!(allows(&cfg, "https", "PyPI.org", 443, "test-b"));
-        assert!(allows(&cfg, "https", "pypi.org", 443, "test-a"));
-        assert!(!allows(&cfg, "https", "evil.example", 443, "test-b"));
-        assert!(!allows(&cfg, "https", "sub.pypi.org", 443, "test-b"));
+        assert!(r.allows("https", "PyPI.org", 443, "test-b"));
+        assert!(r.allows("https", "pypi.org", 443, "test-a"));
+        assert!(!r.allows("https", "evil.example", 443, "test-b"));
+        assert!(!r.allows("https", "sub.pypi.org", 443, "test-b"));
     }
 
     #[test]
     fn port_25_is_refused_on_every_plan() {
-        let cfg = cfg();
+        let r = rule();
         for owner in ["test-a", "test-b", "test-open", ""] {
-            assert!(!allows(&cfg, "tcp", "pypi.org", 25, owner), "{owner}");
-            assert!(!allows(&cfg, "tcp", "example.org", 25, owner), "{owner}");
-            assert!(!allows(&cfg, "tcp", "anything.test", 25, owner), "{owner}");
+            assert!(!r.allows("tcp", "pypi.org", 25, owner), "{owner}");
+            assert!(!r.allows("tcp", "example.org", 25, owner), "{owner}");
+            assert!(!r.allows("tcp", "anything.test", 25, owner), "{owner}");
         }
     }
 
     #[test]
     fn an_account_host_is_allowed_only_for_its_account() {
-        let cfg = cfg();
-        assert!(allows(&cfg, "https", "example.org", 443, "test-a"));
-        assert!(allows(&cfg, "https", "Example.ORG", 80, "test-a"));
-        assert!(!allows(&cfg, "https", "example.org", 443, "test-b"));
-        assert!(!allows(&cfg, "https", "example.org", 443, ""));
-        assert!(!allows(&cfg, "https", "example.org", 443, "nobody"));
-        assert!(allows(&cfg, "https", "pypi.org", 443, "nobody"));
+        let r = rule();
+        assert!(r.allows("https", "example.org", 443, "test-a"));
+        assert!(r.allows("https", "Example.ORG", 80, "test-a"));
+        assert!(!r.allows("https", "example.org", 443, "test-b"));
+        assert!(!r.allows("https", "example.org", 443, ""));
+        assert!(!r.allows("https", "example.org", 443, "nobody"));
+        assert!(r.allows("https", "pypi.org", 443, "nobody"));
+        // The owner key of another environment does not name the account's hosts or plan.
+        assert!(!r.allows("https", "example.org", 443, "test-a:x"));
+        assert!(!r.allows("https", "anything.test", 443, "test-open:x"));
+        assert!(r.allows("https", "pypi.org", 443, "test-a:x"));
+    }
+
+    #[test]
+    fn a_stored_list_is_its_environments_alone() {
+        let tmp = Tmp::new("stored");
+        let mut cfg = cfg();
+        cfg.state_dir = tmp.0.clone();
+        let (r, hosts) = rule_of(&cfg);
+        let a = Caller::from_account(&cfg.accounts[0], &cfg);
+        let x = Caller {
+            environment: "x".into(),
+            hosts: vec!["API.example.com.".into()],
+            ..a.clone()
+        };
+        hosts.update(&x, &cfg.plans["dev"]);
+        for scheme in ["https", "dns"] {
+            let port = if scheme == "dns" { 0 } else { 443 };
+            assert!(r.allows(scheme, "api.example.com", port, "test-a:x"));
+            assert!(r.allows(scheme, "Api.Example.com", port, "test-a:x"));
+            assert!(!r.allows(scheme, "api.example.com", port, "test-a:y"));
+            assert!(!r.allows(scheme, "api.example.com", port, "test-a"));
+            assert!(!r.allows(scheme, "api.example.com", port, "test-b:x"));
+        }
+        // x's list replaces nothing of key mode's, which has none stored yet: its TOML hosts.
+        assert!(!r.allows("https", "example.org", 443, "test-a:x"));
+        assert!(r.allows("https", "example.org", 443, "test-a"));
+        // Once key mode stores its list, the TOML is not read: here a list with none.
+        hosts.update(&Caller { hosts: vec![], ..a }, &cfg.plans["dev"]);
+        assert!(!r.allows("https", "example.org", 443, "test-a"));
+        // A token that drops its hosts: refused from then on.
+        hosts.update(&Caller { hosts: vec![], ..x }, &cfg.plans["dev"]);
+        assert!(!r.allows("https", "api.example.com", 443, "test-a:x"));
+        assert!(r.allows("https", "pypi.org", 443, "test-a:x"));
+    }
+
+    #[test]
+    fn a_stored_open_network_needs_the_plan_and_the_claim() {
+        let tmp = Tmp::new("open");
+        let mut cfg = cfg();
+        cfg.state_dir = tmp.0.clone();
+        let (r, hosts) = rule_of(&cfg);
+        let caller = |account: &str, plan: &str, network| Caller {
+            account: account.into(),
+            environment: "x".into(),
+            plan: plan.into(),
+            network,
+            hosts: vec![],
+        };
+        for (account, plan, network, open) in [
+            ("test-open", "wide", Network::Open, true),
+            ("test-open", "wide", Network::Mirrors, false),
+            ("test-a", "dev", Network::Open, false),
+        ] {
+            hosts.update(&caller(account, plan, network), &cfg.plans[plan]);
+            let owner = format!("{account}:x");
+            assert_eq!(
+                r.allows("https", "anything.test", 443, &owner),
+                open,
+                "{owner}"
+            );
+            assert_eq!(r.allows("dns", "anything.test", 0, &owner), open, "{owner}");
+            assert!(!r.allows("tcp", "anything.test", 25, &owner), "{owner}");
+        }
     }
 
     #[test]
     fn open_plan_allows_any_host_on_80_and_443() {
-        let cfg = cfg();
-        assert!(allows(&cfg, "https", "anything.test", 443, "test-open"));
-        assert!(allows(&cfg, "http", "anything.test", 80, "test-open"));
-        assert!(!allows(&cfg, "tcp", "anything.test", 8080, "test-open"));
-        assert!(!allows(&cfg, "https", "anything.test", 443, "test-b"));
+        let r = rule();
+        assert!(r.allows("https", "anything.test", 443, "test-open"));
+        assert!(r.allows("http", "anything.test", 80, "test-open"));
+        assert!(!r.allows("tcp", "anything.test", 8080, "test-open"));
+        assert!(!r.allows("https", "anything.test", 443, "test-b"));
     }
 
     #[test]
     fn prepare_gets_mirrors_only() {
-        let cfg = cfg();
-        assert!(allows(&cfg, "https", "dl-cdn.alpinelinux.org", 443, ""));
-        assert!(!allows(&cfg, "https", "example.org", 443, ""));
-        assert!(!allows(&cfg, "https", "anything.test", 443, ""));
+        let r = rule();
+        assert!(r.allows("https", "dl-cdn.alpinelinux.org", 443, ""));
+        assert!(!r.allows("https", "example.org", 443, ""));
+        assert!(!r.allows("https", "anything.test", 443, ""));
     }
 
     #[test]
@@ -239,20 +371,20 @@ mod tests {
         blank.id = String::new();
         blank.plan = "wide".into();
         cfg.accounts.push(blank);
-        assert!(allows(&cfg, "https", "dl-cdn.alpinelinux.org", 443, ""));
-        assert!(!allows(&cfg, "https", "example.org", 443, ""));
-        assert!(!allows(&cfg, "https", "anything.test", 443, ""));
-        assert!(!allows(&cfg, "dns", "anything.test", 0, ""));
+        let r = rule_of(&cfg).0;
+        assert!(r.allows("https", "dl-cdn.alpinelinux.org", 443, ""));
+        assert!(!r.allows("https", "example.org", 443, ""));
+        assert!(!r.allows("https", "anything.test", 443, ""));
+        assert!(!r.allows("dns", "anything.test", 0, ""));
     }
 
     #[test]
     fn a_dns_lookup_follows_the_host_rule_on_port_0() {
-        let cfg = cfg();
+        let r = rule();
         let refusals = Refusals::new();
         let t0 = SystemTime::now() - Duration::from_secs(1);
-        let ask = |host: &str, owner: &str| {
-            decide_and_record(&cfg, &refusals, "dns", host, 0, owner, "s1")
-        };
+        let ask =
+            |host: &str, owner: &str| r.decide_and_record(&refusals, "dns", host, 0, owner, "s1");
         assert!(ask("pypi.org", "test-b"));
         assert!(!ask("unknown.test", "test-b"));
         assert!(ask("example.org", "test-a"));
@@ -272,34 +404,17 @@ mod tests {
 
     #[test]
     fn a_refusal_is_recorded_and_found_by_since() {
-        let cfg = cfg();
+        let r = rule();
         let refusals = Refusals::new();
         let before = SystemTime::now() - Duration::from_secs(1);
-        assert!(!decide_and_record(
-            &cfg,
-            &refusals,
-            "https",
-            "evil.test",
-            443,
-            "test-b",
-            "s1"
-        ));
-        assert!(!decide_and_record(
-            &cfg, &refusals, "tcp", "pypi.org", 25, "test-b", "s1"
-        ));
+        let ask = |scheme: &str, host: &str, port: u16| {
+            r.decide_and_record(&refusals, scheme, host, port, "test-b", "s1")
+        };
+        assert!(!ask("https", "evil.test", 443));
+        assert!(!ask("tcp", "pypi.org", 25));
         // A repeat collapses; an allowed request is not recorded.
-        assert!(!decide_and_record(
-            &cfg,
-            &refusals,
-            "https",
-            "evil.test",
-            443,
-            "test-b",
-            "s1"
-        ));
-        assert!(decide_and_record(
-            &cfg, &refusals, "https", "pypi.org", 443, "test-b", "s1"
-        ));
+        assert!(!ask("https", "evil.test", 443));
+        assert!(ask("https", "pypi.org", 443));
         assert_eq!(
             refusals.since("test-b", "s1", before),
             [("evil.test".to_string(), 443), ("pypi.org".to_string(), 25)]
