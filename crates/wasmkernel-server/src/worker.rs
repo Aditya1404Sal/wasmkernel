@@ -12,6 +12,8 @@
 //! been quiet for `worker_idle_secs`, it saves its running sandboxes known as kept, shuts its
 //! profiles down and ends; suspended and saved sandboxes stay for the next worker.
 //!
+//! A worker of a pod with `[sandboxes] doh` resolves its sandboxes' names over HTTPS (`doh`).
+//!
 //! `worker --probe`, started as uid 0, drops to its `--uid` as the supervisor's spawn does,
 //! confines itself as a worker, tries one thing and prints `ok`, `errno N` or what failed.
 
@@ -60,6 +62,8 @@ pub enum Probe {
     Cache,
     /// The library's read of `vm.max_map_count`.
     Maps,
+    /// The IPv4 addresses of a name, as a sandbox's lookup gets them.
+    Resolve(String),
 }
 
 /// The command line of a probe.
@@ -86,6 +90,7 @@ pub fn main(args: WorkerArgs) -> Result<(), StartError> {
     let folder = cfg.state_dir.join("workers").join(args.uid.to_string());
     own_folder(&folder).map_err(StartError::Refused)?;
     let listener = take_socket(args.socket_fd).map_err(StartError::Refused)?;
+    resolvers(&cfg).map_err(failed)?;
     #[cfg(target_os = "linux")]
     confined(confine, || crate::confine::Rules::worker(&cfg, &folder))
         .map_err(StartError::Refused)?;
@@ -132,6 +137,13 @@ async fn run(
     down.map_err(|e| failed(format!("the shutdown failed: {e}")))
 }
 
+/// The pod's resolvers over HTTPS, if its config names any, for this process's lookups; before
+/// it confines and before any machine starts.
+pub(crate) fn resolvers(cfg: &ServerConfig) -> Result<(), String> {
+    let urls = cfg.sandboxes.as_ref().map_or(&[][..], |s| &s.doh[..]);
+    crate::doh::install(urls)
+}
+
 /// Confines this process by `rules` when `confine`, never as uid 0. Before any thread starts.
 #[cfg(target_os = "linux")]
 pub(crate) fn confined(
@@ -170,6 +182,7 @@ pub fn probe(args: &ProbeArgs) -> Result<String, StartError> {
     }
     let folder = cfg.state_dir.join("workers").join(args.uid.to_string());
     own_folder(&folder).map_err(StartError::Refused)?;
+    resolvers(&cfg).map_err(failed)?;
     confined(true, || crate::confine::Rules::worker(&cfg, &folder)).map_err(StartError::Refused)?;
     Ok(tried(&args.probe, &cfg))
 }
@@ -236,6 +249,14 @@ fn tried(probe: &Probe, cfg: &ServerConfig) -> String {
         Probe::Maps => match wasmkernel_sandbox::maps::read_max_map_count() {
             Some(n) => format!("ok {n}"),
             None => "none".into(),
+        },
+        Probe::Resolve(name) => match crate::doh::lookup(name) {
+            Ok(addrs) => {
+                let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+                format!("ok {}", addrs.join(" "))
+            }
+            Err(wasmkernel::LookupError::NotFound) => "not found".into(),
+            Err(wasmkernel::LookupError::Failed(why)) => format!("failed: {why}"),
         },
     }
 }

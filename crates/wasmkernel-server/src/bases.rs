@@ -165,6 +165,7 @@ pub fn builder(args: &BuilderArgs) -> u8 {
 fn ready(args: &BuilderArgs) -> Result<(ServerConfig, File), String> {
     let cfg = ServerConfig::load_for(&args.config, Mode::Sandboxes).map_err(|e| e.to_string())?;
     let own = own_build_folder(&args.out)?;
+    crate::worker::resolvers(&cfg)?;
     let confine = cfg.sandboxes.as_ref().is_some_and(|s| s.confine);
     #[cfg(target_os = "linux")]
     crate::worker::confined(confine, || crate::confine::Rules::builder(&cfg, &args.out))?;

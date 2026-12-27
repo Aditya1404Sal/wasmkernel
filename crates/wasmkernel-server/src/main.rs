@@ -49,7 +49,8 @@ on [sandboxes] listen, each account's in a worker process of its own, which it s
 with the account's listener as fd 3. It starts builder to build the base of a profile (KEY: the
 base64 of its canonical text) in DIR. worker --probe, as uid 0, runs as uid N, confines itself as
 a worker and tries WHAT: read PATH, write PATH, connect HOST:PORT, ptrace, unshare, cache (load the
-shared kernel cache) or maps (read vm.max_map_count); it prints ok, errno N or what failed.";
+shared kernel cache), maps (read vm.max_map_count) or resolve NAME (look a name up as a sandbox
+does, over [sandboxes] doh if set); it prints ok, errno N or what failed.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -139,9 +140,10 @@ fn probe_of(words: &[String]) -> Result<(Probe, usize), CliError> {
         Some("unshare") => Ok((Probe::Unshare, 1)),
         Some("cache") => Ok((Probe::Cache, 1)),
         Some("maps") => Ok((Probe::Maps, 1)),
+        Some("resolve") => Ok((Probe::Resolve(arg("resolve")?), 2)),
         Some(other) => Err(usage(format!(
             "--probe {other}: use read PATH, write PATH, connect HOST:PORT, ptrace, unshare, \
-             cache or maps"
+             cache, maps or resolve NAME"
         ))),
         None => Err(usage("--probe needs what to try".into())),
     }
@@ -603,6 +605,10 @@ mod tests {
         probe(&["unshare"], Probe::Unshare);
         probe(&["cache"], Probe::Cache);
         probe(&["maps"], Probe::Maps);
+        probe(
+            &["resolve", "example.com"],
+            Probe::Resolve("example.com".into()),
+        );
         let reordered = parse(&[
             "worker", "--config", "s.toml", "--uid", "7", "--probe", "maps",
         ]);

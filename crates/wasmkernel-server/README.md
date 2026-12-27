@@ -109,6 +109,7 @@ worker_idle_secs = 600                     # a worker with no live sandbox this 
 warm_profiles = ["minimal", "node"]        # templates whose bases are built at start; default all
 confine = true                             # default on Linux; false elsewhere
 allow_unconfined = false
+doh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]  # default []: the host's resolver
 ```
 
 - **Listen.** One process: loopback only. Router: loopback, or any address with `tls_cert` and
@@ -179,7 +180,16 @@ allow_unconfined = false
   `allow_unconfined = true`, and the supervisor warns at start and at each worker's start.
   `wasmkernel-server worker --probe WHAT --uid N --config C`, run as uid 0, drops to uid N,
   confines as a worker, tries one thing (`read PATH`, `write PATH`, `connect HOST:PORT`,
-  `ptrace`, `unshare`, `cache`, `maps`) and prints `ok` or `errno <n>`.
+  `ptrace`, `unshare`, `cache`, `maps`, `resolve NAME`) and prints `ok` or `errno <n>` (the
+  addresses after `ok` for `resolve`).
+- **Names over HTTPS.** A confined worker may reach no DNS server, so with `[sandboxes] doh` its
+  sandboxes' names (and a builder's) are looked up by DNS over HTTPS (RFC 8484): each query
+  goes to the URLs in order until one answers, 5 s each, through the server's TLS stack with
+  the web's root certificates compiled in. NXDOMAIN, or an answer with no A record, is the
+  sandbox's NXDOMAIN; any other failure of every URL is its SERVFAIL. Each URL must be `https`
+  to an IPv4 address on port 443, as the confinement allows no other port and no name can be
+  looked up before the resolver is reached. Without `doh` the host's resolver answers, as
+  outside a pod.
 - **Cgroups, when the pod delegates them.** When the supervisor can write its own cgroup (v2), it
   moves itself into `<own>/supervisor/` and starts each worker in `<own>/workers/<uid>/`, with
   `memory.max` = the plan's `max_memory_mib` x `max_live` + 512 MiB and `cpu.max` = the plan's

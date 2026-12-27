@@ -2328,6 +2328,7 @@ dependencies = [
  "toml",
  "tower",
  "ureq",
+ "wasmkernel",
  "wasmkernel-sandbox",
 ]
 

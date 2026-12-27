@@ -371,6 +371,8 @@ struct RawSandboxes {
     #[serde(default)]
     allow_unconfined: bool,
     warm_profiles: Option<Vec<String>>,
+    #[serde(default)]
+    doh: Vec<String>,
 }
 
 /// Inside the 65,536 ids of a user-namespaced pod, the builder at 9999, clear of 65534.
@@ -415,6 +417,9 @@ pub struct SandboxesConfig {
     /// Templates whose base the supervisor builds at its start, each at the default settings
     /// with `kernel_set`; other profiles get theirs on first use. The default: every template.
     pub warm_profiles: Vec<String>,
+    /// The resolvers over HTTPS of the workers' and builders' lookups, asked in order; none: the
+    /// host's resolver.
+    pub doh: Vec<String>,
 }
 
 impl RawSandboxes {
@@ -436,6 +441,11 @@ impl RawSandboxes {
                 "warm_profiles: template {t} is not in [templates]"
             ));
         }
+        if let Some((url, why)) =
+            (self.doh.iter()).find_map(|u| crate::doh::check_url(u).err().map(|why| (u, why)))
+        {
+            return bad(&format!("doh: {url}: {why}"));
+        }
         Ok(SandboxesConfig {
             internal_secret_file: self.internal_secret_file,
             first_uid: self.first_uid,
@@ -444,6 +454,7 @@ impl RawSandboxes {
             confine: self.confine,
             allow_unconfined: self.allow_unconfined,
             warm_profiles: warm,
+            doh: self.doh,
         })
     }
 }
@@ -1183,6 +1194,13 @@ mod tests {
         .unwrap();
         assert_eq!((s.first_uid, s.uid_count, s.worker_idle_secs), (300, 7, 3));
         assert!(!s.confine && s.allow_unconfined);
+        assert!(s.doh.is_empty());
+        let urls = "doh = [\"https://1.1.1.1/dns-query\", \"https://8.8.8.8:443/dns-query\"]\n";
+        let s = read(urls).unwrap();
+        assert_eq!(
+            s.doh,
+            ["https://1.1.1.1/dns-query", "https://8.8.8.8:443/dns-query"]
+        );
         for (extra, why) in [
             ("first_uid = 1\n", "first_uid must be 2 or more"),
             (
@@ -1200,6 +1218,20 @@ mod tests {
             (
                 "warm_profiles = [\"minimal\", \"rust\"]\n",
                 "warm_profiles: template rust is not in [templates]",
+            ),
+            (
+                "doh = [\"https://dns.google/dns-query\"]\n",
+                "doh: https://dns.google/dns-query: its host is not an IPv4 address; a name would \
+                 need DNS to reach the resolver",
+            ),
+            (
+                "doh = [\"https://1.1.1.1/dns-query\", \"http://8.8.8.8/dns-query\"]\n",
+                "doh: http://8.8.8.8/dns-query: not https",
+            ),
+            (
+                "doh = [\"https://1.1.1.1:8443/dns-query\"]\n",
+                "doh: https://1.1.1.1:8443/dns-query: port 8443 is not 443: a confined worker \
+                 may connect to ports 80 and 443 only",
             ),
         ] {
             let err = read(extra).unwrap_err();

@@ -13,6 +13,7 @@ pub mod clock;
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod confine;
+pub mod doh;
 pub mod egress;
 pub mod egress_table;
 pub mod guest_http;
