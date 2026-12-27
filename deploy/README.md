@@ -69,11 +69,17 @@ kubectl apply -k deploy/k8s
   policy needs an `ipBlock` rule on 443 (or your CNI's FQDN rule) for Golem's JWKS host, because
   a NetworkPolicy peer is never a host name.
 - TLS: the router serves HTTPS from the Secret `router-tls`, and the config's issuer and audience
-  must match Golem's tokens.
+  must match Golem's tokens. The hop from the router to the sandboxes pod is plain HTTP: the
+  shared internal secret authenticates it and crosses the pod network in clear text. Where that
+  network is not trusted, carry the hop over mTLS with a service mesh; the config refuses an
+  `https://` sandbox host, as the sandboxes listener serves no TLS.
 - The uid range: `first_uid = 10000` and `uid_count = 50000` fit the 65,536 ids of a pod with
   `hostUsers: false`. With `confine = true` the supervisor reads `/proc/self/uid_map` at start and
   refuses a range that is not mapped. A larger range needs the kubelet's `idsPerPod`; with
-  `hostUsers` on, pick a range that no other workload on the node uses.
+  `hostUsers` on, pick a range that no other workload on the node uses. Uids are not given back
+  yet: each account that ever used the pod keeps its uid, so the default range serves about
+  50,000 distinct accounts over the pod's life, and after that a new account's calls answer
+  `503 server-full`.
 - The DoH resolvers, `doh` in `[sandboxes]`: each is an IPv4 literal on port 443 whose TLS
   certificate names that address. A resolver on the internet needs no policy change; one inside
   a private range needs its own `ipBlock` on 443 in the sandboxes policy.
@@ -86,10 +92,13 @@ kubectl apply -k deploy/k8s
   `hostUsers: false` pod, and the kernel refuses it in a user namespace while part of the
   node's sysfs is hidden: the pod sandbox then fails with "error mounting "sysfs" ... operation
   not permitted". A kind node on a host with DMI has such mounts (see Acceptance).
-- A cluster whose Kubernetes API endpoint is a public address on 443 must add that address to
-  the sandboxes policy's `except` list. The policy allows 443 to every public address, and it
-  can name the API server only by its address. `acceptance/run.sh` tries the endpoint's own
-  address in item 8, so on such a cluster the acceptance fails item 8 until the address is out.
+- Any public address of the cluster itself that serves internal-only routes on 80 or 443 must
+  go into the sandboxes policy's `except` list, as the policy allows 80 and 443 to every public
+  address and can name a peer outside the cluster only by its address: a Kubernetes API
+  endpoint on a public address, a hostNetwork ingress on the nodes' public addresses, an internal
+  admin route on a public load balancer. `acceptance/run.sh` tries the API endpoint's own
+  address in item 8, so on such a cluster item 8 fails until that address is out; it cannot find
+  the others, so name them in `WALL_EXTRA` (see Acceptance) for item 8 to try.
 - Spec 12 item 7: what the sandboxes pod asks of the cluster. It is the two capabilities `SETUID`
   and `SETGID`, `hostUsers: false` where the cluster supports it, and no other privilege. The
   operators decide whether their cluster grants these.
