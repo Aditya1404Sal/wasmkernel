@@ -1233,7 +1233,7 @@ fn boot(
     };
     let cannot = |e: &dyn Display| format!("cannot load the kernel {path}: {e}");
     let t = Instant::now();
-    let bytes = std::fs::read(&kernel).map_err(|e| {
+    let (bytes, file) = engine::read_with_id(&kernel).map_err(|e| {
         // js/cli.ts:391: a missing default kernel says how to make one.
         let missing = e.kind() == std::io::ErrorKind::NotFound && opts.kernel.is_none();
         let hint = if missing {
@@ -1263,6 +1263,7 @@ fn boot(
         || lane
         || restore.is_some_and(|s| !load::data_holds(&bytes, s.fingerprint.as_bytes()));
     let bytes = derive_smp(bytes, smp, &log)?;
+    let origin = file.map(|file| engine::Origin { file, smp });
     let load::KernelFile {
         wasm,
         initrd: bundled_initrd,
@@ -1329,8 +1330,9 @@ fn boot(
             ));
         }
     }
-    let (module, source) = engine::kernel_module(&engine, &wasm, opts.cache_dir.as_deref())
-        .map_err(|e| cannot(&format_args!("{e:#}")))?;
+    let (module, source) =
+        engine::kernel_module(&engine, &wasm, origin.as_ref(), opts.cache_dir.as_deref())
+            .map_err(|e| cannot(&format_args!("{e:#}")))?;
     if let engine::Source::Refused(file) = source {
         shared.log_line(&format!(
             "[host] cache file {} not used: not a regular file of ours, or others can write it; compiled again",
@@ -5105,6 +5107,31 @@ pub(crate) mod tests {
         );
         assert_eq!(cwasm_modes(&dir.cache()), [0o600]);
         assert_eq!(once(), "");
+    }
+
+    #[test]
+    fn a_second_start_does_not_hash_the_kernel_again() {
+        let dir = TempDir::new();
+        let kernel = dir.0.join("kernel.wasm");
+        fs::write(&kernel, wat(&tiny("", "(call $exit (i32.const 0))"))).unwrap();
+        let opts = options(kernel.clone(), &dir.cache());
+        let real = fs::canonicalize(&kernel).unwrap();
+        let hashes = || {
+            let hashed = engine::HASHED.lock().unwrap();
+            hashed.iter().filter(|p| **p == real).count()
+        };
+        // The first start hashes the file to name its cache file; the second does not.
+        for _ in 0..2 {
+            let e = run(
+                &opts,
+                Control::new(),
+                Box::new(io::sink()),
+                Box::new(io::sink()),
+            );
+            assert_eq!(e.code, 0, "{e:?}");
+            assert_eq!(hashes(), 1);
+        }
+        assert_eq!(cwasm_modes(&dir.cache()), [0o600]);
     }
 
     #[test]

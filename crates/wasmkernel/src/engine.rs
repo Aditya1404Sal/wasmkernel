@@ -3,10 +3,13 @@
 
 //! The engine settings and the compile cache of the kernel.
 
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest, Sha256};
 
@@ -52,11 +55,91 @@ pub(crate) fn file_is_safe(file: &Path) -> bool {
     std::fs::symlink_metadata(file).is_ok_and(|md| md.is_file() && trusted(md.uid(), md.mode()))
 }
 
-fn cache_file(engine: &wasmtime::Engine, wasm: &[u8], dir: &Path) -> PathBuf {
+/// A file as `fstat` saw it. The same values before and after a read mean that the bytes read
+/// are the file's; a change of the file changes one of them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct FileId {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileId {
+    fn of(path: PathBuf, md: &std::fs::Metadata) -> FileId {
+        FileId {
+            path,
+            dev: md.dev(),
+            ino: md.ino(),
+            len: md.len(),
+            mtime: (md.mtime(), md.mtime_nsec()),
+            ctime: (md.ctime(), md.ctime_nsec()),
+        }
+    }
+}
+
+/// Reads the file at `path`; its id too when the file did not change while it was read.
+pub(crate) fn read_with_id(path: &Path) -> io::Result<(Vec<u8>, Option<FileId>)> {
+    let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    let mut bytes = Vec::new();
+    let _ = bytes.try_reserve_exact(usize::try_from(before.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    let id = std::fs::canonicalize(path).ok().and_then(|real| {
+        let id = FileId::of(real.clone(), &before);
+        let whole = id.len == bytes.len() as u64;
+        (whole && id == FileId::of(real, &after)).then_some(id)
+    });
+    Ok((bytes, id))
+}
+
+/// Where a kernel's wasm came from: a file, and whether the bundle's SMP kernel was asked of it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Origin {
+    pub(crate) file: FileId,
+    pub(crate) smp: bool,
+}
+
+/// The files hashed so far, for the tests that count the hashes of their own file.
+#[cfg(test)]
+pub(crate) static HASHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The SHA-256 hex of the wasm of each origin this process has hashed.
+static DIGESTS: Mutex<BTreeMap<Origin, String>> = Mutex::new(BTreeMap::new());
+
+/// The SHA-256 hex of `wasm`, which came from `origin`: hashed once per process for an origin.
+fn digest(wasm: &[u8], origin: Option<&Origin>) -> String {
+    if let Some(known) = origin.and_then(|o| lock(&DIGESTS).get(o).cloned()) {
+        return known;
+    }
+    #[cfg(test)]
+    if let Some(o) = origin {
+        lock(&HASHED).push(o.file.path.clone());
+    }
     let sha: String = Sha256::digest(wasm)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    if let Some(o) = origin {
+        lock(&DIGESTS).insert(o.clone(), sha.clone());
+    }
+    sha
+}
+
+fn cache_file(
+    engine: &wasmtime::Engine,
+    wasm: &[u8],
+    origin: Option<&Origin>,
+    dir: &Path,
+) -> PathBuf {
+    let sha = digest(wasm, origin);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     engine.precompile_compatibility_hash().hash(&mut h);
     dir.join(format!("{sha}-{:016x}.cwasm", h.finish()))
@@ -77,12 +160,13 @@ pub(crate) enum Source {
 pub(crate) fn kernel_module(
     engine: &wasmtime::Engine,
     wasm: &[u8],
+    origin: Option<&Origin>,
     cache_dir: Option<&Path>,
 ) -> wasmtime::Result<(wasmtime::Module, Source)> {
     let Some(dir) = cache_dir.filter(|d| dir_is_safe(d)) else {
         return Ok((wasmtime::Module::new(engine, wasm)?, Source::Compiled));
     };
-    let file = cache_file(engine, wasm, dir);
+    let file = cache_file(engine, wasm, origin, dir);
     let mut source = Source::Compiled;
     if file_is_safe(&file) {
         // SAFETY: a regular file we own, not writable by others, in a directory we own; written by Module::serialize.
@@ -191,7 +275,7 @@ mod tests {
         let (e, small, t) = (engine(), wasm(7), TempDir::new());
         let dir = t.cache();
         assert_eq!(
-            kernel_module(&e, &small, Some(&dir)).unwrap().1,
+            kernel_module(&e, &small, None, Some(&dir)).unwrap().1,
             Source::Compiled
         );
         let files = list(&dir);
@@ -199,7 +283,7 @@ mod tests {
         assert!(files[0].ends_with(".cwasm"));
         let f = dir.join(&files[0]);
         let before = stamp(&f);
-        let (m, source) = kernel_module(&e, &small, Some(&dir)).unwrap();
+        let (m, source) = kernel_module(&e, &small, None, Some(&dir)).unwrap();
         assert_eq!(call_f(&e, &m), 7);
         assert_eq!(source, Source::Cache);
         assert_eq!(stamp(&f), before, "the file was written again");
@@ -212,14 +296,14 @@ mod tests {
         // The cache files never depend on the umask, so this does not disturb the other tests.
         // SAFETY: umask has no preconditions; the old mask is put back right after the call.
         let old = unsafe { libc::umask(0o002) };
-        let first = kernel_module(&e, &small, Some(&dir));
+        let first = kernel_module(&e, &small, None, Some(&dir));
         // SAFETY: as above.
         unsafe { libc::umask(old) };
         assert_eq!(first.unwrap().1, Source::Compiled);
         let f = dir.join(&list(&dir)[0]);
         assert_eq!(mode(&f), 0o600);
         let before = stamp(&f);
-        let (m, source) = kernel_module(&e, &small, Some(&dir)).unwrap();
+        let (m, source) = kernel_module(&e, &small, None, Some(&dir)).unwrap();
         assert_eq!((call_f(&e, &m), source), (9, Source::Cache));
         assert_eq!(stamp(&f), before, "the file was written again");
     }
@@ -227,14 +311,14 @@ mod tests {
     fn a_broken_cache_file_is_replaced() {
         let (e, small, t) = (engine(), wasm(7), TempDir::new());
         let dir = t.cache();
-        kernel_module(&e, &small, Some(&dir)).unwrap();
+        kernel_module(&e, &small, None, Some(&dir)).unwrap();
         let f = dir.join(&list(&dir)[0]);
         std::fs::write(&f, b"junk").unwrap();
-        let (m, source) = kernel_module(&e, &small, Some(&dir)).unwrap();
+        let (m, source) = kernel_module(&e, &small, None, Some(&dir)).unwrap();
         assert_eq!((call_f(&e, &m), source), (7, Source::Compiled));
         assert_ne!(std::fs::read(&f).unwrap(), b"junk");
         assert_eq!(
-            kernel_module(&e, &small, Some(&dir)).unwrap().1,
+            kernel_module(&e, &small, None, Some(&dir)).unwrap().1,
             Source::Cache
         );
     }
@@ -242,8 +326,8 @@ mod tests {
     fn another_kernel_gets_another_file() {
         let (e, t) = (engine(), TempDir::new());
         let dir = t.cache();
-        let a = kernel_module(&e, &wasm(7), Some(&dir)).unwrap().0;
-        let b = kernel_module(&e, &wasm(8), Some(&dir)).unwrap().0;
+        let a = kernel_module(&e, &wasm(7), None, Some(&dir)).unwrap().0;
+        let b = kernel_module(&e, &wasm(8), None, Some(&dir)).unwrap().0;
         assert_eq!(list(&dir).len(), 2);
         assert_eq!((call_f(&e, &a), call_f(&e, &b)), (7, 8));
     }
@@ -252,7 +336,7 @@ mod tests {
         let (e, t) = (engine(), TempDir::new());
         let dir = t.cache();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let (m, source) = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        let (m, source) = kernel_module(&e, &wasm(7), None, Some(&dir)).unwrap();
         assert_eq!((call_f(&e, &m), source), (7, Source::Compiled));
         assert!(list(&dir).is_empty());
     }
@@ -261,7 +345,7 @@ mod tests {
         let (e, real, base) = (engine(), TempDir::new(), TempDir::new());
         let link = base.0.join("link");
         std::os::unix::fs::symlink(real.cache(), &link).unwrap();
-        let (m, source) = kernel_module(&e, &wasm(7), Some(&link)).unwrap();
+        let (m, source) = kernel_module(&e, &wasm(7), None, Some(&link)).unwrap();
         assert_eq!((call_f(&e, &m), source), (7, Source::Compiled));
         assert!(list(&real.cache()).is_empty());
     }
@@ -269,18 +353,18 @@ mod tests {
     fn a_cache_file_that_is_a_symlink_is_not_loaded() {
         let (e, t) = (engine(), TempDir::new());
         let dir = t.cache();
-        kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        kernel_module(&e, &wasm(7), None, Some(&dir)).unwrap();
         let f = dir.join(&list(&dir)[0]);
         let target = dir.join("target");
         std::fs::rename(&f, &target).unwrap();
         std::os::unix::fs::symlink(&target, &f).unwrap();
-        let (m, source) = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        let (m, source) = kernel_module(&e, &wasm(7), None, Some(&dir)).unwrap();
         assert_eq!((call_f(&e, &m), source), (7, Source::Refused(f.clone())));
         // The link is replaced by a file of ours; its target is left alone.
         assert!(std::fs::symlink_metadata(&f).unwrap().is_file());
         assert_eq!(mode(&f), 0o600);
         assert_eq!(
-            kernel_module(&e, &wasm(7), Some(&dir)).unwrap().1,
+            kernel_module(&e, &wasm(7), None, Some(&dir)).unwrap().1,
             Source::Cache
         );
     }
@@ -288,10 +372,10 @@ mod tests {
     fn a_cache_file_that_others_can_write_is_refused_and_replaced() {
         let (e, t) = (engine(), TempDir::new());
         let dir = t.cache();
-        kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        kernel_module(&e, &wasm(7), None, Some(&dir)).unwrap();
         let f = dir.join(&list(&dir)[0]);
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o664)).unwrap();
-        let (m, source) = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        let (m, source) = kernel_module(&e, &wasm(7), None, Some(&dir)).unwrap();
         assert_eq!((call_f(&e, &m), source), (7, Source::Refused(f.clone())));
         assert_eq!(mode(&f), 0o600);
         assert_eq!(list(&dir).len(), 1, "no temporary file is left");
@@ -301,10 +385,10 @@ mod tests {
         let (e, t) = (engine(), TempDir::new());
         let dir = t.cache();
         // The cache file's name is a directory: the rename fails.
-        let name = cache_file(&e, &wasm(7), &dir);
+        let name = cache_file(&e, &wasm(7), None, &dir);
         std::fs::create_dir(&name).unwrap();
         std::fs::write(name.join("x"), b"x").unwrap();
-        let (m, _) = kernel_module(&e, &wasm(7), Some(&dir)).unwrap();
+        let (m, _) = kernel_module(&e, &wasm(7), None, Some(&dir)).unwrap();
         assert_eq!(call_f(&e, &m), 7);
         assert_eq!(list(&dir), [name.file_name().unwrap().to_str().unwrap()]);
     }
@@ -338,6 +422,73 @@ mod tests {
         ] {
             assert_eq!(trusted(uid, mode), ok, "uid {uid} mode {mode:o}");
         }
+    }
+
+    /// The hashes of the file `k` in this process so far.
+    fn hashes_of(k: &Path) -> usize {
+        let real = std::fs::canonicalize(k).unwrap();
+        lock(&HASHED).iter().filter(|p| **p == real).count()
+    }
+    /// The cache file name of the kernel file `k`, read as a start reads it; `smp` stands for the
+    /// derived SMP kernel `derived`.
+    fn name_of(e: &wasmtime::Engine, k: &Path, derived: Option<&[u8]>) -> PathBuf {
+        let (bytes, file) = read_with_id(k).unwrap();
+        let origin = file.map(|file| Origin {
+            file,
+            smp: derived.is_some(),
+        });
+        cache_file(
+            e,
+            derived.unwrap_or(&bytes),
+            origin.as_ref(),
+            Path::new("/c"),
+        )
+    }
+
+    #[test]
+    fn a_kernel_file_is_hashed_once_per_process() {
+        let (e, t) = (engine(), TempDir::new());
+        let k = t.0.join("k.wasm");
+        std::fs::write(&k, wasm(7)).unwrap();
+        let first = name_of(&e, &k, None);
+        assert_eq!(hashes_of(&k), 1);
+        assert_eq!(name_of(&e, &k, None), first);
+        assert_eq!(hashes_of(&k), 1, "hashed again");
+        // Still the SHA-256 of the bytes, as a kernel with no file is named.
+        assert_eq!(first, cache_file(&e, &wasm(7), None, Path::new("/c")));
+        // The SMP kernel derived from the same file has a name of its own.
+        let smp = name_of(&e, &k, Some(&wasm(9)));
+        assert_eq!(smp, cache_file(&e, &wasm(9), None, Path::new("/c")));
+        assert_eq!(name_of(&e, &k, Some(&wasm(9))), smp);
+        assert_eq!(hashes_of(&k), 2);
+    }
+
+    #[test]
+    fn a_changed_kernel_file_gets_a_new_name() {
+        let (e, t) = (engine(), TempDir::new());
+        let k = t.0.join("k.wasm");
+        let name = |w: &[u8]| cache_file(&e, w, None, Path::new("/c"));
+        std::fs::write(&k, wasm(7)).unwrap();
+        assert_eq!(name_of(&e, &k, None), name(&wasm(7)));
+        // Past a coarse clock's tick: the same length in place, the modification time put back.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mtime = std::fs::metadata(&k).unwrap().modified().unwrap();
+        assert_eq!(wasm(8).len(), wasm(7).len());
+        std::fs::write(&k, wasm(8)).unwrap();
+        File::options()
+            .write(true)
+            .open(&k)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(name_of(&e, &k, None), name(&wasm(8)));
+        // Another length in place, and a new file under the name.
+        std::fs::write(&k, wasm(70_000)).unwrap();
+        assert_eq!(name_of(&e, &k, None), name(&wasm(70_000)));
+        let new = t.0.join("k.new");
+        std::fs::write(&new, wasm(9)).unwrap();
+        std::fs::rename(&new, &k).unwrap();
+        assert_eq!(name_of(&e, &k, None), name(&wasm(9)));
     }
 
     #[test]
@@ -385,7 +536,10 @@ mod tests {
         with_unwind.native_unwind_info(true);
         let other = wasmtime::Engine::new(&with_unwind).unwrap();
         let (dir, w) = (Path::new("/c"), wasm(7));
-        assert_ne!(cache_file(&engine(), &w, dir), cache_file(&other, &w, dir));
+        assert_ne!(
+            cache_file(&engine(), &w, None, dir),
+            cache_file(&other, &w, None, dir)
+        );
     }
     #[test]
     fn the_cache_file_does_not_change_with_shared_memory() {
@@ -393,7 +547,10 @@ mod tests {
         off.shared_memory(false);
         let other = wasmtime::Engine::new(&off).unwrap();
         let (dir, w) = (Path::new("/c"), wasm(7));
-        assert_eq!(cache_file(&engine(), &w, dir), cache_file(&other, &w, dir));
+        assert_eq!(
+            cache_file(&engine(), &w, None, dir),
+            cache_file(&other, &w, None, dir)
+        );
     }
     #[test]
     fn the_engine_makes_a_shared_memory() {
@@ -403,7 +560,7 @@ mod tests {
     #[test]
     fn no_cache_directory_still_compiles() {
         let e = engine();
-        let (m, source) = kernel_module(&e, &wasm(7), None).unwrap();
+        let (m, source) = kernel_module(&e, &wasm(7), None, None).unwrap();
         assert_eq!((call_f(&e, &m), source), (7, Source::Compiled));
     }
 }
