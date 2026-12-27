@@ -38,6 +38,7 @@ const USAGE: &str = "usage: wasmkernel-server [router | sandboxes] --config PATH
        wasmkernel-server worker --config PATH --account A --uid N --socket-fd 3
        wasmkernel-server worker --probe WHAT --uid N --config PATH
        wasmkernel-server builder --config PATH --profile KEY --out DIR
+       wasmkernel-server builder --probe WHAT --uid N --config PATH --out DIR
        wasmkernel-server test-signer init --dir D
        wasmkernel-server test-signer token --dir D --account A --environment E [--plan P] \
 [--hosts h1,h2] [--network mirrors|open] [--ttl-secs N] [--aud X] [--iss X] [--tool X] [--sub X]
@@ -48,9 +49,10 @@ each sandbox call to the hosts of [router.sandboxes]; sandboxes runs the sandbox
 on [sandboxes] listen, each account's in a worker process of its own, which it starts as worker
 with the account's listener as fd 3. It starts builder to build the base of a profile (KEY: the
 base64 of its canonical text) in DIR. worker --probe, as uid 0, runs as uid N, confines itself as
-a worker and tries WHAT: read PATH, write PATH, connect HOST:PORT, ptrace, unshare, cache (load the
-shared kernel cache), maps (read vm.max_map_count) or resolve NAME (look a name up as a sandbox
-does, over [sandboxes] doh if set); it prints ok, errno N or what failed.";
+a worker and tries WHAT: read PATH, write PATH, connect HOST:PORT, ptrace, unshare, clone-newuser
+(a raw clone into a new user namespace), clone3, cache (load the shared kernel cache), maps (read
+vm.max_map_count) or resolve NAME (look a name up as a sandbox does, over [sandboxes] doh if set);
+it prints ok, errno N or what failed. builder --probe confines as a builder of DIR instead.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -72,7 +74,7 @@ fn command(args: &[String]) -> Result<Command, CliError> {
     let (mode, rest) = match args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
         Some(("test-signer", rest)) => return Ok(Command::TestSigner(rest.to_vec())),
         Some(("worker", rest)) => return worker_args(rest),
-        Some(("builder", rest)) => return builder_args(rest).map(Command::Builder),
+        Some(("builder", rest)) => return builder_args(rest),
         Some(("--help" | "-h", [])) => return Ok(Command::Help),
         Some(("--version", [])) => return Ok(Command::Version),
         Some(("router", rest)) => (Mode::Router, rest),
@@ -86,22 +88,7 @@ fn command(args: &[String]) -> Result<Command, CliError> {
 /// A worker's flags, all four needed; its listener is fd 3 or above. With `--probe`, a probe's.
 fn worker_args(args: &[String]) -> Result<Command, CliError> {
     if let Some(at) = args.iter().position(|a| a == "--probe") {
-        let (probe, words) = probe_of(&args[at + 1..])?;
-        let rest: Vec<String> = args[..at]
-            .iter()
-            .chain(&args[at + 1 + words..])
-            .cloned()
-            .collect();
-        let f = flags(&rest, &["config", "uid"])?;
-        let uid = need(&f, "uid")?;
-        let uid = uid
-            .parse()
-            .map_err(|_| usage(format!("--uid {uid}: not a number")))?;
-        return Ok(Command::Probe(ProbeArgs {
-            config: PathBuf::from(need(&f, "config")?),
-            uid,
-            probe,
-        }));
+        return probe_args(args, at, false);
     }
     let f = flags(args, &["config", "account", "uid", "socket-fd"])?;
     let number = |name: &str| {
@@ -124,6 +111,36 @@ fn worker_args(args: &[String]) -> Result<Command, CliError> {
     }))
 }
 
+/// A probe's flags, with `--probe WHAT` at `at`: `--config` and `--uid`, and a builder's `--out`.
+fn probe_args(args: &[String], at: usize, builder: bool) -> Result<Command, CliError> {
+    let (probe, words) = probe_of(&args[at + 1..])?;
+    let rest: Vec<String> = args[..at]
+        .iter()
+        .chain(&args[at + 1 + words..])
+        .cloned()
+        .collect();
+    let names: &[&str] = if builder {
+        &["config", "uid", "out"]
+    } else {
+        &["config", "uid"]
+    };
+    let f = flags(&rest, names)?;
+    let uid = need(&f, "uid")?;
+    let uid = uid
+        .parse()
+        .map_err(|_| usage(format!("--uid {uid}: not a number")))?;
+    let out = match builder {
+        true => Some(PathBuf::from(need(&f, "out")?)),
+        false => None,
+    };
+    Ok(Command::Probe(ProbeArgs {
+        config: PathBuf::from(need(&f, "config")?),
+        uid,
+        probe,
+        out,
+    }))
+}
+
 /// The probe at the start of `words`, and how many words it took.
 fn probe_of(words: &[String]) -> Result<(Probe, usize), CliError> {
     let arg = |what: &str| {
@@ -138,30 +155,36 @@ fn probe_of(words: &[String]) -> Result<(Probe, usize), CliError> {
         Some("connect") => Ok((Probe::Connect(arg("connect")?), 2)),
         Some("ptrace") => Ok((Probe::Ptrace, 1)),
         Some("unshare") => Ok((Probe::Unshare, 1)),
+        Some("clone-newuser") => Ok((Probe::CloneNewUser, 1)),
+        Some("clone3") => Ok((Probe::Clone3, 1)),
         Some("cache") => Ok((Probe::Cache, 1)),
         Some("maps") => Ok((Probe::Maps, 1)),
         Some("resolve") => Ok((Probe::Resolve(arg("resolve")?), 2)),
         Some(other) => Err(usage(format!(
             "--probe {other}: use read PATH, write PATH, connect HOST:PORT, ptrace, unshare, \
-             cache, maps or resolve NAME"
+             clone-newuser, clone3, cache, maps or resolve NAME"
         ))),
         None => Err(usage("--probe needs what to try".into())),
     }
 }
 
 /// A builder's flags, all three needed; `--profile` is the base64 of a canonical profile key.
-fn builder_args(args: &[String]) -> Result<BuilderArgs, CliError> {
+/// With `--probe`, a builder's probe.
+fn builder_args(args: &[String]) -> Result<Command, CliError> {
+    if let Some(at) = args.iter().position(|a| a == "--probe") {
+        return probe_args(args, at, true);
+    }
     let f = flags(args, &["config", "profile", "out"])?;
     let text = need(&f, "profile")?;
     let key = b64::decode(text)
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|canonical| ProfileKey::from_canonical(&canonical))
         .ok_or_else(|| usage(format!("--profile {text}: not the base64 of a profile key")))?;
-    Ok(BuilderArgs {
+    Ok(Command::Builder(BuilderArgs {
         config: PathBuf::from(need(&f, "config")?),
         profile: key,
         out: PathBuf::from(need(&f, "out")?),
-    })
+    }))
 }
 
 fn exit_on(started: Result<(), StartError>) -> ExitCode {
@@ -592,6 +615,7 @@ mod tests {
                 config: PathBuf::from("s.toml"),
                 uid: 59_999,
                 probe,
+                out: None,
             };
             assert_eq!(parse(&args), Ok(Command::Probe(want)), "{words:?}");
         };
@@ -603,6 +627,8 @@ mod tests {
         );
         probe(&["ptrace"], Probe::Ptrace);
         probe(&["unshare"], Probe::Unshare);
+        probe(&["clone-newuser"], Probe::CloneNewUser);
+        probe(&["clone3"], Probe::Clone3);
         probe(&["cache"], Probe::Cache);
         probe(&["maps"], Probe::Maps);
         probe(
@@ -613,6 +639,17 @@ mod tests {
             "worker", "--config", "s.toml", "--uid", "7", "--probe", "maps",
         ]);
         assert!(matches!(reordered, Ok(Command::Probe(p)) if p.uid == 7 && p.probe == Probe::Maps));
+        let built = parse(&[
+            "builder", "--probe", "write", "/w", "--uid", "9999", "--config", "s.toml", "--out",
+            "o",
+        ]);
+        let want = ProbeArgs {
+            config: PathBuf::from("s.toml"),
+            uid: 9_999,
+            probe: Probe::Write("/w".into()),
+            out: Some(PathBuf::from("o")),
+        };
+        assert_eq!(built, Ok(Command::Probe(want)));
         let key = ProfileKey {
             template: "python".into(),
             cpus: 2,
@@ -693,6 +730,10 @@ mod tests {
                 "a",
             ],
             vec!["worker", "--probe"],
+            vec![
+                "worker", "--probe", "maps", "--uid", "1", "--config", "c", "--out", "o",
+            ],
+            vec!["builder", "--probe", "maps", "--uid", "1", "--config", "c"],
             vec!["builder", "--config", "c", "--profile", &profile],
             vec!["builder", "--config", "c", "--profile", "%%", "--out", "o"],
             vec![

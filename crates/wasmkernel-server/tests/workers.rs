@@ -49,9 +49,19 @@ fn two_accounts_run_in_two_processes() {
     assert_eq!(uids, [10_000, 10_001]);
     // Confined, each process runs as its uid; unconfined, as the supervisor's.
     if cfg!(target_os = "linux") {
+        // A confined worker installed its own seccomp filters, after landlock: 2, and the x32
+        // one on x86_64, beyond those it inherited from the test process (a container's).
+        let filters = |pid| status_of(pid, "Seccomp_filters").and_then(|n| n.parse::<u32>().ok());
+        let own = if cfg!(target_arch = "x86_64") { 3 } else { 2 };
         for (pid, uid) in [(pa, ua), (pb, ub)] {
             let want = if confined() { uid } else { euid() };
             assert_eq!(uids_of(pid), Some((want, true)), "worker {pid}");
+            if confined() {
+                assert_eq!(status_of(pid, "NoNewPrivs").as_deref(), Some("1"), "{pid}");
+                assert_eq!(status_of(pid, "Seccomp").as_deref(), Some("2"), "{pid}");
+                let inherited = filters(std::process::id()).unwrap();
+                assert_eq!(filters(pid), Some(inherited + own), "worker {pid}");
+            }
         }
     }
     let saved: BTreeMap<String, u32> =

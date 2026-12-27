@@ -433,6 +433,15 @@ pub fn uids_of(pid: u32) -> Option<(u32, bool)> {
     Some((real, uids.len() == 4 && uids.iter().all(|u| *u == real)))
 }
 
+/// The value of the line `NAME:` of `/proc/<pid>/status`; None off Linux or when it is gone.
+pub fn status_of(pid: u32, name: &str) -> Option<String> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let value = status
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?;
+    Some(value.trim().to_string())
+}
+
 pub fn cmd(script: &str) -> RunRequest {
     RunRequest {
         script: script.into(),

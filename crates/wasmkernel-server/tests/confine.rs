@@ -3,8 +3,9 @@
 
 //! Confinement on Linux, as root: `sh deploy/linux-test.sh cargo test -p wasmkernel-server --test
 //! confine -- --ignored`, or CI's root step. Each test starts `wasmkernel-server worker --probe`
-//! as uid 0, which drops to its `--uid` and confines itself as a worker does, then tries one
-//! thing; or a supervisor that must refuse to start. Without root each test fails.
+//! (or `builder --probe`) as uid 0, which drops to its `--uid` and confines itself as a worker
+//! (or a builder) does, then tries one thing; or a supervisor that must refuse to start. Without
+//! root each test fails.
 #![cfg(target_os = "linux")]
 
 mod pod;
@@ -27,6 +28,8 @@ const EXE: &str = env!("CARGO_BIN_EXE_wasmkernel-server");
 /// Two accounts' uids and one no account has.
 const A: u32 = 10_000;
 const B: u32 = 10_001;
+/// The builders' uid, `first_uid - 1`.
+const BUILDER: u32 = 9_999;
 
 /// A pod's state as its supervisor leaves it, a kernel set and a config with `confine = true`.
 struct Pod {
@@ -74,15 +77,24 @@ impl Pod {
 
     /// The probe `what` as a worker of `uid`: its one line.
     fn probe(&self, uid: u32, what: &[&str]) -> String {
+        self.probed("worker", uid, what, &[])
+    }
+
+    /// The probe `what` as a builder of `uid` that builds in `out`: its one line.
+    fn build_probe(&self, uid: u32, out: &Path, what: &[&str]) -> String {
+        self.probed("builder", uid, what, &["--out", &text(out)])
+    }
+
+    fn probed(&self, mode: &str, uid: u32, what: &[&str], extra: &[&str]) -> String {
         let out = Command::new(EXE)
-            .arg("worker")
-            .arg("--probe")
+            .args([mode, "--probe"])
             .args(what)
             .args(["--uid", &uid.to_string(), "--config"])
             .arg(&self.config)
+            .args(extra)
             .output()
             .unwrap();
-        assert!(out.status.success(), "probe {what:?}: {out:?}");
+        assert!(out.status.success(), "{mode} probe {what:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
@@ -100,6 +112,13 @@ impl Pod {
 
 fn text(path: &Path) -> String {
     path.to_str().unwrap().to_string()
+}
+
+/// `chmod MODE PATH` as `uid`, its owner: a pod's uid 0 has no CAP_FOWNER.
+fn chmod_as(uid: u32, mode: &str, path: &Path) {
+    let mut chmod = Command::new("chmod");
+    chmod.arg(mode).arg(path).uid(uid).gid(uid);
+    assert!(chmod.status().unwrap().success(), "chmod {mode} {path:?}");
 }
 
 /// `cmd` run until it exits, killed after `within`: its output, or None if it did not end.
@@ -219,6 +238,44 @@ fn a_worker_cannot_ptrace_or_unshare() {
     let pod = Pod::new();
     assert_eq!(pod.probe(A, &["ptrace"]), "errno 1");
     assert_eq!(pod.probe(A, &["unshare"]), "errno 1");
+}
+
+#[test]
+#[ignore = "needs root on Linux: deploy/linux-test.sh or the CI root step"]
+fn a_worker_cannot_clone_a_new_namespace() {
+    let pod = Pod::new();
+    // clone with a namespace flag is refused; clone3, whose flags seccomp cannot read, is gone.
+    assert_eq!(pod.probe(A, &["clone-newuser"]), "errno 1");
+    assert_eq!(pod.probe(A, &["clone3"]), "errno 38");
+}
+
+#[test]
+#[ignore = "needs root on Linux: deploy/linux-test.sh or the CI root step"]
+fn a_builder_cannot_write_shared_or_read_a_worker() {
+    let pod = Pod::new();
+    let saved = pod.own(A).join("saved");
+    assert_eq!(pod.probe(A, &["write", &text(&saved)]), "ok");
+    let out = pod.state.join("builds").join(BUILDER.to_string()).join("k");
+    let build = |what: &[&str]| pod.build_probe(BUILDER, &out, what);
+    assert_eq!(build(&["read", &text(&saved)]), "errno 13");
+    // Landlock alone: a worker's folder and file that the builder's uid could read.
+    chmod_as(A, "755", &pod.own(A));
+    chmod_as(A, "644", &saved);
+    assert_eq!(build(&["read", &text(&pod.own(A))]), "errno 13");
+    assert_eq!(build(&["read", &text(&saved)]), "errno 13");
+    // shared/ is read only, also where the uid could write.
+    let base = pod.state.join("shared/bases/v1/base/k.kwdisk");
+    pod.root_file(&base, 0o666);
+    assert_eq!(build(&["read", &text(&base)]), "ok");
+    assert_eq!(build(&["write", &text(&base)]), "errno 13");
+    assert_eq!(fs::read(&base).unwrap(), b"root's\n");
+    let bases = pod.state.join("shared/bases");
+    fs::set_permissions(&bases, fs::Permissions::from_mode(0o777)).unwrap();
+    let new = bases.join("new.kwdisk");
+    assert_eq!(build(&["write", &text(&new)]), "errno 13");
+    assert!(!new.exists());
+    // Its own build folder it writes.
+    assert_eq!(build(&["write", &text(&out.join("built"))]), "ok");
 }
 
 #[test]

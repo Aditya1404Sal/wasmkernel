@@ -180,8 +180,9 @@ doh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]  # default []: 
   `allow_unconfined = true`, and the supervisor warns at start and at each worker's start.
   `wasmkernel-server worker --probe WHAT --uid N --config C`, run as uid 0, drops to uid N,
   confines as a worker, tries one thing (`read PATH`, `write PATH`, `connect HOST:PORT`,
-  `ptrace`, `unshare`, `cache`, `maps`, `resolve NAME`) and prints `ok` or `errno <n>` (the
-  addresses after `ok` for `resolve`).
+  `ptrace`, `unshare`, `clone-newuser`, `clone3`, `cache`, `maps`, `resolve NAME`) and prints
+  `ok` or `errno <n>` (the addresses after `ok` for `resolve`). `builder --probe WHAT --uid N
+  --config C --out DIR` confines as a builder of `DIR` instead.
 - **Names over HTTPS.** A confined worker may reach no DNS server, so with `[sandboxes] doh` its
   sandboxes' names (and a builder's) are looked up by DNS over HTTPS (RFC 8484): each query
   goes to the URLs in order until one answers, 5 s each, through the server's TLS stack with

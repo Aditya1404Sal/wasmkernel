@@ -16,6 +16,7 @@
 //!
 //! `worker --probe`, started as uid 0, drops to its `--uid` as the supervisor's spawn does,
 //! confines itself as a worker, tries one thing and prints `ok`, `errno N` or what failed.
+//! `builder --probe` confines itself as a builder of its `--out` folder instead.
 
 use std::fs;
 use std::io;
@@ -58,6 +59,10 @@ pub enum Probe {
     Ptrace,
     /// A new user namespace.
     Unshare,
+    /// A raw `clone` into a new user namespace.
+    CloneNewUser,
+    /// A `clone3` into a new user namespace.
+    Clone3,
     /// Load the kernel of each kernel set from the shared cache, as a worker's start does.
     Cache,
     /// The library's read of `vm.max_map_count`.
@@ -72,6 +77,8 @@ pub struct ProbeArgs {
     pub config: PathBuf,
     pub uid: u32,
     pub probe: Probe,
+    /// A builder's probe: the build folder it makes and is confined to. None: a worker's.
+    pub out: Option<PathBuf>,
 }
 
 /// The worker, until a signal stops it. Everything before the runtime runs on the one thread.
@@ -169,9 +176,11 @@ pub(crate) fn confined(confine: bool) -> Result<(), String> {
 }
 
 /// The probe: started as uid 0 it drops to `args.uid` as the spawn does, makes or checks its
-/// folder and confines itself as a worker, then tries its one thing. Its answer's line.
+/// folder and confines itself as a worker (or as a builder of `args.out`), then tries its one
+/// thing. Its answer's line.
 #[cfg(target_os = "linux")]
 pub fn probe(args: &ProbeArgs) -> Result<String, StartError> {
+    use crate::confine::Rules;
     let failed = |e: String| StartError::Failed(e);
     let cfg =
         ServerConfig::load_for(&args.config, Mode::Sandboxes).map_err(|e| failed(e.to_string()))?;
@@ -181,9 +190,20 @@ pub fn probe(args: &ProbeArgs) -> Result<String, StartError> {
             .map_err(|e| failed(format!("cannot run as uid {}: {e}", args.uid)))?;
     }
     let folder = cfg.state_dir.join("workers").join(args.uid.to_string());
-    own_folder(&folder).map_err(StartError::Refused)?;
+    // A builder's folder, held until the probe ends, as a builder holds it.
+    let _held = match &args.out {
+        Some(out) => Some(bases::own_build_folder(out).map_err(StartError::Refused)?),
+        None => {
+            own_folder(&folder).map_err(StartError::Refused)?;
+            None
+        }
+    };
     resolvers(&cfg).map_err(failed)?;
-    confined(true, || crate::confine::Rules::worker(&cfg, &folder)).map_err(StartError::Refused)?;
+    let rules = || match &args.out {
+        Some(out) => Rules::builder(&cfg, out),
+        None => Rules::worker(&cfg, &folder),
+    };
+    confined(true, rules).map_err(StartError::Refused)?;
     Ok(tried(&args.probe, &cfg))
 }
 
@@ -242,6 +262,35 @@ fn tried(probe: &Probe, cfg: &ServerConfig) -> String {
             0 => Ok(()),
             _ => Err(last()),
         }),
+        Probe::CloneNewUser => {
+            let (flags, none) = (
+                (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong,
+                0usize,
+            );
+            // SAFETY: with no stack a raw clone is a fork; the child ends at once (`forked`).
+            answer(forked(unsafe {
+                libc::syscall(libc::SYS_clone, flags, none, none, none, none)
+            }))
+        }
+        Probe::Clone3 => {
+            // A clone_args of version 0: flags, pidfd, child_tid, parent_tid, exit_signal,
+            // stack, stack_size, tls.
+            let args = [
+                libc::CLONE_NEWUSER as u64,
+                0,
+                0,
+                0,
+                libc::SIGCHLD as u64,
+                0,
+                0,
+                0,
+            ];
+            let size = std::mem::size_of_val(&args);
+            // SAFETY: `args` is a clone_args of `size` bytes; the child ends at once (`forked`).
+            answer(forked(unsafe {
+                libc::syscall(libc::SYS_clone3, args.as_ptr(), size)
+            }))
+        }
         Probe::Cache => match bases::precompile(cfg, &bases::shared_dir(&cfg.state_dir)) {
             Ok(()) => "ok".into(),
             Err(e) => format!("failed: {e}"),
@@ -258,6 +307,22 @@ fn tried(probe: &Probe, cfg: &ServerConfig) -> String {
             Err(wasmkernel::LookupError::NotFound) => "not found".into(),
             Err(wasmkernel::LookupError::Failed(why)) => format!("failed: {why}"),
         },
+    }
+}
+
+/// A fork-like clone's return in the parent: the child, which sees 0, exits at once, and is
+/// reaped.
+#[cfg(target_os = "linux")]
+fn forked(pid: libc::c_long) -> io::Result<()> {
+    match pid {
+        -1 => Err(io::Error::last_os_error()),
+        // SAFETY: the child of a clone without CLONE_VM ends at once, running no destructor.
+        0 => unsafe { libc::_exit(0) },
+        pid => {
+            // SAFETY: waits for the child just made; a null status pointer is allowed.
+            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+            Ok(())
+        }
     }
 }
 
