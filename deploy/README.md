@@ -78,7 +78,10 @@ kubectl apply -k deploy/k8s
   certificate names that address. A resolver on the internet needs no policy change; one inside
   a private range needs its own `ipBlock` on 443 in the sandboxes policy.
 - Node needs: Linux 6.8 or later (landlock ABI 4), x86_64 or arm64, and a CNI that enforces
-  NetworkPolicy egress. A cgroup of its own is used only when the cluster delegates one.
+  NetworkPolicy egress. A cgroup of its own is used only when the cluster delegates one. The
+  runtime's default seccomp profile (`RuntimeDefault`) must allow the three landlock calls,
+  `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self`; without them the
+  supervisor refuses to start, and its message names the errno.
 - No mount over a file in the node's `/sys`. The runtime mounts a fresh sysfs for a
   `hostUsers: false` pod, and the kernel refuses it in a user namespace while part of the
   node's sysfs is hidden: the pod sandbox then fails with "error mounting "sysfs" ... operation

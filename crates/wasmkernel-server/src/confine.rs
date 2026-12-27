@@ -41,8 +41,9 @@ const NAMESPACE_FLAGS: u64 = 0x7E02_0080;
 /// The bit of an x32 call's number on x86_64.
 const X32_BIT: u32 = 0x4000_0000;
 
-/// The kernel's landlock ABI, 0 without landlock, lowered by `WASMKERNEL_TEST_LANDLOCK_ABI`.
-pub fn landlock_abi() -> i32 {
+/// The kernel's landlock ABI, lowered by `WASMKERNEL_TEST_LANDLOCK_ABI`, or the error of the
+/// version query.
+fn landlock_abi() -> io::Result<i32> {
     // SAFETY: the version query takes no ruleset attributes, a size of 0 and the version flag.
     let found = unsafe {
         libc::syscall(
@@ -52,8 +53,11 @@ pub fn landlock_abi() -> i32 {
             LANDLOCK_CREATE_RULESET_VERSION,
         )
     };
-    let found = i32::try_from(found).unwrap_or(0).max(0);
-    lowered(found, std::env::var(TEST_ABI).ok().as_deref())
+    if found < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let found = i32::try_from(found).unwrap_or(0);
+    Ok(lowered(found, std::env::var(TEST_ABI).ok().as_deref()))
 }
 
 /// `found`, or the override when that is lower: an override can only make a start refuse.
@@ -64,9 +68,27 @@ fn lowered(found: i32, over: Option<&str>) -> i32 {
 
 /// The refusal of a kernel whose landlock ABI is below 4.
 pub fn check_abi() -> Result<(), String> {
-    match landlock_abi() {
-        n if n < LANDLOCK_ABI => Err(format!("landlock ABI {n} is below {LANDLOCK_ABI}")),
-        _ => Ok(()),
+    abi_refusal(landlock_abi())
+}
+
+fn abi_refusal(abi: io::Result<i32>) -> Result<(), String> {
+    match abi {
+        Ok(n) if n < LANDLOCK_ABI => Err(format!("landlock ABI {n} is below {LANDLOCK_ABI}")),
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let why = match e.raw_os_error() {
+                Some(libc::ENOSYS) => {
+                    ": the kernel has no landlock, or the runtime's seccomp profile refuses the \
+                     landlock calls"
+                }
+                Some(libc::EOPNOTSUPP) => ": landlock is not on in the kernel's lsm= list",
+                _ => "",
+            };
+            Err(format!(
+                "landlock's version query failed with {e}{why}; a confined pod needs landlock \
+                 ABI {LANDLOCK_ABI}"
+            ))
+        }
     }
 }
 
@@ -374,6 +396,20 @@ mod tests {
 
     const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
     const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+
+    #[test]
+    fn a_failed_version_query_names_its_errno() {
+        let refused = |errno| abi_refusal(Err(io::Error::from_raw_os_error(errno))).unwrap_err();
+        let nosys = refused(libc::ENOSYS);
+        assert!(nosys.contains("(os error 38)"), "{nosys}");
+        assert!(nosys.contains("seccomp profile"), "{nosys}");
+        let off = refused(libc::EOPNOTSUPP);
+        assert!(off.contains("(os error 95)") && off.contains("lsm="), "{off}");
+        let perm = refused(libc::EPERM);
+        assert!(perm.contains("(os error 1)"), "{perm}");
+        assert_eq!(abi_refusal(Ok(3)).unwrap_err(), "landlock ABI 3 is below 4");
+        assert_eq!(abi_refusal(Ok(4)), Ok(()));
+    }
 
     #[test]
     fn an_override_only_lowers_the_abi() {
