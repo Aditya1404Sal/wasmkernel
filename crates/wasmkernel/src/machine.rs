@@ -1208,6 +1208,77 @@ fn derive_smp(bytes: Vec<u8>, smp: bool, log: &dyn Fn(&str)) -> Result<Vec<u8>, 
     }
 }
 
+/// Whether a machine of `opts` asks for the native lane, which `lane_unavailable` can refuse.
+fn wants_lane(opts: &Options) -> bool {
+    opts.cpu_engine != CpuEngine::Kwemu && opts.restore.is_none()
+}
+
+/// Why the lane cannot run the kernel file `bytes` here: no backend, or no probe in the kernel.
+fn lane_unavailable(bytes: &[u8]) -> Option<Off> {
+    let no_probe = load::kernel_kind(bytes).is_ok_and(|k| !k.lane);
+    Lane::no_backend().or(no_probe.then_some(Off::NoLaneKernel))
+}
+
+/// As js/cli.ts: with more than one CPU, a UP kernel that carries the patch becomes the SMP one.
+/// So it does for the lane, which runs a shared memory, also on one CPU; a restore takes the
+/// kernel its snapshot names (the banner), so a 1-CPU lane machine's save gets the SMP one. The
+/// banner is read only when the CPU count and the lane leave the kernel open.
+fn wants_smp(opts: &Options, bytes: &[u8], lane: bool) -> bool {
+    asked_cpus(opts) > 1
+        || lane
+        || (opts.restore.as_deref())
+            .is_some_and(|s| !load::data_holds(bytes, s.fingerprint.as_bytes()))
+}
+
+/// The kernel wasm that a start of `opts` compiles, and where it came from: `boot`'s steps,
+/// with the lane's refusal as an error instead of the machine's log line.
+pub(crate) fn kernel_wasm(opts: &Options) -> Result<(Vec<u8>, Option<engine::Origin>), String> {
+    let l = Lookup {
+        cwd: opts.cwd.clone(),
+        ..Lookup::from_env()
+    };
+    let log = |_: &str| {};
+    let kernel = match &opts.kernel {
+        Some(k) => k.clone(),
+        None => Finder::new(&l)
+            .kernel(&log)
+            .map_err(|e| format!("the default kernel: {e}"))?,
+    };
+    let cannot = |e: &dyn Display| format!("cannot load the kernel {}: {e}", kernel.display());
+    let (bytes, file) = engine::read_with_id(&kernel).map_err(|e| cannot(&e))?;
+    let mut lane = wants_lane(opts);
+    if lane && let Some(off) = lane_unavailable(&bytes) {
+        if opts.cpu_engine == CpuEngine::Native {
+            return Err(lane_refused(&off));
+        }
+        lane = false;
+    }
+    let smp = wants_smp(opts, &bytes, lane);
+    let bytes = derive_smp(bytes, smp, &log)?;
+    let origin = file.map(|file| engine::Origin { file, smp });
+    let wasm = load::read_kernel_file(bytes).map_err(|e| cannot(&e))?.wasm;
+    Ok((wasm, origin))
+}
+
+/// Compiles the kernel that a machine of `opts` runs into `opts.cache_dir`, under the name its
+/// start loads, as a file of mode 0644 in folders of mode 0755 (made when missing), so that other
+/// uids can read it; the cache file. A file of that mode that loads is kept.
+pub fn precompile(opts: &Options) -> Result<PathBuf, String> {
+    let dir = (opts.cache_dir.as_deref()).ok_or("precompile needs a cache folder (cache_dir)")?;
+    engine::make_shared_dir(dir)
+        .map_err(|e| format!("cannot make the cache folder {}: {e}", dir.display()))?;
+    if !engine::dir_is_safe(dir) {
+        return Err(format!(
+            "the cache folder {} is a symlink, not ours or root's, or others can write it",
+            dir.display()
+        ));
+    }
+    let (wasm, origin) = kernel_wasm(opts)?;
+    let engine = wasmtime::Engine::new(&engine::config())
+        .map_err(|e| format!("cannot set up wasmtime: {e:#}"))?;
+    engine::precompile_into(&engine, &wasm, origin.as_ref(), dir)
+}
+
 /// Everything before the first task runs; an error is the reason of exit code 1.
 fn boot(
     opts: &Options,
@@ -1245,23 +1316,14 @@ fn boot(
     })?;
     let restore = opts.restore.as_deref();
     let asked = asked_cpus(opts);
-    // As js/cli.ts: with more than one CPU, a UP kernel that carries the patch becomes the SMP one.
-    // So it does for the lane, which runs a shared memory, also on one CPU; a restore takes the
-    // kernel its snapshot names (the banner), so a 1-CPU lane machine's save gets the SMP one.
-    let mut lane = opts.cpu_engine != CpuEngine::Kwemu && restore.is_none();
+    let mut lane = wants_lane(opts);
     // A host with no backend, then a file without the probe, is refused before any kernel is
     // swapped for the lane.
-    if lane {
-        let no_probe = load::kernel_kind(&bytes).is_ok_and(|k| !k.lane);
-        if let Some(off) = Lane::no_backend().or(no_probe.then_some(Off::NoLaneKernel)) {
-            lane_off(shared, &mut shared.lane(), off)?;
-            lane = false;
-        }
+    if lane && let Some(off) = lane_unavailable(&bytes) {
+        lane_off(shared, &mut shared.lane(), off)?;
+        lane = false;
     }
-    // The banner is read only when the CPU count and the lane leave the kernel open.
-    let smp = asked > 1
-        || lane
-        || restore.is_some_and(|s| !load::data_holds(&bytes, s.fingerprint.as_bytes()));
+    let smp = wants_smp(opts, &bytes, lane);
     let bytes = derive_smp(bytes, smp, &log)?;
     let origin = file.map(|file| engine::Origin { file, smp });
     let load::KernelFile {
@@ -5132,6 +5194,33 @@ pub(crate) mod tests {
             assert_eq!(hashes(), 1);
         }
         assert_eq!(cwasm_modes(&dir.cache()), [0o600]);
+    }
+
+    #[test]
+    fn a_start_loads_what_precompile_wrote() {
+        let dir = TempDir::new();
+        let kernel = dir.0.join("kernel.wasm");
+        fs::write(&kernel, wat(&tiny("", "(call $exit (i32.const 0))"))).unwrap();
+        let cache = dir.0.join("shared").join("cache");
+        let opts = options(kernel, &cache);
+        let file = precompile(&opts).unwrap();
+        let before = fs::symlink_metadata(&file).unwrap();
+        let log = Sink::default();
+        let e = run(
+            &opts,
+            Control::new(),
+            Box::new(io::sink()),
+            Box::new(log.clone()),
+        );
+        assert_eq!(e.code, 0, "{e:?}");
+        // No refusal and no compile: the one file, as precompile left it.
+        assert_eq!(log.text(), "");
+        assert_eq!(cwasm_modes(&cache), [0o644]);
+        let after = fs::symlink_metadata(&file).unwrap();
+        assert_eq!(
+            (after.ino(), after.mtime(), after.mtime_nsec()),
+            (before.ino(), before.mtime(), before.mtime_nsec())
+        );
     }
 
     #[test]

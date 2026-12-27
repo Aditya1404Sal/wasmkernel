@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -182,14 +182,39 @@ pub(crate) fn kernel_module(
     let module = wasmtime::Module::new(engine, wasm)?;
     // A failed serialize or write only costs the next start a compile.
     if let Ok(bytes) = module.serialize() {
-        let _ = store(&file, &bytes);
+        let _ = store(&file, &bytes, 0o600);
     }
     Ok((module, source))
 }
 
-/// Writes `file` through a new temporary file of mode 0600 and a rename, whatever the umask.
-pub(crate) fn store(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut tmp = Temp::new(file, ".tmp-", 0o600)?;
+/// Writes the cache file of `wasm` into `dir`, mode 0644, unless one of that mode loads; its
+/// path. For a cache that other uids only read.
+pub(crate) fn precompile_into(
+    engine: &wasmtime::Engine,
+    wasm: &[u8],
+    origin: Option<&Origin>,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    let file = cache_file(engine, wasm, origin, dir);
+    let shared = std::fs::symlink_metadata(&file).is_ok_and(|md| md.mode() & 0o777 == 0o644);
+    // SAFETY: as in `kernel_module`: a regular file that is trusted, written by Module::serialize.
+    if shared
+        && file_is_safe(&file)
+        && unsafe { wasmtime::Module::deserialize_file(engine, &file) }.is_ok()
+    {
+        return Ok(file);
+    }
+    let module = wasmtime::Module::new(engine, wasm).map_err(|e| format!("{e:#}"))?;
+    let bytes = module.serialize().map_err(|e| format!("{e:#}"))?;
+    store(&file, &bytes, 0o644).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// Writes `file` through a new temporary file of `mode` and a rename, whatever the umask.
+pub(crate) fn store(file: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let mut tmp = Temp::new(file, ".tmp-", mode)?;
+    tmp.file()
+        .set_permissions(std::fs::Permissions::from_mode(mode))?;
     tmp.file().write_all(bytes)?;
     tmp.file().sync_all()?;
     tmp.rename(file)
@@ -228,6 +253,23 @@ pub(crate) fn make_cache_dir(dir: &Path) {
         .recursive(true)
         .mode(0o700)
         .create(dir);
+}
+
+/// Makes `dir` and its missing parents with mode 0755, whatever the umask; an existing one is
+/// left as it is.
+pub(crate) fn make_shared_dir(dir: &Path) -> io::Result<()> {
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && std::fs::symlink_metadata(d).is_err())
+        .collect();
+    for d in missing.into_iter().rev() {
+        match std::fs::DirBuilder::new().mode(0o755).create(d) {
+            Ok(()) => std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755))?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -489,6 +531,67 @@ mod tests {
         std::fs::write(&new, wasm(9)).unwrap();
         std::fs::rename(&new, &k).unwrap();
         assert_eq!(name_of(&e, &k, None), name(&wasm(9)));
+    }
+
+    #[test]
+    fn precompile_writes_the_file_a_start_loads() {
+        let (e, t) = (engine(), TempDir::new());
+        let k = t.0.join("k.wasm");
+        std::fs::write(&k, wasm(7)).unwrap();
+        let (shared, dir) = (t.0.join("shared"), t.0.join("shared").join("cache"));
+        let opts = crate::Options {
+            kernel: Some(k),
+            cache_dir: Some(dir.clone()),
+            cpus: 1,
+            ..crate::Options::default()
+        };
+        let file = crate::precompile(&opts).unwrap();
+        assert_eq!(file.parent(), Some(dir.as_path()));
+        assert_eq!(list(&dir), [file.file_name().unwrap().to_str().unwrap()]);
+        // Made for other uids to read: the folders 0755, the file 0644.
+        assert_eq!(
+            (mode(&shared), mode(&dir), mode(&file)),
+            (0o755, 0o755, 0o644)
+        );
+        let before = stamp(&file);
+        // A start with equal options loads it and writes nothing.
+        let (wasm, origin) = crate::machine::kernel_wasm(&opts).unwrap();
+        let (m, source) = kernel_module(&e, &wasm, origin.as_ref(), Some(&dir)).unwrap();
+        assert_eq!((call_f(&e, &m), source), (7, Source::Cache));
+        assert_eq!(list(&dir).len(), 1);
+        assert_eq!(stamp(&file), before);
+        // Again: the file is kept.
+        assert_eq!(crate::precompile(&opts).unwrap(), file);
+        assert_eq!(stamp(&file), before);
+    }
+
+    #[test]
+    fn precompile_replaces_a_cache_file_only_its_uid_reads() {
+        let (e, t) = (engine(), TempDir::new());
+        let k = t.0.join("k.wasm");
+        std::fs::write(&k, wasm(7)).unwrap();
+        let dir = t.cache();
+        let (_, origin) = read_with_id(&k).unwrap();
+        let origin = origin.map(|file| Origin { file, smp: false });
+        // A start's own file, 0600: other uids could not read it.
+        kernel_module(&e, &wasm(7), origin.as_ref(), Some(&dir)).unwrap();
+        assert_eq!(mode(&dir.join(&list(&dir)[0])), 0o600);
+        let opts = crate::Options {
+            kernel: Some(k),
+            cache_dir: Some(dir.clone()),
+            cpus: 1,
+            ..crate::Options::default()
+        };
+        let file = crate::precompile(&opts).unwrap();
+        assert_eq!((list(&dir).len(), mode(&file)), (1, 0o644));
+        // The folder was there: its mode stays.
+        assert_eq!(mode(&dir), 0o700);
+        let none = crate::Options {
+            cache_dir: None,
+            ..opts
+        };
+        let e = crate::precompile(&none).unwrap_err();
+        assert!(e.contains("cache_dir"), "{e}");
     }
 
     #[test]

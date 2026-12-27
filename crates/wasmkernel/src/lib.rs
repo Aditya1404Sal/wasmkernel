@@ -117,7 +117,9 @@ pub use images::is_name;
 pub use jit::JitTuning;
 pub use kernelset::{Download, KernelSet, KernelSetError, PinnedFile, PinnedSet, SET_Q, SET_R};
 pub use limits::ChannelLimits;
-pub use machine::{CpuEngine, DataArg, DiskArg, Distro, Initrd, Options, Swap, disk_of, run};
+pub use machine::{
+    CpuEngine, DataArg, DiskArg, Distro, Initrd, Options, Swap, disk_of, precompile, run,
+};
 pub use memfs::{ChangeKind, ListenerId, MemChange, MemFs, RmOptions};
 pub use mounts::{
     Mount, MountCode, MountError, MountOptions, MountSpec, MountStats, normalize_mount_path,
