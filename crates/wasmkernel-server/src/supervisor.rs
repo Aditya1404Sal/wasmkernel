@@ -8,7 +8,7 @@
 //! account header, to that account's worker, over a Unix socket in a folder only it can reach.
 //! One thread, as long-lived as the supervisor, spawns and reaps the workers.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt::{self, Debug};
 use std::fs::{self, Permissions};
@@ -149,8 +149,9 @@ struct Worker {
 #[derive(Default)]
 struct Table {
     workers: BTreeMap<String, Worker>,
-    /// The pids spawned and not yet reaped.
-    alive: HashSet<u32>,
+    /// Each account's worker process from its spawn until it is reaped: it holds the account's
+    /// folder while it starts, runs and ends, so no other may start meanwhile.
+    holders: HashMap<String, u32>,
     /// One start at a time per account; `set_egress` holds it too, so a start's lists are the
     /// latest.
     gates: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
@@ -170,14 +171,16 @@ struct Shared {
 impl Shared {
     fn exited(&self, pid: u32, status: ExitStatus) {
         let mut state = lock(&self.table);
-        state.alive.remove(&pid);
         let account = state
-            .workers
+            .holders
             .iter()
-            .find(|(_, w)| w.pid == pid)
+            .find(|(_, p)| **p == pid)
             .map(|(account, _)| account.clone());
         if let Some(account) = &account {
-            state.workers.remove(account);
+            state.holders.remove(account);
+            if state.workers.get(account).is_some_and(|w| w.pid == pid) {
+                state.workers.remove(account);
+            }
         }
         drop(state);
         if !status.success() {
@@ -191,11 +194,36 @@ impl Shared {
 /// An order to the spawner thread.
 enum Order {
     Spawn {
+        account: String,
         args: Vec<OsString>,
         listener: StdUnixListener,
-        done: oneshot::Sender<io::Result<u32>>,
+        /// For the `Spawned` it answers.
+        orders: mpsc::Sender<Order>,
+        done: oneshot::Sender<io::Result<Spawned>>,
     },
     Signal(u32, i32),
+}
+
+/// A spawned worker that no start has claimed yet: it gets SIGKILL when this drops, also unread
+/// in its channel, so a start that is cut off leaves no process behind.
+struct Spawned {
+    pid: u32,
+    claimed: bool,
+    orders: mpsc::Sender<Order>,
+}
+
+impl Spawned {
+    fn claim(mut self) {
+        self.claimed = true;
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if !self.claimed {
+            let _ = self.orders.send(Order::Signal(self.pid, sys::SIGKILL));
+        }
+    }
 }
 
 /// The spawner thread's orders. When the supervisor goes, the thread kills what it spawned.
@@ -212,12 +240,19 @@ impl Spawner {
         Ok(Spawner { orders })
     }
 
-    /// A worker with `args` and `listener` as its fd 3: its pid.
-    async fn spawn(&self, args: Vec<OsString>, listener: StdUnixListener) -> io::Result<u32> {
+    /// A worker of `account` with `args` and `listener` as its fd 3, its folder's holder.
+    async fn spawn(
+        &self,
+        account: &str,
+        args: Vec<OsString>,
+        listener: StdUnixListener,
+    ) -> io::Result<Spawned> {
         let (done, spawned) = oneshot::channel();
         let order = Order::Spawn {
+            account: account.to_string(),
             args,
             listener,
+            orders: self.orders.clone(),
             done,
         };
         self.orders
@@ -240,17 +275,24 @@ fn spawner(exe: &Path, orders: &mpsc::Receiver<Order>, shared: &Shared) {
     loop {
         match orders.recv_timeout(REAP_EVERY) {
             Ok(Order::Spawn {
+                account,
                 args,
                 listener,
+                orders,
                 done,
             }) => {
                 let spawned = spawn(exe, &args, listener).map(|child| {
                     let pid = child.id();
-                    lock(&shared.table).alive.insert(pid);
+                    lock(&shared.table).holders.insert(account, pid);
                     children.push(child);
-                    pid
+                    Spawned {
+                        pid,
+                        claimed: false,
+                        orders,
+                    }
                 });
-                let _ = done.send(spawned);
+                // A start already gone drops the answer, and with it the child, killed.
+                drop(done.send(spawned));
             }
             Ok(Order::Signal(pid, sig)) => {
                 if children.iter().any(|c| c.id() == pid)
@@ -436,7 +478,7 @@ impl Supervisor {
 
     /// Waits for `pid`'s exit, killing it if it does not end in time: whether it ended.
     async fn ended(&self, pid: u32) -> bool {
-        let gone = |state: &Table| !state.alive.contains(&pid);
+        let gone = |state: &Table| !state.holders.values().any(|p| *p == pid);
         if self.until(gone, EXIT_WAIT).await {
             return true;
         }
@@ -445,20 +487,26 @@ impl Supervisor {
     }
 
     /// The worker of `account`, started if there is none. `stale` is a start whose worker a
-    /// call found gone: that worker's exit comes first, as the next one uses its folder.
+    /// call found gone. Before a start the account's last process ends (one gone stale, one
+    /// leaving, or one whose start was cut off), as the next one uses its folder.
     async fn worker(&self, account: &str, stale: Option<u64>) -> Result<Worker, ServiceError> {
         let gate = self.gate(account);
         let _starting = gate.lock().await;
-        if let Some(worker) = self.running(account) {
-            if Some(worker.start) != stale {
-                return Ok(worker);
+        let holder = {
+            let state = self.table();
+            if let Some(worker) = state.workers.get(account)
+                && Some(worker.start) != stale
+            {
+                return Ok(worker.clone());
             }
-            if !self.ended(worker.pid).await {
-                return Err(ServiceError::Internal(format!(
-                    "the worker of account {account} (pid {}) did not end",
-                    worker.pid
-                )));
-            }
+            state.holders.get(account).copied()
+        };
+        if let Some(pid) = holder
+            && !self.ended(pid).await
+        {
+            return Err(ServiceError::Internal(format!(
+                "the worker of account {account} (pid {pid}) did not end"
+            )));
         }
         self.start(account).await
     }
@@ -500,11 +548,12 @@ impl Supervisor {
             "--socket-fd".into(),
             WORKER_SOCKET_FD.to_string().into(),
         ];
-        let pid = self
+        let spawned = self
             .spawner
-            .spawn(args, listener)
+            .spawn(account, args, listener)
             .await
             .map_err(|e| not_started(e.to_string()))?;
+        let pid = spawned.pid;
         let worker = {
             let mut state = self.table();
             state.starts += 1;
@@ -517,15 +566,16 @@ impl Supervisor {
             }
         };
         if let Err(why) = self.ready(&worker, account).await {
-            self.spawner.signal(pid, sys::SIGKILL);
+            drop(spawned);
             self.ended(pid).await;
             return Err(not_started(why));
         }
         let mut state = self.table();
-        if !state.alive.contains(&pid) {
+        if state.holders.get(account) != Some(&pid) {
             return Err(not_started("it ended as it started".into()));
         }
         state.workers.insert(account.to_string(), worker.clone());
+        spawned.claim();
         Ok(worker)
     }
 
@@ -657,7 +707,7 @@ impl Supervisor {
         let pids: Vec<u32> = {
             let mut state = self.table();
             state.stopping = true;
-            state.alive.iter().copied().collect()
+            state.holders.values().copied().collect()
         };
         for pid in pids {
             self.spawner.signal(pid, sys::SIGTERM);
@@ -667,11 +717,11 @@ impl Supervisor {
     /// The end of a stop: every worker has ended, the last ones killed after `STOP_WAIT`.
     async fn finish_stop(&self) {
         self.begin_stop();
-        let none = |state: &Table| state.alive.is_empty();
+        let none = |state: &Table| state.holders.is_empty();
         if self.until(none, STOP_WAIT).await {
             return;
         }
-        let pids: Vec<u32> = self.table().alive.iter().copied().collect();
+        let pids: Vec<u32> = self.table().holders.values().copied().collect();
         eprintln!(
             "wasmkernel-server: warning: {} worker(s) did not end within {} s; they are killed",
             pids.len(),

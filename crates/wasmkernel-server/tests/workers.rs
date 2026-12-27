@@ -109,6 +109,8 @@ struct Pod {
 struct Rig {
     rt: Runtime,
     config: PathBuf,
+    /// What the supervisor runs as a worker.
+    exe: PathBuf,
     pod_dir: PathBuf,
     router_cfg: ServerConfig,
     secret: String,
@@ -126,19 +128,42 @@ impl Rig {
         Some(Rig::on(Some(Path::new(&set)), idle_secs))
     }
 
+    /// Like `new`, with each worker run through the shell `script`, in which `WORKER` is the
+    /// worker's binary.
+    fn wrapped(idle_secs: u64, script: &str) -> Option<Rig> {
+        let set = std::env::var_os("WASMKERNEL_TEST_SET").or_else(|| {
+            eprintln!("skipped: set WASMKERNEL_TEST_SET");
+            None
+        })?;
+        Some(Rig::with(Some(Path::new(&set)), idle_secs, Some(script)))
+    }
+
     /// A rig whose workers boot no sandbox.
     fn on(set: Option<&Path>, idle_secs: u64) -> Rig {
+        Rig::with(set, idle_secs, None)
+    }
+
+    fn with(set: Option<&Path>, idle_secs: u64, script: Option<&str>) -> Rig {
         let dir = TempDir::new();
         let pod_dir = dir.0.join("pod");
         let config = pod_config(&dir.0, &pod_dir, set, idle_secs);
         let secret = names::random_hex(32);
         fs::write(dir.0.join("secret"), format!("{secret}\n")).unwrap();
         let router_cfg = router_config(&dir.0.join("router"), set);
+        let mut exe = PathBuf::from(env!("CARGO_BIN_EXE_wasmkernel-server"));
+        if let Some(script) = script {
+            let wrapper = dir.0.join("worker.sh");
+            let text = script.replace("WORKER", &format!("'{}'", exe.display()));
+            fs::write(&wrapper, format!("#!/bin/sh\n{text}")).unwrap();
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            exe = wrapper;
+        }
         let rt = Runtime::new().unwrap();
-        let pod = start_pod(&rt, &config, "127.0.0.1:0".parse().unwrap());
+        let pod = start_pod(&rt, &config, &exe, "127.0.0.1:0".parse().unwrap());
         Rig {
             rt,
             config,
+            exe,
             pod_dir,
             router_cfg,
             secret,
@@ -176,7 +201,7 @@ impl Rig {
     fn restart_pod(&mut self) {
         let addr = self.pod.addr;
         self.stop_pod();
-        self.pod = start_pod(&self.rt, &self.config, addr);
+        self.pod = start_pod(&self.rt, &self.config, &self.exe, addr);
     }
 
     fn stop_pod(&mut self) {
@@ -231,6 +256,48 @@ impl Rig {
         }
         false
     }
+
+    /// The pids of this test process's children that are `account`'s workers in this rig.
+    fn processes(&self, account: &str) -> Vec<u32> {
+        let out = Command::new("ps")
+            .args(["-A", "-ww", "-o", "pid=,ppid=,command="])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ps: {out:?}");
+        let (me, config) = (std::process::id(), self.config.display().to_string());
+        let ours = |args: &[&str]| {
+            let flag = |name: &str, value: &str| args.windows(2).any(|w| w == [name, value]);
+            flag("--config", &config) && flag("--account", account)
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let pid: u32 = fields.first()?.parse().ok()?;
+                let ppid: u32 = fields.get(1)?.parse().ok()?;
+                (ppid == me && ours(&fields[2..])).then_some(pid)
+            })
+            .collect()
+    }
+
+    /// Waits until `account` has no worker process, for up to `within`.
+    fn no_process_within(&self, account: &str, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        while Instant::now() < until {
+            if self.processes(account).is_empty() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// The router's sync of the pod, for calls sent to it by hand.
+    fn sync(&self) {
+        let remote = self.remote();
+        let boot = remote.boot_id(HOST).unwrap();
+        remote.synced(HOST, &boot).unwrap();
+    }
 }
 
 impl Drop for Rig {
@@ -239,11 +306,10 @@ impl Drop for Rig {
     }
 }
 
-fn start_pod(rt: &Runtime, config: &Path, addr: SocketAddr) -> Pod {
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_wasmkernel-server"));
+fn start_pod(rt: &Runtime, config: &Path, exe: &Path, addr: SocketAddr) -> Pod {
     let sup: Arc<Supervisor> = {
         let _in = rt.enter();
-        Supervisor::new(config, exe).unwrap()
+        Supervisor::new(config, exe.to_path_buf()).unwrap()
     };
     let listener = rt.block_on(tokio::net::TcpListener::bind(addr)).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -381,6 +447,50 @@ fn killing_one_worker_leaves_the_other_account_running() {
 
 /// `POST path` of `body` through the router's HTTP API as test-a, with `key` as its
 /// `Idempotency-Key`: the status and the body.
+/// A worker that starts 2 s late; its `sleep` does not hold the listener.
+const SLOW_START: &str = "sleep 2 3>&-\nexec WORKER \"$@\"\n";
+
+#[test]
+fn a_start_cut_off_leaves_one_worker_for_the_account() {
+    let Some(rig) = Rig::wrapped(600, SLOW_START) else {
+        return;
+    };
+    rig.sync();
+    // A call whose caller goes while its worker starts.
+    let head = format!(
+        "POST /internal/v1/kept_bytes HTTP/1.1\r\nhost: pod\r\nx-wasmkernel-internal: {}\r\n\
+         x-wasmkernel-account: test-a\r\ncontent-length: 0\r\n\r\n",
+        rig.secret
+    );
+    let mut tcp = TcpStream::connect(rig.pod.addr).unwrap();
+    tcp.write_all(head.as_bytes()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut cut = rig.processes("test-a");
+    while cut.is_empty() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(20));
+        cut = rig.processes("test-a");
+    }
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    drop(tcp);
+    // Its process ends with it, and no worker entered the table.
+    assert!(
+        rig.no_process_within("test-a", Duration::from_secs(5)),
+        "{:?} still run",
+        rig.processes("test-a")
+    );
+    assert!(rig.workers().is_empty());
+
+    // The next call starts the account's one worker.
+    let svc = rig.router();
+    let a = rig.account("test-a");
+    svc.create(&a, named("t")).unwrap();
+    let (pid, _) = rig.worker_of("test-a").unwrap();
+    assert_ne!(pid, cut[0]);
+    assert_eq!(rig.processes("test-a"), [pid]);
+    assert_eq!(rig.workers().len(), 1);
+    assert_eq!(svc.run(&a, "t", cmd("echo t")).unwrap().stdout, b"t\n");
+}
+
 fn post(app: SocketAddr, path: &str, body: &str, key: Option<&str>) -> (u16, Value) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
