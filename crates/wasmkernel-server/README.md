@@ -121,7 +121,8 @@ doh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]  # default []: 
   read.
 - **The internal API.** `POST /internal/v1/<method>`, one per sandbox call. A request without the
   secret in `X-Wasmkernel-Internal` is 403; each answer carries the process's boot id in
-  `X-Wasmkernel-Boot`. A secret file with a control character or DEL is refused at start.
+  `X-Wasmkernel-Boot`. A secret file with a control character or DEL is refused at start. It is
+  plain HTTP: a `[router.sandboxes]` URL is `http://`, and an `https://` one is refused at start.
 - **A new `sandboxes` process** runs no call but `boot_id`, `set_egress`, `end` and `synced`
   until the router syncs it: the others answer `new-boot`, unrun and before their body is read
   (the router sends raw bodies with `Expect: 100-continue`, so a refused upload sends none of its

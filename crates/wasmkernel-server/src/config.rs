@@ -474,10 +474,17 @@ impl RawRouter {
             if name.is_empty() {
                 return bad("a sandbox host has an empty name".into());
             }
+            if url.parse::<Uri>().is_ok_and(|u| u.scheme_str() == Some("https")) {
+                return bad(format!(
+                    "the sandbox host {name} has the URL {url:?}: a sandbox host serves plain \
+                     HTTP only, so use http://; a mesh with mTLS between the pods can carry the \
+                     hop over TLS"
+                ));
+            }
             if !is_base_url(url) {
                 return bad(format!(
-                    "the sandbox host {name} has the URL {url:?}: use http:// or https://, a \
-                     host and a port, with no user info and no path"
+                    "the sandbox host {name} has the URL {url:?}: use http://, a host and a \
+                     port, with no user info and no path"
                 ));
             }
         }
@@ -489,7 +496,7 @@ impl RawRouter {
     }
 }
 
-/// `http://host:port` or `https://host:port`, with no user info, path or query.
+/// `http://host:port`, with no user info, path or query: no sandboxes listener serves TLS.
 fn is_base_url(url: &str) -> bool {
     let Ok(uri) = url.parse::<Uri>() else {
         return false;
@@ -498,7 +505,7 @@ fn is_base_url(url: &str) -> bool {
     let authority = uri
         .authority()
         .is_some_and(|a| !a.as_str().contains('@') && !a.host().is_empty());
-    matches!(uri.scheme_str(), Some("http" | "https")) && authority && plain
+    uri.scheme_str() == Some("http") && authority && plain
 }
 
 /// The secret in `path`, without the whitespace around it; an empty one is refused, and so is
@@ -1124,6 +1131,15 @@ mod tests {
                 "{url}: {err:?}"
             );
         }
+        // No sandbox host serves TLS: an https:// one would never answer.
+        let tls = ROUTER.replace("http://sandboxes-0", "https://sandboxes-0");
+        let err = for_mode(Mode::Router, "127.0.0.1:7878", &tls).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "[router]: the sandbox host sandboxes-0 has the URL \
+             \"https://sandboxes-0.sandboxes:7879\": a sandbox host serves plain HTTP only, so \
+             use http://; a mesh with mTLS between the pods can carry the hop over TLS"
+        );
         let typo = ROUTER.replace("internal_secret_file", "internal_secret");
         let err = for_mode(Mode::Router, "127.0.0.1:7878", &typo).unwrap_err();
         assert!(
