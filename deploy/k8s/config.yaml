@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+# One config for both modes: the router reads [router], the sandboxes pod reads [sandboxes].
+# Each pod has its own state volume at state_dir.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wasmkernel-config
+data:
+  config.toml: |
+    listen = "0.0.0.0:7878"
+    state_dir = "/var/lib/wasmkernel"
+    kernel_set = "d972500+d7.1+wkcpu.2+vdso.2+fence.1"
+
+    [kernel_sets]
+    "d972500+d7.1+wkcpu.2+vdso.2+fence.1" = "/opt/wasmkernel/kernels/d972500-d7.1-wkcpu.2-vdso.2-fence.1"
+
+    # Totals promised across all accounts; max_disk_mib stays under the sandboxes volume.
+    [server]
+    max_cpus = 32
+    max_memory_mib = 32768
+    max_disk_mib = 81920
+
+    [templates]
+    minimal = ""
+    python = "/etc/kw-apk-enable && apk add python3 py3-pip"
+    node = "/etc/kw-apk-enable && apk add nodejs npm"
+    full = "/etc/kw-apk-enable && apk add python3 py3-pip nodejs npm git curl jq build-base"
+
+    # The plan table: Golem's tokens name a plan, and these are its limits.
+    [plans.dev]
+    max_cpus = 4
+    max_memory_mib = 2048
+    max_disk_mib = 8192
+    max_time_limit_secs = 1800
+    max_idle_secs = 86400
+    max_age_secs = 86400
+    max_live = 10
+    max_kept = 5
+    max_kept_bytes = 10737418240
+    max_hosts = 16
+    network = "mirrors"
+    templates = ["minimal", "python", "node", "full"]
+
+    [auth]
+    keys = false
+
+    [auth.tokens]
+    issuer = "golem-local"
+    audience = "compute"
+    jwks_file = "/etc/wasmkernel/jwks/jwks.json"
+
+    [router]
+    internal_secret_file = "/etc/wasmkernel/internal/secret"
+    tls_cert = "/etc/wasmkernel/tls/tls.crt"
+    tls_key = "/etc/wasmkernel/tls/tls.key"
+
+    [router.sandboxes]
+    sandboxes-0 = "http://sandboxes-0.sandboxes.wasmkernel-compute.svc.cluster.local:7879"
+
+    [sandboxes]
+    listen = "0.0.0.0:7879"
+    internal_secret_file = "/etc/wasmkernel/internal/secret"
+    confine = true
+    # Names are looked up over HTTPS on port 443, so the pod needs no DNS rule.
+    doh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]

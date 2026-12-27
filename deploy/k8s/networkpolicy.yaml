@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+# The sandboxes pod runs guest code: it takes calls from the router only, and reaches the
+# internet on ports 80 and 443 only, with every private, loopback, link-local, benchmarking and
+# NAT64 range left out. There is no DNS rule: names are looked up over HTTPS on 443.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandboxes
+spec:
+  podSelector:
+    matchLabels:
+      app: sandboxes
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: router
+      ports:
+        - protocol: TCP
+          port: 7879
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 198.18.0.0/15
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fc00::/7
+              - fe80::/10
+              - ::1/128
+              - 64:ff9b::/96
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+---
+# The router takes calls from Golem (any source) and reaches the sandboxes pod and kube-dns,
+# which finds the sandboxes Service. The example reads its keys from a file (jwks_file); with
+# jwks_url, add an ipBlock rule on 443 for the JWKS host (deploy/README.md).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: router
+spec:
+  podSelector:
+    matchLabels:
+      app: router
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 7878
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: sandboxes
+      ports:
+        - protocol: TCP
+          port: 7879
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

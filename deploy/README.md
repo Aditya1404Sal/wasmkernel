@@ -1,0 +1,89 @@
+<!--
+SPDX-License-Identifier: MIT
+Copyright (C) 2026 unkernel contributors
+-->
+
+# Deploying the sandbox server on Kubernetes
+
+This folder holds a multi-arch image and example manifests for the sandbox server in its
+two-pod form. They are an example: Golem's operators adapt them.
+
+- `Dockerfile` builds `wasmkernel-server` and puts the pinned kernel set at
+  `/opt/wasmkernel/kernels/d972500-d7.1-wkcpu.2-vdso.2-fence.1/`. The entry point is
+  `wasmkernel-server`, so a pod runs `router --config ...` or `sandboxes --config ...`.
+- `fetch-kernels.sh DIR` fetches the pinned kernel set into `DIR` and checks it against
+  `kernel/SHA256SUMS.R`; any mismatch fails.
+- `k8s/` holds the manifests, in the namespace `wasmkernel-compute`.
+
+Build, from the repository root:
+
+```sh
+docker buildx build --platform linux/arm64,linux/amd64 -f deploy/Dockerfile -t wasmkernel-server:dev .
+```
+
+Add `--load` for a local image (a multi-platform image needs the containerd image store;
+without it, build one platform at a time).
+
+## What is in `k8s/`
+
+- `router`: a Deployment with one replica (`strategy: Recreate`, because its volume is
+  ReadWriteOnce), a 10 Gi PVC and the Service `router` on 7878 (HTTPS). It is the only part that
+  talks to Golem.
+- `sandboxes`: a StatefulSet with one replica and a headless Service on 7879. A volume claim
+  template of 100 Gi holds the state. The pod runs as root with only `SETUID` and `SETGID`,
+  `allowPrivilegeEscalation: false`, a read-only root file system and `hostUsers: false`. The
+  supervisor starts one confined worker per account, each as its own uid.
+- NetworkPolicy `sandboxes`: ingress from the router pod on 7879 only; egress to the internet on
+  TCP 80 and 443 only, with the private, shared, link-local, loopback, benchmarking and NAT64
+  ranges left out. There is no DNS rule: names are looked up over HTTPS (see below).
+- NetworkPolicy `router`: ingress on 7878; egress to the sandboxes pod on 7879 and to kube-dns.
+- ConfigMap `wasmkernel-config`: one config for both modes.
+
+Create these before applying; they hold keys, so they are not in `k8s/`:
+
+```sh
+kubectl -n wasmkernel-compute create secret generic internal-secret --from-literal=secret="$(head -c 32 /dev/urandom | base64)"
+kubectl -n wasmkernel-compute create secret tls router-tls --cert=tls.crt --key=tls.key
+kubectl -n wasmkernel-compute create configmap jwks --from-file=jwks.json
+kubectl apply -k deploy/k8s
+```
+
+(Create the namespace first, or apply `k8s/namespace.yaml` first.)
+
+## What operators adapt
+
+- The image name: `wasmkernel-server:dev` in `router.yaml` and `sandboxes.yaml`.
+- The storage class of the sandboxes volume. Use XFS (with reflinks) or Btrfs: a sandbox's disk
+  is a copy-on-write clone of the base disk there, and a sparse copy elsewhere, which is slower
+  and takes more space.
+- The plan table, `[plans.*]` in `config.yaml`, and the server totals `[server]`.
+  `max_disk_mib` stays under the sandboxes volume.
+- The JWKS: the example reads `jwks_file` from the ConfigMap `jwks`. With `jwks_url`, the router
+  policy needs an `ipBlock` rule on 443 (or your CNI's FQDN rule) for Golem's JWKS host, because
+  a NetworkPolicy peer is never a host name.
+- TLS: the router serves HTTPS from the Secret `router-tls`, and the config's issuer and audience
+  must match Golem's tokens.
+- The uid range: `first_uid = 10000` and `uid_count = 50000` fit the 65,536 ids of a pod with
+  `hostUsers: false`. With `confine = true` the supervisor reads `/proc/self/uid_map` at start and
+  refuses a range that is not mapped. A larger range needs the kubelet's `idsPerPod`; with
+  `hostUsers` on, pick a range that no other workload on the node uses.
+- The DoH resolvers, `doh` in `[sandboxes]`: each is an IPv4 literal on port 443 whose TLS
+  certificate names that address. A resolver on the internet needs no policy change; one inside
+  a private range needs its own `ipBlock` on 443 in the sandboxes policy.
+- Node needs: Linux 6.8 or later (landlock ABI 4), x86_64 or arm64, and a CNI that enforces
+  NetworkPolicy egress. A cgroup of its own is used only when the cluster delegates one.
+- Spec 12 item 7: what the sandboxes pod asks of the cluster. It is the two capabilities `SETUID`
+  and `SETGID`, `hostUsers: false` where the cluster supports it, and no other privilege. The
+  operators decide whether their cluster grants these.
+
+## Things to know
+
+- A registry entry whose host is not in `[router.sandboxes]` (for example `local`, after a move
+  from one-process mode) answers 500. Move or delete such entries.
+- A router restart or rollout leaves the sandboxes pod's sandboxes running. At SIGTERM the
+  sandboxes pod has `terminationGracePeriodSeconds: 120`, so each worker saves its running kept
+  sandboxes and exits.
+- Both pods run with a read-only root file system. A run of the image under the same limits
+  (no capability but SETUID and SETGID, no new privileges) wrote only to the state volume, so
+  no `emptyDir` is mounted.
+- Workers end by themselves after 10 minutes with no live sandbox (`worker_idle_secs`).

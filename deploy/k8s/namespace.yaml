@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: wasmkernel-compute
