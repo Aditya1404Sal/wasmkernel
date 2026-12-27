@@ -124,7 +124,7 @@ mod testing;
 pub mod testing;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -140,6 +140,12 @@ pub use wasmkernel::{CpuEngine, Download, KernelSet, PinnedSet, SET_Q, SET_R, Sn
 use command::Place;
 use keeper::OwnerAlive;
 use registry::{Inner, OwnerState};
+
+/// Copies the file `from` to `to` as the library copies a disk: a clone where the file system
+/// can (APFS, Btrfs, XFS), else a copy that keeps the holes of `from`.
+pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    disk::copy_file(from, to).map(drop)
+}
 
 /// The quick start in the top README compiles as written.
 #[cfg(doctest)]
