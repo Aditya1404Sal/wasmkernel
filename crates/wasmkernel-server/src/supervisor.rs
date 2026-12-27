@@ -1130,9 +1130,12 @@ impl Supervisor {
                     profiles::shared_bases(&self.shared_dir),
                 );
                 let (from, owner) = (self.cfg.state_dir.join("builds"), self.builder_uid);
+                let (cfg, profile) = (self.cfg.clone(), key.clone());
                 let installed = tokio::task::spawn_blocking(move || {
+                    let name = bases::base_name(&cfg, &profile)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
                     let _one = lock(&builds.installing);
-                    bases::install(&from, &out, &bases, owner)
+                    bases::install(&from, &out, &bases, owner, &name)
                 })
                 .await
                 .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));

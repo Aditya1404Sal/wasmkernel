@@ -294,13 +294,34 @@ fn open_up(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Installs a copy of the base files a builder of uid `owner` left in `built`, below the
-/// supervisor's own folder `builds`, into `bases`: owned by this process, mode 0644, each through
-/// a temporary name and a rename, the snapshot last. Each folder below `builds` and each file is
-/// opened without following a link and must be the builder's own (a folder, or a regular file),
-/// so a builder cannot have this process copy a file that only it can read. A base whose
-/// snapshot is there already stays as it is. A failure removes what it put there.
-pub fn install(builds: &Path, built: &Path, bases: &Path, owner: u32) -> io::Result<()> {
+/// The library's name of the base of `key`: its files are `v1/base/<name>.*`.
+pub fn base_name(cfg: &ServerConfig, key: &ProfileKey) -> Result<String, ServiceError> {
+    let dirs = Dirs {
+        save_dir: PathBuf::from("/"),
+        cache_dir: PathBuf::from("/"),
+        base_dir: None,
+        build_base: false,
+    };
+    let config = profiles::profile_config(cfg, key, dirs, Default::default())?;
+    Sandboxes::base_name(&config)
+        .map_err(|e| ServiceError::Internal(format!("profile {}: {e}", key.id())))
+}
+
+/// Installs a copy of the files of the base `name` that a builder of uid `owner` left in
+/// `built`, below the supervisor's own folder `builds`, into `bases`: owned by this process, mode
+/// 0644, each through a temporary name and a rename, the snapshot last. Any other name there
+/// fails the install, so a builder cannot replace another profile's base. Each folder below
+/// `builds` and each file is opened without following a link and must be the builder's own (a
+/// folder, or a regular file), so a builder cannot have this process copy a file that only it
+/// can read. A base whose snapshot is there already stays as it is. A failure removes what it put
+/// there.
+pub fn install(
+    builds: &Path,
+    built: &Path,
+    bases: &Path,
+    owner: u32,
+    name: &str,
+) -> io::Result<()> {
     if FAIL_BASE_INSTALL.fires(bases) {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
@@ -319,12 +340,20 @@ pub fn install(builds: &Path, built: &Path, bases: &Path, owner: u32) -> io::Res
         from = own_at(&from, name.as_os_str().as_ref(), true, owner)?;
     }
     let to = bases.join(BASE_FILES);
+    let (prefix, snapshot) = (format!("{name}."), format!("{name}{SNAPSHOT_SUFFIX}"));
     let mut names = names_in(&from)?;
-    names.sort_by_key(|n| (n.ends_with(SNAPSHOT_SUFFIX), n.clone()));
-    let Some(snapshot) = names.iter().find(|n| n.ends_with(SNAPSHOT_SUFFIX)) else {
-        return Err(io::Error::other("the builder left no base snapshot"));
-    };
-    if to.join(snapshot).is_file() {
+    if let Some(other) = names.iter().find(|n| !n.starts_with(&prefix)) {
+        return Err(io::Error::other(format!(
+            "the builder left {other:?}, which is not a file of the base {name}"
+        )));
+    }
+    if !names.contains(&snapshot) {
+        return Err(io::Error::other(format!(
+            "the builder left no base snapshot {snapshot}"
+        )));
+    }
+    names.sort_by_key(|n| (*n == snapshot, n.clone()));
+    if to.join(&snapshot).is_file() {
         return Ok(());
     }
     let mut made = Vec::new();
@@ -585,7 +614,7 @@ mod tests {
         let (built, bases) = (d.join("built"), d.join("bases"));
         let files = built_base(&d);
         let refused = |why: &str| {
-            let e = install(&d, &built, &bases, me()).unwrap_err();
+            let e = install(&d, &built, &bases, me(), "k").unwrap_err();
             assert!(e.to_string().contains(why), "{e}");
             assert_eq!(
                 fs::read_dir(bases.join(BASE_FILES))
@@ -606,18 +635,43 @@ mod tests {
         fs::remove_file(&files).unwrap();
         fs::rename(d.join("real"), &files).unwrap();
         // A file of another uid than the builder's.
-        let e = install(&d, &built, &bases, me() + 1).unwrap_err();
+        let e = install(&d, &built, &bases, me() + 1, "k").unwrap_err();
         assert!(
             e.to_string().contains(&format!("not of uid {}", me() + 1)),
             "{e}"
         );
         assert!(!bases.join(BASE_FILES).join("k.kwsnap.zst").exists());
         // The builder's own files install.
-        install(&d, &built, &bases, me()).unwrap();
+        install(&d, &built, &bases, me(), "k").unwrap();
         assert_eq!(
             fs::read(bases.join(BASE_FILES).join("k.kwsnap.zst")).unwrap(),
             b"snap"
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_install_takes_only_the_files_of_its_own_base() {
+        let d = tmp("foreign");
+        let (built, bases) = (d.join("built"), d.join("bases"));
+        let files = built_base(&d);
+        let to = bases.join(BASE_FILES);
+        // A file of another base, or of none: the install fails and puts nothing in.
+        for foreign in ["k2.kwsnap.zst", "other.json", "k"] {
+            fs::write(files.join(foreign), "x").unwrap();
+            let e = install(&d, &built, &bases, me(), "k").unwrap_err();
+            assert!(e.to_string().contains(foreign), "{e}");
+            assert!(!to.join("k.kwsnap.zst").exists() && !to.join(foreign).exists());
+            fs::remove_file(files.join(foreign)).unwrap();
+        }
+        // Another snapshot of its own name is not its snapshot.
+        fs::rename(files.join("k.kwsnap.zst"), files.join("k.x.kwsnap.zst")).unwrap();
+        let e = install(&d, &built, &bases, me(), "k").unwrap_err();
+        assert!(e.to_string().contains("k.kwsnap.zst"), "{e}");
+        assert!(!to.join("k.x.kwsnap.zst").exists());
+        fs::rename(files.join("k.x.kwsnap.zst"), files.join("k.kwsnap.zst")).unwrap();
+        install(&d, &built, &bases, me(), "k").unwrap();
+        assert!(to.join("k.kwsnap.zst").is_file());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -668,7 +722,7 @@ mod tests {
                 .unwrap();
             f.set_times(FileTimes::new().set_modified(old)).unwrap();
         }
-        install(&d, &built, &bases, me()).unwrap();
+        install(&d, &built, &bases, me(), "k").unwrap();
         let to = bases.join(BASE_FILES);
         for dir in [&bases, &bases.join("v1"), &to] {
             assert_eq!(mode(dir), 0o755, "{}", dir.display());
@@ -690,7 +744,7 @@ mod tests {
         assert_eq!(fs::read(to.join("k.kwdisk")).unwrap(), b"disk");
         // An installed base stays: another build's files do not replace it.
         fs::write(files.join("k.kwdisk"), "other").unwrap();
-        install(&d, &built, &bases, me()).unwrap();
+        install(&d, &built, &bases, me(), "k").unwrap();
         assert_eq!(fs::read(to.join("k.kwdisk")).unwrap(), b"disk");
         let _ = fs::remove_dir_all(&d);
     }
@@ -707,14 +761,14 @@ mod tests {
         fs::set_permissions(files.join("k.kwsnap.zst"), Permissions::from_mode(0o000)).unwrap();
         let unreadable = File::open(files.join("k.kwsnap.zst")).is_err();
         if unreadable {
-            assert!(install(&d, &built, &bases, me()).is_err());
+            assert!(install(&d, &built, &bases, me(), "k").is_err());
             // Nor the folders it made.
             assert!(!bases.exists());
         }
         fs::set_permissions(files.join("k.kwsnap.zst"), Permissions::from_mode(0o644)).unwrap();
         // The hook fails it as a full volume does, before anything is written.
         FAIL_BASE_INSTALL.arm(&bases);
-        let e = install(&d, &built, &bases, me()).unwrap_err();
+        let e = install(&d, &built, &bases, me(), "k").unwrap_err();
         assert!(no_space(&e), "{e}");
         assert!(!FAIL_BASE_INSTALL.armed(&bases));
         let left: Vec<_> = fs::read_dir(bases.join(BASE_FILES))
@@ -723,7 +777,7 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         // No snapshot: nothing to install.
         fs::remove_file(files.join("k.kwsnap.zst")).unwrap();
-        assert!(install(&d, &built, &bases, me()).is_err());
+        assert!(install(&d, &built, &bases, me(), "k").is_err());
         let _ = fs::remove_dir_all(&d);
     }
 
