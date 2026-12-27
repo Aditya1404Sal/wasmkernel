@@ -76,8 +76,9 @@ pub(crate) struct NetError {
     pub text: String,
 }
 
+/// Why a lookup has no address: the guest gets NXDOMAIN or SERVFAIL.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum LookupError {
+pub enum LookupError {
     /// NXDOMAIN.
     NotFound,
     /// SERVFAIL, with the reason for the log.

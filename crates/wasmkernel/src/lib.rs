@@ -129,12 +129,14 @@ pub use mounts::{
     Mount, MountCode, MountError, MountOptions, MountSpec, MountStats, normalize_mount_path,
 };
 pub use net::{Net, NetBackendKind};
+pub use netdirect::{Resolve, set_resolver};
 pub use netpolicy::{Kind, Policy, Range};
 pub use netroutes::{FetchRoute, RouteBody, RouteHandler, RouteRequest, RouteResponse};
 pub use netsni::{
     NamePolicy, PolicyFn, PolicyInfo, SniffProtocol, Sniffed, Transport, Verdict, sniff_http,
     sniff_tls,
 };
+pub use netstack::LookupError;
 pub use procinfo::{process_rss_bytes, process_thread_count};
 pub use shm::{Shm, ShmClose, ShmCode, ShmError, ShmFile, ShmInfo, ShmOrigin, ShmStats};
 pub use snapshot::{DiskState, HoldDecision, Snapshot, SnapshotError, SnapshotOptions, TtySession};

@@ -153,7 +153,7 @@ Files below are in `crates/wasmkernel/src/`.
 | `netpolicy.rs` | The policy: the one check before every host connect, new UDP flow and DNS answer, its caps, the open and closed presets. |
 | `netstack.rs` | The stack (Node's `js/core/net.ts` without its tunnel): ARP, DHCP, DNS, ICMP echo, UDP flows, and TCP in `netstack/tcp.rs`. No I/O (no sockets, threads or clock reads), so tests drive it with frames; its fuzz test is `netstack/random.rs`. |
 | `netloop.rs` | The network thread: a `mio` loop that owns the stack and the backend, its timers, start and stop. |
-| `netdirect.rs` | The direct backend (Node's `js/node/net.ts`): the host's TCP and UDP sockets, and `getaddrinfo` on a pool of 4 threads. |
+| `netdirect.rs` | The direct backend (Node's `js/node/net.ts`): the host's TCP and UDP sockets, and `getaddrinfo` on a pool of 4 threads, or the resolver an embedder set once per process with `set_resolver`. |
 | `netwisp.rs` | The Wisp v1 backend (Node's `js/core/net-wisp.ts`): one WebSocket on a thread of its own, the fake addresses of names. |
 | `loopthread.rs` | The thread of a `mio` loop (the network's, the channel's) and its one stop: a flag, a wake, a wait of up to 2 s. |
 | `netroutes.rs` | `fetchRoutes` (Node's `js/core/net-fetch.ts`): the routes, names the host answers on port 80 with a base URL or a Rust closure, as a wrapper around the backend (Network wrappers, below). |
@@ -1171,7 +1171,10 @@ default (`Options.jit_reset`, `--no-jit-reset`; also the owner's decision).
   and 256 KiB while it cannot send; 10.0.2.2 is the host's 127.0.0.1.
   Names go to `getaddrinfo` (IPv4) on a pool of 4 threads, so the host's
   `/etc/hosts` and resolver apply; at most 256 lookups are in flight, and a
-  query past them gets SERVFAIL.
+  query past them gets SERVFAIL. An embedder may replace `getaddrinfo` once
+  per process with `wasmkernel::set_resolver(f)` (a second call gets `f`
+  back), for the machines started after it: `f` answers the addresses, or
+  `LookupError::NotFound` (NXDOMAIN) or `Failed` (SERVFAIL).
 - The Wisp backend (`netwisp.rs`, `--net-wisp URL`, Node's
   `js/core/net-wisp.ts`) carries the guest's TCP connections and UDP flows
   as streams of one Wisp v1 WebSocket (`ws://`, or `wss://` with rustls;
