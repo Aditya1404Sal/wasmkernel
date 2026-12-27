@@ -60,7 +60,7 @@ use crate::cgroup::{self, Cgroups};
 use crate::config::{self, Mode, Network, SandboxesConfig, ServerConfig};
 use crate::internal::{
     self, ACCOUNT_HEADER, BOOT_HEADER, BootAnswer, CALL_HEADER, CALL_PATH, ENTRIES_HEADER, Empty,
-    ErrorAnswer, INTERNAL_ANSWER_LIMIT, PLAN_HEADER, QUIET_PATH, QuietAnswer, SetEgressCall,
+    ErrorAnswer, INTERNAL_ANSWER_LIMIT, On, PLAN_HEADER, QUIET_PATH, QuietAnswer, SetEgressCall,
     StateWire, StatesAnswer, StatesCall, SyncedCall,
 };
 use crate::names;
@@ -1045,20 +1045,27 @@ impl Supervisor {
     }
 
     /// `start`, whose small body is kept: a worker that finds no base for its profile answers
-    /// `no-base` with the profile, whose base a builder then builds before the one resend.
+    /// `no-base` with the profile, whose base a builder then builds before the one resend. The
+    /// profile built is the one in the router's body; a worker that names another is refused.
     async fn start_call(self: &Arc<Self>, req: Request) -> Result<Response, ServiceError> {
         let (parts, body) = req.into_parts();
         let body = read_body(body).await?;
         let first = self
             .proxy("start", &parts.headers, Body::from(body.clone()))
             .await?;
-        let profile = match no_base(first).await? {
+        let named = match no_base(first).await? {
             Ok(answer) => return Ok(answer),
             Err(profile) => profile,
         };
-        let key = ProfileKey::from_canonical(&profile).ok_or_else(|| {
-            ServiceError::Internal(format!("a worker answered no-base for {profile:?}"))
-        })?;
+        let key = internal::parse::<On>(&body, "body")?.at.profile;
+        if ProfileKey::from_canonical(&named).as_ref() != Some(&key) {
+            let account = account_of(&parts.headers)?;
+            return Err(ServiceError::Internal(format!(
+                "the worker of account {account} answered no-base for {named:?}, not the call's \
+                 profile {}",
+                key.id()
+            )));
+        }
         self.build_base(&key).await?;
         let again = self
             .proxy("start", &parts.headers, Body::from(body))

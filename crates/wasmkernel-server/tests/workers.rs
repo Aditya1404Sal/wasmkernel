@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 
 use wasmkernel_sandbox::StateView;
 use wasmkernel_server::caller::Caller;
-use wasmkernel_server::config::Network;
+use wasmkernel_server::config::{Network, ServerConfig};
 use wasmkernel_server::internal::StatesCall;
 use wasmkernel_server::machines::Machines;
+use wasmkernel_server::profiles::{CpuEngine, ProfileKey};
 use wasmkernel_server::service::{Service, ServiceError};
 use wasmkernel_server::supervisor::{StartError, Supervisor};
 
@@ -563,4 +564,38 @@ fn a_workers_new_boot_reaches_the_router_as_internal() {
     assert!(matches!(e, ServiceError::Internal(_)), "{e:?}");
     // The router synced nothing again: test-b's temporary still runs.
     assert_eq!(svc.run(&b, "b", cmd("echo b")).unwrap().stdout, b"b\n");
+}
+
+#[test]
+fn a_no_base_for_another_profile_builds_nothing() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+    let forged = ProfileKey {
+        cpus: 1,
+        kernel_set: ServerConfig::load(&example).unwrap().kernel_set,
+        ..place_profile()
+    };
+    let answer = serde_json::json!({"error": {"kind": "no-base", "message": forged.canonical()}});
+    let Some(rig) = Rig::wrapped(600, &fake_for_test_a(&answer.to_string())) else {
+        return;
+    };
+    rig.sync();
+    // test-a's worker names a profile that is not the call's: no builder runs for it.
+    let e = rig.remote().start(&place(&rig), "a").unwrap_err();
+    assert!(
+        matches!(&e, ServiceError::Internal(t) if t.contains("not the call's profile")),
+        "{e:?}"
+    );
+    assert_eq!(rig.pod.sup.builds(), 0);
+}
+
+/// The profile of `place`, without its kernel set.
+fn place_profile() -> ProfileKey {
+    ProfileKey {
+        template: "minimal".into(),
+        cpus: 2,
+        memory_mib: 512,
+        disk_mib: 1024,
+        kernel_set: String::new(),
+        cpu_engine: CpuEngine::Default,
+    }
 }
