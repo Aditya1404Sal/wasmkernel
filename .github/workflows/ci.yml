@@ -239,6 +239,10 @@ jobs:
       KUBECTL_SHA256: 6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f
       BUSYBOX: busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
       CONTEXT: kind-wk-accept
+      # A fresh sysfs in a new user, mount and network namespace, as runc mounts the /sys of a
+      # hostUsers: false pod: with mount(2), as runc calls it. util-linux's fsmount() asks for
+      # ro after the mount, which the kernel refuses on a node whose /sys is ro, as kind's is.
+      SYSFS: LIBMOUNT_FORCE_MOUNT2=always mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /mnt && echo ok
     defaults:
       run:
         shell: bash
@@ -259,10 +263,35 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: the amd64 image
         run: docker buildx build --platform linux/amd64 --load -t wasmkernel-server:dev -f deploy/Dockerfile .
+      # What a user namespace may mount here, so that a failed sysfs of the userns pod can be
+      # told apart: AppArmor's restriction, the kernel, or a mount over the node's /sys.
+      - name: user namespaces on the runner
+        run: |
+          mkdir -p "$ART"
+          {
+            echo "== runner: AppArmor's restriction of user namespaces, DMI"
+            sysctl kernel.apparmor_restrict_unprivileged_userns || true
+            ls -l /sys/class/dmi/id/product_name /sys/class/dmi/id/product_uuid || true
+            echo "== runner: $SYSFS"
+            echo "as root: $(sudo unshare -Urmn sh -c "$SYSFS" 2>&1)"
+            echo "as $USER: $(unshare -Urmn sh -c "$SYSFS" 2>&1)"
+          } | tee "$ART/userns.txt"
       - name: the cluster, and a container beside its node
         run: |
           kind create cluster --name wk-accept --config deploy/acceptance/kind.yaml \
             --kubeconfig "$KUBECONFIG" --wait 5m
+          in_node() { docker exec wk-accept-control-plane sh -c "$1" 2>&1; }
+          facts() {
+            echo "== node, $1: the mounts in /sys"
+            in_node 'findmnt -R /sys'
+            echo "== node, $1: $SYSFS: $(in_node "unshare -Urmn sh -c '$SYSFS'")"
+          }
+          facts "as kind made it" | tee -a "$ART/userns.txt"
+          # On a host with DMI, as x86_64 VMs are, kind binds files of its own over the node's
+          # /sys/class/dmi/id/product_*. A file mounted over sysfs makes the kernel refuse a fresh
+          # sysfs in a user namespace, which runc mounts for every hostUsers: false pod.
+          in_node 'findmnt -rn -o TARGET -R /sys | while read -r t; do [ ! -f "$t" ] || umount "$t"; done'
+          facts "after the unmounts" | tee -a "$ART/userns.txt"
           kind load docker-image wasmkernel-server:dev --name wk-accept
           docker run -d --name wk-accept-lan --network kind "$BUSYBOX" \
             sh -c 'echo ok > /tmp/index.html && exec httpd -f -p 80 -h /tmp'

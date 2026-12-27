@@ -79,6 +79,10 @@ kubectl apply -k deploy/k8s
   a private range needs its own `ipBlock` on 443 in the sandboxes policy.
 - Node needs: Linux 6.8 or later (landlock ABI 4), x86_64 or arm64, and a CNI that enforces
   NetworkPolicy egress. A cgroup of its own is used only when the cluster delegates one.
+- No mount over a file in the node's `/sys`. The runtime mounts a fresh sysfs for a
+  `hostUsers: false` pod, and the kernel refuses it in a user namespace while part of the
+  node's sysfs is hidden: the pod sandbox then fails with "error mounting "sysfs" ... operation
+  not permitted". A kind node on a host with DMI has such mounts (see Acceptance).
 - A cluster whose Kubernetes API endpoint is a public address on 443 must add that address to
   the sandboxes policy's `except` list. The policy allows 443 to every public address, and it
   can name the API server only by its address. `acceptance/run.sh` tries the endpoint's own
@@ -116,6 +120,10 @@ goes to a file of its own, so `~/.kube/config` and its current context stay as t
 ```sh
 export KUBECONFIG="$HOME/wk-accept.kubeconfig"
 kind create cluster --name wk-accept --config deploy/acceptance/kind.yaml --kubeconfig "$KUBECONFIG"
+# On a host with DMI (x86_64 VMs) kind binds its own files over /sys/class/dmi/id/product_*,
+# and then the kernel refuses the sysfs of a hostUsers: false pod: take those mounts away.
+docker exec wk-accept-control-plane sh -c \
+  'findmnt -rn -o TARGET -R /sys | while read -r t; do [ ! -f "$t" ] || umount "$t"; done'
 kind load docker-image wasmkernel-server:dev --name wk-accept
 # A private address outside the cluster, for the network wall.
 docker run -d --name wk-accept-lan --network kind \

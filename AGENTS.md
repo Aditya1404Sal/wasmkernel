@@ -2899,9 +2899,11 @@ under `sudo -E` with `--ignored --test-threads=1`. The job `image` builds `deplo
 for the runner's architecture and keeps it on the runner. The job `kind` runs only in a run by
 hand (`workflow_dispatch`; `gh workflow run` above starts it too): on x86_64 it builds the
 amd64 image, makes a kind cluster from `deploy/acceptance/kind.yaml` with kind and kubectl
-pinned by checksum, starts a container beside the node, and runs `deploy/acceptance/run.sh`
-with that container and the kind network's gateway in `WALL_EXTRA`; its output and the
-cluster's facts are the artifact `kind-acceptance`.
+pinned by checksum, takes kind's mounts over files off the node's `/sys` (which make the
+kernel refuse a `hostUsers: false` pod's sysfs; deploy/README.md), starts a container beside
+the node, and runs `deploy/acceptance/run.sh` with that container and the kind network's
+gateway in `WALL_EXTRA`; its output, what user namespaces may mount on the runner and in the
+node, and the cluster's facts are the artifact `kind-acceptance`.
 
 Also build the fixture `crates/wasmkernel-wit/fixtures/agent-p3` for `wasm32-wasip2` in release, and again with `--features wasmcloud-names --target-dir crates/wasmkernel-wit/fixtures/agent-p3/target/wasmcloud`. The examples are not workspace members: build and lint each with `--manifest-path`.
 
