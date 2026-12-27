@@ -5183,6 +5183,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_cache_that_cannot_store_the_kernel_is_said_once_per_process() {
+        if engine::euid() == 0 {
+            eprintln!("skipped: modes do not stop root");
+            return;
+        }
+        let dir = TempDir::new();
+        let kernel = dir.0.join("kernel.wasm");
+        fs::write(&kernel, wat(&tiny("", "(call $exit (i32.const 0))"))).unwrap();
+        let opts = options(kernel, &dir.cache());
+        // A folder of ours that others cannot write is used, but its file cannot be made.
+        fs::set_permissions(dir.cache(), fs::Permissions::from_mode(0o500)).unwrap();
+        let once = || {
+            let log = Sink::default();
+            let e = run(
+                &opts,
+                Control::new(),
+                Box::new(io::sink()),
+                Box::new(log.clone()),
+            );
+            assert_eq!(e.code, 0, "{e:?}");
+            log.text()
+        };
+        // No other test of this binary starts a machine on such a cache.
+        UNSTORED_SAID.store(false, Ordering::Relaxed);
+        let (first, second) = (once(), once());
+        fs::set_permissions(dir.cache(), fs::Permissions::from_mode(0o700)).unwrap();
+        let said = format!(
+            "[host] cache directory {} cannot store the compiled kernel (",
+            dir.cache().display()
+        );
+        assert!(
+            first.starts_with(&said)
+                && first
+                    .trim_end()
+                    .ends_with("): each start compiles it again")
+                && first.lines().count() == 1,
+            "{first}"
+        );
+        assert_eq!(second, "");
+        assert!(cwasm_modes(&dir.cache()).is_empty());
+    }
+
+    #[test]
     fn a_second_start_does_not_hash_the_kernel_again() {
         let dir = TempDir::new();
         let kernel = dir.0.join("kernel.wasm");
