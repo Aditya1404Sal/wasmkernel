@@ -1279,6 +1279,9 @@ pub fn precompile(opts: &Options) -> Result<PathBuf, String> {
     engine::precompile_into(&engine, &wasm, origin.as_ref(), dir)
 }
 
+/// Set once a start said that the cache cannot store the kernel: one line per process.
+static UNSTORED_SAID: AtomicBool = AtomicBool::new(false);
+
 /// Everything before the first task runs; an error is the reason of exit code 1.
 fn boot(
     opts: &Options,
@@ -1395,11 +1398,19 @@ fn boot(
     let (module, source) =
         engine::kernel_module(&engine, &wasm, origin.as_ref(), opts.cache_dir.as_deref())
             .map_err(|e| cannot(&format_args!("{e:#}")))?;
-    if let engine::Source::Refused(file) = source {
-        shared.log_line(&format!(
+    match source {
+        engine::Source::Refused(file) => shared.log_line(&format!(
             "[host] cache file {} not used: not a regular file of ours, or others can write it; compiled again",
             file.display()
-        ));
+        )),
+        engine::Source::Unstored(why) if !UNSTORED_SAID.swap(true, Ordering::Relaxed) => {
+            let dir = opts.cache_dir.as_deref().unwrap_or(Path::new(""));
+            shared.log_line(&format!(
+                "[host] cache directory {} cannot store the compiled kernel ({why}): each start compiles it again",
+                dir.display()
+            ));
+        }
+        _ => {}
     }
     drop(wasm);
     let compile = read + t.elapsed();

@@ -142,11 +142,13 @@ allow_unconfined = false
   workers only read `shared/`. A worker's `start` that finds no base for its profile answers
   `no-base`; the supervisor then has it built and sends the `start` again, once. A base is built
   by `wasmkernel-server builder --config C --profile KEY --out DIR` (KEY: the base64 of the
-  profile's canonical text) in its own `<state_dir>/builds/<profile id>/`, with the mirrors-only
-  network, and leaves its files 0644; the supervisor copies each one into
+  profile's canonical text) in its own `<state_dir>/builds/<builder uid>/<profile id>/`, with
+  the mirrors-only network, and leaves its files 0644; the supervisor opens each one without
+  following a link, checks that the builder owns it, and copies it into
   `shared/bases/v1/base/` (a clone where the file system can, else a copy that keeps the disk's
   holes; the snapshot last, each through a temporary name), and the builder then removes its
-  folder. Creates of one profile wait for its one build. A failed build or copy installs
+  folder. A builder first removes the build folders that no running builder holds, such as
+  a killed builder's. Creates of one profile wait for its one build. A failed build or copy installs
   nothing; a full volume makes the create `503 server-full` "no space left on the sandbox host
   to build the base of this profile".
 - **A worker ends** when it has had no live sandbox and no call for `worker_idle_secs`
@@ -163,10 +165,27 @@ allow_unconfined = false
 - **Stops.** A router stop leaves the sandboxes running. At SIGTERM a `sandboxes` process sends
   SIGTERM to each worker and builder; each worker saves each running sandbox it knows as kept,
   then stops, and the supervisor waits for them (up to 100 s, then kills the rest).
-- **Not yet.** With `confine = true` the supervisor only checks that `/proc/self/uid_map` maps
-  the builder's uid (`first_uid - 1`) and the last uid, and refuses to start (exit 2) otherwise;
-  the workers and builders do not yet run as their uids, and `allow_unconfined` is read but not
-  used.
+- **Confinement (Linux).** With `confine = true` the supervisor runs as uid 0 with only the
+  `SETUID` and `SETGID` capabilities. It refuses to start (exit 2) when it is not uid 0, when
+  `/proc/self/uid_map` does not map the builder's uid (`first_uid - 1`) and the last uid, when
+  `uids.json` holds a uid outside the range, or when the landlock ABI is below 4. Each worker
+  runs as its account's uid and each builder as `first_uid - 1`, with no other groups and
+  `no_new_privs`; they die with the supervisor. A worker reads its config and takes its socket,
+  then confines itself before it starts a thread. Landlock lets it read and run the binary and
+  the system's libraries, read a few system files, the kernel sets and `shared/`, read and write
+  its own folder, and connect over TCP to ports 80 and 443 only. Seccomp answers `EPERM` to
+  ptrace, mounts, new namespaces, module and kexec calls, bpf, io_uring, uid changes and the like.
+  A builder has the same lists with its build folder to write. `confine = false` on Linux needs
+  `allow_unconfined = true`, and the supervisor warns at start and at each worker's start.
+  `wasmkernel-server worker --probe WHAT --uid N --config C`, run as uid 0, drops to uid N,
+  confines as a worker, tries one thing (`read PATH`, `write PATH`, `connect HOST:PORT`,
+  `ptrace`, `unshare`, `cache`, `maps`) and prints `ok` or `errno <n>`.
+- **Cgroups, when the pod delegates them.** When the supervisor can write its own cgroup (v2), it
+  moves itself into `<own>/supervisor/` and starts each worker in `<own>/workers/<uid>/`, with
+  `memory.max` = the plan's `max_memory_mib` x `max_live` + 512 MiB and `cpu.max` = the plan's
+  `max_cpus` x `max_live` cores. The plan is that of the call that starts the worker; a plan that
+  the pod's `[plans]` does not hold gets the server's caps. Otherwise the supervisor logs once
+  that the plan caps and the pod's limits bound the workers.
 - With `[auth.tokens]`, `keys = true` and `[[accounts]]`, the server warns at start that the
   accounts' keys work beside the tokens.
 

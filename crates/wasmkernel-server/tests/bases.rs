@@ -55,6 +55,12 @@ fn tree(dir: &Path) -> Vec<String> {
     found
 }
 
+/// `builds/` holds only the builders' own folder, empty: each builder removed its build.
+fn no_build_left(rig: &Rig) {
+    let builder = if confined() { 9_999 } else { euid() };
+    assert_eq!(tree(&rig.pod_dir.join("builds")), [builder.to_string()]);
+}
+
 /// A caller of a new account, `name`, on `test-b`'s plan.
 fn new_account(rig: &Rig, name: &str) -> Caller {
     Caller {
@@ -94,7 +100,7 @@ fn two_first_creates_share_one_base_build() {
         assert_eq!(mode_of(&bases.join(name)), 0o644, "{name}");
     }
     assert_eq!(mode_of(&bases), 0o755);
-    assert_eq!(tree(&rig.pod_dir.join("builds")), Vec::<String>::new());
+    no_build_left(&rig);
     let _ = stop.send(());
     rig.rt.block_on(served).unwrap().unwrap();
 }
@@ -141,7 +147,7 @@ fn a_failed_base_build_installs_nothing() {
     assert_eq!(tree(&bases), before);
     assert!(!FAIL_BASE_INSTALL.armed(&bases));
     // The builder's own folder went with it.
-    assert_eq!(tree(&rig.pod_dir.join("builds")), Vec::<String>::new());
+    no_build_left(&rig);
     // The router's HTTP answer: 503 server-full.
     let (app, stop, served) = serve_api(&rig, &svc);
     if !on_small {
@@ -254,5 +260,5 @@ fn a_warm_base_is_built_at_start_and_kept_across_restarts() {
     assert_eq!(rig.pod.sup.builds(), 0);
     assert_eq!(tree(&bases), files);
     assert_eq!(files.iter().map(|f| stamp(f)).collect::<Vec<_>>(), before);
-    assert_eq!(tree(&rig.pod_dir.join("builds")), Vec::<String>::new());
+    no_build_left(&rig);
 }

@@ -29,6 +29,14 @@ httparse = "1.10"
 tar = { version = "0.4.47", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+# The workers' confinement.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.8"
+seccompiler = "=0.5.0"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

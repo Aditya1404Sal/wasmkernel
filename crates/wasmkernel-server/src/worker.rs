@@ -2,18 +2,24 @@
 // Copyright (C) 2026 unkernel contributors
 
 //! `wasmkernel-server worker`: the sandboxes of one account, in a process of its own that the
-//! supervisor started. It serves the internal API on the listener the supervisor handed it as
-//! fd 3, over its own `LocalMachines` in `<state_dir>/workers/<uid>/`, for its account only, with
-//! the bases and the kernel cache of `<state_dir>/shared/`, which it only reads, and
-//! answers `GET /internal/v1/_quiet` with how long it has had no live sandbox and no call. At
-//! SIGTERM, which the supervisor also sends once it has been quiet for `worker_idle_secs`, it
-//! saves its running sandboxes known as kept, shuts its profiles down and ends; suspended and
-//! saved sandboxes stay for the next worker.
+//! supervisor started, as the account's uid when the pod confines. Before it starts a thread it
+//! reads its config, makes its folder `<state_dir>/workers/<uid>/` (mode 0700), takes the
+//! listener the supervisor handed it as fd 3 (it reads no secret: only the supervisor can reach
+//! that socket), and confines itself (`confine`). It then serves the internal API over its own
+//! `LocalMachines` in that folder, for its account only, with the bases and the kernel cache of
+//! `<state_dir>/shared/`, which it only reads, and answers `GET /internal/v1/_quiet` with how long
+//! it has had no live sandbox and no call. At SIGTERM, which the supervisor also sends once it has
+//! been quiet for `worker_idle_secs`, it saves its running sandboxes known as kept, shuts its
+//! profiles down and ends; suspended and saved sandboxes stay for the next worker.
+//!
+//! `worker --probe`, started as uid 0, drops to its `--uid` as the supervisor's spawn does,
+//! confines itself as a worker, tries one thing and prints `ok`, `errno N` or what failed.
 
 use std::fs;
 use std::io;
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,17 +44,73 @@ pub struct WorkerArgs {
     pub socket_fd: RawFd,
 }
 
-/// The worker, until a signal stops it.
-pub async fn run(args: WorkerArgs) -> Result<(), StartError> {
+/// The one thing a probe tries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// Open and read a file, or open a folder.
+    Read(PathBuf),
+    /// Append a line to a file, made if missing.
+    Write(PathBuf),
+    /// A TCP connect to `HOST:PORT`.
+    Connect(String),
+    Ptrace,
+    /// A new user namespace.
+    Unshare,
+    /// Load the kernel of each kernel set from the shared cache, as a worker's start does.
+    Cache,
+    /// The library's read of `vm.max_map_count`.
+    Maps,
+}
+
+/// The command line of a probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeArgs {
+    pub config: PathBuf,
+    pub uid: u32,
+    pub probe: Probe,
+}
+
+/// The worker, until a signal stops it. Everything before the runtime runs on the one thread.
+pub fn main(args: WorkerArgs) -> Result<(), StartError> {
     let failed = |e: String| StartError::Failed(e);
     let mut cfg =
         ServerConfig::load_for(&args.config, Mode::Sandboxes).map_err(|e| failed(e.to_string()))?;
+    let confine = cfg.sandboxes.as_ref().is_some_and(|s| s.confine);
+    if confine && (sys::euid() != args.uid || sys::uid() != args.uid) {
+        return Err(StartError::Refused(format!(
+            "a confined worker runs as its --uid {}, not as uid {}",
+            args.uid,
+            sys::euid()
+        )));
+    }
     let folder = cfg.state_dir.join("workers").join(args.uid.to_string());
     own_folder(&folder).map_err(StartError::Refused)?;
-    let listener = take_listener(args.socket_fd).map_err(StartError::Refused)?;
+    let listener = take_socket(args.socket_fd).map_err(StartError::Refused)?;
+    #[cfg(target_os = "linux")]
+    confined(confine, || crate::confine::Rules::worker(&cfg, &folder))
+        .map_err(StartError::Refused)?;
+    #[cfg(not(target_os = "linux"))]
+    confined(confine).map_err(StartError::Refused)?;
     let shared = bases::shared_dir(&cfg.state_dir);
     cfg.state_dir = folder;
-    let cfg = Arc::new(cfg);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| failed(format!("no runtime: {e}")))?;
+    rt.block_on(run(Arc::new(cfg), shared, listener, args.account))
+}
+
+async fn run(
+    cfg: Arc<ServerConfig>,
+    shared: PathBuf,
+    listener: UnixListener,
+    account: String,
+) -> Result<(), StartError> {
+    let failed = |e: String| StartError::Failed(e);
+    let listener = listener
+        .set_nonblocking(true)
+        .and_then(|()| tokio::net::UnixListener::from_std(listener))
+        .map_err(|e| failed(format!("the listener: {e}")))?;
     let started = tokio::task::spawn_blocking(move || {
         LocalMachines::start_shared(cfg, Arc::new(SystemClock), shared)
     });
@@ -57,9 +119,9 @@ pub async fn run(args: WorkerArgs) -> Result<(), StartError> {
             .await
             .map_err(|e| failed(format!("the sandboxes did not start: {e}")))?,
     );
-    let api = InternalApi::worker(local.clone(), &args.account);
+    let api = InternalApi::worker(local.clone(), &account);
     let ticks = Ticks::closing_idle(local.clone()).map_err(|e| failed(format!("no sweep: {e}")))?;
-    tokio::spawn(watch(api.clone(), local, args.account.clone()));
+    tokio::spawn(watch(api.clone(), local, account));
     let served = internal::serve(listener, api.clone(), lifetime::stop_signal()).await;
     let down = tokio::task::spawn_blocking(move || {
         ticks.stop();
@@ -68,6 +130,114 @@ pub async fn run(args: WorkerArgs) -> Result<(), StartError> {
     let down = down.await;
     served.map_err(|e| failed(e.to_string()))?;
     down.map_err(|e| failed(format!("the shutdown failed: {e}")))
+}
+
+/// Confines this process by `rules` when `confine`, never as uid 0. Before any thread starts.
+#[cfg(target_os = "linux")]
+pub(crate) fn confined(
+    confine: bool,
+    rules: impl FnOnce() -> io::Result<crate::confine::Rules>,
+) -> Result<(), String> {
+    if !confine {
+        return Ok(());
+    }
+    if sys::euid() == 0 {
+        return Err("with confine = true this process runs as a uid of its own, not uid 0".into());
+    }
+    let rules = rules().map_err(|e| format!("the confinement's paths: {e}"))?;
+    crate::confine::confine(&rules)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn confined(confine: bool) -> Result<(), String> {
+    match confine {
+        true => Err("[sandboxes] confine = true needs Linux".into()),
+        false => Ok(()),
+    }
+}
+
+/// The probe: started as uid 0 it drops to `args.uid` as the spawn does, makes or checks its
+/// folder and confines itself as a worker, then tries its one thing. Its answer's line.
+#[cfg(target_os = "linux")]
+pub fn probe(args: &ProbeArgs) -> Result<String, StartError> {
+    let failed = |e: String| StartError::Failed(e);
+    let cfg =
+        ServerConfig::load_for(&args.config, Mode::Sandboxes).map_err(|e| failed(e.to_string()))?;
+    if sys::euid() != args.uid {
+        crate::confine::drop_to(args.uid)
+            .and_then(|()| crate::confine::no_new_privs())
+            .map_err(|e| failed(format!("cannot run as uid {}: {e}", args.uid)))?;
+    }
+    let folder = cfg.state_dir.join("workers").join(args.uid.to_string());
+    own_folder(&folder).map_err(StartError::Refused)?;
+    confined(true, || crate::confine::Rules::worker(&cfg, &folder)).map_err(StartError::Refused)?;
+    Ok(tried(&args.probe, &cfg))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe(_args: &ProbeArgs) -> Result<String, StartError> {
+    Err(StartError::Refused(
+        "the probes confine, which needs Linux".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn tried(probe: &Probe, cfg: &ServerConfig) -> String {
+    use std::io::{Read, Write};
+    const CONNECT_TIME: Duration = Duration::from_secs(5);
+    let answer = |done: io::Result<()>| match done {
+        Ok(()) => "ok".to_string(),
+        Err(e) => match e.raw_os_error() {
+            Some(n) => format!("errno {n}"),
+            None => format!("failed: {e}"),
+        },
+    };
+    let last = || io::Error::last_os_error();
+    match probe {
+        Probe::Read(path) => {
+            answer(
+                fs::File::open(path).and_then(|mut f| match f.metadata()?.is_file() {
+                    true => f.read_to_end(&mut Vec::new()).map(drop),
+                    false => Ok(()),
+                }),
+            )
+        }
+        Probe::Write(path) => answer(
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(b"probe\n")),
+        ),
+        Probe::Connect(to) => answer(std::net::ToSocketAddrs::to_socket_addrs(to).and_then(
+            |mut a| {
+                let addr = a
+                    .next()
+                    .ok_or_else(|| io::Error::other(format!("{to} has no address")))?;
+                std::net::TcpStream::connect_timeout(&addr, CONNECT_TIME).map(drop)
+            },
+        )),
+        // SAFETY: PTRACE_TRACEME takes no other argument.
+        Probe::Ptrace => answer(
+            match unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) } {
+                0 => Ok(()),
+                _ => Err(last()),
+            },
+        ),
+        // SAFETY: unshare takes flags only.
+        Probe::Unshare => answer(match unsafe { libc::unshare(libc::CLONE_NEWUSER) } {
+            0 => Ok(()),
+            _ => Err(last()),
+        }),
+        Probe::Cache => match bases::precompile(cfg, &bases::shared_dir(&cfg.state_dir)) {
+            Ok(()) => "ok".into(),
+            Err(e) => format!("failed: {e}"),
+        },
+        Probe::Maps => match wasmkernel_sandbox::maps::read_max_map_count() {
+            Some(n) => format!("ok {n}"),
+            None => "none".into(),
+        },
+    }
 }
 
 /// Notes a live sandbox in the API's quiet time. If the worker's parent, the supervisor, ends,
@@ -121,18 +291,14 @@ fn own_folder(dir: &Path) -> Result<(), String> {
 
 /// The listener the supervisor handed over as `fd`; checked open and a socket before it is
 /// taken.
-fn take_listener(fd: RawFd) -> Result<tokio::net::UnixListener, String> {
+fn take_socket(fd: RawFd) -> Result<UnixListener, String> {
     let meta = fs::metadata(format!("/dev/fd/{fd}"))
         .map_err(|e| format!("--socket-fd {fd} is not open: {e}"))?;
     if !meta.file_type().is_socket() {
         return Err(format!("--socket-fd {fd} is not a socket"));
     }
     // SAFETY: `fd` is open, and nothing else in this process owns it: it came from the spawn.
-    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
-    listener
-        .set_nonblocking(true)
-        .and_then(|()| tokio::net::UnixListener::from_std(listener))
-        .map_err(|e| format!("--socket-fd {fd} is not a listener: {e}"))
+    Ok(unsafe { UnixListener::from_raw_fd(fd) })
 }
 
 #[cfg(test)]
@@ -171,17 +337,12 @@ mod tests {
 
     #[test]
     fn a_socket_fd_that_is_not_an_open_socket_is_refused() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .build()
-            .unwrap();
-        let _in = rt.enter();
-        let e = take_listener(1_000_000).unwrap_err();
+        let e = take_socket(1_000_000).unwrap_err();
         assert!(e.starts_with("--socket-fd 1000000 is not open"), "{e}");
         let file = fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
         let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
         assert_eq!(
-            take_listener(fd).unwrap_err(),
+            take_socket(fd).unwrap_err(),
             format!("--socket-fd {fd} is not a socket")
         );
     }

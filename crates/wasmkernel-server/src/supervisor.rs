@@ -21,7 +21,7 @@ use std::future::Future;
 use std::io::{self, BufRead, BufReader};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -56,11 +56,12 @@ use tokio::time::MissedTickBehavior;
 use crate::b64;
 use crate::bases::{self, Builds, Report};
 use crate::caller;
-use crate::config::{self, Mode, Network, ServerConfig};
+use crate::cgroup::{self, Cgroups};
+use crate::config::{self, Mode, Network, SandboxesConfig, ServerConfig};
 use crate::internal::{
     self, ACCOUNT_HEADER, BOOT_HEADER, BootAnswer, CALL_HEADER, CALL_PATH, ENTRIES_HEADER, Empty,
-    ErrorAnswer, INTERNAL_ANSWER_LIMIT, QUIET_PATH, QuietAnswer, SetEgressCall, StateWire,
-    StatesAnswer, StatesCall, SyncedCall,
+    ErrorAnswer, INTERNAL_ANSWER_LIMIT, PLAN_HEADER, QUIET_PATH, QuietAnswer, SetEgressCall,
+    StateWire, StatesAnswer, StatesCall, SyncedCall,
 };
 use crate::names;
 use crate::profiles::{self, ProfileKey};
@@ -84,6 +85,9 @@ const LOOK_AT_MOST: Duration = Duration::from_secs(1);
 const QUIET_CALL_TIME: Duration = Duration::from_secs(2);
 /// The answer of a call that a worker that ended took with it.
 const RESTARTED: &str = "the account's worker restarted; try again";
+/// The warning of a pod on Linux that does not confine.
+const UNCONFINED: &str =
+    "confine = false: the workers run as the supervisor's uid, with no landlock and no seccomp";
 
 /// Why a supervisor or a worker did not start. A refusal exits 2.
 #[derive(Debug)]
@@ -109,19 +113,13 @@ impl fmt::Display for StartError {
     }
 }
 
-/// The libc calls of the spawn and the folder check.
+/// The libc calls of the spawn, the signals and the folder check.
 pub(crate) mod sys {
     use std::ffi::c_int;
     use std::io;
 
-    pub const SIGKILL: c_int = 9;
-    pub const SIGTERM: c_int = 15;
-
-    unsafe extern "C" {
-        fn dup2(old: c_int, new: c_int) -> c_int;
-        safe fn kill(pid: c_int, sig: c_int) -> c_int;
-        safe fn geteuid() -> u32;
-    }
+    pub const SIGKILL: c_int = libc::SIGKILL;
+    pub const SIGTERM: c_int = libc::SIGTERM;
 
     /// `old` as `new` too, without close-on-exec. In a child before its exec only.
     ///
@@ -129,22 +127,57 @@ pub(crate) mod sys {
     /// `new` is closed first if open; nothing in the process may still use it.
     pub unsafe fn dup_onto(old: c_int, new: c_int) -> io::Result<()> {
         // SAFETY: the caller's contract.
-        match unsafe { dup2(old, new) } {
+        match unsafe { libc::dup2(old, new) } {
             -1 => Err(io::Error::last_os_error()),
             _ => Ok(()),
         }
     }
 
     pub fn signal(pid: u32, sig: c_int) -> io::Result<()> {
-        let pid = c_int::try_from(pid).map_err(io::Error::other)?;
-        match kill(pid, sig) {
+        let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+        // SAFETY: kill takes no memory.
+        match unsafe { libc::kill(pid, sig) } {
             -1 => Err(io::Error::last_os_error()),
             _ => Ok(()),
         }
     }
 
+    /// `signal` sent as `uid`, which a process of its own uid needs from a sender without
+    /// CAP_KILL: this thread takes `uid` as its effective uid while it signals. The raw call
+    /// changes this thread's credentials only, where the C library's would change every thread's.
+    #[cfg(target_os = "linux")]
+    pub fn signal_as(pid: u32, sig: c_int, uid: u32) -> io::Result<()> {
+        let me = euid();
+        if uid == me {
+            return signal(pid, sig);
+        }
+        thread_euid(uid)?;
+        let sent = signal(pid, sig);
+        if let Err(e) = thread_euid(me) {
+            eprintln!("wasmkernel-server: the spawner thread did not take uid {me} back: {e}");
+            std::process::abort();
+        }
+        sent
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_euid(uid: u32) -> io::Result<()> {
+        let keep = libc::c_long::from(libc::uid_t::MAX);
+        // SAFETY: setresuid takes integers; -1 keeps the real and saved uids.
+        match unsafe { libc::syscall(libc::SYS_setresuid, keep, libc::c_long::from(uid), keep) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
     pub fn euid() -> u32 {
-        geteuid()
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    pub fn uid() -> u32 {
+        // SAFETY: getuid has no preconditions.
+        unsafe { libc::getuid() }
     }
 }
 
@@ -231,12 +264,23 @@ impl Shared {
     }
 }
 
+/// How a child starts: as a uid of its own when the pod confines, and in a cgroup when the pod
+/// has them.
+#[derive(Debug, Clone, Default)]
+struct Start {
+    uid: Option<u32>,
+    /// Its cgroup's `cgroup.procs`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    cgroup: Option<PathBuf>,
+}
+
 /// An order to the spawner thread.
 enum Order {
     Spawn {
         account: String,
         args: Vec<OsString>,
         listener: StdUnixListener,
+        start: Start,
         /// For the `Spawned` it answers.
         orders: mpsc::Sender<Order>,
         done: oneshot::Sender<io::Result<Spawned>>,
@@ -244,6 +288,7 @@ enum Order {
     /// A builder with `args`, its stdin and stdout piped.
     Build {
         args: Vec<OsString>,
+        start: Start,
         done: oneshot::Sender<io::Result<Builder>>,
     },
     Signal(u32, i32),
@@ -299,12 +344,14 @@ impl Spawner {
         account: &str,
         args: Vec<OsString>,
         listener: StdUnixListener,
+        start: Start,
     ) -> io::Result<Spawned> {
         let (done, spawned) = oneshot::channel();
         let order = Order::Spawn {
             account: account.to_string(),
             args,
             listener,
+            start,
             orders: self.orders.clone(),
             done,
         };
@@ -317,10 +364,10 @@ impl Spawner {
     }
 
     /// A builder with `args`.
-    async fn build(&self, args: Vec<OsString>) -> io::Result<Builder> {
+    async fn build(&self, args: Vec<OsString>, start: Start) -> io::Result<Builder> {
         let (done, built) = oneshot::channel();
         self.orders
-            .send(Order::Build { args, done })
+            .send(Order::Build { args, start, done })
             .map_err(|_| io::Error::other("the spawner thread ended"))?;
         built
             .await
@@ -338,22 +385,26 @@ impl Spawner {
     }
 }
 
+/// A child of the spawner thread and the uid it runs as, if its own.
+type Kid = (Child, Option<u32>);
+
 /// The spawner thread: it takes orders and reaps its children until the supervisor goes.
 fn spawner(exe: &Path, orders: &mpsc::Receiver<Order>, shared: &Shared) {
-    let mut children: Vec<Child> = Vec::new();
+    let mut children: Vec<Kid> = Vec::new();
     loop {
         match orders.recv_timeout(REAP_EVERY) {
             Ok(Order::Spawn {
                 account,
                 args,
                 listener,
+                start,
                 orders,
                 done,
             }) => {
-                let spawned = spawn(exe, &args, listener).map(|child| {
+                let spawned = spawn(exe, &args, listener, &start).map(|child| {
                     let pid = child.id();
                     lock(&shared.table).holders.insert(account, pid);
-                    children.push(child);
+                    children.push((child, start.uid));
                     Spawned {
                         pid,
                         claimed: false,
@@ -367,8 +418,8 @@ fn spawner(exe: &Path, orders: &mpsc::Receiver<Order>, shared: &Shared) {
                     end_now(&mut children, lost.pid, shared);
                 }
             }
-            Ok(Order::Build { args, done }) => {
-                let built = spawn_builder(exe, &args).map(|mut child| {
+            Ok(Order::Build { args, start, done }) => {
+                let built = spawn_builder(exe, &args, &start).map(|mut child| {
                     let pid = child.id();
                     lock(&shared.table).builders.insert(pid);
                     let builder = Builder {
@@ -376,7 +427,7 @@ fn spawner(exe: &Path, orders: &mpsc::Receiver<Order>, shared: &Shared) {
                         stdin: child.stdin.take(),
                         stdout: child.stdout.take(),
                     };
-                    children.push(child);
+                    children.push((child, start.uid));
                     builder
                 });
                 if let Err(Ok(lost)) = done.send(built) {
@@ -384,18 +435,18 @@ fn spawner(exe: &Path, orders: &mpsc::Receiver<Order>, shared: &Shared) {
                 }
             }
             Ok(Order::Signal(pid, sig)) => {
-                if children.iter().any(|c| c.id() == pid)
-                    && let Err(e) = sys::signal(pid, sig)
+                if let Some(kid) = children.iter().find(|(c, _)| c.id() == pid)
+                    && let Err(e) = signal(kid, sig)
                 {
                     eprintln!("wasmkernel-server: warning: signal {sig} to worker {pid}: {e}");
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                for child in &mut children {
-                    let _ = child.kill();
+                for kid in &children {
+                    let _ = signal(kid, sys::SIGKILL);
                 }
-                for mut child in children {
+                for (mut child, _) in children {
                     if let Ok(status) = child.wait() {
                         shared.exited(child.id(), status);
                     }
@@ -403,7 +454,7 @@ fn spawner(exe: &Path, orders: &mpsc::Receiver<Order>, shared: &Shared) {
                 return;
             }
         }
-        children.retain_mut(|child| match child.try_wait() {
+        children.retain_mut(|(child, _)| match child.try_wait() {
             Ok(Some(status)) => {
                 shared.exited(child.id(), status);
                 false
@@ -413,11 +464,22 @@ fn spawner(exe: &Path, orders: &mpsc::Receiver<Order>, shared: &Shared) {
     }
 }
 
+/// `sig` to a child not yet reaped, as its own uid when it has one.
+fn signal((child, uid): &Kid, sig: i32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(uid) = *uid {
+        return sys::signal_as(child.id(), sig, uid);
+    }
+    let _ = uid;
+    sys::signal(child.id(), sig)
+}
+
 /// Kills and reaps the child `pid` at once.
-fn end_now(children: &mut Vec<Child>, pid: u32, shared: &Shared) {
-    if let Some(i) = children.iter().position(|c| c.id() == pid) {
-        let mut child = children.swap_remove(i);
-        let _ = child.kill();
+fn end_now(children: &mut Vec<Kid>, pid: u32, shared: &Shared) {
+    if let Some(i) = children.iter().position(|(c, _)| c.id() == pid) {
+        let kid = children.swap_remove(i);
+        let _ = signal(&kid, sys::SIGKILL);
+        let (mut child, _) = kid;
         if let Ok(status) = child.wait() {
             shared.exited(pid, status);
         }
@@ -425,48 +487,140 @@ fn end_now(children: &mut Vec<Child>, pid: u32, shared: &Shared) {
 }
 
 /// `exe` with `args`, its stdin and stdout piped.
-fn spawn_builder(exe: &Path, args: &[OsString]) -> io::Result<Child> {
+fn spawn_builder(exe: &Path, args: &[OsString], start: &Start) -> io::Result<Child> {
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    child_start(&mut cmd, start, None)?;
     let _spawning = spawning();
     cmd.spawn()
 }
 
 /// `exe` with `args`, `listener` as its fd 3; the parent's copy closes on return.
-fn spawn(exe: &Path, args: &[OsString], listener: StdUnixListener) -> io::Result<Child> {
+fn spawn(
+    exe: &Path,
+    args: &[OsString],
+    listener: StdUnixListener,
+    start: &Start,
+) -> io::Result<Child> {
     // A dup2 onto its own number would keep close-on-exec, so fd 3 itself is never handed over.
     let listener = match listener.as_raw_fd() == WORKER_SOCKET_FD {
         true => listener.try_clone()?,
         false => listener,
     };
-    let fd = listener.as_raw_fd();
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null());
-    // SAFETY: the closure runs dup2 alone, which is async-signal-safe, and fd 3 belongs to no
-    // one in the child.
-    unsafe {
-        cmd.pre_exec(move || sys::dup_onto(fd, WORKER_SOCKET_FD));
-    }
+    child_start(&mut cmd, start, Some(listener.as_raw_fd()))?;
     let _spawning = spawning();
     cmd.spawn()
 }
 
-/// `path` as a real folder of `mode`, made if missing.
-fn folder(path: &Path, mode: u32) -> Result<(), String> {
+/// The child's steps before its exec: its cgroup, its uid, its end with the supervisor's
+/// spawner thread, `no_new_privs`, and `socket` as fd 3.
+#[cfg(target_os = "linux")]
+fn child_start(cmd: &mut Command, start: &Start, socket: Option<i32>) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let procs = start.cgroup.as_ref();
+    let procs = procs
+        .map(|p| std::ffi::CString::new(p.as_os_str().as_bytes()))
+        .transpose()?;
+    let (uid, parent) = (start.uid, std::process::id());
+    // SAFETY: the closure makes async-signal-safe calls only (open, write, close, setgroups,
+    // setresgid, setresuid, prctl, getppid, _exit, dup2), on memory made before the fork; fd 3
+    // belongs to no one in the child.
+    unsafe {
+        cmd.pre_exec(move || {
+            if let Some(procs) = &procs {
+                crate::cgroup::enter(procs)?;
+            }
+            if let Some(uid) = uid {
+                crate::confine::drop_to(uid)?;
+            }
+            crate::confine::die_with(parent)?;
+            if uid.is_some() {
+                crate::confine::no_new_privs()?;
+            }
+            match socket {
+                Some(fd) => sys::dup_onto(fd, WORKER_SOCKET_FD),
+                None => Ok(()),
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn child_start(cmd: &mut Command, _start: &Start, socket: Option<i32>) -> io::Result<()> {
+    if let Some(fd) = socket {
+        // SAFETY: the closure runs dup2 alone, which is async-signal-safe, and fd 3 belongs to no
+        // one in the child.
+        unsafe {
+            cmd.pre_exec(move || sys::dup_onto(fd, WORKER_SOCKET_FD));
+        }
+    }
+    Ok(())
+}
+
+/// `path` as a real folder of `mode` and of uid `owner`, made if missing. A folder of another
+/// uid is refused: another uid could have made it to read what goes in.
+fn folder(path: &Path, mode: u32, owner: u32) -> Result<(), StartError> {
+    let failed = |e: String| StartError::Failed(e);
     match fs::DirBuilder::new().mode(mode & 0o777).create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("cannot make {}: {e}", path.display())),
+        Err(e) => return Err(failed(format!("cannot make {}: {e}", path.display()))),
     }
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| failed(format!("{}: {e}", path.display())))?;
     if !meta.is_dir() {
-        return Err(format!("{} is not a folder", path.display()));
+        return Err(StartError::Refused(format!(
+            "{} is not a folder",
+            path.display()
+        )));
+    }
+    if meta.uid() != owner {
+        return Err(StartError::Refused(format!(
+            "{} is a folder of uid {}; the supervisor needs its own, of uid {owner}",
+            path.display(),
+            meta.uid()
+        )));
     }
     if meta.permissions().mode() & 0o7777 != mode {
         fs::set_permissions(path, Permissions::from_mode(mode))
-            .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
+            .map_err(|e| failed(format!("cannot set the mode of {}: {e}", path.display())))?;
     }
     Ok(())
+}
+
+/// The refusals of a start that would not confine as the config says: with `confine = true`, a
+/// supervisor that is not uid 0 or a kernel without landlock ABI 4; with `confine = false` on
+/// Linux, no `allow_unconfined`.
+fn check_confinement(s: &SandboxesConfig) -> Result<(), StartError> {
+    let refused = |why: String| Err(StartError::Refused(why));
+    match (s.confine, cfg!(target_os = "linux")) {
+        (true, false) => refused("[sandboxes] confine = true needs Linux; set it false".into()),
+        (true, true) => {
+            let uid = sys::euid();
+            if uid != 0 {
+                return refused(format!(
+                    "[sandboxes] confine = true needs the supervisor to run as uid 0, not {uid}: \
+                     it starts each worker as a uid of its own"
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            crate::confine::check_abi().map_err(StartError::Refused)?;
+            Ok(())
+        }
+        (false, true) if !s.allow_unconfined => refused(
+            "[sandboxes] confine = false on Linux needs allow_unconfined = true: the workers \
+             would run as the supervisor's uid, with no landlock and no seccomp"
+                .into(),
+        ),
+        (false, true) => {
+            eprintln!("wasmkernel-server: warning: {UNCONFINED}");
+            Ok(())
+        }
+        (false, false) => Ok(()),
+    }
 }
 
 /// With confinement each worker runs as its own uid, which the pod's user namespace must map.
@@ -500,12 +654,19 @@ pub struct Supervisor {
     /// `<state_dir>/shared`: the kernel cache and the bases that workers read.
     shared_dir: PathBuf,
     builds: Arc<Builds>,
+    /// Each worker and builder runs as a uid of its own.
+    confined: bool,
+    /// The builders' uid, whose files an install takes: `first_uid - 1`, or this process's.
+    builder_uid: u32,
+    /// The workers' cgroups, when the pod's cgroup is delegated.
+    cgroups: Option<Cgroups>,
 }
 
 impl Supervisor {
     /// The supervisor of the sandboxes config at `config`, whose workers and builders run `exe`.
-    /// It makes `<state_dir>/workers` and `builds` (mode 1733: others may make a folder there,
-    /// not list it) and `run` (0700, the workers' sockets), and compiles the kernel cache in
+    /// It refuses a start that would not confine as the config says, then makes
+    /// `<state_dir>/workers` and `builds` (mode 1733: others may make a folder there, not list
+    /// it) and `run` (0700, the workers' sockets), all its own, and compiles the kernel cache in
     /// `shared/cache`: a kernel of the config's own set that does not compile fails the start.
     pub fn new(config: &Path, exe: PathBuf) -> Result<Arc<Supervisor>, StartError> {
         let failed = |e: String| StartError::Failed(e);
@@ -514,21 +675,35 @@ impl Supervisor {
         let Some(sandboxes) = cfg.sandboxes.clone() else {
             return Err(failed("sandboxes mode needs [sandboxes]".into()));
         };
+        check_confinement(&sandboxes)?;
         let secret = config::read_secret(&sandboxes.internal_secret_file)
             .map_err(|e| failed(e.to_string()))?;
-        if sandboxes.confine {
+        let confined = sandboxes.confine;
+        if confined {
             check_uid_map(sandboxes.first_uid, sandboxes.uid_count)?;
         }
-        let state_dir = &cfg.state_dir;
+        let (state_dir, me) = (&cfg.state_dir, sys::euid());
         fs::create_dir_all(state_dir)
             .map_err(|e| failed(format!("cannot make {}: {e}", state_dir.display())))?;
-        folder(&state_dir.join("workers"), 0o1733).map_err(failed)?;
-        folder(&state_dir.join("builds"), 0o1733).map_err(failed)?;
-        folder(&state_dir.join("run"), 0o700).map_err(failed)?;
+        folder(&state_dir.join("workers"), 0o1733, me)?;
+        folder(&state_dir.join("builds"), 0o1733, me)?;
+        folder(&state_dir.join("run"), 0o700, me)?;
         let uids =
             Uids::load(state_dir, sandboxes.first_uid, sandboxes.uid_count).map_err(failed)?;
+        uids.check_range().map_err(StartError::Refused)?;
         let shared_dir = bases::shared_dir(state_dir);
         bases::precompile(&cfg, &shared_dir).map_err(failed)?;
+        let cgroups = match confined.then(Cgroups::find) {
+            Some(Ok(cgroups)) => Some(cgroups),
+            Some(Err(why)) => {
+                eprintln!(
+                    "wasmkernel-server: no delegated cgroup; plan caps and pod limits bound the \
+                     workers ({why})"
+                );
+                None
+            }
+            None => None,
+        };
         let shared = Arc::new(Shared {
             table: Mutex::new(Table::default()),
             exits: watch::Sender::new(0),
@@ -536,8 +711,6 @@ impl Supervisor {
         let spawner = Spawner::start(exe, shared.clone())
             .map_err(|e| failed(format!("no spawner thread: {e}")))?;
         Ok(Arc::new(Supervisor {
-            cfg,
-            config: config.to_path_buf(),
             secret: Sha256::digest(secret.as_bytes()).into(),
             boot: names::random_hex(8),
             synced: AtomicBool::new(false),
@@ -547,6 +720,15 @@ impl Supervisor {
             spawner,
             shared_dir,
             builds: Arc::new(Builds::default()),
+            confined,
+            builder_uid: if confined {
+                sandboxes.first_uid - 1
+            } else {
+                me
+            },
+            cgroups,
+            cfg,
+            config: config.to_path_buf(),
         }))
     }
 
@@ -617,7 +799,12 @@ impl Supervisor {
     /// The worker of `account` for one call, started if there is none. `stale` is a start whose
     /// worker a call found gone. Before a start the account's last process ends (one gone stale,
     /// one leaving, or one whose start was cut off), as the next one uses its folder.
-    async fn worker(&self, account: &str, stale: Option<u64>) -> Result<Picked<'_>, ServiceError> {
+    async fn worker(
+        &self,
+        account: &str,
+        plan: Option<&str>,
+        stale: Option<u64>,
+    ) -> Result<Picked<'_>, ServiceError> {
         let gate = self.gate(account);
         let _starting = gate.lock().await;
         let holder = {
@@ -638,7 +825,7 @@ impl Supervisor {
                 "the worker of account {account} (pid {pid}) did not end"
             )));
         }
-        let worker = self.start(account).await?;
+        let worker = self.start(account, plan).await?;
         Ok(self.picked(account, worker))
     }
 
@@ -652,7 +839,8 @@ impl Supervisor {
 
     /// A new worker of `account`, under its gate: spawned, its first answer, then each list of
     /// the account, before any call reaches it. It counts the call that started it in flight.
-    async fn start(&self, account: &str) -> Result<Worker, ServiceError> {
+    /// Its cgroup, if the pod has them, gets the caps of `plan`, the plan of that call.
+    async fn start(&self, account: &str, plan: Option<&str>) -> Result<Worker, ServiceError> {
         if self.table().stopping {
             return Err(ServiceError::ServerFull(
                 "the sandboxes are stopping".into(),
@@ -689,9 +877,12 @@ impl Supervisor {
             "--socket-fd".into(),
             WORKER_SOCKET_FD.to_string().into(),
         ];
+        let start = self
+            .child(uid, account, plan)
+            .map_err(|e| not_started(format!("its cgroup: {e}")))?;
         let spawned = self
             .spawner
-            .spawn(account, args, listener)
+            .spawn(account, args, listener, start)
             .await
             .map_err(|e| not_started(e.to_string()))?;
         let pid = spawned.pid;
@@ -720,6 +911,38 @@ impl Supervisor {
         state.workers.insert(account.to_string(), worker.clone());
         spawned.claim();
         Ok(worker)
+    }
+
+    /// How the worker of `account`, of `uid`, starts: as `uid` when the pod confines, in its
+    /// cgroup with the caps of `plan` when the pod has them; a plan not in `[plans]` gets the
+    /// server's.
+    fn child(&self, uid: u32, account: &str, plan: Option<&str>) -> io::Result<Start> {
+        if !self.confined && cfg!(target_os = "linux") {
+            eprintln!(
+                "wasmkernel-server: warning: the worker of account {account} runs unconfined"
+            );
+        }
+        let cgroup = match &self.cgroups {
+            Some(cgroups) => {
+                let (memory, cpus) = match plan.and_then(|p| self.cfg.plans.get(p)) {
+                    Some(p) => cgroup::limits(p.max_memory_mib, p.max_cpus, p.max_live),
+                    None => {
+                        eprintln!(
+                            "wasmkernel-server: the plan {plan:?} of account {account} is not in \
+                             [plans]: its worker's cgroup gets the server's caps"
+                        );
+                        let server = &self.cfg.server;
+                        cgroup::limits(server.max_memory_mib, server.max_cpus, 1)
+                    }
+                };
+                Some(cgroups.prepare(uid, memory, cpus)?)
+            }
+            None => None,
+        };
+        Ok(Start {
+            uid: self.confined.then_some(uid),
+            cgroup,
+        })
     }
 
     /// A new worker's first answer, then every list of its account.
@@ -865,7 +1088,7 @@ impl Supervisor {
         let failed = |why: String| {
             ServiceError::Internal(format!("the base of profile {}: {why}", key.id()))
         };
-        let out = bases::build_dir(&self.cfg.state_dir, key);
+        let out = bases::build_dir(&self.cfg.state_dir, self.builder_uid, key);
         let args: Vec<OsString> = vec![
             "builder".into(),
             "--config".into(),
@@ -875,9 +1098,13 @@ impl Supervisor {
             "--out".into(),
             out.clone().into(),
         ];
+        let start = Start {
+            uid: self.confined.then_some(self.builder_uid),
+            cgroup: None,
+        };
         let mut builder = self
             .spawner
-            .build(args)
+            .build(args, start)
             .await
             .map_err(|e| failed(format!("no builder: {e}")))?;
         let stdout = builder.stdout.take();
@@ -893,9 +1120,10 @@ impl Supervisor {
                     self.builds.clone(),
                     profiles::shared_bases(&self.shared_dir),
                 );
+                let (from, owner) = (self.cfg.state_dir.join("builds"), self.builder_uid);
                 let installed = tokio::task::spawn_blocking(move || {
                     let _one = lock(&builds.installing);
-                    bases::install(&out, &bases)
+                    bases::install(&from, &out, &bases, owner)
                 })
                 .await
                 .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
@@ -946,9 +1174,10 @@ impl Supervisor {
         body: Body,
     ) -> Result<Response, ServiceError> {
         let account = account_of(headers)?;
+        let plan = headers.get(PLAN_HEADER).and_then(|v| v.to_str().ok());
         let mut stale = None;
         let (picked, stream) = loop {
-            let picked = self.worker(&account, stale).await?;
+            let picked = self.worker(&account, plan, stale).await?;
             match connect(&picked.worker.socket).await {
                 Ok(stream) => break (picked, stream),
                 Err(_) if stale.is_none() => stale = Some(picked.worker.start),
@@ -1433,6 +1662,7 @@ mod tests {
             account: "a".into(),
             args: vec!["30".into()],
             listener: StdUnixListener::bind(dir.join(format!("{n}.sock"))).unwrap(),
+            start: Start::default(),
             orders: orders.clone(),
             done,
         };
@@ -1454,6 +1684,33 @@ mod tests {
         drop(orders);
         thread.join().unwrap();
         assert!(lock(&shared.table).holders.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_of_another_owner_or_mode_is_refused() {
+        let dir = std::env::temp_dir().join(format!("wks-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let me = sys::euid();
+        folder(&dir, 0o700, me).unwrap();
+        folder(&dir, 0o700, me).unwrap();
+        // A run/ that another uid made: refused, whatever its mode.
+        let e = folder(&dir, 0o700, me + 1).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "{} is a folder of uid {me}; the supervisor needs its own, of uid {}",
+                dir.display(),
+                me + 1
+            )
+        );
+        let link = dir.with_extension("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let e = folder(&link, 0o700, me).unwrap_err().to_string();
+        assert!(e.ends_with("is not a folder"), "{e}");
+        let _ = fs::remove_file(&link);
         let _ = fs::remove_dir_all(&dir);
     }
 

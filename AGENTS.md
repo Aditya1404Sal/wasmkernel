@@ -65,7 +65,7 @@ integrations/
 | `wasmkernel` | wasmtime, libc, wasmkernel-lane, sha2, flate2, serde_json, ureq (rustls), mio, tungstenite, rustls, webpki-roots, zstd (optional) | tokio, async-std, smol, futures-executor, any wash or wasmcloud crate |
 | `wasmkernel-sandbox` | `wasmkernel` (feature `zstd`), `tracing` (features `std`, `log`), serde_json, sha2, flate2 | the same |
 | `wasmkernel-wit` | `wasmkernel-sandbox`, wasmtime (`component-model`, `component-model-async`), tokio (`rt`, `sync`) | any wash or wasmcloud crate |
-| `wasmkernel-server` | `wasmkernel-sandbox`, tokio (`rt-multi-thread`, `macros`, `signal`, `time`, `net`), axum, hyper (`client`, `http1`), hyper-util (`tokio`), serde, serde_json, toml, sha2, getrandom, ring, ureq (rustls), httparse, tar (no default features), tokio-rustls (no default features; `ring`, `tls12`, `logging`) | any wash or wasmcloud crate |
+| `wasmkernel-server` | `wasmkernel-sandbox`, tokio (`rt-multi-thread`, `macros`, `signal`, `time`, `net`), axum, hyper (`client`, `http1`), hyper-util (`tokio`), serde, serde_json, toml, sha2, getrandom, ring, ureq (rustls), httparse, tar (no default features), tokio-rustls (no default features; `ring`, `tls12`, `logging`), libc (Unix), landlock and seccompiler (Linux) | any wash or wasmcloud crate |
 | `wasmkernel-guest` | wit-bindgen 0.60 (`async-spawn`, `inter-task-wakeup`), futures | |
 | `wasmkernel-lane` | libc | any wasmtime type, any other crate, a non-MIT dependency |
 
@@ -2853,6 +2853,17 @@ cargo +stable test --workspace --exclude wasmkernel-guest --all-features -- --sh
 # alone, 3 times, once the 1-minute load average is under 4:
 cargo +stable test -p wasmkernel-lane --test engine -- a_ring_round_trip_costs_about_half_an_exit --exact --nocapture
 ```
+
+For a change to the server's supervisor, workers, builders or confinement, also run on Linux
+(`deploy/linux-test.sh` runs a command in a `rust` container, as root): the confinement tests
+`sh deploy/linux-test.sh cargo test --release -p wasmkernel-server --test confine -- --ignored
+--test-threads=1`. Then build the test binaries with `cargo test --release -p wasmkernel-server
+--no-run` and run the binaries of `tests/workers.rs`, `tests/bases.rs` and `tests/confine.rs`
+(the last with `--ignored`) through `sh deploy/linux-test.sh --pod`, with
+`WASMKERNEL_TEST_CONFINE=1`. The `--pod` mode keeps only the `SETUID` and `SETGID`
+capabilities and Docker's default seccomp profile, as a pod does. `KERNELS=<folder of kernel
+sets>` mounts the sets and sets `WASMKERNEL_TEST_SET`. Without `WASMKERNEL_TEST_CONFINE=1` the
+suites run unconfined (`confine = false`, `allow_unconfined = true`), as CI's non-root run does.
 
 The second-to-last test line runs the `wall_` vector tests of `wasmkernel-lane`
 (see "Wall proof"). For a change to `proofs/wall/`, or to code its vectors

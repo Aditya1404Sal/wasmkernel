@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use axum::http::HeaderValue;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasmkernel_sandbox::StateView;
@@ -20,9 +21,9 @@ use crate::guest_http::{HttpAnswer, HttpCall};
 use crate::internal::{
     self, ACCOUNT_HEADER, BOOT_HEADER, BootAnswer, BytesAnswer, CALL_HEADER, ENTRIES_HEADER, Empty,
     ErrorAnswer, ForkCall, GetArchiveCall, HostCall, HttpAnswerWire, HttpCallWire,
-    INTERNAL_ANSWER_LIMIT, On, OnPath, PutArchiveCall, RunCall, RunRequestWire, RunResultWire,
-    SECRET_HEADER, SetEgressCall, StartAnswer, StartedWire, StatesAnswer, StatesCall, SyncedCall,
-    UnpackAnswer,
+    INTERNAL_ANSWER_LIMIT, On, OnPath, PLAN_HEADER, PutArchiveCall, RunCall, RunRequestWire,
+    RunResultWire, SECRET_HEADER, SetEgressCall, StartAnswer, StartedWire, StatesAnswer,
+    StatesCall, SyncedCall, UnpackAnswer,
 };
 use crate::machines::{Machines, Place, Started};
 use crate::service::{RunRequest, RunResult, ServiceError};
@@ -43,6 +44,22 @@ enum Sent<'a> {
     Json(Vec<u8>),
     /// Bytes as the body, the other arguments in `X-Wasmkernel-Call`.
     Raw(String, &'a [u8]),
+}
+
+/// Whose a call is: the owner key, and the plan of the entry when the call is on one.
+#[derive(Clone, Copy)]
+struct Owner<'a> {
+    key: &'a str,
+    plan: Option<&'a str>,
+}
+
+impl<'a> Owner<'a> {
+    fn of(at: &'a Place) -> Option<Owner<'a>> {
+        Some(Owner {
+            key: &at.owner_key,
+            plan: Some(&at.plan),
+        })
+    }
 }
 
 /// A successful answer's body and its entries header.
@@ -80,12 +97,12 @@ impl RemoteMachines {
         }
     }
 
-    /// One call of `method` on `host` within `time`, for the owner `owner_key` when it has one.
+    /// One call of `method` on `host` within `time`, for `owner` when it has one.
     fn send(
         &self,
         host: &str,
         method: &str,
-        owner_key: Option<&str>,
+        owner: Option<Owner<'_>>,
         sent: Sent<'_>,
         time: Duration,
     ) -> Result<Answer, ServiceError> {
@@ -102,8 +119,12 @@ impl RemoteMachines {
             .timeout_global(Some(time))
             .build()
             .header(SECRET_HEADER, &self.secret);
-        if let Some(owner_key) = owner_key {
-            req = req.header(ACCOUNT_HEADER, caller::split_owner_key(owner_key).0);
+        if let Some(owner) = owner {
+            req = req.header(ACCOUNT_HEADER, caller::split_owner_key(owner.key).0);
+            // A plan id that a header cannot carry is left out: the pod gives the server's caps.
+            if let Some(plan) = owner.plan.filter(|p| HeaderValue::from_str(p).is_ok()) {
+                req = req.header(PLAN_HEADER, plan);
+            }
         }
         let sent = match sent {
             Sent::Json(body) => req
@@ -162,13 +183,13 @@ impl RemoteMachines {
         &self,
         host: &str,
         method: &str,
-        owner_key: Option<&str>,
+        owner: Option<Owner<'_>>,
         args: &A,
         time: Duration,
     ) -> Result<R, ServiceError> {
         let body = serde_json::to_vec(args)
             .map_err(|e| ServiceError::Internal(format!("a call did not serialize: {e}")))?;
-        let answer = self.send(host, method, owner_key, Sent::Json(body), time)?;
+        let answer = self.send(host, method, owner, Sent::Json(body), time)?;
         serde_json::from_slice(&answer.body).map_err(|e| {
             ServiceError::Internal(format!("the sandbox host {host} gave a bad answer: {e}"))
         })
@@ -219,7 +240,7 @@ impl Machines for RemoteMachines {
     }
 
     fn start(&self, at: &Place, name: &str) -> Result<Started, ServiceError> {
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let call = on(at, name, false);
         let a: StartAnswer = self.json(&at.host, "start", owner, &call, BASE_BUILD_TIME)?;
         Ok(match a.started {
@@ -241,7 +262,7 @@ impl Machines for RemoteMachines {
             req: RunRequestWire::from(&req),
             limit,
         };
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let time = limit.saturating_add(RUN_MARGIN);
         let a: RunResultWire = self.json(&at.host, "run", owner, &call, time)?;
         a.decode()
@@ -260,7 +281,7 @@ impl Machines for RemoteMachines {
             path: path.to_string(),
         };
         let sent = Sent::Raw(internal::ascii_json(&call), bytes);
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         self.send(&at.host, "write_file", owner, sent, CALL_TIME)?;
         Ok(())
     }
@@ -278,7 +299,7 @@ impl Machines for RemoteMachines {
         };
         let body = serde_json::to_vec(&call)
             .map_err(|e| ServiceError::Internal(format!("a call did not serialize: {e}")))?;
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let answer = self.send(&at.host, "read_file", owner, Sent::Json(body), CALL_TIME)?;
         Ok(answer.body)
     }
@@ -288,13 +309,13 @@ impl Machines for RemoteMachines {
             on: on(at, name, kept),
             child: child.to_string(),
         };
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let _: Empty = self.json(&at.host, "fork", owner, &call, BASE_BUILD_TIME)?;
         Ok(())
     }
 
     fn save(&self, at: &Place, name: &str, kept: bool) -> Result<u64, ServiceError> {
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let call = on(at, name, kept);
         let a: BytesAnswer = self.json(&at.host, "save", owner, &call, BASE_BUILD_TIME)?;
         Ok(a.bytes)
@@ -310,7 +331,7 @@ impl Machines for RemoteMachines {
     ) -> Result<HttpAnswer, ServiceError> {
         let time = call.timeout.saturating_add(HTTP_MARGIN);
         let wire = HttpCallWire::new(on(at, name, kept), &call);
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let a: HttpAnswerWire = self.json(&at.host, "http", owner, &wire, time)?;
         a.decode()
     }
@@ -332,7 +353,7 @@ impl Machines for RemoteMachines {
             limit,
         };
         let sent = Sent::Raw(internal::ascii_json(&call), tar);
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let time = limit.saturating_add(ARCHIVE_MARGIN);
         let answer = self.send(&at.host, "put_archive", owner, sent, time)?;
         let a: UnpackAnswer = serde_json::from_slice(&answer.body).map_err(|e| {
@@ -359,7 +380,7 @@ impl Machines for RemoteMachines {
         };
         let body = serde_json::to_vec(&call)
             .map_err(|e| ServiceError::Internal(format!("a call did not serialize: {e}")))?;
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let time = limit.saturating_add(ARCHIVE_MARGIN);
         let answer = self.send(&at.host, "get_archive", owner, Sent::Json(body), time)?;
         let entries = answer.entries.ok_or_else(|| {
@@ -372,7 +393,7 @@ impl Machines for RemoteMachines {
     }
 
     fn end(&self, at: &Place, name: &str) -> Result<(), ServiceError> {
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let call = on(at, name, false);
         let _: Empty = self.json(&at.host, "end", owner, &call, CALL_TIME)?;
         Ok(())
@@ -385,7 +406,7 @@ impl Machines for RemoteMachines {
             at: at.into(),
             names: names.to_vec(),
         };
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let answered: Result<StatesAnswer, _> =
             self.json(&at.host, "states", owner, &call, CALL_TIME);
         match answered {
@@ -410,7 +431,7 @@ impl Machines for RemoteMachines {
     }
 
     fn kept_bytes(&self, at: &Place, name: &str) -> Result<u64, ServiceError> {
-        let owner = Some(at.owner_key.as_str());
+        let owner = Owner::of(at);
         let call = on(at, name, false);
         let a: BytesAnswer = self.json(&at.host, "kept_bytes", owner, &call, CALL_TIME)?;
         Ok(a.bytes)
@@ -428,7 +449,11 @@ impl Machines for RemoteMachines {
             network,
             hosts: hosts.to_vec(),
         };
-        let _: Empty = self.json(host, "set_egress", Some(owner_key), &call, CALL_TIME)?;
+        let owner = Owner {
+            key: owner_key,
+            plan: None,
+        };
+        let _: Empty = self.json(host, "set_egress", Some(owner), &call, CALL_TIME)?;
         Ok(())
     }
 
@@ -439,4 +464,66 @@ impl Machines for RemoteMachines {
     fn save_running_kept(&self, _kept: &[(Place, String)]) {}
 
     fn shutdown(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiles::{CpuEngine, ProfileKey};
+    use std::io::{Read, Write};
+
+    /// The head of the one request that `call` sends to a host that answers 500.
+    fn head_of(call: impl FnOnce(&RemoteMachines)) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let taken = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (mut head, mut byte) = (Vec::new(), [0u8]);
+            while !head.ends_with(b"\r\n\r\n") {
+                s.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let answer = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n";
+            s.write_all(answer.as_bytes()).unwrap();
+            String::from_utf8(head).unwrap().to_lowercase()
+        });
+        call(&RemoteMachines::new(
+            BTreeMap::from([("h".into(), url)]),
+            "s".into(),
+        ));
+        taken.join().unwrap()
+    }
+
+    #[test]
+    fn a_call_on_an_entry_names_its_plan_and_a_list_names_none() {
+        let mut at = Place {
+            host: "h".into(),
+            profile: ProfileKey {
+                template: "minimal".into(),
+                cpus: 2,
+                memory_mib: 512,
+                disk_mib: 1024,
+                kernel_set: "q".into(),
+                cpu_engine: CpuEngine::Default,
+            },
+            owner_key: "acct:env".into(),
+            plan: "dev".into(),
+        };
+        let head = head_of(|r| drop(r.kept_bytes(&at, "k")));
+        assert!(
+            head.contains("\r\nx-wasmkernel-account: acct\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("\r\nx-wasmkernel-plan: dev\r\n"), "{head}");
+        let head = head_of(|r| drop(r.set_egress("h", "acct:env", Network::Open, &[])));
+        assert!(
+            head.contains("\r\nx-wasmkernel-account: acct\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains("x-wasmkernel-plan"), "{head}");
+        // A plan id that a header cannot carry is left out.
+        at.plan = "a\nb".into();
+        let head = head_of(|r| drop(r.kept_bytes(&at, "k")));
+        assert!(!head.contains("x-wasmkernel-plan"), "{head}");
+    }
 }

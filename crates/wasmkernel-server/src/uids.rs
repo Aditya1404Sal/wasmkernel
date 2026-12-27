@@ -54,6 +54,28 @@ impl Uids {
         })
     }
 
+    /// The refusal of a range that leaves out a uid already given: that account's new uid could
+    /// not read its folder, which is the old uid's (mode 0700), so its kept sandboxes would be lost.
+    pub fn check_range(&self) -> Result<(), String> {
+        let last = u64::from(self.first) + u64::from(self.count) - 1;
+        let given = lock(&self.given);
+        let mut outside = given
+            .iter()
+            .filter(|(_, uid)| !(u64::from(self.first)..=last).contains(&u64::from(**uid)));
+        let Some((account, uid)) = outside.next() else {
+            return Ok(());
+        };
+        Err(format!(
+            "{} gives {} account(s) a uid outside first_uid = {}, uid_count = {} (account \
+             {account} has uid {uid}); a new uid could not read the old folder, so move those \
+             accounts before the range is narrowed",
+            self.path.display(),
+            outside.count() + 1,
+            self.first,
+            self.count
+        ))
+    }
+
     /// The uid of `account`: its own, else the lowest free one of the range, saved before it is
     /// given. With none free, `ServerFull`.
     pub fn of(&self, account: &str) -> Result<u32, ServiceError> {
@@ -176,6 +198,33 @@ mod tests {
         fs::write(d.join(FILE), "[1]").unwrap();
         let e = Uids::load(&d, 10_000, 5).err().unwrap();
         assert!(e.contains("is not a map of accounts to uids"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_range_that_leaves_out_a_stored_uid_is_refused() {
+        let d = dir("narrow");
+        fs::write(d.join(FILE), r#"{"a": 10000, "z": 10009, "y": 10004}"#).unwrap();
+        let wide = Uids::load(&d, 10_000, 10).unwrap();
+        assert_eq!(wide.check_range(), Ok(()));
+        let narrow = Uids::load(&d, 10_000, 4).unwrap();
+        let e = narrow.check_range().unwrap_err();
+        assert_eq!(
+            e,
+            format!(
+                "{} gives 2 account(s) a uid outside first_uid = 10000, uid_count = 4 (account \
+                 y has uid 10004); a new uid could not read the old folder, so move those \
+                 accounts before the range is narrowed",
+                d.join(FILE).display()
+            )
+        );
+        let above = Uids::load(&d, 10_001, 20).unwrap();
+        assert!(
+            above
+                .check_range()
+                .unwrap_err()
+                .contains("(account a has uid 10000)")
+        );
         let _ = fs::remove_dir_all(&d);
     }
 

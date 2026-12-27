@@ -3,15 +3,19 @@
 
 //! The pod's shared kernel cache and bases, in `<state_dir>/shared/`. The supervisor compiles
 //! the cache (`cache/`) before any guest code runs. A builder process (`wasmkernel-server
-//! builder`) builds a profile's base in a folder of its own, `<state_dir>/builds/<profile id>/`,
-//! and the supervisor installs a copy of each file into `bases/`, its own, mode 0644. Workers
-//! only read both, and nothing is ever chowned.
+//! builder`, as the builders' uid when the pod confines) builds a profile's base in a folder of
+//! its own, `<state_dir>/builds/<builder uid>/<profile id>/`, and the supervisor installs a copy
+//! of each file into `bases/`, its own, mode 0644: only the builder's own regular files, opened
+//! without following a link. Workers only read both, and nothing is ever chowned.
 
 use std::collections::HashMap;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, FileTimes, Permissions};
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -47,9 +51,12 @@ pub fn shared_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("shared")
 }
 
-/// The builder's own folder for the base of `key`.
-pub fn build_dir(state_dir: &Path, key: &ProfileKey) -> PathBuf {
-    state_dir.join("builds").join(key.id())
+/// The folder of the base of `key` that a builder of `uid` builds.
+pub fn build_dir(state_dir: &Path, uid: u32, key: &ProfileKey) -> PathBuf {
+    state_dir
+        .join("builds")
+        .join(uid.to_string())
+        .join(key.id())
 }
 
 /// The profile of a warm template: the default settings, with the config's kernel set.
@@ -121,15 +128,23 @@ pub enum Report {
 }
 
 /// `wasmkernel-server builder`: unless the shared bases have it, the base of `args.profile` is
-/// built in `args.out`; then the report. A built folder is removed once stdin closes (the
-/// supervisor has its copy), any other at once. The exit code: 0, or 1 after a failure.
+/// built in `args.out`, which it holds from its start, confined to it when the pod confines;
+/// then the report. A built folder is removed once stdin closes (the supervisor has its copy),
+/// any other at once. The exit code: 0, or 1 after a failure.
 pub fn builder(args: &BuilderArgs) -> u8 {
-    let report = build_in(args).unwrap_or_else(|message| Report::Failed {
-        no_space: message.contains(ENOSPC_TEXT) || message.contains(ENOSPC_WORDS),
-        message,
-    });
-    if report != Report::Built {
-        let _ = fs::remove_dir_all(&args.out);
+    let mut held = None;
+    let report = ready(args)
+        .and_then(|(cfg, own)| {
+            held = Some(own);
+            build_in(args, &cfg)
+        })
+        .unwrap_or_else(|message| Report::Failed {
+            no_space: message.contains(ENOSPC_TEXT) || message.contains(ENOSPC_WORDS),
+            message,
+        });
+    // A folder held by another builder is not this one's to remove.
+    if report != Report::Built && held.is_some() {
+        remove_build_folder(&args.out);
     }
     let line = serde_json::to_string(&report).unwrap_or_default();
     let mut out = io::stdout().lock();
@@ -137,17 +152,40 @@ pub fn builder(args: &BuilderArgs) -> u8 {
     drop(out);
     if report == Report::Built {
         let _ = io::stdin().read_to_end(&mut Vec::new());
-        let _ = fs::remove_dir_all(&args.out);
+        remove_build_folder(&args.out);
     }
+    drop(held);
     match (&report, told) {
         (Report::Failed { .. }, _) | (_, Err(_)) => 1,
         _ => 0,
     }
 }
 
-/// The builder's work, before its report.
-fn build_in(args: &BuilderArgs) -> Result<Report, String> {
+/// The builder's config, its folder (held), and its confinement, before any build.
+fn ready(args: &BuilderArgs) -> Result<(ServerConfig, File), String> {
     let cfg = ServerConfig::load_for(&args.config, Mode::Sandboxes).map_err(|e| e.to_string())?;
+    let own = own_build_folder(&args.out)?;
+    let confine = cfg.sandboxes.as_ref().is_some_and(|s| s.confine);
+    #[cfg(target_os = "linux")]
+    crate::worker::confined(confine, || crate::confine::Rules::builder(&cfg, &args.out))?;
+    #[cfg(not(target_os = "linux"))]
+    crate::worker::confined(confine)?;
+    Ok((cfg, own))
+}
+
+fn remove_build_folder(out: &Path) {
+    if let Err(e) = fs::remove_dir_all(out)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "wasmkernel-server: warning: the build folder {} was not removed: {e}",
+            out.display()
+        );
+    }
+}
+
+/// The builder's work in its folder, before its report.
+fn build_in(args: &BuilderArgs, cfg: &ServerConfig) -> Result<Report, String> {
     let shared = shared_dir(&cfg.state_dir);
     let config = |base_dir: PathBuf, build_base: bool| {
         let dirs = Dirs {
@@ -158,7 +196,7 @@ fn build_in(args: &BuilderArgs) -> Result<Report, String> {
         };
         // The base belongs to no owner: its egress reaches the mirrors only.
         let egress = egress::policy(Rule::new(EgressTable::new()), Refusals::new());
-        profiles::profile_config(&cfg, &args.profile, dirs, egress).map_err(|e| format!("{e:?}"))
+        profiles::profile_config(cfg, &args.profile, dirs, egress).map_err(|e| format!("{e:?}"))
     };
     let installed = Sandboxes::new(config(profiles::shared_bases(&shared), false)?)
         .map_err(|e| e.to_string())?;
@@ -169,7 +207,6 @@ fn build_in(args: &BuilderArgs) -> Result<Report, String> {
         Err(LibError::NoBase(_)) => {}
         Err(e) => return Err(e.to_string()),
     }
-    fresh_folder(&args.out)?;
     let sandboxes = Sandboxes::new(config(args.out.clone(), true)?).map_err(|e| e.to_string())?;
     let made = sandboxes.prepare();
     sandboxes.shutdown();
@@ -178,19 +215,66 @@ fn build_in(args: &BuilderArgs) -> Result<Report, String> {
     Ok(Report::Built)
 }
 
-/// Makes `dir` (0700), after the removal of a leftover of an earlier builder.
-fn fresh_folder(dir: &Path) -> Result<(), String> {
-    let cannot = |e: io::Error| format!("cannot make {}: {e}", dir.display());
-    match fs::symlink_metadata(dir) {
-        Ok(md) if md.is_dir() => fs::remove_dir_all(dir).map_err(cannot)?,
-        Ok(_) => return Err(format!("{} is there and not a folder", dir.display())),
+/// The builder's folder `out`, made fresh (mode 0700) and held, by a lock, until the builder
+/// ends. First each other folder beside it that no builder holds goes: a builder that was killed
+/// leaves its folder, of GiBs. Its parent, the builders' own folder, is made (0755) if missing.
+pub fn own_build_folder(out: &Path) -> Result<File, String> {
+    let at = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
+    let parent = out
+        .parent()
+        .ok_or_else(|| format!("{} has no parent", out.display()))?;
+    match fs::DirBuilder::new().mode(0o755).create(parent) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(at(parent, e)),
+        _ => {}
+    }
+    let held = folder_of(parent).map_err(|e| at(parent, e))?;
+    let meta = held.metadata().map_err(|e| at(parent, e))?;
+    // SAFETY: geteuid has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("{} is not this uid's", parent.display()));
+    }
+    if meta.mode() & 0o7777 != 0o755 {
+        fs::set_permissions(parent, Permissions::from_mode(0o755)).map_err(|e| at(parent, e))?;
+    }
+    // One builder at a time sweeps, or makes and locks its folder.
+    held.lock().map_err(|e| at(parent, e))?;
+    for entry in fs::read_dir(parent).map_err(|e| at(parent, e))? {
+        let path = entry.map_err(|e| at(parent, e))?.path();
+        if path.file_name() == out.file_name() {
+            continue;
+        }
+        if let Ok(stale) = folder_of(&path)
+            && stale.try_lock().is_ok()
+        {
+            remove_build_folder(&path);
+        }
+    }
+    match folder_of(out) {
+        Ok(left) if left.try_lock().is_err() => {
+            return Err(format!(
+                "another builder of this profile runs in {}",
+                out.display()
+            ));
+        }
+        Ok(_) => fs::remove_dir_all(out).map_err(|e| at(out, e))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(cannot(e)),
+        Err(_) => return Err(format!("{} is there and not a folder", out.display())),
     }
     fs::DirBuilder::new()
         .mode(0o700)
-        .create(dir)
-        .map_err(cannot)
+        .create(out)
+        .map_err(|e| at(out, e))?;
+    let own = folder_of(out).map_err(|e| at(out, e))?;
+    own.lock().map_err(|e| at(out, e))?;
+    Ok(own)
+}
+
+/// The folder `path` opened, not through a link.
+fn folder_of(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
 }
 
 /// Folders 0755 and files 0644 under `dir`, so that the supervisor, another uid without DAC
@@ -209,22 +293,32 @@ fn open_up(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Installs a copy of the base files a builder left in `built` into `bases`: owned by this
-/// process, mode 0644, each through a temporary name and a rename, the snapshot last. A base
-/// whose snapshot is there already stays as it is. A failure removes what it put there.
-pub fn install(built: &Path, bases: &Path) -> io::Result<()> {
+/// Installs a copy of the base files a builder of uid `owner` left in `built`, below the
+/// supervisor's own folder `builds`, into `bases`: owned by this process, mode 0644, each through
+/// a temporary name and a rename, the snapshot last. Each folder below `builds` and each file is
+/// opened without following a link and must be the builder's own (a folder, or a regular file),
+/// so a builder cannot have this process copy a file that only it can read. A base whose
+/// snapshot is there already stays as it is. A failure removes what it put there.
+pub fn install(builds: &Path, built: &Path, bases: &Path, owner: u32) -> io::Result<()> {
     if FAIL_BASE_INSTALL.fires(bases) {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
             format!("a test hook: no space left on device {ENOSPC_TEXT}"),
         ));
     }
-    let (from, to) = (built.join(BASE_FILES), bases.join(BASE_FILES));
-    let mut names: Vec<String> = fs::read_dir(&from)?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
+    let below = built.strip_prefix(builds).map_err(|_| {
+        io::Error::other(format!(
+            "{} is not below {}",
+            built.display(),
+            builds.display()
+        ))
+    })?;
+    let mut from = File::open(builds)?;
+    for name in below.components().chain(Path::new(BASE_FILES).components()) {
+        from = own_at(&from, name.as_os_str().as_ref(), true, owner)?;
+    }
+    let to = bases.join(BASE_FILES);
+    let mut names = names_in(&from)?;
     names.sort_by_key(|n| (n.ends_with(SNAPSHOT_SUFFIX), n.clone()));
     let Some(snapshot) = names.iter().find(|n| n.ends_with(SNAPSHOT_SUFFIX)) else {
         return Err(io::Error::other("the builder left no base snapshot"));
@@ -235,13 +329,17 @@ pub fn install(built: &Path, bases: &Path) -> io::Result<()> {
     let mut made = Vec::new();
     let mut put = Vec::new();
     let copied = (|| {
+        let files: Vec<File> = names
+            .iter()
+            .map(|name| own_at(&from, Path::new(name), false, owner))
+            .collect::<io::Result<_>>()?;
         for dir in [bases.to_path_buf(), bases.join("v1"), to.clone()] {
             if shared_folder(&dir)? {
                 made.push(dir);
             }
         }
-        for name in &names {
-            copy_in(&from.join(name), &to.join(name))?;
+        for (name, file) in names.iter().zip(&files) {
+            copy_in(file, &to.join(name))?;
             put.push(to.join(name));
         }
         Ok::<(), io::Error>(())
@@ -258,6 +356,92 @@ pub fn install(built: &Path, bases: &Path) -> io::Result<()> {
     File::open(&to)?.sync_all()
 }
 
+/// `name` in the folder `dir`, opened without following a link (and without waiting on a FIFO):
+/// a folder when `folder`, else a regular file, and of uid `owner`.
+fn own_at(dir: &File, name: &Path, folder: bool, owner: u32) -> io::Result<File> {
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", name.display()));
+    let c = CString::new(name.as_os_str().as_bytes()).map_err(|e| named(e.into()))?;
+    let kind = if folder { libc::O_DIRECTORY } else { 0 };
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | kind;
+    // SAFETY: an open folder and a NUL-terminated name; the new fd is owned by the File.
+    let file = match unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags) } {
+        -1 => return Err(named(io::Error::last_os_error())),
+        fd => unsafe { File::from_raw_fd(fd) },
+    };
+    let meta = file.metadata().map_err(named)?;
+    let (is, what) = match folder {
+        true => (meta.is_dir(), "folder"),
+        false => (meta.is_file(), "regular file"),
+    };
+    if !is || meta.uid() != owner {
+        return Err(io::Error::other(format!(
+            "{} is not a {what} of the builder: a {} of uid {}, not of uid {owner}",
+            name.display(),
+            if meta.is_dir() { "folder" } else { "file" },
+            meta.uid()
+        )));
+    }
+    Ok(file)
+}
+
+/// The names in the open folder `dir`, without `.` and `..`; macOS lists no folder by its fd path.
+fn names_in(dir: &File) -> io::Result<Vec<String>> {
+    // SAFETY: fdopendir owns the duplicate fd on success, and closedir closes it.
+    let fd = unsafe { libc::dup(dir.as_raw_fd()) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = unsafe { libc::fdopendir(fd) };
+    if stream.is_null() {
+        let e = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    let mut names = Vec::new();
+    let listed = loop {
+        clear_errno();
+        // SAFETY: an open stream; the entry stays valid until the next readdir.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            let e = io::Error::last_os_error();
+            break if e.raw_os_error() == Some(0) {
+                Ok(())
+            } else {
+                Err(e)
+            };
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            names.push(String::from_utf8_lossy(name).into_owned());
+        }
+    };
+    unsafe { libc::closedir(stream) };
+    listed.map(|()| names)
+}
+
+/// Sets errno to 0, which tells the end of a folder from a failed `readdir`.
+fn clear_errno() {
+    // SAFETY: errno is the calling thread's own.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = 0
+    };
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = 0
+    };
+}
+
+/// A path that opens the very file of `file`, whatever happens to its name.
+fn fd_path(file: &File) -> PathBuf {
+    let dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    Path::new(dir).join(file.as_raw_fd().to_string())
+}
+
 /// `dir` made with mode 0755 whatever the umask, unless it is there: whether it was made.
 fn shared_folder(dir: &Path) -> io::Result<bool> {
     match fs::DirBuilder::new().mode(0o755).create(dir) {
@@ -267,16 +451,16 @@ fn shared_folder(dir: &Path) -> io::Result<bool> {
     }
 }
 
-/// A copy of `from` at `to`, mode 0644, with its modification time, which a restore checks for
-/// a data disk. A clone where the file system can.
-fn copy_in(from: &Path, to: &Path) -> io::Result<()> {
+/// A copy of the open file `from` at `to`, mode 0644, with its modification time, which a
+/// restore checks for a data disk. A clone where the file system can.
+fn copy_in(from: &File, to: &Path) -> io::Result<()> {
     let name = to.file_name().unwrap_or_default().to_string_lossy();
     let tmp = to.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let done = (|| {
         let _ = fs::remove_file(&tmp);
-        wasmkernel_sandbox::copy_file(from, &tmp)?;
+        wasmkernel_sandbox::copy_file(&fd_path(from), &tmp)?;
         fs::set_permissions(&tmp, Permissions::from_mode(0o644))?;
-        let mtime = fs::metadata(from)?.modified()?;
+        let mtime = from.metadata()?.modified()?;
         let copy = fs::OpenOptions::new().write(true).open(&tmp)?;
         copy.set_times(FileTimes::new().set_modified(mtime))?;
         copy.sync_all()?;
@@ -377,6 +561,92 @@ mod tests {
         fs::symlink_metadata(p).unwrap().mode() & 0o7777
     }
 
+    fn me() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    /// A built base in `d/built`: its files folder.
+    fn built_base(d: &Path) -> PathBuf {
+        let files = d.join("built").join(BASE_FILES);
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("k.json"), "{}").unwrap();
+        fs::write(files.join("k.kwsnap.zst"), "snap").unwrap();
+        files
+    }
+
+    #[test]
+    fn an_install_copies_only_the_builders_own_files_and_follows_no_link() {
+        let d = tmp("links");
+        let secret = d.join("secret");
+        fs::write(&secret, "root only").unwrap();
+        fs::set_permissions(&secret, Permissions::from_mode(0o600)).unwrap();
+        let (built, bases) = (d.join("built"), d.join("bases"));
+        let files = built_base(&d);
+        let refused = |why: &str| {
+            let e = install(&d, &built, &bases, me()).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+            assert_eq!(
+                fs::read_dir(bases.join(BASE_FILES))
+                    .map(Iterator::count)
+                    .unwrap_or(0),
+                0
+            );
+        };
+        // A file swapped for a link to a file the builder cannot read: nothing is installed.
+        fs::remove_file(files.join("k.json")).unwrap();
+        std::os::unix::fs::symlink(&secret, files.join("k.json")).unwrap();
+        refused("k.json");
+        fs::remove_file(files.join("k.json")).unwrap();
+        // A folder on the way that is a link.
+        fs::rename(&files, d.join("real")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), &files).unwrap();
+        refused("base");
+        fs::remove_file(&files).unwrap();
+        fs::rename(d.join("real"), &files).unwrap();
+        // A file of another uid than the builder's.
+        let e = install(&d, &built, &bases, me() + 1).unwrap_err();
+        assert!(
+            e.to_string().contains(&format!("not of uid {}", me() + 1)),
+            "{e}"
+        );
+        assert!(!bases.join(BASE_FILES).join("k.kwsnap.zst").exists());
+        // The builder's own files install.
+        install(&d, &built, &bases, me()).unwrap();
+        assert_eq!(
+            fs::read(bases.join(BASE_FILES).join("k.kwsnap.zst")).unwrap(),
+            b"snap"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_builder_sweeps_the_build_folders_that_no_builder_holds() {
+        let d = tmp("sweep");
+        let mine = d.join("9999");
+        for name in ["stale", "held"] {
+            fs::create_dir_all(mine.join(name).join("v1")).unwrap();
+            fs::write(mine.join(name).join("v1/disk"), "x").unwrap();
+        }
+        // A running build holds its folder's lock.
+        let held = File::open(mine.join("held")).unwrap();
+        held.lock().unwrap();
+        let own = own_build_folder(&mine.join("new")).unwrap();
+        assert!(!mine.join("stale").exists());
+        assert!(mine.join("held/v1/disk").is_file());
+        assert_eq!(mode(&mine.join("new")), 0o700);
+        assert_eq!(mode(&mine), 0o755);
+        // Another builder of a running build's profile does not start.
+        let e = own_build_folder(&mine.join("held")).unwrap_err();
+        assert!(e.contains("another builder"), "{e}");
+        // Once its builder ends, the next builder sweeps the folder.
+        drop(held);
+        drop(own);
+        let _again = own_build_folder(&mine.join("other")).unwrap();
+        assert!(!mine.join("held").exists() && !mine.join("new").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn an_install_copies_the_files_as_its_own_snapshot_last_and_keeps_an_installed_base() {
         let d = tmp("install");
@@ -397,7 +667,7 @@ mod tests {
                 .unwrap();
             f.set_times(FileTimes::new().set_modified(old)).unwrap();
         }
-        install(&built, &bases).unwrap();
+        install(&d, &built, &bases, me()).unwrap();
         let to = bases.join(BASE_FILES);
         for dir in [&bases, &bases.join("v1"), &to] {
             assert_eq!(mode(dir), 0o755, "{}", dir.display());
@@ -419,7 +689,7 @@ mod tests {
         assert_eq!(fs::read(to.join("k.kwdisk")).unwrap(), b"disk");
         // An installed base stays: another build's files do not replace it.
         fs::write(files.join("k.kwdisk"), "other").unwrap();
-        install(&built, &bases).unwrap();
+        install(&d, &built, &bases, me()).unwrap();
         assert_eq!(fs::read(to.join("k.kwdisk")).unwrap(), b"disk");
         let _ = fs::remove_dir_all(&d);
     }
@@ -436,14 +706,14 @@ mod tests {
         fs::set_permissions(files.join("k.kwsnap.zst"), Permissions::from_mode(0o000)).unwrap();
         let unreadable = File::open(files.join("k.kwsnap.zst")).is_err();
         if unreadable {
-            assert!(install(&built, &bases).is_err());
+            assert!(install(&d, &built, &bases, me()).is_err());
             // Nor the folders it made.
             assert!(!bases.exists());
         }
         fs::set_permissions(files.join("k.kwsnap.zst"), Permissions::from_mode(0o644)).unwrap();
         // The hook fails it as a full volume does, before anything is written.
         FAIL_BASE_INSTALL.arm(&bases);
-        let e = install(&built, &bases).unwrap_err();
+        let e = install(&d, &built, &bases, me()).unwrap_err();
         assert!(no_space(&e), "{e}");
         assert!(!FAIL_BASE_INSTALL.armed(&bases));
         let left: Vec<_> = fs::read_dir(bases.join(BASE_FILES))
@@ -452,7 +722,7 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         // No snapshot: nothing to install.
         fs::remove_file(files.join("k.kwsnap.zst")).unwrap();
-        assert!(install(&built, &bases).is_err());
+        assert!(install(&d, &built, &bases, me()).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 

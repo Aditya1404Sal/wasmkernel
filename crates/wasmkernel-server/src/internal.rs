@@ -47,6 +47,8 @@ use crate::service::{RunRequest, RunResult, ServiceError};
 pub const INTERNAL_ANSWER_LIMIT: u64 = ARCHIVE_TAR_LIMIT + (1 << 20);
 pub const SECRET_HEADER: &str = "x-wasmkernel-internal";
 pub const ACCOUNT_HEADER: &str = "x-wasmkernel-account";
+/// The plan of the entry a call is on, which sizes a new worker's cgroup.
+pub const PLAN_HEADER: &str = "x-wasmkernel-plan";
 pub const BOOT_HEADER: &str = "x-wasmkernel-boot";
 /// A raw-body call's other arguments, as JSON in ASCII.
 pub const CALL_HEADER: &str = "x-wasmkernel-call";

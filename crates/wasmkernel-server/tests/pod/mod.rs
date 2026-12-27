@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use sha2::Digest;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -37,18 +38,50 @@ use wasmkernel_server::supervisor::{self, Supervisor};
 
 pub const HOST: &str = "sandboxes-0";
 
-/// A fresh folder (mode 0700), removed on drop. Short, for the workers' socket paths.
+/// A fresh folder, removed on drop. Short, for the workers' socket paths. Mode 0700, or 0755 when
+/// the workers run as their own uids and must reach the config and the state in it.
 pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new() -> TempDir {
+        TempDir::with_mode(if confined() { 0o755 } else { 0o700 })
+    }
+
+    pub fn with_mode(mode: u32) -> TempDir {
         static N: AtomicUsize = AtomicUsize::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let d = std::env::temp_dir().join(format!("wks-w-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        fs::DirBuilder::new().mode(mode).create(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(mode)).unwrap();
         TempDir(d)
     }
+}
+
+/// Whether the rig's workers run confined, as their own uids (`WASMKERNEL_TEST_CONFINE=1`).
+pub fn confined() -> bool {
+    std::env::var_os("WASMKERNEL_TEST_CONFINE").is_some_and(|v| v == "1")
+}
+
+/// The internal secret's file, which only the supervisor's uid can read.
+pub fn write_secret(path: &Path, secret: &str) {
+    fs::write(path, format!("{secret}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// A kernel set whose kernel, an empty module, compiles but boots nothing.
+pub fn empty_set(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let (kernel, image) = (b"\0asm\x01\0\0\0".as_slice(), b"image".as_slice());
+    let sum = |bytes: &[u8]| hex(&sha2::Sha256::digest(bytes));
+    let sums = format!("{}  smp.wasm\n{}  alpine.erofs\n", sum(kernel), sum(image));
+    fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+    fs::write(dir.join("smp.wasm"), kernel).unwrap();
+    fs::write(dir.join("alpine.erofs"), image).unwrap();
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Drop for TempDir {
@@ -71,22 +104,31 @@ pub fn pod_config(
     idle_secs: u64,
     extra: &str,
 ) -> PathBuf {
+    let confine = confined();
+    let lines = format!(
+        "worker_idle_secs = {idle_secs}\nconfine = {confine}\nallow_unconfined = {}\n{extra}",
+        !confine
+    );
+    pod_config_lines(dir, state, set, &lines)
+}
+
+/// The example config as the pod's file, with a `[sandboxes]` table of `listen`, the secret in
+/// `dir` and the lines `lines`.
+pub fn pod_config_lines(dir: &Path, state: &Path, set: Option<&Path>, lines: &str) -> PathBuf {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
     let mut text = fs::read_to_string(example).unwrap();
     text = text.replace("\"/path/to/state\"", &quoted(state));
     if let Some(set) = set {
         text = text.replace("\"/path/to/kernels/d972500-d7.1\"", &quoted(set));
     }
-    let confine = std::env::var_os("WASMKERNEL_TEST_CONFINE").is_some_and(|v| v == "1");
     let secret = dir.join("secret");
     text.push_str(&format!(
-        "\n[sandboxes]\nlisten = \"127.0.0.1:0\"\ninternal_secret_file = {}\n\
-         worker_idle_secs = {idle_secs}\nconfine = {confine}\nallow_unconfined = {}\n{extra}",
-        quoted(&secret),
-        !confine
+        "\n[sandboxes]\nlisten = \"127.0.0.1:0\"\ninternal_secret_file = {}\n{lines}",
+        quoted(&secret)
     ));
     let path = dir.join("sandboxes.toml");
     fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     path
 }
 
@@ -183,7 +225,7 @@ impl Rig {
         let extra = extra.unwrap_or("warm_profiles = []\n");
         let config = pod_config(&dir.0, &pod_dir, set, idle_secs, extra);
         let secret = names::random_hex(32);
-        fs::write(dir.0.join("secret"), format!("{secret}\n")).unwrap();
+        write_secret(&dir.0.join("secret"), &secret);
         let router_cfg = router_config(&dir.0.join("router"), set);
         let mut exe = PathBuf::from(env!("CARGO_BIN_EXE_wasmkernel-server"));
         if let Some(script) = script {
@@ -360,13 +402,35 @@ pub fn start_pod(rt: &Runtime, config: &Path, exe: &Path, addr: SocketAddr) -> P
     }
 }
 
-/// SIGKILL to a worker the supervisor named.
+/// SIGKILL to a worker the supervisor named, sent as the worker's uid when it has its own: a
+/// pod's uid 0 has no CAP_KILL.
 pub fn kill(pid: u32) {
-    let status = Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .status()
-        .unwrap();
+    let mut kill = Command::new("kill");
+    kill.args(["-KILL", &pid.to_string()]);
+    if let Some((uid, _)) = uids_of(pid).filter(|(uid, _)| *uid != euid()) {
+        std::os::unix::process::CommandExt::uid(&mut kill, uid);
+    }
+    let status = kill.status().unwrap();
     assert!(status.success(), "kill {pid}");
+}
+
+/// The effective uid of the test process.
+pub fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// The real uid of the process `pid` and whether its four uids (real, effective, saved, file
+/// system) are that one; None off Linux or when it is gone.
+pub fn uids_of(pid: u32) -> Option<(u32, bool)> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    let uids: Vec<u32> = line
+        .split_whitespace()
+        .filter_map(|u| u.parse().ok())
+        .collect();
+    let real = *uids.first()?;
+    Some((real, uids.len() == 4 && uids.iter().all(|u| *u == real)))
 }
 
 pub fn cmd(script: &str) -> RunRequest {

@@ -12,18 +12,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
 use wasmkernel_sandbox::StateView;
 use wasmkernel_server::caller::Caller;
 use wasmkernel_server::config::Network;
 use wasmkernel_server::internal::StatesCall;
 use wasmkernel_server::machines::Machines;
 use wasmkernel_server::service::{Service, ServiceError};
+use wasmkernel_server::supervisor::{StartError, Supervisor};
 
 use pod::*;
 
@@ -46,17 +47,29 @@ fn two_accounts_run_in_two_processes() {
     let mut uids = [ua, ub];
     uids.sort();
     assert_eq!(uids, [10_000, 10_001]);
+    // Confined, each process runs as its uid; unconfined, as the supervisor's.
+    if cfg!(target_os = "linux") {
+        for (pid, uid) in [(pa, ua), (pb, ub)] {
+            let want = if confined() { uid } else { euid() };
+            assert_eq!(uids_of(pid), Some((want, true)), "worker {pid}");
+        }
+    }
     let saved: BTreeMap<String, u32> =
         serde_json::from_slice(&fs::read(rig.pod_dir.join("uids.json")).unwrap()).unwrap();
     assert_eq!(
         saved,
         BTreeMap::from([("test-a".into(), ua), ("test-b".into(), ub)])
     );
-    // Each worker made its own folder; the supervisor made the shared ones.
+    // Each worker made its own folder; the supervisor made the shared ones. A confined worker's
+    // is its uid's, and a pod's uid 0 cannot look inside.
     for uid in [ua, ub] {
         let own = rig.pod_dir.join("workers").join(uid.to_string());
         assert_eq!(mode_of(&own), 0o700, "{}", own.display());
-        assert!(own.join("profiles").is_dir(), "{}", own.display());
+        let owner = fs::metadata(&own).unwrap().uid();
+        assert_eq!(owner, if confined() { uid } else { euid() });
+        if !confined() {
+            assert!(own.join("profiles").is_dir(), "{}", own.display());
+        }
     }
     assert_eq!(mode_of(&rig.pod_dir.join("workers")), 0o1733);
     assert_eq!(mode_of(&rig.pod_dir.join("builds")), 0o1733);
@@ -363,21 +376,6 @@ fn a_stop_saves_kept_sandboxes_for_the_next_supervisor() {
     assert_eq!(same, uid);
 }
 
-/// A kernel set whose kernel, an empty module, compiles but boots nothing.
-fn empty_set(dir: &Path) {
-    fs::create_dir_all(dir).unwrap();
-    let (kernel, image) = (b"\0asm\x01\0\0\0".as_slice(), b"image".as_slice());
-    let sum = |bytes: &[u8]| hex(&Sha256::digest(bytes));
-    let sums = format!("{}  smp.wasm\n{}  alpine.erofs\n", sum(kernel), sum(image));
-    fs::write(dir.join("SHA256SUMS"), sums).unwrap();
-    fs::write(dir.join("smp.wasm"), kernel).unwrap();
-    fs::write(dir.join("alpine.erofs"), image).unwrap();
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[test]
 fn the_supervisor_answers_the_sync_calls_itself() {
     let set = TempDir::new();
@@ -425,4 +423,60 @@ fn the_supervisor_answers_the_sync_calls_itself() {
     assert_eq!(workers[0]["account"], "test-a");
     assert_eq!(workers[0]["uid"], 10_000);
     assert!(workers[0]["started_at"].as_u64().unwrap() > 1_700_000_000);
+}
+
+/// The refusal of a supervisor of a pod in a new folder with `lines` in `[sandboxes]`, and the
+/// state folder made `ready` first; None if it started.
+fn refusal(lines: &str, ready: impl FnOnce(&Path)) -> Option<StartError> {
+    let dir = TempDir::new();
+    let set = dir.0.join("set");
+    empty_set(&set);
+    write_secret(&dir.0.join("secret"), "s3cret");
+    let state = dir.0.join("pod");
+    fs::create_dir_all(&state).unwrap();
+    ready(&state);
+    let config = pod_config_lines(&dir.0, &state, Some(&set), lines);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_wasmkernel-server"));
+    Supervisor::new(&config, exe).err()
+}
+
+#[test]
+fn a_pod_that_does_not_confine_needs_allow_unconfined_on_linux() {
+    let e = refusal("confine = false\n", |_| {});
+    if cfg!(target_os = "linux") {
+        let e = e.expect("an unconfined pod started without allow_unconfined");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert_eq!(
+            e.to_string(),
+            "[sandboxes] confine = false on Linux needs allow_unconfined = true: the workers \
+             would run as the supervisor's uid, with no landlock and no seccomp"
+        );
+    } else {
+        assert!(e.is_none(), "{e:?}");
+    }
+    assert!(refusal("confine = false\nallow_unconfined = true\n", |_| {}).is_none());
+}
+
+#[test]
+fn a_uid_range_narrowed_below_a_stored_uid_refuses_to_start() {
+    let stored = |state: &Path| {
+        let uids = r#"{"kept": 10001, "old-1": 10005, "old-2": 10007}"#;
+        fs::write(state.join("uids.json"), uids).unwrap();
+    };
+    let lines = "first_uid = 10000\nuid_count = 3\nconfine = false\nallow_unconfined = true\n";
+    let e = refusal(lines, stored).expect("a narrowed range started");
+    assert_eq!(e.exit_code(), 2, "{e}");
+    let e = e.to_string();
+    assert!(
+        e.ends_with(
+            "uids.json gives 2 account(s) a uid outside first_uid = 10000, uid_count = 3 (account \
+             old-1 has uid 10005); a new uid could not read the old folder, so move those \
+             accounts before the range is narrowed"
+        ),
+        "{e}"
+    );
+    let wide = "first_uid = 10000\nuid_count = 8\nconfine = false\nallow_unconfined = true\n";
+    assert!(refusal(wide, stored).is_none());
 }

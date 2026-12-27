@@ -154,6 +154,8 @@ pub(crate) enum Source {
     Compiled,
     /// A compile: this cache file was not a regular file of ours, or others could write it.
     Refused(PathBuf),
+    /// A compile that the cache could not store, for this reason.
+    Unstored(String),
 }
 
 /// Compiles the kernel, or loads it from the cache: `<cache_dir>/<sha256 of wasm>-<Engine::precompile_compatibility_hash>.cwasm`.
@@ -181,8 +183,11 @@ pub(crate) fn kernel_module(
     }
     let module = wasmtime::Module::new(engine, wasm)?;
     // A failed serialize or write only costs the next start a compile.
-    if let Ok(bytes) = module.serialize() {
-        let _ = store(&file, &bytes, 0o600);
+    if let Ok(bytes) = module.serialize()
+        && let Err(e) = store(&file, &bytes, 0o600)
+        && source == Source::Compiled
+    {
+        source = Source::Unstored(e.to_string());
     }
     Ok((module, source))
 }
@@ -348,6 +353,24 @@ mod tests {
         let (m, source) = kernel_module(&e, &small, None, Some(&dir)).unwrap();
         assert_eq!((call_f(&e, &m), source), (9, Source::Cache));
         assert_eq!(stamp(&f), before, "the file was written again");
+    }
+    #[test]
+    fn a_cache_that_cannot_be_written_still_starts_and_says_why() {
+        if euid() == 0 {
+            eprintln!("skipped: modes do not stop root");
+            return;
+        }
+        let (e, small, t) = (engine(), wasm(5), TempDir::new());
+        let dir = t.cache();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (m, source) = kernel_module(&e, &small, None, Some(&dir)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(call_f(&e, &m), 5);
+        assert!(
+            matches!(&source, Source::Unstored(why) if why.contains("denied")),
+            "{source:?}"
+        );
+        assert!(list(&dir).is_empty());
     }
     #[test]
     fn a_broken_cache_file_is_replaced() {

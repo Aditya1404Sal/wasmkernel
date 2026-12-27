@@ -8,8 +8,11 @@ pub mod auth;
 pub mod b64;
 pub mod bases;
 pub mod caller;
+pub mod cgroup;
 pub mod clock;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod confine;
 pub mod egress;
 pub mod egress_table;
 pub mod guest_http;

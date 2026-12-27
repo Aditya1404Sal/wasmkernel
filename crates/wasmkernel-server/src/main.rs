@@ -32,10 +32,11 @@ use wasmkernel_server::service::Service;
 use wasmkernel_server::supervisor::{self, StartError, Supervisor, WORKER_SOCKET_FD};
 use wasmkernel_server::testsigner::{JWKS_FILE, KEY_FILE, Signer, TokenSpec};
 use wasmkernel_server::tls::TlsListener;
-use wasmkernel_server::worker::{self, WorkerArgs};
+use wasmkernel_server::worker::{self, Probe, ProbeArgs, WorkerArgs};
 
 const USAGE: &str = "usage: wasmkernel-server [router | sandboxes] --config PATH
        wasmkernel-server worker --config PATH --account A --uid N --socket-fd 3
+       wasmkernel-server worker --probe WHAT --uid N --config PATH
        wasmkernel-server builder --config PATH --profile KEY --out DIR
        wasmkernel-server test-signer init --dir D
        wasmkernel-server test-signer token --dir D --account A --environment E [--plan P] \
@@ -46,13 +47,16 @@ With no mode, one process serves the API and runs the sandboxes. router serves t
 each sandbox call to the hosts of [router.sandboxes]; sandboxes runs the sandboxes for a router,
 on [sandboxes] listen, each account's in a worker process of its own, which it starts as worker
 with the account's listener as fd 3. It starts builder to build the base of a profile (KEY: the
-base64 of its canonical text) in DIR.";
+base64 of its canonical text) in DIR. worker --probe, as uid 0, runs as uid N, confines itself as
+a worker and tries WHAT: read PATH, write PATH, connect HOST:PORT, ptrace, unshare, cache (load the
+shared kernel cache) or maps (read vm.max_map_count); it prints ok, errno N or what failed.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Serve(Mode, PathBuf),
     Worker(WorkerArgs),
+    Probe(ProbeArgs),
     Builder(BuilderArgs),
     TestSigner(Vec<String>),
     Help,
@@ -66,7 +70,7 @@ fn version() -> String {
 fn command(args: &[String]) -> Result<Command, CliError> {
     let (mode, rest) = match args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
         Some(("test-signer", rest)) => return Ok(Command::TestSigner(rest.to_vec())),
-        Some(("worker", rest)) => return worker_args(rest).map(Command::Worker),
+        Some(("worker", rest)) => return worker_args(rest),
         Some(("builder", rest)) => return builder_args(rest).map(Command::Builder),
         Some(("--help" | "-h", [])) => return Ok(Command::Help),
         Some(("--version", [])) => return Ok(Command::Version),
@@ -78,8 +82,26 @@ fn command(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Serve(mode, PathBuf::from(need(&f, "config")?)))
 }
 
-/// A worker's flags, all four needed; its listener is fd 3 or above.
-fn worker_args(args: &[String]) -> Result<WorkerArgs, CliError> {
+/// A worker's flags, all four needed; its listener is fd 3 or above. With `--probe`, a probe's.
+fn worker_args(args: &[String]) -> Result<Command, CliError> {
+    if let Some(at) = args.iter().position(|a| a == "--probe") {
+        let (probe, words) = probe_of(&args[at + 1..])?;
+        let rest: Vec<String> = args[..at]
+            .iter()
+            .chain(&args[at + 1 + words..])
+            .cloned()
+            .collect();
+        let f = flags(&rest, &["config", "uid"])?;
+        let uid = need(&f, "uid")?;
+        let uid = uid
+            .parse()
+            .map_err(|_| usage(format!("--uid {uid}: not a number")))?;
+        return Ok(Command::Probe(ProbeArgs {
+            config: PathBuf::from(need(&f, "config")?),
+            uid,
+            probe,
+        }));
+    }
     let f = flags(args, &["config", "account", "uid", "socket-fd"])?;
     let number = |name: &str| {
         let text = need(&f, name)?;
@@ -93,12 +115,36 @@ fn worker_args(args: &[String]) -> Result<WorkerArgs, CliError> {
              streams"
         )));
     }
-    Ok(WorkerArgs {
+    Ok(Command::Worker(WorkerArgs {
         config: PathBuf::from(need(&f, "config")?),
         account: need(&f, "account")?.to_string(),
         uid: number("uid")?,
         socket_fd: socket_fd as i32,
-    })
+    }))
+}
+
+/// The probe at the start of `words`, and how many words it took.
+fn probe_of(words: &[String]) -> Result<(Probe, usize), CliError> {
+    let arg = |what: &str| {
+        words
+            .get(1)
+            .cloned()
+            .ok_or_else(|| usage(format!("--probe {what} needs its argument")))
+    };
+    match words.first().map(String::as_str) {
+        Some("read") => Ok((Probe::Read(arg("read")?.into()), 2)),
+        Some("write") => Ok((Probe::Write(arg("write")?.into()), 2)),
+        Some("connect") => Ok((Probe::Connect(arg("connect")?), 2)),
+        Some("ptrace") => Ok((Probe::Ptrace, 1)),
+        Some("unshare") => Ok((Probe::Unshare, 1)),
+        Some("cache") => Ok((Probe::Cache, 1)),
+        Some("maps") => Ok((Probe::Maps, 1)),
+        Some(other) => Err(usage(format!(
+            "--probe {other}: use read PATH, write PATH, connect HOST:PORT, ptrace, unshare, \
+             cache or maps"
+        ))),
+        None => Err(usage("--probe needs what to try".into())),
+    }
 }
 
 /// A builder's flags, all three needed; `--profile` is the base64 of a canonical profile key.
@@ -126,8 +172,8 @@ fn exit_on(started: Result<(), StartError>) -> ExitCode {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// No runtime yet: a worker, a probe and a builder confine themselves before any thread starts.
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match command(&args) {
         Ok(Command::Help) => {
@@ -152,24 +198,31 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Ok(Command::Worker(args)) => exit_on(worker::run(args).await),
-        Ok(Command::Builder(args)) => {
-            match tokio::task::spawn_blocking(move || bases::builder(&args)).await {
-                Ok(code) => ExitCode::from(code),
+        Ok(Command::Worker(args)) => exit_on(worker::main(args)),
+        Ok(Command::Probe(args)) => exit_on(worker::probe(&args).map(|line| println!("{line}"))),
+        Ok(Command::Builder(args)) => ExitCode::from(bases::builder(&args)),
+        Ok(Command::Serve(mode, path)) => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build();
+            let rt = match rt {
+                Ok(rt) => rt,
                 Err(e) => {
-                    eprintln!("the builder failed: {e}");
-                    ExitCode::FAILURE
+                    eprintln!("no runtime: {e}");
+                    return ExitCode::FAILURE;
                 }
+            };
+            match mode {
+                Mode::Sandboxes => exit_on(rt.block_on(serve_sandboxes(&path))),
+                mode => match rt.block_on(serve(mode, &path)) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::FAILURE
+                    }
+                },
             }
         }
-        Ok(Command::Serve(Mode::Sandboxes, path)) => exit_on(serve_sandboxes(&path).await),
-        Ok(Command::Serve(mode, path)) => match serve(mode, &path).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        },
         Err(CliError::Usage(e) | CliError::Failed(e)) => {
             eprintln!("{e}\n{USAGE}");
             ExitCode::from(2)
@@ -529,6 +582,31 @@ mod tests {
             socket_fd: 3,
         };
         assert_eq!(worker, Ok(Command::Worker(args)));
+        let probe = |words: &[&str], probe| {
+            let mut args = vec!["worker", "--probe"];
+            args.extend_from_slice(words);
+            args.extend_from_slice(&["--uid", "59999", "--config", "s.toml"]);
+            let want = ProbeArgs {
+                config: PathBuf::from("s.toml"),
+                uid: 59_999,
+                probe,
+            };
+            assert_eq!(parse(&args), Ok(Command::Probe(want)), "{words:?}");
+        };
+        probe(&["read", "/a b"], Probe::Read("/a b".into()));
+        probe(&["write", "/w"], Probe::Write("/w".into()));
+        probe(
+            &["connect", "1.2.3.4:443"],
+            Probe::Connect("1.2.3.4:443".into()),
+        );
+        probe(&["ptrace"], Probe::Ptrace);
+        probe(&["unshare"], Probe::Unshare);
+        probe(&["cache"], Probe::Cache);
+        probe(&["maps"], Probe::Maps);
+        let reordered = parse(&[
+            "worker", "--config", "s.toml", "--uid", "7", "--probe", "maps",
+        ]);
+        assert!(matches!(reordered, Ok(Command::Probe(p)) if p.uid == 7 && p.probe == Probe::Maps));
         let key = ProfileKey {
             template: "python".into(),
             cpus: 2,
@@ -594,6 +672,21 @@ mod tests {
                 "--socket-fd",
                 "0",
             ],
+            vec!["worker", "--probe", "fly", "--uid", "1", "--config", "c"],
+            vec!["worker", "--probe", "read", "--uid", "1", "--config", "c"],
+            vec!["worker", "--probe", "ptrace", "--config", "c"],
+            vec![
+                "worker",
+                "--probe",
+                "maps",
+                "--uid",
+                "1",
+                "--config",
+                "c",
+                "--account",
+                "a",
+            ],
+            vec!["worker", "--probe"],
             vec!["builder", "--config", "c", "--profile", &profile],
             vec!["builder", "--config", "c", "--profile", "%%", "--out", "o"],
             vec![
@@ -614,6 +707,7 @@ mod tests {
             "sandboxes",
             "worker",
             "--socket-fd 3",
+            "--probe",
             "builder",
             "--profile",
             "test-signer",
