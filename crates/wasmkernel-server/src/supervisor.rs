@@ -1125,7 +1125,9 @@ fn json_answer(value: &impl Serialize) -> Result<Response, ServiceError> {
     Ok(([(CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
-/// A new connection to a worker's socket, made while no child is spawned.
+/// A new connection to a worker's socket, made while no child is spawned. Blocking is safe here:
+/// macOS refuses a connect to a full backlog at once.
+#[cfg(target_os = "macos")]
 async fn connect(socket: &Path) -> io::Result<UnixStream> {
     let made = making_fds();
     let stream = std::os::unix::net::UnixStream::connect(socket);
@@ -1133,6 +1135,13 @@ async fn connect(socket: &Path) -> io::Result<UnixStream> {
     let stream = stream?;
     stream.set_nonblocking(true)?;
     UnixStream::from_std(stream)
+}
+
+/// A new connection to a worker's socket, close-on-exec from the start. Async: a blocking connect
+/// to a full backlog would wait with no timeout and hold a runtime thread.
+#[cfg(not(target_os = "macos"))]
+async fn connect(socket: &Path) -> io::Result<UnixStream> {
+    UnixStream::connect(socket).await
 }
 
 /// `Err(profile)` if `answer` is a worker's `no-base`, else the answer as it came.
@@ -1446,5 +1455,38 @@ mod tests {
         thread.join().unwrap();
         assert!(lock(&shared.table).holders.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_connect_to_a_worker_that_takes_no_call_returns() {
+        let dir = std::env::temp_dir().join(format!("wks-backlog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sock");
+        // Its own thread, so that a connect that blocks fails the test instead of hanging it.
+        let (done, answered) = mpsc::channel();
+        let socket = path.clone();
+        thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                // A worker that takes no call: backlog 1, never an accept.
+                let s = tokio::net::UnixSocket::new_stream().unwrap();
+                s.bind(&socket).unwrap();
+                let _listener = s.listen(1).unwrap();
+                let mut kept = Vec::new();
+                for _ in 0..3 {
+                    kept.push(connect(&socket).await);
+                }
+                let _ = done.send(kept.iter().map(|c| c.is_ok()).collect::<Vec<_>>());
+            });
+        });
+        let answers = answered.recv_timeout(Duration::from_secs(10));
+        let _ = fs::remove_dir_all(&dir);
+        // A full backlog is an error at once: EAGAIN on Linux, ECONNREFUSED on macOS.
+        let answers = answers.expect("a connect to a full backlog blocked");
+        assert_eq!(answers.last(), Some(&false), "{answers:?}");
     }
 }
