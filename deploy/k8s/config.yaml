@@ -16,10 +16,11 @@ data:
     [kernel_sets]
     "d972500+d7.1+wkcpu.2+vdso.2+fence.1" = "/opt/wasmkernel/kernels/d972500-d7.1-wkcpu.2-vdso.2-fence.1"
 
-    # Totals promised across all accounts; max_disk_mib stays under the sandboxes volume.
+    # Totals promised across all accounts; the sandboxes pod's limits hold them plus its own
+    # overhead (sandboxes.yaml), and max_disk_mib stays under the sandboxes volume.
     [server]
-    max_cpus = 32
-    max_memory_mib = 32768
+    max_cpus = 14
+    max_memory_mib = 16384
     max_disk_mib = 81920
 
     [templates]

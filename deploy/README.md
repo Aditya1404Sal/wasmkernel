@@ -32,23 +32,30 @@ without it, build one platform at a time).
 - `sandboxes`: a StatefulSet with one replica and a headless Service on 7879. A volume claim
   template of 100 Gi holds the state. The pod runs as root with only `SETUID` and `SETGID`,
   `allowPrivilegeEscalation: false`, a read-only root file system and `hostUsers: false`. The
-  supervisor starts one confined worker per account, each as its own uid.
+  supervisor starts one confined worker per account, each as its own uid. Its requests and
+  limits are `[server]`'s totals in `config.yaml` plus 2 CPUs and 4 GiB for the supervisor, a
+  base build and the workers' own memory: change them together.
 - NetworkPolicy `sandboxes`: ingress from the router pod on 7879 only; egress to the internet on
-  TCP 80 and 443 only, with the private, shared, link-local, loopback, benchmarking and NAT64
-  ranges left out. There is no DNS rule: names are looked up over HTTPS (see below).
+  TCP 80 and 443 only, with the private, shared, link-local, loopback, benchmarking, reserved
+  and NAT64 ranges left out. There is no DNS rule: names are looked up over HTTPS (see below).
 - NetworkPolicy `router`: ingress on 7878; egress to the sandboxes pod on 7879 and to kube-dns.
 - ConfigMap `wasmkernel-config`: one config for both modes.
 
-Create these before applying; they hold keys, so they are not in `k8s/`:
+Create the namespace, then the objects that hold keys (they are not in `k8s/`), then the rest:
 
 ```sh
+kubectl apply -f deploy/k8s/namespace.yaml
 kubectl -n wasmkernel-compute create secret generic internal-secret --from-literal=secret="$(head -c 32 /dev/urandom | base64)"
 kubectl -n wasmkernel-compute create secret tls router-tls --cert=tls.crt --key=tls.key
 kubectl -n wasmkernel-compute create configmap jwks --from-file=jwks.json
 kubectl apply -k deploy/k8s
 ```
 
-(Create the namespace first, or apply `k8s/namespace.yaml` first.)
+- `jwks.json` is Golem's JWKS. For a test without Golem, `wasmkernel-server test-signer init
+  --dir D` writes one, `D/jwks.json`, and its key signs tokens (`test-signer token --dir D`).
+- The router's certificate names `router.wasmkernel-compute.svc`, the Service's name.
+- `config.yaml`'s `[router.sandboxes]` URL holds the namespace and the cluster domain
+  (`cluster.local`): change it with either.
 
 ## What operators adapt
 
@@ -75,15 +82,23 @@ kubectl apply -k deploy/k8s
 - Spec 12 item 7: what the sandboxes pod asks of the cluster. It is the two capabilities `SETUID`
   and `SETGID`, `hostUsers: false` where the cluster supports it, and no other privilege. The
   operators decide whether their cluster grants these.
+- Pod Security: the namespace needs the `baseline` level. `restricted` refuses the sandboxes pod
+  for its `SETUID` and `SETGID`; the router pod passes `restricted`.
+- `hostUsers: false` with a volume needs idmapped mounts in the runtime and the volume's file
+  system: Btrfs and XFS have them, NFS does not.
+- The router's volume must be writable by uid 10001. `fsGroup: 10001` does that where the
+  storage applies it; storage that ignores it (kind's local-path does) needs a folder that uid
+  10001 can write (local-path makes it 0777).
 
 ## Things to know
 
 - A registry entry whose host is not in `[router.sandboxes]` (for example `local`, after a move
   from one-process mode) answers 500. Move or delete such entries.
-- A router restart or rollout leaves the sandboxes pod's sandboxes running. At SIGTERM the
-  sandboxes pod has `terminationGracePeriodSeconds: 120`, so each worker saves its running kept
-  sandboxes and exits.
+- A router restart or rollout leaves the sandboxes pod's sandboxes running. When the sandboxes
+  pod stops, the supervisor sends SIGTERM on to each worker, and each saves its running kept
+  sandboxes and exits; `terminationGracePeriodSeconds: 120` gives the saves time to finish.
 - Both pods run with a read-only root file system. A run of the image under the same limits
   (no capability but SETUID and SETGID, no new privileges) wrote only to the state volume, so
   no `emptyDir` is mounted.
-- Workers end by themselves after 10 minutes with no live sandbox (`worker_idle_secs`).
+- The supervisor ends a worker after 10 minutes with no live sandbox and no call
+  (`worker_idle_secs`).

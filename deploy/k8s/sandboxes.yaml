@@ -60,10 +60,15 @@ spec:
             capabilities:
               drop: [ALL]
               add: [SETUID, SETGID]
+          # [server]'s totals in config.yaml plus 2 CPUs and 4 GiB for the supervisor, a base
+          # build and the workers' own memory. Requests equal limits: node pressure evicts it last.
           resources:
             requests:
-              cpu: "2"
-              memory: 4Gi
+              cpu: "16"
+              memory: 20Gi
+            limits:
+              cpu: "16"
+              memory: 20Gi
           volumeMounts:
             - name: state
               mountPath: /var/lib/wasmkernel

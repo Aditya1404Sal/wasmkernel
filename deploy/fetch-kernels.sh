@@ -9,7 +9,8 @@
 #
 #   sh deploy/fetch-kernels.sh /opt/wasmkernel/kernels/d972500-d7.1-wkcpu.2-vdso.2-fence.1
 #
-# KERNELS_URL replaces the folder the files come from (any URL curl reads, such as file://).
+# KERNELS_URL replaces the folder the files come from (any URL curl reads, such as file://);
+# without it, curl takes https only, redirects included. Either way the hashes decide.
 set -eu
 
 if [ $# -ne 1 ]; then
@@ -19,7 +20,13 @@ fi
 dir=$1
 here=$(cd "$(dirname "$0")" && pwd)
 sums=$here/../kernel/SHA256SUMS.R
-url=${KERNELS_URL:-https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1}
+if [ -n "${KERNELS_URL:-}" ]; then
+    url=$KERNELS_URL
+    set --
+else
+    url=https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1
+    set -- --proto =https --proto-redir =https
+fi
 url=${url%/}
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -42,7 +49,7 @@ for name in smp.wasm alpine.erofs; do
     if [ -f "$dir/$name" ] && [ "$(sha "$dir/$name")" = "$want" ]; then
         continue
     fi
-    curl --fail --location --silent --show-error --retry 3 --output "$dir/$name.part" "$url/$name"
+    curl "$@" --fail --location --silent --show-error --retry 3 --output "$dir/$name.part" "$url/$name"
     mv "$dir/$name.part" "$dir/$name"
 done
 check
