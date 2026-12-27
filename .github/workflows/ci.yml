@@ -2,8 +2,8 @@
 # Copyright (C) 2026 unkernel contributors
 #
 # The checks of AGENTS.md that run on Linux, the confinement tests as root and the image of
-# deploy/Dockerfile. The native lane's machine tests and the timing tests need a real arm64 Mac, so
-# they are not here.
+# deploy/Dockerfile; by hand, the acceptance of deploy/acceptance on a kind cluster. The native lane's
+# machine tests and the timing tests need a real arm64 Mac, so they are not here.
 name: ci
 
 on:
@@ -224,3 +224,92 @@ jobs:
           docker buildx build --platform "linux/$(dpkg --print-architecture)" --load
           -t wasmkernel-server:dev -f deploy/Dockerfile .
       - run: docker run --rm wasmkernel-server:dev --version
+
+  # By hand only: deploy/acceptance on a kind cluster on x86_64, with the amd64 image, as
+  # deploy/README.md runs it. run.sh's output and the cluster's facts are an artifact.
+  kind:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      KIND: v0.33.0
+      KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+      # The node's Kubernetes, 1.37 (deploy/acceptance/kind.yaml): kubectl stays within one minor.
+      KUBECTL: v1.37.0
+      KUBECTL_SHA256: 6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f
+      BUSYBOX: busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+      CONTEXT: kind-wk-accept
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: kind and kubectl
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/$KIND/kind-linux-amd64"
+          curl -fsSLo "$RUNNER_TEMP/kubectl" "https://dl.k8s.io/release/$KUBECTL/bin/linux/amd64/kubectl"
+          printf '%s  %s\n' "$KIND_SHA256" "$RUNNER_TEMP/kind" "$KUBECTL_SHA256" "$RUNNER_TEMP/kubectl" |
+            sha256sum -c
+          sudo install -m 0755 "$RUNNER_TEMP/kind" "$RUNNER_TEMP/kubectl" /usr/local/bin/
+          {
+            echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig"
+            echo "OUT=$RUNNER_TEMP/run"
+            echo "ART=$RUNNER_TEMP/kind-acceptance"
+          } >> "$GITHUB_ENV"
+      - name: the amd64 image
+        run: docker buildx build --platform linux/amd64 --load -t wasmkernel-server:dev -f deploy/Dockerfile .
+      - name: the cluster, and a container beside its node
+        run: |
+          kind create cluster --name wk-accept --config deploy/acceptance/kind.yaml \
+            --kubeconfig "$KUBECONFIG" --wait 5m
+          kind load docker-image wasmkernel-server:dev --name wk-accept
+          docker run -d --name wk-accept-lan --network kind "$BUSYBOX" \
+            sh -c 'echo ok > /tmp/index.html && exec httpd -f -p 80 -h /tmp'
+      - name: deploy
+        run: |
+          sh deploy/acceptance/run.sh --context "$CONTEXT" init
+          kubectl --context "$CONTEXT" apply -f deploy/k8s/namespace.yaml
+          kubectl --context "$CONTEXT" apply -k deploy/acceptance
+          for o in deployment/router statefulset/sandboxes; do
+            kubectl --context "$CONTEXT" -n wasmkernel-compute rollout status "$o" --timeout=10m
+          done
+      - name: run.sh
+        run: |
+          gw=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' |
+            tr ' ' '\n' | grep -m1 '\.')
+          lan=$(docker inspect wk-accept-lan -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+          mkdir -p "$ART"
+          WALL_EXTRA="$gw:80 $lan:80" sh deploy/acceptance/run.sh --context "$CONTEXT" 2>&1 |
+            tee "$ART/run.log"
+      - name: the cluster's facts
+        if: always()
+        run: |
+          set +e
+          mkdir -p "$ART"
+          kn() { kubectl --context "$CONTEXT" -n wasmkernel-compute "$@"; }
+          {
+            echo "== runner"; uname -r; nproc; free -h
+            echo "== kind"; kind version
+            docker inspect wk-accept-control-plane --format '{{.Config.Image}}'
+            echo "== kubectl"; kubectl --context "$CONTEXT" version
+            echo "== node"; kubectl --context "$CONTEXT" get nodes -o wide
+            echo "== CNI"
+            kubectl --context "$CONTEXT" -n kube-system get daemonset kindnet \
+              -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+            echo "== pods"; kubectl --context "$CONTEXT" get pods -A -o wide
+            echo "== sandboxes pod: uid_map (hostUsers: false), volume, NoNewPrivs, Seccomp"
+            kn exec sandboxes-0 -c sandboxes -- cat /proc/self/uid_map
+            kn exec sandboxes-0 -c sandboxes -- stat -f -c %T /var/lib/wasmkernel
+            kn exec sandboxes-0 -c sandboxes -- grep -E '^(NoNewPrivs|Seccomp):' /proc/self/status
+            echo "== sandboxes log"; kn logs sandboxes-0 -c sandboxes --tail=200
+            echo "== router log"; kn logs deployment/router --tail=200
+          } > "$ART/facts.txt" 2>&1
+          cp "$OUT"/calls.log "$OUT"/i6-* "$OUT"/i8-* "$ART"/ 2> /dev/null
+          true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: kind-acceptance
+          path: ${{ runner.temp }}/kind-acceptance
+          retention-days: 30

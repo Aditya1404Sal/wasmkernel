@@ -134,4 +134,5 @@ network wall. `run.sh init` makes the test signer, the internal secret and the r
 in `acceptance/.signer/`, which git ignores, and makes the pair again when it ends within a day
 (apply again then). `WALL_EXTRA` adds to item 8 the targets that `run.sh` cannot find from the
 cluster: here the node's gateway (the kind network's) and a container beside the node. `run.sh`
-prints PASS or FAIL per item; its header lists what it needs and the variables it reads.
+prints PASS or FAIL per item; its header lists what it needs and the variables it reads. The CI
+job `kind` (`.github/workflows/ci.yml`, run by hand) runs these steps on x86_64.
